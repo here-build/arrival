@@ -13,7 +13,7 @@
 // browser too).
 import { PROGRAM_FILE } from "@here.build/arrival-internals-types-prelude/virtual-files";
 // The runtime-free reader (spans on every node) — the require scanner's truth.
-import { parseSexprs, type Node } from "@here.build/arrival-sugarcoat";
+import { parseSexprs, tokenAtOffset, TokenKind, type Node } from "@here.build/arrival-syntax";
 import {
   emitRequireFaceModule,
   emitTypes,
@@ -486,18 +486,23 @@ function expectedRestElementTypesFromCallSites(
 
 export { schemeifyTsText } from "@here.build/arrival-types-bridge";
 
-// An atom character (arrival's lexer: not whitespace/bracket/string/quote/comment) —
-// the same class the sampler's typed-scanner uses for partial-atom stripping.
-const ATOM_CHAR = /[^\s()[\]{}"';]/;
+const ATOM_KINDS = new Set<TokenKind>([
+  TokenKind.Symbol,
+  TokenKind.Keyword,
+  TokenKind.Dot,
+  TokenKind.Bool,
+  TokenKind.SpecialLit,
+  TokenKind.Invalid,
+]);
 
 /** The bounds of the atom containing `offset` (both edges = `offset` when the
  *  cursor sits on whitespace/structure — nothing to strip). */
 function atomBoundsAt(scheme: string, offset: number): [number, number] {
-  let start = offset;
-  while (start > 0 && ATOM_CHAR.test(scheme[start - 1]!)) start--;
-  let end = offset;
-  while (end < scheme.length && ATOM_CHAR.test(scheme[end]!)) end++;
-  return [start, end];
+  const tok = tokenAtOffset(scheme, offset);
+  if (tok && ATOM_KINDS.has(tok.kind)) {
+    return [tok.span[0], tok.span[1]];
+  }
+  return [offset, offset];
 }
 
 const DEFAULT_OPTIONS: ts.CompilerOptions = {

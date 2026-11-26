@@ -20,14 +20,6 @@ export function emitDataRequireFace(reqType: string): string {
 }
 
 /**
- * Typed stub default export. Fallback when pretreat→emitTypes is not used
- * (data files, host-synthesized callable faces).
- */
-export function emitTypedRequireFace(reqType: string): string {
-  return `const __default: ${reqType} = null as any as ${reqType};\nexport default __default;\n`;
-}
-
-/**
  * `.hbs` types face: pretreat (`hbsContentsToSchemeSource`) then `emitTypes`,
  * re-export as default — same pretreat as product `compileHbsFile`, no scm-module.
  */

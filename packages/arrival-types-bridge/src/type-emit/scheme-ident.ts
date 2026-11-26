@@ -263,11 +263,3 @@ export function schemeifyTsText(text: string): string {
     }
   });
 }
-
-/**
- * True when `name` needs no `$…$` runs — already a legal non-reserved TS binding.
- * Useful for emitters that want a fast path print.
- */
-export function schemeIdentIsBareTs(scheme: string): boolean {
-  return isPlainIdent(scheme) && !SCHEME_IDENT_RESERVED.has(scheme);
-}

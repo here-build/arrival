@@ -1,4 +1,5 @@
 // Split out so tsgo (and other backends) can import it without pulling `typescript`.
+import { balanceSchemePrefix } from "@here.build/arrival-syntax";
 
 /**
  * Makes an incomplete Scheme prefix parseable by appending the missing closers
@@ -6,47 +7,7 @@
  * Only used for cursor queries (completions/hover). Diagnostics never balance.
  */
 export function balancePrefix(scheme: string): string {
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  let inLine = false;
-  let block = 0;
-  for (let i = 0; i < scheme.length; i++) {
-    const c = scheme[i]!;
-    if (inLine) {
-      if (c === "\n") inLine = false;
-      continue;
-    }
-    if (block > 0) {
-      if (c === "#" && scheme[i + 1] === "|") {
-        block++;
-        i++;
-      } else if (c === "|" && scheme[i + 1] === "#") {
-        block--;
-        i++;
-      }
-      continue;
-    }
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inStr = false;
-      continue;
-    }
-    if (c === "#" && scheme[i + 1] === "\\") {
-      i += 2;
-      continue;
-    } // char literal `#\(` — skip the next char
-    if (c === '"') inStr = true;
-    else if (c === ";") inLine = true;
-    else if (c === "#" && scheme[i + 1] === "|") {
-      block = 1;
-      i++;
-    } else if (c === "(" || c === "[") depth++;
-    else if (c === ")" || c === "]") depth = Math.max(0, depth - 1);
-  }
-  // An unterminated string can't be balanced into a valid token — close it too, then the parens.
-  return scheme + (inStr ? '"' : "") + ")".repeat(depth);
+  return balanceSchemePrefix(scheme);
 }
 
 /**

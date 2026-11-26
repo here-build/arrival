@@ -21,7 +21,6 @@ export { narrowByType, type Scanner, type ScannerState, type TypeLens } from "./
 export {
   assembleHostPrelude,
   isFunctionTailSignature,
-  leafNamesFromPreludeFiles,
   type HostPrelude,
   type AssembleHostPreludeOptions,
 } from "./host-prelude.js";

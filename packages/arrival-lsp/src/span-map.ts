@@ -12,6 +12,7 @@
 // Plus line/col ↔ offset helpers for BOTH coordinate systems, since CodeMirror
 // works in either and a consumer may need to convert at the boundary.
 
+import { LineIndex } from "@here.build/arrival-syntax";
 import type { Mapping } from "@here.build/arrival-types-bridge";
 
 export type { Mapping } from "@here.build/arrival-types-bridge";
@@ -35,13 +36,11 @@ export interface LineCol {
  */
 export class Mapper {
   private readonly mappings: readonly Mapping[];
-  private readonly schemeLineStarts: number[];
-  private readonly tsLineStarts: number[];
+  private readonly schemeLineIndex: LineIndex;
 
-  constructor(mappings: readonly Mapping[], schemeSource: string, tsSource: string) {
+  constructor(mappings: readonly Mapping[], schemeSource: string, _tsSource: string) {
     this.mappings = mappings;
-    this.schemeLineStarts = lineStarts(schemeSource);
-    this.tsLineStarts = lineStarts(tsSource);
+    this.schemeLineIndex = new LineIndex(schemeSource);
   }
 
   /**
@@ -87,48 +86,7 @@ export class Mapper {
   // ── line/col ↔ offset (Scheme source) ──────────────────────────────────────
 
   schemeOffsetToLineCol(offset: number): LineCol {
-    return offsetToLineCol(offset, this.schemeLineStarts);
+    const { line, col } = this.schemeLineIndex.offsetToLineCol(offset);
+    return { line, character: col };
   }
-
-  schemeLineColToOffset(pos: LineCol): number {
-    return lineColToOffset(pos, this.schemeLineStarts);
-  }
-
-  // ── line/col ↔ offset (emitted TS) ──────────────────────────────────────────
-
-  tsOffsetToLineCol(offset: number): LineCol {
-    return offsetToLineCol(offset, this.tsLineStarts);
-  }
-
-  tsLineColToOffset(pos: LineCol): number {
-    return lineColToOffset(pos, this.tsLineStarts);
-  }
-}
-
-/** Byte offsets where each line begins (`lineStarts[0] === 0`). */
-function lineStarts(source: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < source.length; i++) {
-    if (source.codePointAt(i) === 10 /* \n */) starts.push(i + 1);
-  }
-  return starts;
-}
-
-/** Offset → 0-based line/character via binary search over line starts. */
-function offsetToLineCol(offset: number, starts: readonly number[]): LineCol {
-  // Largest line start <= offset.
-  let lo = 0;
-  let hi = starts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (starts[mid]! <= offset) lo = mid;
-    else hi = mid - 1;
-  }
-  return { line: lo, character: offset - starts[lo]! };
-}
-
-/** 0-based line/character → offset. */
-function lineColToOffset(pos: LineCol, starts: readonly number[]): number {
-  const base = starts[pos.line] ?? starts.at(-1) ?? 0;
-  return base + pos.character;
 }

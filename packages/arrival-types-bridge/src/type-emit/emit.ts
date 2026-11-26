@@ -33,6 +33,8 @@
  * every emitted construct records the IR span it came from, so a tsc diagnostic
  * at a TS offset lifts back onto the right `.scm` form.
  */
+import { decodeSchemeStringTolerant, normalizePolyglotScheme } from "@here.build/arrival-syntax";
+
 import { desugar } from "../front/desugar.js";
 import {
   type Atom,
@@ -42,7 +44,9 @@ import {
   isKeyword,
   isList,
   isNil,
+  isNullLit,
   isNumber,
+  isVoidLit,
   keywordName,
   type ListNode,
   type Node,
@@ -214,11 +218,19 @@ function emitName(a: Atom, _ctx: Ctx): string {
 
 function emitAtom(a: Atom, ctx: Ctx): void {
   if (a.str) {
-    ctx.buf.spanned(JSON.stringify(decodeString(a.atom)), a);
+    ctx.buf.spanned(JSON.stringify(a.decoded ?? decodeSchemeStringTolerant(a.atom)), a);
     return;
   }
   if (isBool(a)) {
-    ctx.buf.spanned(a.atom === "#t" ? "true" : "false", a);
+    ctx.buf.spanned(a.atom === "#t" || a.atom === "#true" ? "true" : "false", a);
+    return;
+  }
+  if (isNullLit(a)) {
+    ctx.buf.spanned("[]", a);
+    return;
+  }
+  if (isVoidLit(a)) {
+    ctx.buf.spanned("undefined", a);
     return;
   }
   if (isNumber(a)) {
@@ -262,7 +274,8 @@ function emitKeywordAsFn(key: string, node: Node, ctx: Ctx): void {
 // sugar). Grouped by arg shape (the runtime arg orders, grounded in ramda-functions.ts).
 const ACCESSOR_OBJ_FIRST = new Set(["@"]); //                (@ obj :k)      → obj, key
 const ACCESSOR_KEY_FIRST = new Set(["prop", "get", "access", "fetch"]); // (prop :k obj) → key, obj
-const ACCESSOR_PATH = new Set(["path", "get-in", "navigate", "dig"]); //   (path KEYS obj) → keys, obj
+const ACCESSOR_PATH_KEY_FIRST = new Set(["path", "navigate", "dig"]); // (path KEYS obj) → keys, obj
+const ACCESSOR_PATH_OBJ_FIRST = new Set(["get-in"]); //                 (get-in obj KEYS) → obj, keys
 
 /** A statically-extractable keyword sequence from `'(:a :b)` (quote) or
  *  `(list :a :b)`, else null — a dynamic path falls back to the generic call. */
@@ -299,6 +312,9 @@ function tryEmitAccessor(hName: string, n: ListNode, ctx: Ctx): boolean {
   } else if (ACCESSOR_KEY_FIRST.has(hName)) {
     keys = a[0] && isKeyword(a[0]) ? [keywordName(a[0])] : null;
     obj = a[1];
+  } else if (ACCESSOR_PATH_OBJ_FIRST.has(hName)) {
+    obj = a[0];
+    keys = staticKeywordSeq(a[1]);
   } else {
     keys = staticKeywordSeq(a[0]);
     obj = a[1];
@@ -314,6 +330,17 @@ function tryEmitAccessor(hName: string, n: ListNode, ctx: Ctx): boolean {
 }
 
 function emitList(n: ListNode, ctx: Ctx): void {
+  if (n.open === "#(" || n.open === "#u8(") {
+    const start = ctx.buf.offset;
+    ctx.buf.raw("[");
+    for (const [idx, el] of n.list.entries()) {
+      if (idx > 0) ctx.buf.raw(", ");
+      emitExpr(el, ctx);
+    }
+    ctx.buf.raw("]");
+    recordSpan(ctx, start, n);
+    return;
+  }
   if (isNil(n)) {
     ctx.buf.spanned("[]", n);
     return;
@@ -335,14 +362,23 @@ function emitList(n: ListNode, ctx: Ctx): void {
   }
 
   const hName = isAtom(h) && !h.str ? h.atom : undefined;
-  if (hName !== undefined) {
+  // A locally-bound head (e.g. `(let ((dict (lambda (x) x))) (dict 42))` or `(define (cond x) ...)`)
+  // SHADOWS BOTH special-form dispatch and ambient builtins.
+  const headBound = isAtom(h) && !h.str && ctx.nameOf.get(h) !== undefined;
+  if (hName !== undefined && !headBound) {
     switch (hName) {
       case "quote":
         return emitQuote(n.list[1], ctx, n);
+      case "quasiquote":
+        return emitQuasiquote(n.list[1], ctx, n);
       case "lambda":
         return emitLambda(n, ctx);
       case "if":
         return emitIf(n, ctx);
+      case "cond":
+        return emitCondExpr(n, ctx);
+      case "case":
+        return emitCaseExpr(n, ctx);
       case "let":
       case "let*":
       case "letrec":
@@ -356,37 +392,34 @@ function emitList(n: ListNode, ctx: Ctx): void {
         return emitLetExpr(n, ctx);
       case "begin":
         return emitBeginExpr(n, ctx);
+      case "let-syntax":
+      case "letrec-syntax":
+        return emitBeginExpr({ list: [{ atom: "begin" }, ...n.list.slice(2)] }, ctx);
       case "dict":
         return emitDict(n, ctx);
       case "set!":
         return emitSetExpr(n, ctx);
       case "define":
       case "define/overridable":
-        // An internal define in expression position is not meaningful here.
+      case "define-syntax":
+      case "define-syntax-rule":
+      case "syntax-rules":
         ctx.buf.spanned("(undefined as unknown)", n);
         return;
     }
-    // A locally-bound head (a user `(define (concat …))`) SHADOWS builtins, host
-    // members, and accessors — standard scope: the user's definition wins over the
-    // ambient name. `nameOf.get(h)` is set iff `h` resolves to a binding. Without
-    // this, adding a builtin leaf for a common name (`concat`, `prop`, `get`)
-    // silently captures a user's same-named function and breaks infer-from-consumers.
-    // (Syntactic special forms above are reserved and not shadowed here.)
-    const headBound = isAtom(h) && ctx.nameOf.get(h) !== undefined;
-    if (!headBound) {
-      // The object-accessor family → native indexed access (fast path). Falls
-      // through to the generic call below when the key/path is dynamic.
-      if (
-        (ACCESSOR_OBJ_FIRST.has(hName) || ACCESSOR_KEY_FIRST.has(hName) || ACCESSOR_PATH.has(hName)) &&
-        tryEmitAccessor(hName, n, ctx)
-      ) {
-        return;
-      }
-      // Builtin / host / c[ad]+r → ambient PRE call. (Accessors are in
-      // isBuiltin; native `[0]`/`.slice` is run-compiler territory — type lens
-      // needs TS2345 on the arg atom, IDE contract C1.)
-      if (isBuiltin(hName) || ctx.hostMembers.has(hName)) return emitBuiltinCall(hName, n, ctx);
+    // The object-accessor family → native indexed access (fast path). Falls
+    // through to the generic call below when the key/path is dynamic.
+    if (
+      (ACCESSOR_OBJ_FIRST.has(hName) ||
+        ACCESSOR_KEY_FIRST.has(hName) ||
+        ACCESSOR_PATH_KEY_FIRST.has(hName) ||
+        ACCESSOR_PATH_OBJ_FIRST.has(hName)) &&
+      tryEmitAccessor(hName, n, ctx)
+    ) {
+      return;
     }
+    // Builtin / host / c[ad]+r → ambient PRE call.
+    if (isBuiltin(hName) || ctx.hostMembers.has(hName)) return emitBuiltinCall(hName, n, ctx);
   }
 
   // A non-builtin head: a local binding / free fn → direct call `f(a, b)`; an
@@ -584,6 +617,126 @@ function emitDict(n: ListNode, ctx: Ctx): void {
     emitExpr(args[i + 1]!, ctx);
   }
   ctx.buf.raw(first ? "}" : " }");
+  recordSpan(ctx, start, n);
+}
+
+function emitBodyValue(forms: Node[], ctx: Ctx): void {
+  if (forms.length === 0) {
+    ctx.buf.raw("(undefined as unknown)");
+  } else if (forms.length === 1) {
+    emitExpr(forms[0]!, ctx);
+  } else {
+    emitBeginExpr({ list: [{ atom: "begin" }, ...forms] }, ctx);
+  }
+}
+
+function emitCondExpr(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const clauses = n.list.slice(1);
+  if (clauses.length === 0) {
+    ctx.buf.spanned("(undefined as unknown)", n);
+    return;
+  }
+  ctx.buf.raw("(() => { ");
+  let hasElse = false;
+  for (const cl of clauses) {
+    if (!isList(cl) || cl.list.length === 0) continue;
+    const test = cl.list[0]!;
+    const testAtom = isAtom(test) && !test.str ? test : undefined;
+    const isElse =
+      testAtom !== undefined &&
+      (testAtom.atom === ":else" || (testAtom.atom === "else" && ctx.nameOf.get(testAtom) === undefined));
+    const exprs = cl.list.slice(1);
+    if (isElse) {
+      hasElse = true;
+      ctx.buf.raw("return ");
+      emitBodyValue(exprs, ctx);
+      ctx.buf.raw("; ");
+      break;
+    }
+    const arrowAtom = exprs[0];
+    const hasArrow =
+      exprs.length === 2 &&
+      isAtom(arrowAtom) &&
+      !arrowAtom.str &&
+      arrowAtom.atom === "=>" &&
+      ctx.nameOf.get(arrowAtom) === undefined;
+    if (hasArrow) {
+      ctx.buf.raw("{ const _t = ");
+      emitExpr(test, ctx);
+      ctx.buf.raw("; if (_t !== false) return (");
+      emitExpr(exprs[1]!, ctx);
+      ctx.buf.raw(")(_t); } ");
+    } else if (exprs.length === 0) {
+      ctx.buf.raw("{ const _t = ");
+      emitExpr(test, ctx);
+      ctx.buf.raw("; if (_t !== false) return _t; } ");
+    } else {
+      ctx.buf.raw("if (");
+      emitCondition(test, ctx);
+      ctx.buf.raw(") return ");
+      emitBodyValue(exprs, ctx);
+      ctx.buf.raw("; ");
+    }
+  }
+  if (!hasElse) ctx.buf.raw("return (undefined as unknown); ");
+  ctx.buf.raw("})()");
+  recordSpan(ctx, start, n);
+}
+
+function emitCaseExpr(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const key = n.list[1];
+  const clauses = n.list.slice(2);
+  ctx.buf.raw("(() => { const _k = ");
+  if (key === undefined) ctx.buf.raw("undefined as unknown");
+  else emitExpr(key, ctx);
+  ctx.buf.raw("; ");
+  let hasElse = false;
+  for (const cl of clauses) {
+    if (!isList(cl) || cl.list.length === 0) continue;
+    const datums = cl.list[0]!;
+    const exprs = cl.list.slice(1);
+    const dAtom = isAtom(datums) && !datums.str ? datums : undefined;
+    const isElse =
+      dAtom !== undefined && (dAtom.atom === ":else" || (dAtom.atom === "else" && ctx.nameOf.get(dAtom) === undefined));
+    const arrowAtom = exprs[0];
+    const hasArrow =
+      exprs.length === 2 &&
+      isAtom(arrowAtom) &&
+      !arrowAtom.str &&
+      arrowAtom.atom === "=>" &&
+      ctx.nameOf.get(arrowAtom) === undefined;
+    const emitArmReturn = (): void => {
+      if (hasArrow) {
+        ctx.buf.raw("(");
+        emitExpr(exprs[1]!, ctx);
+        ctx.buf.raw(")(_k)");
+      } else {
+        emitBodyValue(exprs, ctx);
+      }
+    };
+    if (isElse) {
+      hasElse = true;
+      ctx.buf.raw("return ");
+      emitArmReturn();
+      ctx.buf.raw("; ");
+      break;
+    }
+    if (isList(datums) && datums.list.length > 0) {
+      ctx.buf.raw("if (");
+      for (const [i, d] of datums.list.entries()) {
+        if (i > 0) ctx.buf.raw(" || ");
+        ctx.buf.raw("_k === ");
+        emitQuoteDatum(d, ctx);
+      }
+      ctx.buf.raw(") return ");
+      emitArmReturn();
+      ctx.buf.raw("; ");
+    }
+  }
+  if (!hasElse) ctx.buf.raw("return (undefined as unknown); ");
+  ctx.buf.raw("})()");
   recordSpan(ctx, start, n);
 }
 
@@ -1015,23 +1168,6 @@ export const LIST_DOMAIN_REVERSERS: ReadonlyMap<string, ListDomainReverse> = new
 ]);
 
 /**
- * Heads that are demand **sources** (generate DemandShape), not reversers.
- * Census / docs — not an open if-chain.
- */
-export const DEMAND_SOURCE_HEADS = [
-  "map", // multi-list λ zip + keyword + named/compose first-arg
-  // pure chains use keywords / PIPELINE_ELEM_OPS, not a single head
-  // compose/pipe: collectComposeDomains
-  // callee formals: formalShapesOf
-] as const;
-
-/**
- * Explicit opaque heads (demand stops — residual OK if named).
- * R5: formalShapesOf mutual-recursion cycle returns empty mid-visit (visible, not silent).
- */
-export const DEMAND_OPAQUE_HEADS = ["cut", "apply", "dict", "require", "case-lambda", "do"] as const;
-
-/**
  * Push a required shape through an argument expression onto free roots.
  * Handles: bare atom, LIST_DOMAIN_REVERSERS heads, pure field/elem chains.
  */
@@ -1345,8 +1481,8 @@ function emitArrowBody(forms: Node[], ctx: Ctx): void {
   }
   if (forms.length === 1) {
     const only = forms[0]!;
-    // A let/begin sole body IS the arrow's own block — emit as a real block.
-    if (isList(only)) {
+    // A let/begin sole body IS the arrow's own block — emit as a real block unless shadowed.
+    if (isList(only) && !(isAtom(only.list[0]) && !only.list[0].str && ctx.nameOf.get(only.list[0]) !== undefined)) {
       const h = head(only);
       if ((h === "let" || h === "let*" || h === "letrec" || h === "letrec*") && !isAtom(only.list[1])) {
         emitLetBlock(only, ctx, "return ");
@@ -1518,34 +1654,91 @@ function emitQuote(datum: Node | undefined, ctx: Ctx, form: Node): void {
   recordSpan(ctx, start, form);
 }
 
+function emitQuasiquote(datum: Node | undefined, ctx: Ctx, form: Node): void {
+  const start = ctx.buf.offset;
+  emitQuasiDatum(datum, ctx);
+  recordSpan(ctx, start, form);
+}
+
+function emitStaticDatumAtom(datum: Atom, ctx: Ctx): void {
+  if (datum.str) ctx.buf.raw(JSON.stringify(datum.decoded ?? decodeSchemeStringTolerant(datum.atom)));
+  else if (isNumber(datum)) ctx.buf.raw(datum.atom);
+  else if (isBool(datum)) ctx.buf.raw(datum.atom === "#t" || datum.atom === "#true" ? "true" : "false");
+  else if (isNullLit(datum)) ctx.buf.raw("[]");
+  else if (isVoidLit(datum)) ctx.buf.raw("undefined");
+  else ctx.buf.raw(JSON.stringify(datum.atom)); // quoted symbol → string
+}
+
+function emitDatumCollection(datum: ListNode, ctx: Ctx, emitElem: (d: Node | undefined, c: Ctx) => void): void {
+  if (datum.open === "#(" || datum.open === "#u8(" || datum.open === "[") {
+    ctx.buf.raw("[");
+    for (const [idx, d] of datum.list.entries()) {
+      if (idx > 0) ctx.buf.raw(", ");
+      emitElem(d, ctx);
+    }
+    ctx.buf.raw("]");
+    return;
+  }
+  if (datum.open === "{") {
+    ctx.buf.raw("{ ");
+    let first = true;
+    for (let i = 0; i + 1 < datum.list.length; i += 2) {
+      const k = datum.list[i]!;
+      const key = isKeyword(k) ? keywordName(k) : isAtom(k) ? k.atom : "";
+      if (!first) ctx.buf.raw(", ");
+      first = false;
+      ctx.buf.raw(`${tsKey(key)}: `);
+      emitElem(datum.list[i + 1], ctx);
+    }
+    ctx.buf.raw(first ? "}" : " }");
+    return;
+  }
+  // Empty list: PRE dialect is `List<T> = T[]` (never[] → assignable to any List<T>).
+  if (isNil(datum) || datum.list.length === 0) {
+    ctx.buf.raw("[]");
+    return;
+  }
+  // Non-empty quoted list → list(...) so element type is inferred.
+  ctx.buf.raw("list(");
+  for (const [idx, d] of datum.list.entries()) {
+    if (idx > 0) ctx.buf.raw(", ");
+    emitElem(d, ctx);
+  }
+  ctx.buf.raw(")");
+}
+
 function emitQuoteDatum(datum: Node | undefined, ctx: Ctx): void {
   if (datum === undefined) {
     ctx.buf.raw("undefined as unknown");
     return;
   }
   if (isAtom(datum)) {
-    if (datum.str) ctx.buf.raw(JSON.stringify(decodeString(datum.atom)));
-    else if (isNumber(datum)) ctx.buf.raw(datum.atom);
-    else if (isBool(datum)) ctx.buf.raw(datum.atom === "#t" ? "true" : "false");
-    else ctx.buf.raw(JSON.stringify(datum.atom)); // quoted symbol → string
+    emitStaticDatumAtom(datum, ctx);
     return;
   }
-  // Empty list: PRE dialect is `List<T> = T[]` (arrival-internals-types-prelude
-  // types.d.ts). Empty is `[]` (never[] → assignable to any List<T>), NOT
-  // `null` (carriers Cons|null brand — that is the type-layer, not the lens PRE).
-  // Emitting null made (if … '()) / (loop … '()) fail List slots.
-  if (isNil(datum) || datum.list.length === 0) {
-    ctx.buf.raw("[]");
+  emitDatumCollection(datum, ctx, emitQuoteDatum);
+}
+
+function emitQuasiDatum(datum: Node | undefined, ctx: Ctx): void {
+  if (datum === undefined) {
+    ctx.buf.raw("undefined as unknown");
     return;
   }
-  // Non-empty quoted list → list(...) so element type is inferred, not a
-  // widened object[] from a bare array literal of heterogeneous forms.
-  ctx.buf.raw("list(");
-  for (const [idx, d] of datum.list.entries()) {
-    if (idx > 0) ctx.buf.raw(", ");
-    emitQuoteDatum(d, ctx);
+  if (isAtom(datum)) {
+    emitStaticDatumAtom(datum, ctx);
+    return;
   }
-  ctx.buf.raw(")");
+  const h = datum.list[0];
+  if (isAtom(h) && !h.str && (h.atom === "unquote" || h.atom === "unquote-splicing")) {
+    const inner = datum.list[1];
+    if (inner === undefined) {
+      ctx.buf.raw("undefined as unknown");
+    } else {
+      emitExpr(inner, ctx);
+    }
+    return;
+  }
+  emitDatumCollection(datum, ctx, emitQuasiDatum);
 }
 
 // ── statement-position emit (top-level + body) ───────────────────────────────
@@ -1553,11 +1746,22 @@ function emitQuoteDatum(datum: Node | undefined, ctx: Ctx): void {
 /** Emit a top-level / body form as a STATEMENT. A value-bearing form is a bare
  *  expression here — the caller adds any `return`/`;` prefix/suffix. */
 function emitStmtInner(form: Node, ctx: Ctx): void {
-  if (isList(form) && (head(form) === "define" || head(form) === "define/overridable")) {
+  const hAtom = isList(form) ? form.list[0] : undefined;
+  const headBound = isAtom(hAtom) && !hAtom.str && ctx.nameOf.get(hAtom) !== undefined;
+  if (!headBound && isList(form) && (head(form) === "define" || head(form) === "define/overridable")) {
     emitDefine(form, ctx);
     return;
   }
+  if (!headBound && isList(form) && (head(form) === "define-syntax" || head(form) === "define-syntax-rule")) {
+    ctx.buf.raw("(undefined as unknown)");
+    return;
+  }
+  if (!headBound && isList(form) && (head(form) === "let-syntax" || head(form) === "letrec-syntax")) {
+    emitBeginBlock(form.list.slice(2), ctx, "");
+    return;
+  }
   if (
+    !headBound &&
     isList(form) &&
     (head(form) === "let" || head(form) === "let*" || head(form) === "letrec" || head(form) === "letrec*")
   ) {
@@ -1565,14 +1769,14 @@ function emitStmtInner(form: Node, ctx: Ctx): void {
     emitLetBlock(form, ctx, "");
     return;
   }
-  if (isList(form) && head(form) === "begin") {
+  if (!headBound && isList(form) && head(form) === "begin") {
     emitBeginBlock(form.list.slice(1), ctx, "");
     return;
   }
   // Object literal as an expression statement must be parenthesized — a leading
   // `{` is a block, not a value (same rule as arrow expression bodies).
   // Covers top-level results and `return ({…})` when lastPrefix is `return `.
-  if (isList(form) && head(form) === "dict") {
+  if (!headBound && isList(form) && head(form) === "dict") {
     ctx.buf.raw("(");
     emitExpr(form, ctx);
     ctx.buf.raw(")");
@@ -1661,24 +1865,6 @@ function paramAtoms(node: Node | undefined): { atom: Atom; rest: boolean }[] {
   return out;
 }
 
-/** Decode a scheme string literal's escapes (parser stores them raw). */
-function decodeString(raw: string): string {
-  return raw.replaceAll(/\\(.)/g, (_m, c: string) => {
-    switch (c) {
-      case "n":
-        return "\n";
-      case "t":
-        return "\t";
-      case "r":
-        return "\r";
-      case "0":
-        return "\0";
-      default:
-        return c;
-    }
-  });
-}
-
 /**
  * Emit type-faithful virtual TS for an arrival Scheme program, with a span lens
  * back to the source. The emitted module references the
@@ -1731,7 +1917,8 @@ export function emitTypes(source: string | readonly Node[], opts?: EmitTypesOpti
 
   let forest: Node[];
   try {
-    forest = desugar(typeof source === "string" ? parseSexprs(source) : [...source]);
+    const rawForest = typeof source === "string" ? parseSexprs(source) : [...source];
+    forest = desugar(normalizePolyglotScheme(rawForest, { allowCurlyInfix: false }));
   } catch {
     // Whole-program parse failure: emit an empty module rather than throw.
     return { ts: "export {};\n", mappings: [], droppedForms: [], declaredNames: new Map() };

@@ -11,10 +11,21 @@ export {
   isKeyword,
   isList,
   isNil,
+  isNullLit,
   isNumber,
+  isVoidLit,
   keywordName,
   type ListNode,
   type Node,
 } from "./nodes.js";
-export { parseSexprs, type ListOpen } from "./parse.js";
+export {
+  balanceSchemePrefix,
+  LineIndex,
+  type ListOpen,
+  normalizePolyglotScheme,
+  parseSexprs,
+  parseSexprsTolerant,
+  tokenAtOffset,
+  trailingAtomRange,
+} from "./parse.js";
 export { resolveNames } from "./scheme-scope.js";

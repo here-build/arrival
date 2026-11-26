@@ -11,8 +11,12 @@ import { expectTypeOf } from "vitest";
 
 // sort without a comparator — element type preserved
 expectTypeOf(sort([3, 1, 2])).toEqualTypeOf<List<number>>();
+// sort with a SRFI-95 boolean comparator; result element type preserved (number)
+expectTypeOf(sort([3, 1, 2], (a: number, b: number): boolean => a < b)[0]).toEqualTypeOf<number>();
 // sort with a numeric comparator; result element type preserved (number)
 expectTypeOf(sort([3, 1, 2], (a: number, b: number): number => a - b)[0]).toEqualTypeOf<number>();
+// sort over readonly vector array preserves array shape
+expectTypeOf(sort([3, 1, 2] as readonly number[], (a, b) => a < b)).toEqualTypeOf<readonly number[]>();
 // comparator over string elements
 expectTypeOf(sort(["b", "a"], (a: string, b: string): number => (a < b ? -1 : 1))).toEqualTypeOf<List<string>>();
 

@@ -85,6 +85,19 @@ function collectBindingAtoms(n: Node, out: Atom[]): void {
   if (!isList(n) || n.list.length === 0) return;
   const h = n.list[0];
   const hn = isAtom(h) && !h.str ? h.atom : undefined;
+  if (
+    hn === "quote" ||
+    hn === "quasiquote" ||
+    hn === "define-syntax" ||
+    hn === "define-syntax-rule" ||
+    hn === "syntax-rules"
+  ) {
+    return;
+  }
+  if (hn === "let-syntax" || hn === "letrec-syntax") {
+    for (const c of n.list.slice(2)) collectBindingAtoms(c, out);
+    return;
+  }
   if (isDefineHead(hn)) {
     const sig = n.list[1];
     if (isList(sig) && isAtom(sig.list[0])) {
@@ -101,8 +114,8 @@ function collectBindingAtoms(n: Node, out: Atom[]): void {
     for (const c of n.list.slice(2)) collectBindingAtoms(c, out);
     return;
   }
-  if (hn === "let" || hn === "let*") {
-    const named = isAtom(n.list[1]);
+  if (hn === "let" || hn === "let*" || hn === "letrec" || hn === "letrec*") {
+    const named = hn === "let" && isAtom(n.list[1]);
     if (named) out.push(n.list[1] as Atom);
     const bindings = named ? n.list[2] : n.list[1];
     out.push(...bindingAtoms(bindings));
@@ -183,8 +196,23 @@ export function resolveNames(forest: readonly Node[], reserved: readonly string[
       return;
     }
     const hn = isAtom(h) && !h.str ? h.atom : undefined;
-    if (hn === "lambda") return void children.push(lambdaScope(n));
-    if (hn === "let" || hn === "let*") return void children.push(letScope(n));
+    if (hn !== undefined && lookup(hn) === undefined) {
+      if (
+        hn === "quote" ||
+        hn === "quasiquote" ||
+        hn === "define-syntax" ||
+        hn === "define-syntax-rule" ||
+        hn === "syntax-rules"
+      ) {
+        return;
+      }
+      if (hn === "let-syntax" || hn === "letrec-syntax") {
+        for (const c of n.list.slice(2)) scanInto(c, children);
+        return;
+      }
+      if (hn === "lambda") return void children.push(lambdaScope(n));
+      if (hn === "let" || hn === "let*" || hn === "letrec" || hn === "letrec*") return void children.push(letScope(n));
+    }
     for (const c of n.list) scanInto(c, children); // call / special form — walk all parts
   }
 
@@ -238,23 +266,24 @@ export function resolveNames(forest: readonly Node[], reserved: readonly string[
    *  body is an ordinary scope (loop name + vars as the frame) either way, so internal
    *  defines work there too. */
   function letScope(n: ListNode): ScopeSpec<Atom> {
-    const isStar = head(n) === "let*";
-    const named = isAtom(n.list[1]);
+    const hName = head(n);
+    const isStar = hName === "let*";
+    const isRec = hName === "letrec" || hName === "letrec*";
+    const named = hName === "let" && isAtom(n.list[1]);
     const loopAtom = named ? (n.list[1] as Atom) : undefined;
     const bindings = named ? n.list[2] : n.list[1];
     const bodyForms = n.list.slice(named ? 3 : 2);
     const vars = bindingAtoms(bindings);
     const initChildren: ScopeSpec<Atom>[] = [];
     if (isList(bindings)) {
-      // let*: push a running frame of already-scanned bindings so each subsequent init's
-      // refs resolve against them (same atom objects `vars`/`entity()` will bind later).
-      const seenSoFar = new Map<string, Atom>();
-      if (isStar) stack.push(seenSoFar);
+      const frame = new Map<string, Atom>();
+      if (isRec) for (const v of vars) frame.set(v.atom, v);
+      if (isStar || isRec) stack.push(frame);
       for (const b of bindings.list) {
         if (isList(b) && b.list[1]) scanInto(b.list[1], initChildren);
-        if (isStar && isList(b) && isAtom(b.list[0])) seenSoFar.set(b.list[0].atom, b.list[0]);
+        if (isStar && isList(b) && isAtom(b.list[0])) frame.set(b.list[0].atom, b.list[0]);
       }
-      if (isStar) stack.pop();
+      if (isStar || isRec) stack.pop();
     }
     const inner = fnScope([...(loopAtom ? [loopAtom] : []), ...vars], bodyForms);
     return { entities: inner.entities, children: [...initChildren, ...(inner.children ?? [])] };

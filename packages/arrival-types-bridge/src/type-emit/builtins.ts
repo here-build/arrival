@@ -100,40 +100,6 @@ const BUILTIN_NAMES: ReadonlySet<string> = new Set([...STDLIB_NAMES, ...BINOP_NA
  */
 export const isAccessor = (name: string): boolean => /^c[ad]+r$/.test(name);
 
-/**
- * One step of a decomposed `c[ad]+r` chain (operand-order), matching sugarcoat /
- * phase1: a run of cdrs collapses into a drop count that the next car folds
- * into an index (`slice(k)[0]` ≡ `[k]`). Trailing drops stay as `.slice(k)`.
- *
- *   car    → [{ kind: "index", at: 0 }]
- *   cdr    → [{ kind: "slice", from: 1 }]
- *   cadr   → [{ kind: "index", at: 1 }]
- *   cddr   → [{ kind: "slice", from: 2 }]
- *   caar   → [{ kind: "index", at: 0 }, { kind: "index", at: 0 }]
- *   cadar  → [{ kind: "index", at: 0 }, { kind: "index", at: 1 }]
- */
-export type CxrStep =
-  | { readonly kind: "index"; readonly at: number }
-  | { readonly kind: "slice"; readonly from: number };
-
-/** Decompose a `c[ad]+r` name into index/slice steps (operand order). null if not an accessor. */
-export function decodeCxr(name: string): CxrStep[] | null {
-  if (!isAccessor(name)) return null;
-  const steps: CxrStep[] = [];
-  let pendingDrops = 0;
-  // Innermost (rightmost) letter first — same walk as phase1 `cxrCall` / Resolver.cxrUnfold.
-  for (const letter of [...name.slice(1, -1)].reverse()) {
-    if (letter === "d") {
-      pendingDrops += 1;
-    } else {
-      steps.push({ kind: "index", at: pendingDrops });
-      pendingDrops = 0;
-    }
-  }
-  if (pendingDrops > 0) steps.push({ kind: "slice", from: pendingDrops });
-  return steps;
-}
-
 /** Is `name` a stdlib builtin (so it is emitted as an ambient global function
  *  call via `encodeSchemeIdent`, never a free unresolved identifier)?
  *  Mirrors stdlib.ts's `isBuiltin` exactly. */

@@ -13,6 +13,8 @@
 // same cursor. So it is memoized by the slot prefix (the accepted text minus the atom being typed):
 // one `getTypeValidCandidates` per decode step, reused across all candidates that step.
 
+import { trailingAtomRange } from "@here.build/arrival-syntax";
+
 /** The structural OracleScanner surface this adapter consumes/produces — a subset of arrival's
  *  (and sift's) OracleScanner, kept structural so any real scanner satisfies it. */
 export interface ScannerState {
@@ -50,13 +52,10 @@ export interface TypeLens {
   getSlotElementType(scheme: string, schemeOffset: number): { isStringy: boolean | null; enum: string[] | null };
 }
 
-const ATOM = /[^\s()[\]{}"';]/; // an atom character (arrival's lexer: not ws / bracket / string / quote / comment)
-
 /** The trailing run of atom characters at the end of `s` (the partial symbol being typed), or "". */
 function trailingAtom(s: string): string {
-  let i = s.length;
-  while (i > 0 && ATOM.test(s[i - 1]!)) i--;
-  return s.slice(i);
+  const [start, end] = trailingAtomRange(s);
+  return s.slice(start, end);
 }
 
 /**

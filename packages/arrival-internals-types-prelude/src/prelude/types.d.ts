@@ -34,8 +34,7 @@ type NonEmptyList<T> = [T, ...T[]];
 
 // Scalar-compat aliases (each ≡ its primitive). Leaves write the primitive
 // directly now; these are retained ONLY so older rosetta `type:` strings and
-// `.cases.ts` bite-guards keep resolving. `Unit` is Scheme's unspecified (`void`).
-type Unit = void;
+// `.cases.ts` bite-guards keep resolving.
 type SNum = number;
 type SStr = string;
 type SBool = boolean;
@@ -45,10 +44,8 @@ type SBool = boolean;
 //
 // Field<O, K>          — `(@ obj key)` / `(:key obj)` → the value at K, precise.
 // HasField<O, K>       — `(@? obj key)` → a boolean presence check (open key).
-// FieldKeys<O>         — `(@keys obj)` → the literal key union as a string[].
 type Field<O, K extends keyof O> = O[K];
 type HasField<_O extends object, _K extends string> = boolean;
-type FieldKeys<O extends object> = (keyof O & string)[];
 
 // ── Typed-apply HOF fallback ─────────────────────────────────────────────────
 // `sexpr<F>(f, ...args)` — only when the head is an opaque/computed function

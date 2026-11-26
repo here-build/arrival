@@ -9,6 +9,8 @@ import type { ListOpen, Node } from "./parse.js";
 export type Atom = {
   atom: string;
   str?: boolean;
+  decoded?: string;
+  raw?: string;
   lead?: string[];
   trail?: string[];
   span?: readonly [number, number];
@@ -40,7 +42,12 @@ export const keywordName = (a: Atom): string => a.atom.slice(1);
 /** A numeric literal atom (int / float / signed / exponent). A symbol is not a number. */
 export const isNumber = (a: Atom): boolean => !a.str && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(a.atom);
 
-export const isBool = (a: Atom): boolean => !a.str && (a.atom === "#t" || a.atom === "#f");
+export const isBool = (a: Atom): boolean =>
+  !a.str && (a.atom === "#t" || a.atom === "#f" || a.atom === "#true" || a.atom === "#false");
+
+export const isNullLit = (a: Atom): boolean => !a.str && a.atom === "#null";
+
+export const isVoidLit = (a: Atom): boolean => !a.str && a.atom === "#void";
 
 /** The empty list `()` / `'()`. */
 export const isNil = (n: Node | undefined): boolean => isList(n) && n.list.length === 0;

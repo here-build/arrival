@@ -78,24 +78,6 @@ function hostDeclare(name: string, type: string): string {
   return `declare const ${enc}: ${sig};`;
 }
 
-/** Scheme names of ambient `declare function` leaves in prelude file texts. */
-export function leafNamesFromPreludeFiles(files: Iterable<string>): Set<string> {
-  const names = new Set<string>();
-  const re = /\bdeclare\s+function\s+([A-Za-z_$][\w$]*)/g;
-  for (const text of files) {
-    for (const m of text.matchAll(re)) {
-      const enc = m[1]!;
-      if (enc === "sexpr" || enc.startsWith("__")) continue;
-      try {
-        names.add(decodeSchemeIdent(enc));
-      } catch {
-        names.add(enc);
-      }
-    }
-  }
-  return names;
-}
-
 /**
  * Build the `{ prelude, members, kwargsMembers }` host option from `[name, type]`
  * rosetta entries (e.g. `[...rosettaTypesOf(env)]`). Order-independent; duplicate
