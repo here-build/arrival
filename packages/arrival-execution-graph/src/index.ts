@@ -13,6 +13,21 @@ export type { RunOutcome } from "./progress.js";
 // Advanced: the view and the layers, for callers composing their own view.
 export { buildPlan, type BuildPlanInput } from "./build-plan.js";
 export { attachDataflow } from "./dataflow.js";
-export { type Progress, ProgressProjector } from "./progress.js";
+export {
+  type BodyLike,
+  type FrameInstanceLike,
+  type InstanceLike,
+  type Progress,
+  type ProgressLike,
+  ProgressProjector,
+  type StepInstanceLike,
+} from "./progress.js";
+export {
+  SigmaExecutionCapture,
+  SigmaProgressProjector,
+  type SigmaCaptureOptions,
+  type SigmaCrossingRecord,
+  type SigmaProgressOptions,
+} from "./sigma-progress.js";
 export { type RenderGraphOptions, retainedSpans, toRenderGraph } from "./render-graph.js";
 export type { PathStep, Plan, Vocabulary, WireShape } from "./plan.js";

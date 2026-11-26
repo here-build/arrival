@@ -211,6 +211,3 @@ export const portIds = {
 
 /** `"in:arg0/:url"` → `"in:arg0"`. */
 export const portBase = (id: string): string => id.split("/", 1)[0]!;
-
-/** `"out/0/:text"` → `["0", ":text"]`; `[]` for a whole-value port. */
-export const portSubpath = (id: string): string[] => id.split("/").slice(1);

@@ -402,10 +402,26 @@ interface AreaValue {
 const pick = (w: readonly unknown[], s: readonly unknown[], i: number): [unknown, unknown] | undefined =>
   i >= 0 && i < w.length && i < s.length ? [w[i], s[i]] : undefined;
 
-/** A cond-shaped clause's value: its last body form (none for a test-only or `=>` clause). */
-function clauseValue(w: unknown, s: unknown): [unknown, unknown] | undefined {
+const synthCall = (fn: unknown, arg: unknown): unknown =>
+  fn === undefined || arg === undefined
+    ? undefined
+    : { kind: "pair", car: fn, cdr: { kind: "pair", car: arg, cdr: { kind: "nil" } } };
+
+/** A cond-shaped / case-shaped clause's value: its last body form, `(test)` solo value, or synthesized `(proc arg)` for `=>`. */
+function clauseValue(w: unknown, s: unknown, caseKey?: [unknown, unknown]): [unknown, unknown] | undefined {
   const [wc, sc] = [partsOf(w), partsOf(s)];
-  if (wc.length < 2 || wc.length !== sc.length || wc.some((x) => nameIs(x, "=>"))) return undefined;
+  if (wc.length === 0 || wc.length !== sc.length) return undefined;
+  if (wc.length === 1) {
+    if (caseKey !== undefined || nameIs(wc[0], "else") || nameIs(wc[0], ":else")) return undefined;
+    return [wc[0], sc[0]];
+  }
+  if (wc.length === 3 && nameIs(wc[1], "=>")) {
+    const wArg = caseKey ? caseKey[0] : wc[0];
+    const sArg = caseKey ? caseKey[1] : sc[0];
+    const wCall = synthCall(wc[2], wArg);
+    const sCall = synthCall(sc[2], sArg);
+    return wCall !== undefined && sCall !== undefined ? [wCall, sCall] : undefined;
+  }
   return [wc.at(-1), sc.at(-1)];
 }
 
@@ -417,18 +433,41 @@ const catchOf = (items: readonly unknown[]): unknown[] => {
 
 /** Conditional `head`'s value expression for arm `k` (wire form, program form), when it has one:
  *  `if` then/else; `when`/`unless` the body's last form; a `cond`/`case` clause's last body
- *  form (a test-only or `=>` clause has none, nor has an implicit arm). */
+ *  form (or synthesized `=>` call / test-only value). */
 function armValue(head: string, form: unknown, surface: unknown, k: number): [unknown, unknown] | undefined {
   const [w, s] = [listItems(form), listItems(surface)];
   if (head === "if") return pick(w, s, 2 + k);
   if (head === "when" || head === "unless")
     return k === (head === "when" ? 0 : 1) && w.length > 2 ? pick(w, s, w.length - 1) : undefined;
   const first = head === "case" ? 2 : 1;
-  return clauseValue(w[first + k], s[first + k]);
+  const caseKey: [unknown, unknown] | undefined =
+    head === "case" && w[1] !== undefined && s[1] !== undefined ? [w[1], s[1]] : undefined;
+  return clauseValue(w[first + k], s[first + k], caseKey);
+}
+
+const MAX_WIRE_SOURCE_AST_CACHE = 4096;
+const WIRE_SOURCE_AST_CACHE = new Map<string, unknown>();
+
+function getCachedWireSource(source: string): { readonly hit: boolean; readonly value: unknown } {
+  if (!WIRE_SOURCE_AST_CACHE.has(source)) return { hit: false, value: undefined };
+  const value = WIRE_SOURCE_AST_CACHE.get(source);
+  WIRE_SOURCE_AST_CACHE.delete(source);
+  WIRE_SOURCE_AST_CACHE.set(source, value);
+  return { hit: true, value };
+}
+
+function setCachedWireSource(source: string, value: unknown): void {
+  if (WIRE_SOURCE_AST_CACHE.has(source)) WIRE_SOURCE_AST_CACHE.delete(source);
+  else if (WIRE_SOURCE_AST_CACHE.size >= MAX_WIRE_SOURCE_AST_CACHE) {
+    const oldest = WIRE_SOURCE_AST_CACHE.keys().next().value;
+    if (oldest !== undefined) WIRE_SOURCE_AST_CACHE.delete(oldest);
+  }
+  WIRE_SOURCE_AST_CACHE.set(source, value);
 }
 
 /** Every wire source of the program, read with arrival's own reader in one batch (one form per
- *  source); a source the batch cannot read is read alone, `undefined` when that fails too. */
+ *  source), reusing bounded LRU cached ASTs across calls; a source the batch cannot read is read
+ *  alone, `undefined` when that fails too. */
 async function readWires(program: WireframeProgram): Promise<Map<string, unknown>> {
   const sources = new Set<string>();
   const visit = (graph: WireframeGraph): void => {
@@ -440,7 +479,16 @@ async function readWires(program: WireframeProgram): Promise<Map<string, unknown
   };
   visit(program.main);
   for (const t of program.templates.values()) visit(t.graph);
-  const list = [...sources];
+
+  const result = new Map<string, unknown>();
+  const misses: string[] = [];
+  for (const src of sources) {
+    const cached = getCachedWireSource(src);
+    if (cached.hit) result.set(src, cached.value);
+    else misses.push(src);
+  }
+  if (misses.length === 0) return result;
+
   const read = async (src: string): Promise<unknown[] | undefined> => {
     try {
       return await parse(src);
@@ -448,15 +496,25 @@ async function readWires(program: WireframeProgram): Promise<Map<string, unknown
       return undefined;
     }
   };
-  const batch = await read(list.map((s) => `${s}\n`).join(""));
-  if (batch?.length === list.length) return new Map(list.map((s, i) => [s, batch[i]]));
+  const batch = await read(misses.map((s) => `${s}\n`).join(""));
+  if (batch?.length === misses.length) {
+    for (let i = 0; i < misses.length; i++) {
+      setCachedWireSource(misses[i], batch[i]);
+      result.set(misses[i], batch[i]);
+    }
+    return result;
+  }
   const forms = await Promise.all(
-    list.map(async (s) => {
+    misses.map(async (s) => {
       const one = await read(s);
       return one?.length === 1 ? one[0] : undefined;
     }),
   );
-  return new Map(list.map((s, i) => [s, forms[i]]));
+  for (let i = 0; i < misses.length; i++) {
+    setCachedWireSource(misses[i], forms[i]);
+    result.set(misses[i], forms[i]);
+  }
+  return result;
 }
 
 /** `(begin e… en)` → `en`; any other form as is. */
@@ -527,8 +585,13 @@ class Join {
     // A closure is a value: its span is the lambda (or, for a named callback, its host's).
     if (node.kind === "port" || node.kind === "recur" || node.kind === "closure" || node.span === "?") return undefined;
     const inside = (this.plan.bySpan.get(node.span) ?? []).filter((k) => this.isAncestor(ctx.owner, k));
+    const handlerClauseKey = node.span.includes("#clause")
+      ? this.plan.byKey.get(ctx.path + node.span.replace("#clause", "/handler#clause"))
+      : undefined;
     const found =
-      this.plan.byKey.get(ctx.path + node.span) ?? (inside.length === 1 ? this.plan.byKey.get(inside[0]!) : undefined);
+      this.plan.byKey.get(ctx.path + node.span) ??
+      handlerClauseKey ??
+      (inside.length === 1 ? this.plan.byKey.get(inside[0]!) : undefined);
     if (found) this.joined.add(found.key);
     return found;
   }
@@ -731,6 +794,9 @@ class Join {
         return ctx.prunedBinder ? "elided" : this.egress(ctx);
       case "recur": {
         if (ctx.prunedBinder) return "elided";
+        if (slot === "test") {
+          return { to: { key: ctx.owner.key, port: "control" }, scope: ctx.owner, kind: "control" };
+        }
         const k = operandIndex(slot, "arg") ?? 0;
         return { to: { key: ctx.owner.key, port: this.paramPort(ctx.owner, k) }, scope: ctx.owner, kind: "recur" };
       }
@@ -756,6 +822,8 @@ class Join {
       case "closure":
         // A closure consumes only its captures, read before `target`.
         return undefined;
+      case "field":
+        return "collapsed";
     }
   }
 
@@ -1190,7 +1258,10 @@ class Join {
     }
     const item = this.item(ctx, node);
     if (item) return [{ key: item.key, port: "out" }];
-    if ((node.kind === "fan" || node.kind === "binder" || node.kind === "mux") && !seen.has(index)) {
+    if (
+      (node.kind === "fan" || node.kind === "binder" || node.kind === "mux" || node.kind === "field") &&
+      !seen.has(index)
+    ) {
       // A region the skeleton pruned (no steps inside) is transparent: its inputs' producers
       // flow straight through — a pruned mux's selector as a decision (`control`).
       seen.add(index);

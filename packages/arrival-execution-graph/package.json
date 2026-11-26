@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-execution-graph",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Execution graph for arrival-scheme programs — the potential plan and the actual progress over named symbols, as one React component",
   "keywords": [
     "arrival",
@@ -57,6 +57,8 @@
     "lint:fix": "eslint . --fix",
     "storybook": "storybook dev -p 6008",
     "test": "vitest run",
+    "test:logic": "vitest run --project logic",
+    "test:visual": "vitest run --project visual",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },

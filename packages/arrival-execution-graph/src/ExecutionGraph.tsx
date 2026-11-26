@@ -30,8 +30,9 @@ import { attachDataflow } from "./dataflow.js";
 import type { ElkEngine } from "./elk-engine.js";
 import { GraphView, type StepContentProps } from "./GraphView.js";
 import type { Plan, Vocabulary } from "./plan.js";
-import { ProgressProjector, type RunOutcome } from "./progress.js";
+import { type ProgressLike, ProgressProjector, type RunOutcome } from "./progress.js";
 import { retainedSpans, toRenderGraph } from "./render-graph.js";
+import { SigmaExecutionCapture, SigmaProgressProjector } from "./sigma-progress.js";
 import type { GraphMode, RenderGraph } from "./types.js";
 
 export interface ExecutionGraphProps {
@@ -44,7 +45,8 @@ export interface ExecutionGraphProps {
   /** The scope the program runs in, for functions bound there rather than in the text. */
   scope?: LexicalScope;
   mode: GraphMode;
-  /** Actual mode: the run's trace — an `ExecutionCapture` carries values. */
+  sigma?: SigmaExecutionCapture;
+  /** @deprecated Prefer `sigma`; retained for Storybook and P15 trace tests. */
   trace?: EvalTrace;
   /** The run promise's state. */
   outcome?: RunOutcome;
@@ -104,6 +106,7 @@ function usePlan(
 function useActualGraph(
   plan: Plan | undefined,
   trace: EvalTrace | undefined,
+  sigma: SigmaExecutionCapture | undefined,
   options: {
     symbols: readonly string[];
     since: number | undefined;
@@ -117,7 +120,11 @@ function useActualGraph(
   const onLayout = useCallback((ms: number) => {
     layoutCost.current = ms;
   }, []);
-  const projector = useRef<{ p: ProgressProjector; schedule: () => void; now: () => void } | null>(null);
+  const projector = useRef<{
+    p: ProgressLike & { update(): ProgressLike; settle(o: RunOutcome): ProgressLike; outcome: RunOutcome };
+    schedule: () => void;
+    now: () => void;
+  } | null>(null);
   // The outcome a NEW projector starts from; later changes reach the live one through `settle`.
   const outcome = useRef(options.outcome);
   const { since, signal } = options;
@@ -130,16 +137,25 @@ function useActualGraph(
   }, [options.outcome]);
 
   useEffect(() => {
-    if (!plan || !trace) return;
+    if (!plan || (!trace && !sigma)) return;
     const symbols = symbolsKey === "" ? [] : symbolsKey.split("\u0000");
-    // Transform results the trace would prune: retained from here on (earlier exits are lost).
-    if (trace instanceof ExecutionCapture) trace.retainSpans(retainedSpans(plan));
-    const p = new ProgressProjector(plan, trace, {
-      symbols,
-      ...(since === undefined ? {} : { since }),
-      ...(outcome.current ? { outcome: outcome.current } : {}),
-      ...(signal ? { signal } : {}),
-    });
+    let p: ProgressLike & { update(): ProgressLike; settle(o: RunOutcome): ProgressLike; outcome: RunOutcome };
+    if (sigma === undefined) {
+      // Transform results the trace would prune: retained from here on (earlier exits are lost).
+      if (trace instanceof ExecutionCapture) trace.retainSpans(retainedSpans(plan));
+      p = new ProgressProjector(plan, trace!, {
+        symbols,
+        ...(since === undefined ? {} : { since }),
+        ...(outcome.current ? { outcome: outcome.current } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    } else {
+      p = new SigmaProgressProjector(plan, sigma, {
+        symbols,
+        ...(outcome.current ? { outcome: outcome.current } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     let last = -Infinity;
     let cost = MIN_INTERVAL_MS;
@@ -159,19 +175,24 @@ function useActualGraph(
       timer = setTimeout(build, Math.max(0, last + interval - performance.now()));
     };
     projector.current = { p, schedule, now: build };
-    // `revision` moves on every enter and exit; a plain trace only ticks `entries` on enter.
-    const dispose = reaction(
-      () => (trace instanceof ExecutionCapture ? trace.revision : (trace as unknown as { entries: number }).entries),
-      schedule,
-      { fireImmediately: true },
-    );
+    // Only ExecutionCapture and SigmaExecutionCapture expose MobX `revision`; a static plain EvalTrace builds once.
+    let dispose = () => {};
+    if (sigma === undefined) {
+      if (trace instanceof ExecutionCapture) {
+        dispose = reaction(() => trace.revision, schedule, { fireImmediately: true });
+      } else {
+        schedule();
+      }
+    } else {
+      dispose = reaction(() => sigma.revision, schedule, { fireImmediately: true });
+    }
     return () => {
       disposed = true;
       dispose();
       clearTimeout(timer);
       projector.current = null;
     };
-  }, [plan, trace, since, symbolsKey, signal]);
+  }, [plan, trace, sigma, since, symbolsKey, signal]);
 
   // A pick is paint-only (the structure is the plan's): rebuild at once.
   useEffect(() => {
@@ -187,8 +208,8 @@ function useActualGraph(
     cur.schedule();
   }, [options.outcome]);
 
-  // No plan or no trace: no graph, whatever an earlier projector built.
-  return { graph: plan && trace ? graph : undefined, onLayout };
+  // No plan or no capture/trace: no graph, whatever an earlier projector built.
+  return { graph: plan && (trace || sigma) ? graph : undefined, onLayout };
 }
 
 export function ExecutionGraph({
@@ -197,6 +218,7 @@ export function ExecutionGraph({
   vocabulary,
   scope,
   mode,
+  sigma,
   trace,
   outcome,
   since,
@@ -206,15 +228,22 @@ export function ExecutionGraph({
 }: ExecutionGraphProps) {
   const planned = usePlan(program, symbols, vocabulary, scope);
   const plan = planned && "plan" in planned ? planned.plan : undefined;
-  // The reader's picks, by selection key (the z-frame's plan key) — for this plan and trace only.
-  const [picked, setPicked] = useState<{ plan?: Plan; trace?: EvalTrace; selection: ReadonlyMap<string, number> }>({
+  // The reader's picks, by selection key (the z-frame's plan key) — for this plan, sigma, and trace only.
+  const [picked, setPicked] = useState<{
+    plan?: Plan;
+    sigma?: SigmaExecutionCapture;
+    trace?: EvalTrace;
+    selection: ReadonlyMap<string, number>;
+  }>({
     selection: NO_SELECTION,
   });
-  const selection = picked.plan === plan && picked.trace === trace ? picked.selection : NO_SELECTION;
+  const selection =
+    picked.plan === plan && picked.sigma === sigma && picked.trace === trace ? picked.selection : NO_SELECTION;
   const potential = useMemo(() => (plan ? toRenderGraph(plan) : undefined), [plan]);
   const { graph: actual, onLayout } = useActualGraph(
     mode === "actual" ? plan : undefined,
     mode === "actual" ? trace : undefined,
+    mode === "actual" ? sigma : undefined,
     {
       symbols,
       since,
@@ -230,13 +259,20 @@ export function ExecutionGraph({
       const frame = actual?.nodes.find((n) => n.id === frameId);
       const key = (frame?.kind === "frame" ? frame.selectionKey : undefined) ?? frameId;
       setPicked((prev) => {
-        const next = new Map(prev.plan === plan && prev.trace === trace ? prev.selection : NO_SELECTION);
+        const next = new Map(
+          prev.plan === plan && prev.sigma === sigma && prev.trace === trace ? prev.selection : NO_SELECTION,
+        );
         if (ordinal === undefined) next.delete(key);
         else next.set(key, ordinal);
-        return { ...(plan ? { plan } : {}), ...(trace ? { trace } : {}), selection: next };
+        return {
+          ...(plan ? { plan } : {}),
+          ...(sigma ? { sigma } : {}),
+          ...(trace ? { trace } : {}),
+          selection: next,
+        };
       });
     },
-    [plan, trace, actual],
+    [plan, sigma, trace, actual],
   );
 
   if (planned && "error" in planned) {

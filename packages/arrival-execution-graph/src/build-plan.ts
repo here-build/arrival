@@ -204,21 +204,26 @@ const newFrame = (frame: FrameKind, path: string, span: string, label: string, e
   ...extra,
 });
 
-/** Lambda-list → formals + rest: `(a b)`, `(a . r)`, `r`. */
+/** Lambda-list → formals + rest: `(a b)`, `(a . r)`, `[a b]`, `r`. */
 function formalsOf(list: unknown): { formals: string[]; rest: string | undefined } {
+  const bracket = bracketItems(list);
+  if (bracket !== undefined) {
+    return { formals: bracket.filter(isSymbol).map(symName), rest: undefined };
+  }
   const formals: string[] = [];
   let c = list;
   for (; isPair(c); c = c.cdr) if (isSymbol(c.car)) formals.push(symName(c.car));
   return { formals, rest: isSymbol(c) ? symName(c) : undefined };
 }
 
-/** A clause test that always holds: `else` or `#t`. */
-const isCatchAll = (test: unknown): boolean => nameIs(test, "else") || print(test) === "#t";
+/** A clause test that always holds: unshadowed `else`, `:else`, or `#t`. */
+const isCatchAll = (test: unknown, env?: Env): boolean =>
+  nameIs(test, ":else") || (nameIs(test, "else") && env?.lookup("else") === undefined) || print(test) === "#t";
 
-/** `(test => proc)` → proc's operand, else undefined. */
-const arrowProc = (clauseRest: unknown): Operand | undefined => {
+/** `(test => proc)` → proc's operand (when `=>` is unshadowed), else undefined. */
+const arrowProc = (clauseRest: unknown, env?: Env): Operand | undefined => {
   const ops = spine(clauseRest);
-  return ops.length >= 2 && nameIs(ops[0]!.form, "=>") ? ops[1] : undefined;
+  return ops.length >= 2 && nameIs(ops[0]!.form, "=>") && env?.lookup("=>") === undefined ? ops[1] : undefined;
 };
 
 // ── the walker ───────────────────────────────────────────────────────────────────────────
@@ -250,9 +255,11 @@ class Walker {
           for (const f of elements(form.cdr)) visit(f, index);
           break;
         }
-        case "define-macro": {
+        case "define-syntax":
+        case "define-syntax-rule": {
           const sig = isPair(form.cdr) ? form.cdr.car : undefined;
-          const name = isPair(sig) ? sig.car : sig;
+          const sigBracket = bracketItems(sig);
+          const name = isPair(sig) ? sig.car : sigBracket === undefined ? sig : sigBracket[0];
           if (isSymbol(name)) this.macros.add(symName(name));
           break;
         }
@@ -934,13 +941,13 @@ class Walker {
       const [test, ...body] = elements(clause);
       const rest = isPair(clause) ? clause.cdr : undefined;
       const arrowSpan = `${span}#clause${k}`;
-      if (nameIs(test, "else")) {
+      if (nameIs(test, ":else") || (nameIs(test, "else") && ctx.env.lookup("else") === undefined)) {
         arms.push({ label: "else", roots: body, walk: (c) => this.walkClauseBody(body, rest, c, arrowSpan) });
         break;
       }
       if (k === 0) this.walk(test, nonTail(ctx));
       const inner = k === 0 ? [] : [test];
-      const catchAll = isCatchAll(test);
+      const catchAll = isCatchAll(test, ctx.env);
       arms.push({
         label: print(test),
         roots: body,
@@ -960,7 +967,7 @@ class Walker {
   /** A clause body, or `=> proc` applied to the test value (a bare designated proc is a step
    *  keyed `arrowSpan`: it has no Pair of its own). */
   private walkClauseBody(body: readonly unknown[], rest: unknown, ctx: Ctx, arrowSpan: string): void {
-    const arrow = arrowProc(rest);
+    const arrow = arrowProc(rest, ctx.env);
     if (!arrow) {
       this.walkSeq(body, ctx);
       return;
@@ -997,7 +1004,10 @@ class Walker {
       const [datums, ...body] = elements(clause);
       const rest = isPair(clause) ? clause.cdr : undefined;
       return {
-        label: nameIs(datums, "else") ? "else" : print(datums),
+        label:
+          nameIs(datums, ":else") || (nameIs(datums, "else") && ctx.env.lookup("else") === undefined)
+            ? "else"
+            : print(datums),
         roots: body,
         walk: (c: Ctx) => this.walkClauseBody(body, rest, c, `${span}#clause${k}`),
       };
@@ -1054,7 +1064,7 @@ class Walker {
     const span = scopeId(form);
     const handlerRoots = clauses.flatMap((c) => {
       const [t, ...b] = elements(c);
-      return nameIs(t, "else") ? b : [t, ...b];
+      return nameIs(t, ":else") || (nameIs(t, "else") && ctx.env.lookup("else") === undefined) ? b : [t, ...b];
     });
     this.walkProtected(form, ctx, "guard", body, handlerRoots, (c) => {
       const env = new Env(c.env);
@@ -1062,7 +1072,7 @@ class Walker {
       const hc = { ...c, env };
       const [first] = clauses;
       const [t, ...b] = elements(first);
-      if (first !== undefined && isCatchAll(t)) {
+      if (first !== undefined && isCatchAll(t, hc.env)) {
         this.walkClauseBody(b, isPair(first) ? first.cdr : undefined, hc, `${span}#clause0`);
       } else this.walkClauses(clauses, hc, `${span}/handler`, "guard clauses", "else · re-raise");
     });
@@ -1071,7 +1081,8 @@ class Walker {
   /** `(try body… (catch (e) handler…) (finally expr…))`. */
   private walkTry(form: DuckPair, ctx: Ctx): void {
     const items = elements(form.cdr);
-    const isClause = (x: unknown, name: string): x is DuckPair => isPair(x) && nameIs(x.car, name);
+    const isClause = (x: unknown, name: string): x is DuckPair =>
+      isPair(x) && nameIs(x.car, name) && ctx.env.lookup(name) === undefined;
     const body = items.filter((x) => !isClause(x, "catch") && !isClause(x, "finally"));
     const clause = (name: string): unknown[] => {
       const c = items.find((x) => isClause(x, name));
@@ -1264,7 +1275,6 @@ const argsOf = (ops: readonly Operand[]): { slot: string; source: string }[] =>
 const SPECIAL: Readonly<Partial<Record<string, Special>>> = {
   quote: () => {},
   lambda: () => {},
-  "define-macro": () => {},
   quasiquote(this: Walker, form, ctx) {
     callPrivate(this, "walkQuasi", isPair(form.cdr) ? form.cdr.car : undefined, ctx, 1);
   },
@@ -1281,6 +1291,17 @@ const SPECIAL: Readonly<Partial<Record<string, Special>>> = {
     this.diagnostics.add(
       `syntax-rules macro defined at ${scopeId(form)} is not expanded; its uses are walked as plain calls`,
     );
+  },
+  "define-syntax-rule"(this: Walker, form) {
+    this.diagnostics.add(
+      `syntax-rules macro defined at ${scopeId(form)} is not expanded; its uses are walked as plain calls`,
+    );
+  },
+  "let-syntax"(this: Walker, form, ctx) {
+    this.walkSeq(elements(form.cdr).slice(1), ctx);
+  },
+  "letrec-syntax"(this: Walker, form, ctx) {
+    this.walkSeq(elements(form.cdr).slice(1), ctx);
   },
   begin(this: Walker, form, ctx) {
     this.walkSeq(elements(form.cdr), ctx);

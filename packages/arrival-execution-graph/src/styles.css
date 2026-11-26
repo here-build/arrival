@@ -189,11 +189,6 @@
   color: var(--eg-fg);
 }
 
-.eg-caption {
-  font-size: var(--eg-font-size-small);
-  color: var(--eg-muted);
-}
-
 /* Small-caps captions: state verbs, area captions, transform ops. */
 .eg-label {
   font-size: var(--eg-font-size-small);
@@ -201,22 +196,6 @@
   font-feature-settings: normal;
   letter-spacing: 0.04em;
   color: var(--eg-subtle);
-}
-
-.eg-mono {
-  font-family: var(--eg-font-mono);
-}
-
-.eg-truncate {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.eg-numeric {
-  font-variant-numeric: tabular-nums;
 }
 
 [data-tone="danger"] {

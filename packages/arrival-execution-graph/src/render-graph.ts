@@ -36,12 +36,12 @@ import {
   type WireShape,
 } from "./plan.js";
 import {
-  type Body,
-  type FrameInstance,
-  type Instance,
+  type BodyLike,
+  type FrameInstanceLike,
+  type InstanceLike,
   type LiveState,
-  type Progress,
-  type StepInstance,
+  type ProgressLike,
+  type StepInstanceLike,
 } from "./progress.js";
 import {
   portIds,
@@ -99,9 +99,9 @@ interface StateContext {
  * macro) may have none: the host carries the state.
  */
 export function stepState(
-  progress: Progress | undefined,
+  progress: ProgressLike | undefined,
   plan: PlanStep | undefined,
-  inst: StepInstance | undefined,
+  inst: StepInstanceLike | undefined,
   ctx: StateContext,
 ): RenderState {
   if (!progress || ctx.potential) return "potential";
@@ -311,7 +311,7 @@ interface Ctx extends StateContext {
 
 /** A z-frame instance's bodies, their states and the one painted. */
 interface Painted {
-  readonly bodies: readonly Body[];
+  readonly bodies: readonly BodyLike[];
   readonly states: readonly LiveState[];
   readonly selected: number | undefined;
 }
@@ -365,7 +365,7 @@ class Builder {
 
   constructor(
     readonly plan: Plan,
-    readonly progress: Progress | undefined,
+    readonly progress: ProgressLike | undefined,
     opts: RenderGraphOptions,
   ) {
     this.index = indexPlan(plan);
@@ -467,16 +467,17 @@ class Builder {
   }
 
   /** Frame key → the instance painted (for reading a transform's value off its consumer). */
-  readonly #painted = new Map<PlanKey, FrameInstance>();
+  readonly #painted = new Map<PlanKey, FrameInstanceLike>();
 
   #frameNode(
     plan: PlanFrame,
     state: RenderState,
-    extra: Partial<RenderFrame> & { ordinals?: readonly number[]; inst?: FrameInstance } = {},
+    extra: Partial<RenderFrame> & { ordinals?: readonly number[]; inst?: FrameInstanceLike } = {},
   ): RenderFrame {
     const { ordinals = [], inst, ...rest } = extra;
     if (inst) this.#painted.set(plan.key, inst);
     const caption = captionOf(plan);
+    const invocationId = inst?.invocation?.id ?? inst?.seq;
     const node: RenderFrame = {
       kind: "frame",
       id: plan.key,
@@ -490,7 +491,7 @@ class Builder {
         key: plan.key,
         ordinals: [...ordinals],
         span: plan.span,
-        ...(inst?.invocation ? { invocationId: inst.invocation.id } : {}),
+        ...(invocationId === undefined ? {} : { invocationId }),
       },
       state,
       ports: this.#ports(plan),
@@ -501,7 +502,7 @@ class Builder {
     return node;
   }
 
-  #stepNode(plan: PlanStep, inst: StepInstance | undefined, ctx: Ctx): void {
+  #stepNode(plan: PlanStep, inst: StepInstanceLike | undefined, ctx: Ctx): void {
     const p = this.progress;
     const values = inst && p ? p.valuesOf(inst) : undefined;
     // `(apply f …)`: the apply invocation's operands are not the callee's arguments.
@@ -511,6 +512,7 @@ class Builder {
       if (port !== portIds.out && !ports.some((x) => x.id === port)) ports.push({ id: port, side: sideOf(port) });
     }
     ports.push({ id: portIds.out, side: "out" });
+    const invocationId = inst?.invocation?.id ?? inst?.seq;
     this.#push({
       kind: "step",
       id: plan.key,
@@ -521,7 +523,7 @@ class Builder {
         key: plan.key,
         ordinals: [...ctx.ordinals],
         span: plan.span,
-        ...(inst ? { invocationId: inst.invocation.id } : {}),
+        ...(invocationId === undefined ? {} : { invocationId }),
       },
       input: plan.args.map((a) => {
         const v = captured?.get(a.slot);
@@ -535,15 +537,21 @@ class Builder {
     });
   }
 
-  #unplannedNode(inst: StepInstance, parent: string, ctx: Ctx): void {
+  #unplannedNode(inst: StepInstanceLike, parent: string, ctx: Ctx): void {
     const values = this.progress!.valuesOf(inst);
+    const invocationId = inst.invocation?.id ?? inst.seq;
     const node: RenderStep = {
       kind: "step",
       id: `${parent}~${inst.span}#${inst.ordinal}`,
       parent,
       span: inst.span,
       symbol: inst.symbol,
-      instance: { key: inst.span, ordinals: [...ctx.ordinals], span: inst.span, invocationId: inst.invocation.id },
+      instance: {
+        key: inst.span,
+        ordinals: [...ctx.ordinals],
+        span: inst.span,
+        ...(invocationId === undefined ? {} : { invocationId }),
+      },
       input: [...bySlot(values.inputs)].map(([slot, v]) => ({
         slot,
         source: print(v.form),
@@ -564,13 +572,13 @@ class Builder {
   /** The children of `template` (in plan order), painted from `body` when given. A key entered
    *  more than once in one body (a macro splicing its operand twice, a long-lived trace without
    *  `since`) paints its latest instance. */
-  #children(template: PlanFrame, body: Body | undefined, ctx: Ctx): void {
+  #children(template: PlanFrame, body: BodyLike | undefined, ctx: Ctx): void {
     for (const c of template.children) this.#item(c, body?.byKey.get(c.key)?.at(-1), ctx);
     for (const u of body?.unplanned ?? []) this.#unplannedNode(u, template.key, ctx);
   }
 
-  #item(item: PlanItem, inst: Instance | undefined, ctx: Ctx): void {
-    if (item.kind === "step") this.#stepNode(item, inst as StepInstance | undefined, ctx);
+  #item(item: PlanItem, inst: InstanceLike | undefined, ctx: Ctx): void {
+    if (item.kind === "step") this.#stepNode(item, inst as StepInstanceLike | undefined, ctx);
     else if (inst?.kind === "frame") this.#instance(item, inst, ctx);
     else this.#ghost(item, ctx);
   }
@@ -641,7 +649,7 @@ class Builder {
   }
 
   /** A fan's (or loop's) tracks / iterations and the one painted. */
-  #fanPainted(f: PlanFrame, inst: FrameInstance, depths: readonly number[]): Painted {
+  #fanPainted(f: PlanFrame, inst: FrameInstanceLike, depths: readonly number[]): Painted {
     const p = this.progress!;
     const bodies = exitFolded(inst, p);
     const states = bodies.map((b) => p.stateOf(b));
@@ -650,21 +658,21 @@ class Builder {
     return { bodies, states, selected };
   }
 
-  readonly #depthCache = new WeakMap<FrameInstance, FrameInstance[]>();
+  readonly #depthCache = new WeakMap<FrameInstanceLike, FrameInstanceLike[]>();
 
   /** A recursion owner's depth levels along the painted path: the call instance, then at each
    *  level the stub instance its painted body re-entered (a running one first, else the first
    *  stub site in plan order) — through the painted track when the recursion runs through a fan. */
-  #depths(f: PlanFrame, inst: FrameInstance, depths: readonly number[]): FrameInstance[] {
+  #depths(f: PlanFrame, inst: FrameInstanceLike, depths: readonly number[]): FrameInstanceLike[] {
     const cached = this.#depthCache.get(inst);
     if (cached) return cached;
     const chain = [inst];
     this.#depthCache.set(inst, chain);
     const stubs = this.index.stubsOf.get(f.key) ?? [];
-    for (let cur: FrameInstance | undefined = inst; cur && chain.length < MAX_DEPTH; ) {
+    for (let cur: FrameInstanceLike | undefined = inst; cur && chain.length < MAX_DEPTH; ) {
       const body = cur.bodies.at(0);
       const level = [...depths, chain.length - 1];
-      const next: FrameInstance[] = body
+      const next: FrameInstanceLike[] = body
         ? stubs.flatMap((s) => {
             const found = this.#reach(body, f, s.key, level);
             return found?.kind === "frame" && found.template === f ? [found] : [];
@@ -677,14 +685,14 @@ class Builder {
   }
 
   /** The instance of `key` reached from `body` (of `template`) along the painted path. */
-  #reach(body: Body, template: PlanFrame, key: PlanKey, depths: readonly number[]): Instance | undefined {
+  #reach(body: BodyLike, template: PlanFrame, key: PlanKey, depths: readonly number[]): InstanceLike | undefined {
     const path: PlanFrame[] = [];
     for (let k = this.plan.parentOf.get(key); k !== undefined && k !== template.key; k = this.plan.parentOf.get(k)) {
       path.unshift(this.plan.byKey.get(k) as PlanFrame);
     }
-    let cur: Body | undefined = body;
+    let cur: BodyLike | undefined = body;
     for (const f of path) {
-      const inst: Instance | undefined = cur.byKey.get(f.key)?.at(-1);
+      const inst: InstanceLike | undefined = cur.byKey.get(f.key)?.at(-1);
       if (inst?.kind !== "frame") return undefined;
       const painted = this.#paintedBody(f, inst, depths);
       cur = painted?.body;
@@ -697,9 +705,9 @@ class Builder {
   /** The body a frame instance paints its template from, and the recursion depths inside it. */
   #paintedBody(
     f: PlanFrame,
-    inst: FrameInstance,
+    inst: FrameInstanceLike,
     depths: readonly number[],
-  ): { body: Body | undefined; depths: readonly number[] } | undefined {
+  ): { body: BodyLike | undefined; depths: readonly number[] } | undefined {
     if (f.recursive) return undefined;
     if (f.frame === "par" || f.frame === "callback" || f.frame === "loop") {
       const { bodies, selected } = this.#fanPainted(f, inst, depths);
@@ -713,12 +721,12 @@ class Builder {
     return { body: inst.bodies.at(0), depths };
   }
 
-  #depthSelected(f: PlanFrame, chain: readonly FrameInstance[], depths: readonly number[]): number {
+  #depthSelected(f: PlanFrame, chain: readonly FrameInstanceLike[], depths: readonly number[]): number {
     const states = chain.map((c) => this.progress!.stateOf(c));
     return this.#select(selectionKeyOf(f.key, depths), chain.length, () => followed("depth", states)) ?? 0;
   }
 
-  #instance(item: PlanFrame, inst: FrameInstance, ctx: Ctx): void {
+  #instance(item: PlanFrame, inst: FrameInstanceLike, ctx: Ctx): void {
     const p = this.progress!;
     const state = p.stateOf(inst);
     if (item.recursive) {
@@ -745,7 +753,7 @@ class Builder {
     }
   }
 
-  #branch(item: PlanFrame, inst: FrameInstance, ctx: Ctx, state: RenderState): void {
+  #branch(item: PlanFrame, inst: FrameInstanceLike, ctx: Ctx, state: RenderState): void {
     const p = this.progress!;
     this.#frameNode(item, state, { ordinals: ctx.ordinals, inst });
     const body = inst.bodies.at(0);
@@ -780,7 +788,7 @@ class Builder {
 
   /** par / callback (tracks) and loop (iterations): the template, painted from the selected
    *  instance; counts over all of them. */
-  #fan(item: PlanFrame, inst: FrameInstance, ctx: Ctx, state: RenderState): void {
+  #fan(item: PlanFrame, inst: FrameInstanceLike, ctx: Ctx, state: RenderState): void {
     const p = this.progress!;
     const { bodies, states, selected } = this.#fanPainted(item, inst, ctx.depths);
     const unobserved = bodies.length === 0 && !inst.unattributed?.items.length;
@@ -823,7 +831,7 @@ class Builder {
   }
 
   /** A call frame whose function recurses non-tail: one depth level painted. */
-  #recursion(item: PlanFrame, inst: FrameInstance, ctx: Ctx, state: RenderState): void {
+  #recursion(item: PlanFrame, inst: FrameInstanceLike, ctx: Ctx, state: RenderState): void {
     const p = this.progress!;
     const chain = this.#depths(item, inst, ctx.depths);
     const selected = this.#depthSelected(item, chain, ctx.depths);
@@ -852,17 +860,20 @@ class Builder {
    *  applied without an invocation per element, or nothing started yet): the host's output
    *  length — an element per application. A `control` callback's host keeps only some
    *  (`filter`), an `effect`'s returns no list: their output says nothing about applications. */
-  #applications(item: PlanFrame, inst: FrameInstance): number | undefined {
+  #applications(item: PlanFrame, inst: FrameInstanceLike): number | undefined {
     const countable = item.frame !== "loop" && item.role !== "control" && item.role !== "effect";
     return countable ? this.#outputLength(inst) : undefined;
   }
 
   /** Element count of a resolved fan host, from its output list (captured, else the trace's
    *  value while it lasts). */
-  #outputLength(inst: FrameInstance): number | undefined {
+  #outputLength(inst: FrameInstanceLike): number | undefined {
+    const custom = this.progress!.frameOutputLength?.(inst);
+    if (custom !== undefined) return custom;
     const inv = inst.invocation;
-    if (inv?.state !== "resolved") return undefined;
-    const cap = this.progress!.trace instanceof ExecutionCapture ? this.progress!.trace : undefined;
+    const trace = this.progress!.trace;
+    if (inv?.state !== "resolved" || !trace) return undefined;
+    const cap = trace instanceof ExecutionCapture ? trace : undefined;
     const captured = cap?.captured(inv);
     if (captured?.hasOutput) return listLength(captured.output);
     const retained = cap?.retainedValue(inv);
@@ -923,9 +934,13 @@ class Builder {
       const operand = to.port.startsWith("in:") ? consumer.input.find((i) => i.slot === to.port.slice(3)) : undefined;
       return operand?.hasValue ? { value: operand.value } : undefined;
     }
-    const inv = this.#painted.get(to.key)?.invocation;
-    if (!inv) return undefined;
+    const painted = this.#painted.get(to.key);
+    if (!painted) return undefined;
+    const custom = this.progress!.transformValue?.(painted, t.wire.span, to.port);
+    if (custom !== undefined) return custom;
+    const inv = painted.invocation;
     const trace = this.progress!.trace;
+    if (!inv || !trace) return undefined;
     // Settled values the trace pruned, kept by the capture (`retainedSpans`).
     const capture = trace instanceof ExecutionCapture ? trace : undefined;
     if (to.port === portIds.out) {
@@ -1009,7 +1024,7 @@ const transformId = (wire: WireShape): string => `ƒ${wire.id}`;
 
 /** A `do` / `while` loop's last test evaluation (the one that ended it) starts a body holding
  *  only that test: it is the loop's exit, not an iteration — dropped once the loop settled. */
-function exitFolded(inst: FrameInstance, p: Progress): readonly Body[] {
+function exitFolded(inst: FrameInstanceLike, p: ProgressLike): readonly BodyLike[] {
   const marker = inst.template.iterationMarker;
   const last = inst.bodies.at(-1);
   if (marker === undefined || !last || !p.isSettled(inst)) return inst.bodies;
@@ -1052,6 +1067,6 @@ export function retainedSpans(plan: Plan): Set<string> {
 }
 
 /** Plan (+ progress) → RenderGraph. Potential without `progress`, actual with it. */
-export function toRenderGraph(plan: Plan, progress?: Progress, opts: RenderGraphOptions = {}): RenderGraph {
+export function toRenderGraph(plan: Plan, progress?: ProgressLike, opts: RenderGraphOptions = {}): RenderGraph {
   return new Builder(plan, progress, opts).build();
 }

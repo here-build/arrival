@@ -185,6 +185,68 @@ export interface StepValues {
   readonly error?: unknown;
 }
 
+/** Read-only covariant projection shared by both `ProgressProjector` (legacy `EvalTrace`) and `SigmaProgressProjector` (zero-trace `Σ`). */
+export interface StepInstanceLike {
+  readonly kind: "step";
+  readonly key: PlanKey | undefined;
+  readonly plan: PlanStep | undefined;
+  readonly span: string;
+  readonly symbol: string;
+  readonly invocation?: Invocation;
+  readonly seq?: number;
+  readonly unplanned: boolean;
+  readonly parent: BodyLike;
+  readonly ordinal: number;
+}
+
+export interface FrameInstanceLike {
+  readonly kind: "frame";
+  readonly key: PlanKey;
+  readonly plan: PlanFrame;
+  readonly template: PlanFrame;
+  readonly span: string;
+  readonly frame: FrameKind | "root";
+  readonly invocation?: Invocation | undefined;
+  readonly seq?: number;
+  readonly depth: number;
+  readonly parent: BodyLike | null;
+  readonly ordinal: number;
+  readonly bodies: readonly BodyLike[];
+  readonly unattributed: BodyLike | undefined;
+  readonly takenArm: number | "undecided" | undefined;
+}
+
+export interface BodyLike {
+  readonly owner: FrameInstanceLike;
+  readonly ordinal: number;
+  readonly callPath: string;
+  readonly byKey: ReadonlyMap<PlanKey, readonly InstanceLike[]>;
+  readonly items: readonly InstanceLike[];
+  readonly unplanned: readonly StepInstanceLike[];
+  readonly tail: boolean | undefined;
+}
+
+export type InstanceLike = StepInstanceLike | FrameInstanceLike;
+
+/** Shared projector contract consumed by `toRenderGraph` (`Progress` and `SigmaProgressProjector` both conform). */
+export interface ProgressLike {
+  readonly plan: Plan;
+  readonly trace?: EvalTrace;
+  readonly root: FrameInstanceLike;
+  readonly outcome: RunOutcome;
+  readonly counters: Readonly<ProgressCounters>;
+  readonly notes: readonly string[];
+  stateOf(x: InstanceLike | BodyLike): LiveState;
+  isSettled(x: BodyLike | FrameInstanceLike): boolean;
+  valuesOf(step: StepInstanceLike): StepValues;
+  readonly frameOutputLength?: (inst: FrameInstanceLike) => number | undefined;
+  readonly transformValue?: (
+    frame: FrameInstanceLike,
+    wireSpan: string | undefined,
+    port: string,
+  ) => { value: unknown } | undefined;
+}
+
 /** What L4 reads. `ProgressProjector` implements it; `update()` returns the same object,
  *  mutated in place. */
 export interface Progress {
@@ -278,6 +340,8 @@ export class ProgressProjector implements Progress {
   readonly #unordered = new Set<FrameInstance>();
   /** The fixed slot of each body (movable slots exist only for deferred par roots). */
   readonly #slots = new WeakMap<Body, Slot>();
+  /** Resolved track-opening span per par/callback/host-loop frame (handles pre-expanded macro roots). */
+  readonly #trackOpener = new WeakMap<FrameInstance, string>();
 
   constructor(plan: Plan, trace: EvalTrace, options: ProgressOptions = {}) {
     this.plan = plan;
@@ -602,30 +666,52 @@ export class ProgressProjector implements Progress {
     this.#notes.add(`unplaced ${span} (#${inv.id}): ${why}`);
   }
 
+  #isHostedInterior(frame: FrameInstance, span: string): boolean {
+    const keys = this.plan.bySpan.get(span);
+    if (!keys || keys.length === 0) return false;
+    for (const k of keys) {
+      const item = this.plan.byKey.get(k);
+      if (item?.kind === "step" && item.via === "macro") {
+        for (let f = parentFrame(this.plan, item.key); f; f = parentFrame(this.plan, f.key)) {
+          if (f === frame.template) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /** Where a child of a frame invocation goes: its interior slot, or `undefined` (operand). */
   #routeInterior(frame: FrameInstance, inv: Invocation, span: string): Slot | undefined {
     const t = frame.template;
     const isRoot = t.bodyRoots.includes(span);
+    const isInterior = isRoot || this.#isHostedInterior(frame, span);
     switch (t.frame) {
       case "branch":
         return this.#routeBranch(frame, span, isRoot);
       case "loop": {
         if (t.iterationMarker !== undefined) return this.#routeMarked(frame, inv, span);
-        if (!isRoot) return undefined;
-        if (t.recurSpans === undefined && (span === t.bodyRoots[0] || frame.bodies.length === 0)) {
-          const prev = last(frame.bodies);
-          if (prev) prev.next = inv;
-          return this.#slotOf(this.#newBody(frame, inv));
+        if (!isInterior) return undefined;
+        if (t.recurSpans === undefined) {
+          let opener = this.#trackOpener.get(frame);
+          if (opener === undefined) {
+            opener = span === t.bodyRoots[0] || !isRoot ? span : t.bodyRoots[0];
+            if (opener === span) this.#trackOpener.set(frame, opener);
+          }
+          if (span === opener || frame.bodies.length === 0) {
+            const prev = last(frame.bodies);
+            if (prev) prev.next = inv;
+            return this.#slotOf(this.#newBody(frame, inv));
+          }
         }
         return this.#slotOf(last(frame.bodies) ?? this.#newBody(frame, frame.invocation));
       }
       case "par":
       case "callback":
-        return isRoot ? this.#routeTrack(frame, inv, span) : undefined;
+        return isInterior ? this.#routeTrack(frame, inv, span) : undefined;
       default:
         // seq / call: operands run before the body, so once the body started every child is
         // interior (internal defines the plan did not list among the roots included).
-        if (!isRoot && frame.bodies.length === 0) return undefined;
+        if (!isInterior && frame.bodies.length === 0) return undefined;
         return this.#slotOf(frame.bodies[0] ?? this.#newBody(frame, undefined));
     }
   }
@@ -680,7 +766,12 @@ export class ProgressProjector implements Progress {
     const t = frame.template;
     const seen = this.#seen.get(frame) ?? new Map<string, number>();
     this.#seen.set(frame, seen);
-    if (span === t.bodyRoots[0]) {
+    let opener = this.#trackOpener.get(frame);
+    if (opener === undefined) {
+      opener = span === t.bodyRoots[0] || !t.bodyRoots.includes(span) ? span : t.bodyRoots[0];
+      if (opener === span) this.#trackOpener.set(frame, opener);
+    }
+    if (span === opener) {
       seen.set(span, (seen.get(span) ?? 0) + 1);
       const track = this.#newBody(frame, inv);
       (this.#entered.get(frame) ?? this.#entered.set(frame, []).get(frame)!).push(track);
@@ -1145,11 +1236,6 @@ export function foldStates(states: readonly LiveState[], settled: boolean): Live
   if (states.includes("cancelled")) return "cancelled";
   if (states.includes("rejected")) return "rejected";
   return "resolved";
-}
-
-/** `new ProgressProjector(plan, trace, options).update()`. */
-export function projectProgress(plan: Plan, trace: EvalTrace, options?: ProgressOptions): ProgressProjector {
-  return new ProgressProjector(plan, trace, options).update();
 }
 
 /** The calls of `name` in `form`, itself included (a threading expansion nests earlier steps). */

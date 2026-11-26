@@ -802,7 +802,7 @@ describe("followed", () => {
 describe("toRenderGraph — audit pass 3 regressions", () => {
   it("a key instantiated twice in one body paints its latest instance; the structure never moves", async () => {
     const { plan, gate, r, p } = await held(
-      '(define-macro (twice e) `(begin ,e ,e))\n(twice (map (lambda (s) (ask s)) (list "a" "b")))',
+      '(define-syntax twice (syntax-rules () ((twice e) (begin e e))))\n(twice (map (lambda (s) (ask s)) (list "a" "b")))',
     );
     const potential = structureOf(toRenderGraph(plan));
     const graphs: RenderGraph[] = [];

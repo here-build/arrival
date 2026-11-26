@@ -263,7 +263,7 @@ describe("ProgressProjector — loops", () => {
 
   it("non-tail loop: iteration k is not settled when k+1 starts (it completes after)", async () => {
     const src = `(define (step-it s) (io s))
-(let loop ((i 0)) (if (< i 2) (string-append (step-it "x") (loop (+ i 1)) (step-it "after")) ""))`;
+(let loop ((i 0)) (if (< i 2) (begin (step-it "x") (loop (+ i 1)) (step-it "after")) ""))`;
     const plan = planOf([
       frame(
         "loop",
@@ -271,13 +271,13 @@ describe("ProgressProjector — loops", () => {
         [
           branch("if@2:18", [
             {
-              roots: ["string-append@2:30"],
-              children: [step("step-it@2:45", "step-it"), step("step-it@2:74", "step-it")],
+              roots: ["begin@2:30"],
+              children: [step("step-it@2:37", "step-it"), step("step-it@2:66", "step-it")],
             },
             { roots: [] },
           ]),
         ],
-        { params: ["i"], bodyRoots: ["if@2:18"], recurSpans: ["loop@2:59"], tail: false },
+        { params: ["i"], bodyRoots: ["if@2:18"], recurSpans: ["loop@2:51"], tail: false },
       ),
     ]);
     const gate = new Gate();
@@ -299,7 +299,7 @@ describe("ProgressProjector — loops", () => {
     p.update("resolved");
     conserved(p);
     const after = (k: number) =>
-      frameAt(frameAt(loop.bodies[k]!, "if@2:18").bodies[0]!, "if@2:18#0").bodies[0]!.byKey.get("step-it@2:74");
+      frameAt(frameAt(loop.bodies[k]!, "if@2:18").bodies[0]!, "if@2:18#0").bodies[0]!.byKey.get("step-it@2:66");
     expect(after(0)).toHaveLength(1);
     expect(after(1)).toHaveLength(1);
     expect(p.isSettled(loop.bodies[0]!)).toBe(true);

@@ -13,11 +13,11 @@
  * spans are named with `retainSpans`: an invocation of such a form exiting AFTER the call keeps
  * its value — one exiting before is not retained.
  *
- * The base trace makes only ENTER observable; the last exit of a run would never tick. The
- * `revision` box here moves on every enter and every exit — react to it, not to `entries`.
+ * The base trace is plain (non-observable). `ExecutionCapture`'s `revision` box moves on every
+ * enter and every exit — react to `revision` for live updates.
  */
 
-import { type EvalTrace as CoreEvalTrace, scopeId } from "@here.build/arrival/provenance";
+import { scopeId } from "@here.build/arrival/provenance";
 import { EvalTrace, type Invocation } from "@here.build/arrival-provenance";
 import { action, observable } from "mobx";
 
@@ -48,7 +48,7 @@ export interface Captured {
  * `"lambda"`), falling back to the head symbol's name when no resolution was recorded.
  * `undefined` for a call whose head is not a symbol (`((car fs) x)`).
  */
-export function calleeName(trace: CoreEvalTrace, inv: Invocation): string | undefined {
+export function calleeName(trace: EvalTrace, inv: Invocation): string | undefined {
   const head = symbolName((inv.node as { car?: unknown }).car);
   if (head !== undefined) {
     const callee = trace.symbolValues.get(inv)?.get(head);
@@ -68,7 +68,7 @@ function procedureName(proc: unknown): string | undefined {
 }
 
 /** `(apply f …)` whose `f` resolved to a procedure: that procedure. */
-function appliedProcedure(trace: CoreEvalTrace, inv: Invocation): unknown {
+function appliedProcedure(trace: EvalTrace, inv: Invocation): unknown {
   if (calleeName(trace, inv) !== "apply") return undefined;
   const [f] = operandForms(inv.node);
   if (isPair(f)) return inv.children.find((c) => c.node === f)?.value;
@@ -81,7 +81,7 @@ function appliedProcedure(trace: CoreEvalTrace, inv: Invocation): unknown {
  * is the procedure it applies (read before the host exits — a Pair `f` operand is pruned
  * after). Computed heads `((car fs) x)` stay unidentified.
  */
-export function designatedName(trace: CoreEvalTrace, inv: Invocation): string | undefined {
+export function designatedName(trace: EvalTrace, inv: Invocation): string | undefined {
   const name = calleeName(trace, inv);
   if (name !== "apply") return name;
   return procedureName(appliedProcedure(trace, inv)) ?? name;
@@ -90,7 +90,7 @@ export function designatedName(trace: CoreEvalTrace, inv: Invocation): string | 
 /** Arguments of a call: its operands, or for an `apply` host the spread argument list
  *  (middle operands, then the elements of the last). Same validity rules as
  *  {@link readOperands}. */
-export function readArguments(trace: CoreEvalTrace, inv: Invocation, pruned = false): CapturedOperand[] {
+export function readArguments(trace: EvalTrace, inv: Invocation, pruned = false): CapturedOperand[] {
   const operands = readOperands(trace, inv, pruned);
   if (calleeName(trace, inv) !== "apply" || operands.length < 2) return operands;
   const spread = operands.slice(1, -1);
@@ -107,7 +107,7 @@ export function readArguments(trace: CoreEvalTrace, inv: Invocation, pruned = fa
  * any other datum is its own value. Pair operands are exact only while `inv`'s children are
  * unpruned — before `inv` exits; pass `pruned` for an exited invocation of a plain trace.
  */
-export function readOperands(trace: CoreEvalTrace, inv: Invocation, pruned = false): CapturedOperand[] {
+export function readOperands(trace: EvalTrace, inv: Invocation, pruned = false): CapturedOperand[] {
   return operandForms(inv.node).map((form): CapturedOperand => {
     if (isPair(form)) {
       const child = inv.children.find((c) => c.node === form);
@@ -138,7 +138,7 @@ function isCollectionLiteral(form: unknown): boolean {
 }
 
 /** The elements of the first operand of `host` that is a proper list or a vector. */
-function elementsFrom(trace: CoreEvalTrace, host: Invocation, pruned: boolean): readonly unknown[] | undefined {
+function elementsFrom(trace: EvalTrace, host: Invocation, pruned: boolean): readonly unknown[] | undefined {
   for (const o of readOperands(trace, host, pruned)) {
     if (!o.hasValue) continue;
     if (Array.isArray(o.value)) return [...o.value];
@@ -174,8 +174,8 @@ export class ExecutionCapture extends EvalTrace {
   constructor(symbols: Iterable<string>, maxEntries?: number) {
     super(maxEntries);
     this.symbols = new Set(symbols);
-    // Both seams are instance-field arrows (already action-wrapped `enter` from the base);
-    // re-wrap so the revision write happens inside an action under `enforceActions`.
+    // Both seams are instance-field arrows on the plain base; wrap them in MobX `action`s
+    // so the `revision` write happens inside an action under `enforceActions`.
     const baseEnter = this.enter;
     this.enter = action((...args: Parameters<typeof baseEnter>) => {
       const inv = baseEnter(...args);

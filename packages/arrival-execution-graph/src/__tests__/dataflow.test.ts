@@ -49,7 +49,7 @@ describe("attachDataflow — straight-line", () => {
       ask@4:10:out -> fetch@4:24:in:arg0
       fetch@4:24:out -> ask@4:36:in:arg0
       ask@4:36:out -> <program>:out
-      ! dataflow: 4 wires, 3 edges, dropped 0, dead-binding 3, 0 steps without a node
+      ! dataflow: 4 wires, 3 edges, dropped 0, dead-binding 0, 0 steps without a node
       "
     `);
   });
@@ -66,7 +66,7 @@ describe("attachDataflow — straight-line", () => {
       "
       fetch@4:24:out -> ask@4:38:in:arg0
       ask@4:38:out -> <program>:out
-      ! dataflow: 4 wires, 2 edges, dropped 0, dead-binding 4, 0 steps without a node
+      ! dataflow: 4 wires, 2 edges, dropped 0, dead-binding 0, 0 steps without a node
       "
     `);
   });
@@ -76,7 +76,7 @@ describe("attachDataflow — straight-line", () => {
       "
       ask@4:10:out -> fetch@4:24:in:arg0
       fetch@4:24:out -> <program>:out
-      ! dataflow: 3 wires, 2 edges, dropped 0, dead-binding 1, 0 steps without a node
+      ! dataflow: 3 wires, 2 edges, dropped 0, dead-binding 0, 0 steps without a node
       "
     `);
   });
@@ -88,7 +88,7 @@ describe("attachDataflow — straight-line", () => {
       ask@4:9:out -> fetch@4:30:in:arg0
       fetch@4:30:out -> ask@4:61:in:arg0
       ask@4:61:out -> <program>:out
-      ! dataflow: 5 wires, 3 edges, dropped 0, dead-binding 6, 0 steps without a node
+      ! dataflow: 5 wires, 3 edges, dropped 0, dead-binding 0, 0 steps without a node
       "
     `);
   });
@@ -115,7 +115,7 @@ describe("attachDataflow — fans", () => {
         fetch@4:33:out -> <program>:out
         map@4:45:in:s -> ask@4:62:in:arg0
         ask@4:62:out -> map@4:45:out
-        ! dataflow: 6 wires, 5 edges, dropped 0, dead-binding 2, 0 steps without a node
+        ! dataflow: 6 wires, 5 edges, dropped 0, dead-binding 0, 0 steps without a node
         "
       `);
   });
@@ -184,7 +184,8 @@ describe("attachDataflow — loops and calls", () => {
         do@4:0:in:i -> do@4:0:in:i [recur]
         do@4:0:in:acc -> ask@4:36:in:arg0
         ask@4:36:out -> do@4:0:in:acc [recur]
-        ! dataflow: 8 wires, 5 edges, dropped 0, dead-binding 1, 0 steps without a node
+        do@4:0:in:i -> do@4:0:control [control]
+        ! dataflow: 9 wires, 6 edges, dropped 0, dead-binding 0, 0 steps without a node
         "
       `);
   });
@@ -295,7 +296,7 @@ describe("attachDataflow — branches", () => {
         fetch@4:54:out -> if@4:18:out
         if@4:18:out -> ask@4:67:in:arg0
         ask@4:67:out -> <program>:out
-        ! dataflow: 7 wires, 4 edges, dropped 0, dead-binding 1, 0 steps without a node
+        ! dataflow: 7 wires, 4 edges, dropped 0, dead-binding 0, 0 steps without a node
         "
       `);
   });
@@ -373,7 +374,7 @@ describe("attachDataflow — honest degradation", () => {
       fetch@4:11:out -> ask@4:42:in:arg0
       map@4:25:in:s -> ask@4:42:in:arg0
       ask@4:42:out -> map@4:25:out
-      ! dataflow: 6 wires, 4 edges, dropped 0, dead-binding 2, 0 steps without a node
+      ! dataflow: 6 wires, 4 edges, dropped 0, dead-binding 0, 0 steps without a node
       "
     `);
     expect(droppedOf(p)).toBe(0);
@@ -401,8 +402,9 @@ describe("attachDataflow — honest degradation", () => {
       do@4:0:in:i -> do@4:0:in:i [recur]
       do@4:0:in:acc -> ask@4:27:in:arg0
       ask@4:27:out -> do@4:0:in:acc [recur]
+      do@4:0:in:i -> do@4:0:control [control]
       do@4:0:out:acc -> fetch@4:48:in:arg0
-      ! dataflow: 8 wires, 5 edges, dropped 0, dead-binding 3, 0 steps without a node
+      ! dataflow: 9 wires, 6 edges, dropped 0, dead-binding 0, 0 steps without a node
       "
     `);
     expect(p.dataflow).toEqual({ status: "complete", missing: 0 });
