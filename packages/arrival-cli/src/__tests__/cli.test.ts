@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import type { RunExport } from "../run-export.js";
 
 const CLI = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const fixture = (name: string): string => fileURLToPath(new URL(`fixtures/${name}`, import.meta.url));
@@ -218,5 +219,40 @@ describe("arrival (dispatch)", () => {
     const { code, stderr } = arrival(["frobnicate"]);
     expect(code).toBe(2);
     expect(stderr).toContain("unknown command");
+  });
+});
+
+describe("arrival run introspection (--export / --outline / --form)", () => {
+  it("inspects capability crossings via --export, --outline, and --form without EvalTrace", () => {
+    const greetCap = fixture("caps/greet.mjs");
+    const target = fixture("uses-greet.scm");
+
+    const expRes = arrival(["run", "--with", greetCap, "--export", target]);
+    expect(expRes.code).toBe(0);
+    expect(expRes.stderr).toBe("");
+    const parsed = JSON.parse(expRes.stdout) as RunExport;
+    expect(parsed.version).toBe(1);
+    expect(parsed.invocations).toBeGreaterThanOrEqual(1);
+    const greetForm = parsed.forms.find((f) => f.head === "greet");
+    expect(greetForm).toBeDefined();
+
+    const outlineRes = arrival(["run", "--with", greetCap, "--outline", target]);
+    expect(outlineRes.code).toBe(0);
+    expect(outlineRes.stdout).toContain("hello, world");
+    expect(outlineRes.stderr).toContain("run outline");
+    expect(outlineRes.stderr).toContain("greet");
+
+    const formRes = arrival(["run", "--with", greetCap, "--form", greetForm!.scope, target]);
+    expect(formRes.code).toBe(0);
+    expect(formRes.stderr).toContain("greet");
+  });
+
+  it("emits valid failed RunExport JSON on stdout when a failing script runs with --export", () => {
+    const res = arrival(["run", "--export", fixture("runtime-error.scm")]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toMatch(/division by zero/i);
+    const parsed = JSON.parse(res.stdout) as RunExport;
+    expect(parsed.version).toBe(1);
+    expect(parsed.forms.some((f) => f.state === "error")).toBe(true);
   });
 });

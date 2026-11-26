@@ -26,7 +26,7 @@ import { Box, render, Static, Text, useApp, useInput, useStdout } from "ink";
 
 import { DISABLE_AUTOWRAP, ENABLE_AUTOWRAP } from "./ansi.js";
 import { emitForms } from "./form-emitter.js";
-import { highlightScheme } from "./highlight.js";
+import { highlightScheme, highlightSchemeWithCursor } from "./highlight.js";
 import { pushHistory, recallNext, recallPrev, type NavState } from "./history-nav.js";
 import { toLens, type Lens } from "./lens.js";
 import { looksLikeMarkdown, renderMarkdown, topLevelString } from "./markdown.js";
@@ -477,11 +477,9 @@ function ReplApp({
 
   const st = input.current;
   const promptStr = st.pending === "" ? PROMPT : CONTINUE;
-  // The input line with a block cursor: split the RAW line at the cursor, highlight each
-  // side, and inverse-video the character under the cursor (a space when at end-of-line).
-  const before = highlightScheme(st.line.slice(0, st.cursor), mode);
-  const atChar = st.line.slice(st.cursor, st.cursor + 1) || " ";
-  const after = highlightScheme(st.line.slice(st.cursor + 1), mode);
+  // The input line with a block cursor: highlight the whole line before slicing at cursor
+  // so multi-char tokens (strings, block comments) keep their tint across the cursor.
+  const { before, atChar, after } = highlightSchemeWithCursor(st.line, st.cursor, mode);
   const pendingLines = st.pending === "" ? [] : st.pending.split("\n");
 
   // The far-right status — version · lens (· N caps). Shown only at a FRESH prompt (nothing

@@ -10,13 +10,17 @@
  * The tokenizer preserves every character (whitespace, unterminated strings, partial input
  * mid-keystroke) and only wraps whole tokens.
  */
+import { lexScheme, type Token, TokenFlags, TokenKind } from "@here.build/arrival-syntax";
 import { colorMode, DARCULA, paintHex } from "./tints.js";
 
 type ColorMode = ReturnType<typeof colorMode>;
 
-/** A number literal — decimal, signed, rational, or radix-prefixed (mirrors sexpr-color). */
+const NUMBER_RE =
+  /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[+-]?\d+\/\d+|[+-]?(?:inf|nan)\.0|#(?:[bodxei]#)?[bodxei][+-]?[0-9a-f./+-]+)$/i;
+
+/** A number literal — decimal, signed, rational, inf/nan, or radix-prefixed (mirrors sexpr-color). */
 function isNumber(atom: string): boolean {
-  return /^[+-]?(\d|\.\d|#[xbodei])/i.test(atom);
+  return NUMBER_RE.test(atom);
 }
 
 // Keyword classification — copied from arrival-codemirror's `scheme-sugarcoat.ts`
@@ -39,18 +43,59 @@ const CONTROL_KEYWORDS = new Set(
     .filter(Boolean),
 );
 
-const DELIM = new Set(["(", ")", "[", "]", "{", "}"]);
-
-/** Classify an atom → its darcula hex. Same palette as the value colorizer (sexpr-color.ts)
+/** Classify an unquoted atom → its darcula hex. Same palette as the value colorizer (sexpr-color.ts)
  *  so the input line, block source, and output value all agree: keywords orange, `:kw`
  *  purple, numbers/booleans blue, everything else the baseline symbol gray-blue. */
 function atomColor(atom: string): string {
   if (DEFINITION_KEYWORDS.has(atom) || CONTROL_KEYWORDS.has(atom)) return DARCULA.keyword;
-  if (atom === "#t" || atom === "#f" || atom === "#true" || atom === "#false" || atom === "nil")
+  if (atom === "#t" || atom === "#f" || atom === "#true" || atom === "#false" || atom === "nil" || atom === "null")
     return DARCULA.constant;
   if (atom.length > 1 && atom.startsWith(":")) return DARCULA.property; // :keyword
   if (isNumber(atom)) return DARCULA.number;
   return DARCULA.symbol;
+}
+
+function tokenHex(tok: Token): string | null {
+  switch (tok.kind) {
+    case TokenKind.Whitespace:
+      return null;
+    case TokenKind.LineComment:
+    case TokenKind.BlockComment:
+    case TokenKind.DatumComment:
+      return DARCULA.comment;
+    case TokenKind.String:
+    case TokenKind.Char:
+      return DARCULA.string;
+    case TokenKind.LParen:
+    case TokenKind.RParen:
+    case TokenKind.LBracket:
+    case TokenKind.RBracket:
+    case TokenKind.LBrace:
+    case TokenKind.RBrace:
+    case TokenKind.VectorOpen:
+    case TokenKind.BytevectorOpen:
+      return DARCULA.delimiter;
+    case TokenKind.Bool:
+    case TokenKind.SpecialLit:
+    case TokenKind.Directive:
+      return DARCULA.constant;
+    case TokenKind.Keyword:
+      return DARCULA.property;
+    case TokenKind.Quote:
+    case TokenKind.Quasiquote:
+    case TokenKind.Unquote:
+    case TokenKind.UnquoteSplicing:
+    case TokenKind.DatumLabelDef:
+    case TokenKind.DatumLabelRef:
+    case TokenKind.Dot:
+      return DARCULA.symbol;
+    case TokenKind.Invalid:
+      if (tok.raw.startsWith("#\\")) return DARCULA.string;
+      return DARCULA.symbol;
+    case TokenKind.Symbol:
+      if ((tok.flags & TokenFlags.HasBarEscape) !== 0) return DARCULA.symbol;
+      return atomColor(tok.raw);
+  }
 }
 
 function tint(text: string, hex: string, mode: ColorMode): string {
@@ -61,67 +106,44 @@ function tint(text: string, hex: string, mode: ColorMode): string {
  *  `"none"` is exact identity. */
 export function highlightScheme(src: string, mode: ColorMode = colorMode()): string {
   if (mode === "none") return src;
+  const { tokens } = lexScheme(src, { flatStream: true, tolerant: true });
   let out = "";
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    const ch = src[i]!;
-
-    if (ch === '"') {
-      let j = i + 1;
-      while (j < n) {
-        if (src[j] === "\\") {
-          j += 2;
-          continue;
-        }
-        if (src[j] === '"') {
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      out += tint(src.slice(i, j), DARCULA.string, mode);
-      i = j;
-      continue;
-    }
-
-    if (ch === "#" && src[i + 1] === "|") {
-      const end = src.indexOf("|#", i + 2);
-      const j = end === -1 ? n : end + 2;
-      out += tint(src.slice(i, j), DARCULA.comment, mode);
-      i = j;
-      continue;
-    }
-
-    if (ch === ";") {
-      let j = i;
-      while (j < n && src[j] !== "\n") j += 1;
-      out += tint(src.slice(i, j), DARCULA.comment, mode);
-      i = j;
-      continue;
-    }
-
-    if (DELIM.has(ch)) {
-      out += tint(ch, DARCULA.delimiter, mode);
-      i += 1;
-      continue;
-    }
-
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      out += ch;
-      i += 1;
-      continue;
-    }
-
-    let j = i;
-    while (j < n) {
-      const c = src[j]!;
-      if (DELIM.has(c) || c === '"' || c === ";" || c === " " || c === "\t" || c === "\n" || c === "\r") break;
-      j += 1;
-    }
-    const atom = src.slice(i, j);
-    out += tint(atom, atomColor(atom), mode);
-    i = j;
+  for (const tok of tokens) {
+    const hex = tokenHex(tok);
+    out += hex === null ? tok.raw : tint(tok.raw, hex, mode);
   }
   return out;
+}
+
+/** Highlight one whole line with a block cursor at `cursor`, preserving strings/comments across the cursor split. */
+export function highlightSchemeWithCursor(
+  line: string,
+  cursor: number,
+  mode: ColorMode = colorMode(),
+): { before: string; atChar: string; after: string } {
+  const atChar = line.slice(cursor, cursor + 1) || " ";
+  if (mode === "none") {
+    return { before: line.slice(0, cursor), atChar, after: line.slice(cursor + 1) };
+  }
+  const { tokens } = lexScheme(line, { flatStream: true, tolerant: true });
+  let before = "";
+  let after = "";
+  const afterStart = cursor + 1;
+  for (const tok of tokens) {
+    const [start, end] = tok.span;
+    const hex = tokenHex(tok);
+    const wrap = (text: string): string => {
+      if (text === "") return "";
+      return hex === null ? text : tint(text, hex, mode);
+    };
+    if (end <= cursor) {
+      before += wrap(tok.raw);
+    } else if (start >= afterStart) {
+      after += wrap(tok.raw);
+    } else {
+      if (start < cursor) before += wrap(line.slice(start, cursor));
+      if (end > afterStart) after += wrap(line.slice(afterStart, end));
+    }
+  }
+  return { before, atChar, after };
 }

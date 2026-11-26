@@ -1,82 +1,94 @@
-// run-view — the interactive-run nav model. `aggregateState` is a pure fold (unit-tested
-// as a truth table); `runView` is exercised against REAL traces (run a program under a
-// tap, assert the template nodes) so the 1:N template↔invocation reality is actually hit.
 import { describe, expect, it } from "vitest";
+import { type CallCtx, disposeRunContext, EnvCapability, execState, LexicalScope } from "@here.build/arrival";
+import { flushEmission, parseProgram, SigmaStore } from "@here.build/arrival/provenance";
 
-import { execState } from "@here.build/arrival";
-import { EvalTrace } from "@here.build/arrival/provenance";
+import { runViewFromSigma, type SigmaRunViewInput, type TemplateNode } from "../run-view.js";
 
-import { aggregateState, runView, type TemplateNode } from "../run-view.js";
+let seq = 0;
 
-describe("aggregateState — the named aggregation rule", () => {
-  it("empty is unreached (dim — no invocation yet)", () => {
-    expect(aggregateState([])).toBe("unreached");
+function makeInspectCapability() {
+  return EnvCapability.define("cli-run-view-test/ports", {
+    symbols: (symbol, sz) => ({
+      step: symbol.rosetta`step: recorded inspection test step`(
+        { input: [sz.string], output: [sz.string], provenance: "source" },
+        function (this: CallCtx, s: string) {
+          return `S:${s}`;
+        },
+      ),
+      failstep: symbol.rosetta`failstep: rejecting inspection test step`(
+        { input: [sz.string], output: [sz.string], provenance: "source" },
+        function (this: CallCtx, s: string) {
+          throw new Error(`boom:${s}`);
+        },
+      ),
+    }),
   });
-  it("all resolved is done", () => {
-    expect(aggregateState(["resolved", "resolved", "resolved"])).toBe("done");
-  });
-  it("any running (no rejection) is running", () => {
-    expect(aggregateState(["resolved", "running", "resolved"])).toBe("running");
-  });
-  it("any rejected is error — it wins over running and done", () => {
-    expect(aggregateState(["resolved", "rejected"])).toBe("error");
-    expect(aggregateState(["running", "rejected", "resolved"])).toBe("error");
-    expect(aggregateState(["rejected", "running"])).toBe("error");
-  });
-});
+}
 
-async function traced(src: string): Promise<EvalTrace> {
-  const trace = new EvalTrace();
-  await execState(src, { tap: trace, budgetMs: 30_000 });
-  return trace;
+async function runSigma(code: string): Promise<SigmaRunViewInput> {
+  const sigma = new SigmaStore();
+  const regionId = `cli-rv-${seq++}`;
+  const parsed = await parseProgram(code);
+  const emission = sigma.emissionFor(regionId, {
+    templateHash: regionId,
+    ordinalPath: [0],
+    regionEpoch: "e0",
+  });
+  let failed = false;
+  try {
+    const state = await execState(code, {
+      scope: LexicalScope.fresh(`cli-rv-scope-${seq++}`),
+      emission,
+      capabilities: [makeInspectCapability()],
+      budgetMs: 30_000,
+    });
+    await disposeRunContext(state.runCtx);
+  } catch {
+    failed = true;
+  }
+  await flushEmission(emission);
+  const mints = await sigma.readMintsByCoordinate(regionId);
+  return { forms: parsed.forms, mints, ...(failed ? { failed: true } : {}) };
 }
 
 function byHead(nodes: TemplateNode[], head: string): TemplateNode[] {
   return nodes.filter((n) => n.head === head);
 }
 
-describe("runView — real traces expose the 1:N multiplicity", () => {
-  it("map over iota: the lambda body ran once per element (count 6, state done)", async () => {
-    const nodes = runView(await traced("(map (lambda (n) (* n n)) (iota 6))"));
-    const star = byHead(nodes, "*");
-    expect(star).toHaveLength(1);
-    expect(star[0]!.count).toBe(6);
-    expect(star[0]!.state).toBe("done");
-    // the map form itself ran once
-    expect(byHead(nodes, "map")[0]!.count).toBe(1);
-  });
-
-  it("fib 10: the recursive call sites carry their real multiplicity", async () => {
-    const nodes = runView(await traced("(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))\n(fib 10)"));
-    // the `if` runs 177 times — the count IS the depth-affordance
-    const ifNode = byHead(nodes, "if")[0]!;
-    expect(ifNode.count).toBe(177);
-    expect(ifNode.state).toBe("done");
-    // two distinct recursive call-site templates, each 88 — distinct scopes, not merged
-    const fibCalls = byHead(nodes, "fib").filter((n) => n.count === 88);
-    expect(fibCalls).toHaveLength(2);
-    expect(new Set(fibCalls.map((n) => n.scope)).size).toBe(2);
-  });
-
-  it("nodes are source-ordered (line then col)", async () => {
-    const nodes = runView(await traced("(define xs (list 1 2 3))\n(map (lambda (n) (* n n)) xs)"));
-    for (let i = 1; i < nodes.length; i++) {
+describe("runViewFromSigma — zero-trace template aggregation", () => {
+  it("projects distinct source-ordered sites across sequential crossings", async () => {
+    const nodes = runViewFromSigma(
+      await runSigma(`(define a (step "one"))
+(define b (step "two"))
+(string-append a "+" b)`),
+    );
+    const stepNodes = byHead(nodes, "step");
+    expect(stepNodes).toHaveLength(2);
+    expect(stepNodes.every((n) => n.state === "done" && n.count === 1)).toBe(true);
+    for (let i = 1; i < nodes.length; i += 1) {
       const prev = nodes[i - 1]!;
       const cur = nodes[i]!;
       expect(prev.line < cur.line || (prev.line === cur.line && prev.col <= cur.col)).toBe(true);
     }
   });
 
-  it("an error run marks the failing template error", async () => {
-    // `(/ 1 0)` rejects the `/` invocation (car-of-nil is nil-tolerant and would NOT — the
-    // kernel owns nil-tolerance; division-by-zero is a genuine fault). The run throws, but
-    // the trace up to the fault is captured, and the aggregate over that template is error.
-    const trace = new EvalTrace();
-    await execState("(/ 1 0)", { tap: trace, budgetMs: 30_000 }).catch((error: unknown) => {
-      expect(error).toBeInstanceOf(Error);
-    });
-    const nodes = runView(trace);
-    const div = nodes.find((n) => n.head === "/");
-    expect(div?.state).toBe("error");
+  it("map over 6 items aggregates the crossing call site with count 6 and state done", async () => {
+    const nodes = runViewFromSigma(
+      await runSigma(`(define xs (list "a" "b" "c" "d" "e" "f"))
+(map (lambda (x) (step x)) xs)`),
+    );
+    const stepNodes = byHead(nodes, "step");
+    expect(stepNodes).toHaveLength(1);
+    expect(stepNodes[0]!.count).toBe(6);
+    expect(stepNodes[0]!.state).toBe("done");
+  });
+
+  it("an error run marks the failing crossing template as error while keeping prior crossings done", async () => {
+    const input = await runSigma(`(define ok (step "fine"))
+(failstep ok)`);
+    expect(input.failed).toBe(true);
+    const nodes = runViewFromSigma(input);
+    expect(byHead(nodes, "step")[0]?.state).toBe("done");
+    expect(byHead(nodes, "failstep")[0]?.state).toBe("error");
   });
 });

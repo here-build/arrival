@@ -24,15 +24,15 @@ import { parseArgs } from "node:util";
 
 import { disposeRunContext, exec, execState, LexicalScope } from "@here.build/arrival";
 import { StaticValidationError } from "@here.build/arrival/lsp-internals";
-import { EvalTrace } from "@here.build/arrival/provenance";
+import { flushEmission, parseProgram, SigmaStore } from "@here.build/arrival/provenance";
 
 import { armCapabilities, type ArmedCapabilities } from "./capabilities.js";
 import { resolveOutputMode, type OutputMode } from "./output-mode.js";
 import { repl } from "./repl.js";
-import { formDetail, renderFormDetail } from "./form-detail.js";
-import { exportRun } from "./run-export.js";
+import { formDetailFromSigma, renderFormDetail } from "./form-detail.js";
+import { exportRunFromSigma } from "./run-export.js";
 import { renderRunOutline } from "./run-outline.js";
-import { runView } from "./run-view.js";
+import { runViewFromSigma, type SigmaRunViewInput } from "./run-view.js";
 import { attuneTerminal, paint, streamColorMode, type ColorMode } from "./tints.js";
 import {
   budgets,
@@ -100,22 +100,21 @@ function stdoutMode(): ColorMode {
   return streamColorMode(process.stdout.isTTY === true);
 }
 
-/** Render the run outline to stderr (never stdout — stdout is the program's values, kept
- *  clean for `| jq`). The header's invocation total is the quiet "it did all that" beat —
- *  `(fib 10)` reports 796 invocations across 9 forms. `absFile` (the run file's absolute
- *  path) lets each location become a clickable OSC 8 hyperlink on a colored terminal. */
-function emitOutline(trace: EvalTrace, absFile: string): void {
-  const nodes = runView(trace);
+/** Render the trace-free Σ run outline to stderr (never stdout — stdout is the program's values, kept
+ *  clean for `| jq`). `absFile` (the run file's absolute path) lets each location become a clickable
+ *  OSC 8 hyperlink on a colored terminal. */
+function emitOutline(input: SigmaRunViewInput, absFile: string): void {
+  const nodes = runViewFromSigma(input);
   if (nodes.length === 0) return;
-  process.stderr.write(`\n— run outline: ${nodes.length} forms, ${trace.invocationLog.length} invocations —\n`);
+  process.stderr.write(`\n— run outline: ${nodes.length} forms, ${input.mints.length} crossings —\n`);
   for (const line of renderRunOutline(nodes, stderrMode(), absFile)) process.stderr.write(`${line}\n`);
 }
 
-/** Drill down into one form (its `scopeId`, from `--outline`) — its invocation aggregate,
- *  callers, and sampled values, to stderr. `absFile` threads through the same as above. */
-function emitFormDetail(trace: EvalTrace, scope: string, absFile: string): void {
+/** Drill down into one form (its `scopeId`, from `--outline`) — its aggregate, callers, and sampled
+ *  crossing values, to stderr. `absFile` threads through the same as above. */
+function emitFormDetail(input: SigmaRunViewInput, scope: string, absFile: string): void {
   process.stderr.write("\n");
-  for (const line of renderFormDetail(formDetail(trace, scope), stderrMode(), absFile))
+  for (const line of renderFormDetail(formDetailFromSigma(input, scope), stderrMode(), absFile))
     process.stderr.write(`${line}\n`);
 }
 
@@ -126,15 +125,21 @@ interface Inspect {
   readonly export: boolean;
 }
 
+const CLI_REGION_ID = "arrival-cli-run";
+
 async function runFile(file: string, mode: OutputMode, inspect: Inspect, armed?: ArmedCapabilities): Promise<number> {
   const source = await readSource(file);
   // Resolved once — the absolute path the inspection surfaces hyperlink into (OSC 8), not
   // re-derived per emit.
   const absFile = path.resolve(file);
-  // The interactive-run tap: `--outline` / `--form` / `--export` run under an `EvalTrace`
-  // so the template↔invocation structure is captured. `undefined` tap ⇒ the byte-identical
-  // untapped path.
-  const trace = inspect.outline || inspect.form !== undefined || inspect.export ? new EvalTrace() : undefined;
+  const inspecting = inspect.outline || inspect.form !== undefined || inspect.export;
+  const sigma = inspecting ? new SigmaStore() : undefined;
+  const emission = sigma?.emissionFor(CLI_REGION_ID, {
+    templateHash: CLI_REGION_ID,
+    ordinalPath: [0],
+    regionEpoch: "0",
+  });
+  const parsed = inspecting ? await parseProgram(source) : undefined;
   try {
     let values: unknown[];
     if (usesRequire(source)) {
@@ -146,9 +151,17 @@ async function runFile(file: string, mode: OutputMode, inspect: Inspect, armed?:
         path.dirname(path.resolve(file)),
         `arrival-file:${path.basename(file)}`,
         armed,
+        emission,
       );
       try {
-        values = await exec(source, { capabilities, config, runCtx, scope, ...budgets(), tap: trace });
+        values = await exec(source, {
+          capabilities,
+          config,
+          runCtx,
+          scope,
+          ...budgets(),
+          ...(parsed === undefined ? {} : { program: parsed }),
+        });
       } finally {
         await disposeRunContext(runCtx);
       }
@@ -162,35 +175,43 @@ async function runFile(file: string, mode: OutputMode, inspect: Inspect, armed?:
       values = await exec(source, {
         ...budgets(),
         staticValidation: "on",
-        tap: trace,
+        ...(parsed === undefined ? {} : { program: parsed }),
+        ...(emission === undefined ? {} : { emission }),
         ...(armed === undefined ? {} : { capabilities: armed.capabilities, config: armed.config }),
       });
     }
-    // `--export` mode: the introspection JSON IS the output (stdout stays a clean single
-    // object for `| jq`), so it replaces value printing rather than joining it.
-    if (inspect.export && trace !== undefined) {
-      process.stdout.write(`${JSON.stringify(exportRun(trace))}\n`);
+    if (sigma !== undefined && emission !== undefined && parsed !== undefined) {
+      await flushEmission(emission);
+      const mints = await sigma.readMintsByCoordinate(CLI_REGION_ID);
+      const viewInput: SigmaRunViewInput = { forms: parsed.forms, mints };
+      if (inspect.export) {
+        process.stdout.write(`${JSON.stringify(exportRunFromSigma(viewInput))}\n`);
+      } else {
+        for (const v of values) printValue(v, mode);
+        emitInspection(viewInput, inspect, absFile);
+      }
     } else {
       for (const v of values) printValue(v, mode);
-      if (trace !== undefined) emitInspection(trace, inspect, absFile);
     }
     return 0;
   } catch (error) {
     printError(error);
-    // Even on a fault, the partial trace is worth showing — it marks the failing form
-    // `error`, which is often the whole point of asking for it. In export mode the partial
-    // contract still goes to stdout (a consumer sees how far it got).
-    if (inspect.export && trace !== undefined) process.stdout.write(`${JSON.stringify(exportRun(trace))}\n`);
-    else if (trace !== undefined) emitInspection(trace, inspect, absFile);
+    if (sigma !== undefined && emission !== undefined && parsed !== undefined) {
+      await flushEmission(emission);
+      const mints = await sigma.readMintsByCoordinate(CLI_REGION_ID);
+      const viewInput: SigmaRunViewInput = { forms: parsed.forms, mints, failed: true };
+      if (inspect.export) process.stdout.write(`${JSON.stringify(exportRunFromSigma(viewInput))}\n`);
+      else emitInspection(viewInput, inspect, absFile);
+    }
     return 1;
   }
 }
 
 /** `--form` (drill into one form) takes precedence over `--outline` (the overview) when
  *  both are set — you asked for the specific thing. */
-function emitInspection(trace: EvalTrace, inspect: Inspect, absFile: string): void {
-  if (inspect.form !== undefined) emitFormDetail(trace, inspect.form, absFile);
-  else if (inspect.outline) emitOutline(trace, absFile);
+function emitInspection(input: SigmaRunViewInput, inspect: Inspect, absFile: string): void {
+  if (inspect.form !== undefined) emitFormDetail(input, inspect.form, absFile);
+  else if (inspect.outline) emitOutline(input, absFile);
 }
 
 async function checkFile(file: string, armed?: ArmedCapabilities): Promise<number> {

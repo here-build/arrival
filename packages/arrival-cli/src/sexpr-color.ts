@@ -13,26 +13,71 @@
  * (`#| … |#` truncation markers, `#attachment` tags): an unrecognized run is just a symbol,
  * passed through in the default foreground.
  */
+import { lexScheme, type Token, TokenFlags, TokenKind } from "@here.build/arrival-syntax";
 import { colorMode, DARCULA, paintHex } from "./tints.js";
 
 type ColorMode = ReturnType<typeof colorMode>;
 
-const DELIM = new Set(["(", ")", "[", "]", "{", "}"]);
+const NUMBER_RE =
+  /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[+-]?\d+\/\d+|[+-]?(?:inf|nan)\.0|#(?:[bodxei]#)?[bodxei][+-]?[0-9a-f./+-]+)$/i;
 
-/** A number literal — decimal, signed, rational (`1/2`), or radix-prefixed (`#xff`). */
+/** A number literal — decimal, signed, rational (`1/2`), inf/nan, or radix-prefixed (`#xff`). */
 function isNumber(atom: string): boolean {
-  return /^[+-]?(\d|\.\d|#[xbodei])/i.test(atom);
+  return NUMBER_RE.test(atom);
 }
 
 /** The darcula hex for a leaf atom. Every leaf gets a color (symbols the baseline gray-blue),
  *  so the value palette matches the code highlighter exactly. */
 function atomColor(atom: string): string {
   if (atom.length > 1 && atom.startsWith(":")) return DARCULA.property; // :keyword → purple
-  if (atom === "#t" || atom === "#f" || atom === "#true" || atom === "#false" || atom === "nil")
+  if (atom === "#t" || atom === "#f" || atom === "#true" || atom === "#false" || atom === "nil" || atom === "null")
     return DARCULA.constant;
   if (atom.startsWith("#\\")) return DARCULA.string; // char literal → green (like a string)
   if (isNumber(atom)) return DARCULA.number; // number → blue
   return DARCULA.symbol; // plain identifier → baseline gray-blue
+}
+
+function tokenHex(tok: Token): string | null {
+  switch (tok.kind) {
+    case TokenKind.Whitespace:
+      return null;
+    case TokenKind.LineComment:
+    case TokenKind.BlockComment:
+    case TokenKind.DatumComment:
+      return DARCULA.comment;
+    case TokenKind.String:
+    case TokenKind.Char:
+      return DARCULA.string;
+    case TokenKind.LParen:
+    case TokenKind.RParen:
+    case TokenKind.LBracket:
+    case TokenKind.RBracket:
+    case TokenKind.LBrace:
+    case TokenKind.RBrace:
+    case TokenKind.VectorOpen:
+    case TokenKind.BytevectorOpen:
+      return DARCULA.delimiter;
+    case TokenKind.Bool:
+    case TokenKind.SpecialLit:
+    case TokenKind.Directive:
+      return DARCULA.constant;
+    case TokenKind.Keyword:
+      return DARCULA.property;
+    case TokenKind.Quote:
+    case TokenKind.Quasiquote:
+    case TokenKind.Unquote:
+    case TokenKind.UnquoteSplicing:
+    case TokenKind.DatumLabelDef:
+    case TokenKind.DatumLabelRef:
+    case TokenKind.Dot:
+      return DARCULA.symbol;
+    case TokenKind.Invalid:
+      if (tok.raw.startsWith("#\\")) return DARCULA.string;
+      return DARCULA.symbol;
+    case TokenKind.Symbol:
+      if ((tok.flags & TokenFlags.HasBarEscape) !== 0) return DARCULA.symbol;
+      return atomColor(tok.raw);
+  }
 }
 
 /** Emit `text` in `hex` unless the mode is `none` (then raw). */
@@ -47,76 +92,11 @@ function tint(text: string, hex: string, mode: ColorMode): string {
  */
 export function colorizeSexpr(src: string, mode: ColorMode = colorMode()): string {
   if (mode === "none") return src;
+  const { tokens } = lexScheme(src, { flatStream: true, tolerant: true });
   let out = "";
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    const ch = src[i]!;
-
-    // String literal — consume through the closing quote, honoring `\` escapes. An
-    // unterminated string (truncated output) runs to end-of-input, still round-trips.
-    if (ch === '"') {
-      let j = i + 1;
-      while (j < n) {
-        if (src[j] === "\\") {
-          j += 2;
-          continue;
-        }
-        if (src[j] === '"') {
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      out += tint(src.slice(i, j), DARCULA.string, mode); // string → green
-      i = j;
-      continue;
-    }
-
-    // Block comment `#| … |#` — the serializer's truncation marker.
-    if (ch === "#" && src[i + 1] === "|") {
-      const end = src.indexOf("|#", i + 2);
-      const j = end === -1 ? n : end + 2;
-      out += tint(src.slice(i, j), DARCULA.comment, mode);
-      i = j;
-      continue;
-    }
-
-    // Line comment `; …` to end of line.
-    if (ch === ";") {
-      let j = i;
-      while (j < n && src[j] !== "\n") j += 1;
-      out += tint(src.slice(i, j), DARCULA.comment, mode);
-      i = j;
-      continue;
-    }
-
-    // Delimiter — one dim character (structure recedes).
-    if (DELIM.has(ch)) {
-      out += tint(ch, DARCULA.delimiter, mode);
-      i += 1;
-      continue;
-    }
-
-    // Whitespace — passed through verbatim.
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      out += ch;
-      i += 1;
-      continue;
-    }
-
-    // Atom — a run up to the next delimiter / whitespace / string / comment start. `#\ ` (a
-    // space char literal) is kept whole so it isn't split on its own space.
-    let j = i;
-    if (ch === "#" && src[i + 1] === "\\") j = i + 3; // #\<one char>, incl. #\space
-    while (j < n) {
-      const c = src[j]!;
-      if (DELIM.has(c) || c === '"' || c === ";" || c === " " || c === "\t" || c === "\n" || c === "\r") break;
-      j += 1;
-    }
-    const atom = src.slice(i, j);
-    out += tint(atom, atomColor(atom), mode);
-    i = j;
+  for (const tok of tokens) {
+    const hex = tokenHex(tok);
+    out += hex === null ? tok.raw : tint(tok.raw, hex, mode);
   }
   return out;
 }

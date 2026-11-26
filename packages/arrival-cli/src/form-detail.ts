@@ -11,14 +11,21 @@
  *     TRACE RETAINED IT. Pure scaffolding values are pruned (the leak fix); we print
  *     `«value elided»` honestly rather than inventing or silently dropping.
  *
- * Pure and headless: `formDetail(trace, scope)` returns a plain data object; `render…`
+ * Pure and headless: `formDetailFromSigma(input, scope)` returns a plain data object; `render…`
  * turns it into lines. A `--form <scope>` flag drives it with no keyboard — the same data
  * a later interactive selection or a `--export json` would carry.
  */
-import { headOf, scopeId, type EvalTrace, type Invocation, type InvocationState } from "@here.build/arrival/provenance";
+import {
+  headOf,
+  isPair,
+  scopeId,
+  stripBranchTrackSegments,
+  type InvocationState,
+} from "@here.build/arrival/provenance";
 import { toSExprString } from "@here.build/arrival-serializer";
 
 import { fileUrl, hyperlink } from "./osc.js";
+import type { SigmaRunViewInput } from "./run-view.js";
 import { paint, type TintName, type colorMode } from "./tints.js";
 
 type ColorMode = ReturnType<typeof colorMode>;
@@ -55,84 +62,95 @@ export interface FormDetail {
   readonly moreSamples: number;
 }
 
-function renderValue(inv: Invocation): string | null {
-  if (inv.state === "rejected") {
-    const e = inv.error;
-    return e instanceof Error ? e.message : String(e);
+function findLocatedPairByScope(forms: readonly unknown[], targetScope: string): unknown {
+  const seen = new Set<unknown>();
+  const walk = (node: unknown): unknown => {
+    if (!isPair(node) || seen.has(node)) return undefined;
+    seen.add(node);
+    if (scopeId(node) === targetScope) return node;
+    return walk(node.car) ?? walk(node.cdr);
+  };
+  for (const f of forms) {
+    const hit = walk(f);
+    if (hit !== undefined) return hit;
   }
-  // A resolved invocation with no retained value is a pruned scaffolding value — not void
-  // per se, but indistinguishable here, and honesty is "we didn't keep it".
-  if (inv.value === undefined) return null;
-  return toSExprString(inv.value, VALUE_OPTS);
+  return undefined;
 }
 
-/** Compute the drill-down data for `scope` against a settled (or in-flight) trace. */
-export function formDetail(trace: EvalTrace, scope: string): FormDetail {
-  let invs: Invocation[] = [];
-  let head = scope;
-  for (const [pair, rec] of trace.records) {
-    if (scopeId(pair) === scope) {
-      invs = [...rec.bindings];
-      head = headOf(pair);
-      break;
+/** Trace-free form drill-down over `(parsedForms, SigmaStore mints)`. */
+export function formDetailFromSigma(input: SigmaRunViewInput, scope: string): FormDetail {
+  const hits = input.mints.filter((m) => m.record.site === scope);
+  if (hits.length > 0) {
+    const head = hits[0]?.record.op ?? scope.split("@")[0] ?? scope;
+    const states: Partial<Record<InvocationState, number>> = {};
+    const callerTally = new Map<string, number>();
+    let depthMin = Infinity;
+    let depthMax = 0;
+    for (const h of hits) {
+      const st: InvocationState = h.payload.raised === true ? "rejected" : "resolved";
+      states[st] = (states[st] ?? 0) + 1;
+      const depth = Math.floor(stripBranchTrackSegments(h.track).length / 2);
+      depthMin = Math.min(depthMin, depth);
+      depthMax = Math.max(depthMax, depth);
+      const caller = h.record.rootSite ?? "(root)";
+      callerTally.set(caller, (callerTally.get(caller) ?? 0) + 1);
     }
-  }
-  if (invs.length === 0) {
+    const callers = [...callerTally.entries()].sort((a, b) => b[1] - a[1]);
+    const samples: InvocationSample[] = hits.slice(0, SAMPLE_CAP).map((h) => ({
+      depth: Math.floor(stripBranchTrackSegments(h.track).length / 2),
+      state: h.payload.raised === true ? "rejected" : "resolved",
+      value: h.payload.value === undefined ? null : toSExprString(h.payload.value, VALUE_OPTS),
+      tail: false,
+      cached: undefined,
+    }));
     return {
       scope,
       head,
-      found: false,
-      count: 0,
-      states: {},
+      found: true,
+      count: hits.length,
+      states,
+      depthMin: depthMin === Infinity ? 0 : depthMin,
+      depthMax,
+      tailCount: 0,
+      cachedCount: 0,
+      callers,
+      samples,
+      moreSamples: Math.max(0, hits.length - SAMPLE_CAP),
+    };
+  }
+
+  const pair = findLocatedPairByScope(input.forms, scope);
+  if (pair !== undefined) {
+    const st: InvocationState = input.failed === true ? "rejected" : "resolved";
+    return {
+      scope,
+      head: headOf(pair),
+      found: true,
+      count: 1,
+      states: { [st]: 1 },
       depthMin: 0,
       depthMax: 0,
       tailCount: 0,
       cachedCount: 0,
-      callers: [],
-      samples: [],
+      callers: [["(root)", 1]],
+      samples: [{ depth: 0, state: st, value: null, tail: false, cached: undefined }],
       moreSamples: 0,
     };
   }
 
-  const states: Partial<Record<InvocationState, number>> = {};
-  const callerTally = new Map<string, number>();
-  let depthMin = Infinity;
-  let depthMax = 0;
-  let tailCount = 0;
-  let cachedCount = 0;
-  for (const inv of invs) {
-    states[inv.state] = (states[inv.state] ?? 0) + 1;
-    const depth = inv.ancestors().length - 1; // exclude self
-    depthMin = Math.min(depthMin, depth);
-    depthMax = Math.max(depthMax, depth);
-    if (inv.tailPosition) tailCount += 1;
-    if (inv.cached === true) cachedCount += 1;
-    const caller = inv.parent === null ? "(root)" : scopeId(inv.parent.node);
-    callerTally.set(caller, (callerTally.get(caller) ?? 0) + 1);
-  }
-  const callers = [...callerTally.entries()].sort((a, b) => b[1] - a[1]);
-
-  const samples: InvocationSample[] = invs.slice(0, SAMPLE_CAP).map((inv) => ({
-    depth: inv.ancestors().length - 1,
-    state: inv.state,
-    value: renderValue(inv),
-    tail: inv.tailPosition,
-    cached: inv.cached,
-  }));
-
   return {
     scope,
-    head,
-    found: true,
-    count: invs.length,
-    states,
-    depthMin: depthMin === Infinity ? 0 : depthMin,
-    depthMax,
-    tailCount,
-    cachedCount,
-    callers,
-    samples,
-    moreSamples: Math.max(0, invs.length - SAMPLE_CAP),
+    head: scope.split("@")[0] ?? scope,
+    found: false,
+    count: 0,
+    states: {},
+    depthMin: 0,
+    depthMax: 0,
+    tailCount: 0,
+    cachedCount: 0,
+    callers: [],
+    samples: [],
+    moreSamples: 0,
   };
 }
 

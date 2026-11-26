@@ -9,30 +9,4 @@ export interface TextBlock {
   text: string;
 }
 
-export interface ImageBlock {
-  type: "image";
-  data: string;
-  mimeType: string;
-}
-
-export interface AudioBlock {
-  type: "audio";
-  data: string;
-  mimeType: string;
-}
-
-export interface ResourceBlock {
-  type: "resource";
-  resource: {
-    uri: string;
-    mimeType?: string;
-    text?: string;
-    blob?: string;
-  };
-}
-
-export type ContentBlock = TextBlock | ImageBlock | AudioBlock | ResourceBlock;
-
-export function isBinaryBlock(block: ContentBlock): block is ImageBlock | AudioBlock {
-  return block.type === "image" || block.type === "audio";
-}
+export type ContentBlock = TextBlock;

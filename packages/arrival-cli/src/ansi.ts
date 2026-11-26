@@ -16,8 +16,6 @@ export function cursorUp(n: number): string {
   return n <= 0 ? "" : `${ESC}${n}A`;
 }
 export const CLEAR_TO_END = `${ESC}0J`;
-export const HIDE_CURSOR = `${ESC}?25l`;
-export const SHOW_CURSOR = `${ESC}?25h`;
 // Autowrap (DECAWM). Ink lays out line widths itself (Yoga), so the terminal's own autowrap
 // is redundant: a line that fills exactly to the edge (a right-aligned status) leaves the
 // terminal in pending-wrap, and its next advance is a PHANTOM newline on top of Ink's break.

@@ -2,13 +2,35 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    globals: true,
-    environment: "node",
-    include: ["src/__tests__/**/*.test.{ts,tsx}"],
-    // The suite spawns the BUILT cli (node dist/cli.js) — build it first, always
-    // fresh, so `pnpm test` is self-contained (no stale-dist false green).
-    globalSetup: "./vitest.global-setup.ts",
-    // First spawn bootstraps the interpreter's base packs; generous per-test bound.
-    testTimeout: 120_000,
+    projects: [
+      {
+        test: {
+          name: "logic",
+          globals: true,
+          environment: "node",
+          include: ["src/__tests__/**/*.test.ts"],
+          exclude: ["src/__tests__/cli.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "visual",
+          globals: true,
+          environment: "node",
+          include: ["src/__tests__/**/*.test.tsx"],
+        },
+      },
+      {
+        test: {
+          name: "e2e",
+          globals: true,
+          environment: "node",
+          include: ["src/__tests__/cli.test.ts"],
+          // Spawns the built CLI (`node dist/cli.js`) — keep fresh via globalSetup.
+          globalSetup: "./vitest.global-setup.ts",
+          testTimeout: 120_000,
+        },
+      },
+    ],
   },
 });

@@ -32,6 +32,7 @@ import {
   toJS,
 } from "@here.build/arrival";
 import { StaticValidationError, tokenize, type Diagnostic } from "@here.build/arrival/lsp-internals";
+import type { RunEmission } from "@here.build/arrival/provenance";
 import { arrivalLoaderCapability } from "@here.build/arrival-modules";
 import { toSExprString } from "@here.build/arrival-serializer";
 
@@ -88,7 +89,12 @@ export interface LoaderSession {
  * of silently withholding into a bare unbound throw. The loader itself is
  * unaffected — `fs` is always supplied.
  */
-export async function loaderSession(root: string, name: string, armed?: ArmedCapabilities): Promise<LoaderSession> {
+export async function loaderSession(
+  root: string,
+  name: string,
+  armed?: ArmedCapabilities,
+  emission?: RunEmission,
+): Promise<LoaderSession> {
   const capabilities: readonly EnvCapability[] = [arrivalLoaderCapability, ...(armed?.capabilities ?? [])];
   const config: Record<string, unknown> = {
     ...armed?.config,
@@ -96,7 +102,12 @@ export async function loaderSession(root: string, name: string, armed?: ArmedCap
     dirname: "",
   };
   const scope = LexicalScope.fresh(name);
-  const state = await execState("(begin)", { capabilities, config, scope });
+  const state = await execState("(begin)", {
+    capabilities,
+    config,
+    scope,
+    ...(emission === undefined ? {} : { emission }),
+  });
   return { capabilities, config, runCtx: state.runCtx, scope };
 }
 
