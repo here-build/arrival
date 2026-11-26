@@ -46,12 +46,22 @@
  * Deliberate divergences from sift are noted inline where they occur.
  */
 
-import { ANil } from "@here.build/arrival";
+import { decodeSchemeStringTolerant, parseSyntax, type Node as SyntaxNode } from "@here.build/arrival-syntax";
+import { ANil, parseSync } from "@here.build/arrival";
 import { AValue, APair, AVoid, ABool, AString, AVector, ADict, ASymbol } from "@here.build/arrival/reflect-internals";
+import {
+  buildSliceFromForms,
+  symSourceName,
+  type OrdinalPath,
+  type RegionId,
+  type SigmaMintEntry,
+  type SigmaStore,
+} from "@here.build/arrival/provenance";
 import { isAttested } from "@here.build/arrival/attestation";
 
-import { buildSlice, writeForm, defineNameOf, lastTopLevelForm, resolveReadIds } from "./analysis.js";
-import type { CoreEvalTrace } from "./trace.js";
+import { buildSlice, writeForm, defineNameOf, resolveReadIds } from "./analysis.js";
+import { resolveOutputForm } from "./analysis/output-form.js";
+import type { EvalTrace } from "./trace.js";
 
 /** The normative disclaimer — pinned by test, embedded in every report. NEVER weaken:
  *  the one marketing claim this module must forever refuse is "doesn't hallucinate". */
@@ -136,19 +146,21 @@ export interface GroundingVerdict {
   reverseChain?: ReverseChain;
 }
 
-/** Options — field names align with `buildUneval`'s bag (`result`/`trace`/`source`/
+/** Options — field names align with `buildUneval`'s bag (`result`/`trace|mints`/`source`/
  *  `forms`) so one destructuring feeds both. */
 export interface GroundingVerdictOptions {
   /** The run's final value as a RAW boxed value (provenance intact — never the
    *  `toJS`-peeled projection; peeling strips the provenance this seal reads). */
   result: unknown;
-  /** The finished run's trace (core `EvalTrace` or this package's observable one). */
-  trace: CoreEvalTrace;
+  /** The finished run's trace (test-only P15 oracle; omit when `mints` is provided). */
+  trace?: EvalTrace;
+  /** Coordinate-history crossing records from `SigmaStore` (zero-trace production path). */
+  mints?: readonly SigmaMintEntry[];
   /** The program's source text — the typed-literal gate reads it (the program IS data). */
   source: string;
   /** The parsed top-level forms, if the host kept them (same convention as
    *  `buildUneval`): the last form anchors the reverse chain; falls back to the
-   *  trace's last top-level form. */
+   *  trace's last top-level form or parsing `source`. */
   forms?: readonly unknown[];
   /** Focus gate (explicit opt, generalized from sift's hardwired arg): a grounded
    *  result with more leaves than this degrades to `scoped` — never to `signable`,
@@ -188,45 +200,87 @@ export interface GroundingVerdictOptions {
  * nothing is a FAILED read, not a free pass. Only a bare-nil/void RESULT yields
  * zero leaves ("nothing to sign"), matching the reference.
  */
+interface VectorCarrier {
+  readonly __vector__: readonly unknown[];
+  readonly source?: readonly unknown[];
+}
+
+function isVectorCarrier(el: unknown): el is VectorCarrier {
+  if (el instanceof AVector) return true;
+  return el instanceof AValue && el.kind === "vector" && "__vector__" in el;
+}
+
+function rawArraySourceOf(el: VectorCarrier): readonly unknown[] | undefined {
+  if ("source" in el && Array.isArray(el.source)) return el.source;
+  return undefined;
+}
+
 export function verdictLeafValues(value: unknown, leafCut?: (value: unknown) => boolean): unknown[] {
   const out: unknown[] = [];
   const seen = new Set<unknown>();
-  const element = (el: unknown): void => {
+  const element = (el: unknown, depth: number): void => {
     if (leafCut?.(el) === true) {
       out.push(el);
       return;
     }
     if (el instanceof APair) {
-      spine(el);
+      spine(el, depth);
       return;
     }
-    if (el instanceof AVector) {
-      if (seen.has(el)) return;
+    if (isVectorCarrier(el)) {
+      const rawSource = rawArraySourceOf(el);
+      if (seen.has(el) || (rawSource !== undefined && seen.has(rawSource))) return;
+      const len = rawSource === undefined ? el.__vector__.length : rawSource.length;
+      if (len === 0) {
+        if (depth > 0) out.push(el);
+        return;
+      }
       seen.add(el);
-      for (const item of el.__vector__) element(item);
+      if (rawSource !== undefined) seen.add(rawSource);
+      try {
+        for (const item of el.__vector__) element(item, depth + 1);
+      } finally {
+        seen.delete(el);
+        if (rawSource !== undefined) seen.delete(rawSource);
+      }
       return;
     }
     if (el instanceof ADict) {
       if (seen.has(el)) return;
+      const keys = el.keys();
+      if (keys.length === 0) {
+        if (depth > 0) out.push(el);
+        return;
+      }
       seen.add(el);
-      for (const key of el.keys()) element(el.get(key));
+      try {
+        for (const key of keys) element(el.get(key), depth + 1);
+      } finally {
+        seen.delete(el);
+      }
       return;
     }
     out.push(el); // scalar | row object | hollow element | broken read → atomic leaf
   };
-  const spine = (pair: unknown): void => {
-    let node: unknown = pair;
-    while (node instanceof APair) {
-      if (seen.has(node)) return;
-      seen.add(node);
-      element(node.car);
-      node = node.cdr;
+  const spine = (pair: unknown, depth: number): void => {
+    const spineSeen: unknown[] = [];
+    try {
+      let node: unknown = pair;
+      while (node instanceof APair) {
+        if (seen.has(node)) return;
+        seen.add(node);
+        spineSeen.push(node);
+        element(node.car, depth + 1);
+        node = node.cdr;
+      }
+      // A proper list ends in nil (structural, not data); an improper tail IS data.
+      if (!(node instanceof ANil)) element(node, depth + 1);
+    } finally {
+      for (const cell of spineSeen) seen.delete(cell);
     }
-    // A proper list ends in nil (structural, not data); an improper tail IS data.
-    if (!(node instanceof ANil)) element(node);
   };
   if (value instanceof ANil || value instanceof AVoid) return out; // bare-absence result: zero leaves
-  element(value);
+  element(value, 0);
   return out;
 }
 
@@ -234,29 +288,68 @@ export function verdictLeafValues(value: unknown, leafCut?: (value: unknown) => 
 
 /** A HOLLOW value asserts nothing: nil (a read that found no row), void (an
  *  unspecified return), #f (a failed comparison / false flag — `[…, #f]` is a failed
- *  check the author approved by reading CODE, not the runtime), and an empty/
- *  whitespace string (a field read that came back "" carries a real read's
- *  provenance yet proves nothing — the observed `[""]`-signs-as-C2 hole). #t is NOT
- *  hollow: a true boolean field positively asserts a state. To assert an absence,
- *  a verdict carries the positive evidence (the inode, the filename), never a bare #f. */
+ *  check the author approved by reading CODE, not the runtime), an empty/whitespace
+ *  string (a field read that came back "" carries a real read's provenance yet proves
+ *  nothing — the observed `[""]`-signs-as-C2 hole), or a nested empty vector/array/dict
+ *  (`#()`, `[]`, `{}`). #t is NOT hollow: a true boolean field positively asserts a state.
+ *  To assert an absence, a verdict carries the positive evidence (the inode, the filename),
+ *  never a bare #f. */
 function isHollow(v: unknown): boolean {
   if (v instanceof ANil || v instanceof AVoid) return true;
   if (v instanceof ABool) return v.value === false;
   if (v instanceof AString) return v.__string__.trim() === "";
+  if (isVectorCarrier(v)) {
+    const rawSource = rawArraySourceOf(v);
+    const len = rawSource === undefined ? v.__vector__.length : rawSource.length;
+    return len === 0;
+  }
+  if (v instanceof ADict) return v.keys().length === 0;
   return false;
 }
 
-/** GROUNDED = a positive (non-hollow) boxed value whose OWN provenance reaches ≥1
- *  source point. A non-AValue (raw JS, a pending promise) is exactly the ungrounded
- *  case: an unstamped value has no recorded read behind it. */
-function leafGrounded(v: unknown): boolean {
-  return v instanceof AValue && !isHollow(v) && v.provenance.size > 0;
+/** GROUNDED = a positive (non-hollow) boxed value whose provenance reaches ≥1 real
+ *  source point recorded in `trace`. A non-AValue (raw JS, a pending promise) or an id
+ *  absent from `trace` is ungrounded. */
+function leafGrounded(v: unknown, verifiedReads: readonly number[]): boolean {
+  return v instanceof AValue && !isHollow(v) && verifiedReads.length > 0;
 }
 
-function leafOrigin(v: unknown): LeafOrigin {
-  if (leafGrounded(v)) return "grounded";
-  if (v instanceof AValue && v.provenance.size > 0) return "empty-read"; // ran, found nothing
-  return "input"; // typed literal / passed param / broken read — no read behind it
+function leafOrigin(v: unknown, verifiedReads: readonly number[]): LeafOrigin {
+  if (leafGrounded(v, verifiedReads)) return "grounded";
+  if (v instanceof AValue && verifiedReads.length > 0) return "empty-read"; // ran, found nothing
+  return "input"; // typed literal / passed param / broken read / forged id — no real read behind it
+}
+
+function displayPlainFallback(v: unknown, seen: Set<object>): string {
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (typeof v === "bigint") return `${v}n`;
+  if (typeof v === "symbol") return String(v);
+  if (typeof v === "function") return "#<function>";
+  if (typeof v !== "object") return String(v);
+  if (typeof (v as { then?: unknown }).then === "function") return "#<promise>";
+  if (seen.has(v)) return "#<cycle>";
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) {
+      return `[${v.map((el) => displayPlainFallback(el, seen)).join(", ")}]`;
+    }
+    const entries: string[] = [];
+    for (const key of Object.keys(v)) {
+      let valStr = "#<error>";
+      try {
+        valStr = displayPlainFallback((v as Record<string, unknown>)[key], seen);
+      } catch {
+        valStr = "#<error>";
+      }
+      entries.push(`${JSON.stringify(key)}: ${valStr}`);
+    }
+    return `{${entries.join(", ")}}`;
+  } finally {
+    seen.delete(v);
+  }
 }
 
 /** Report-safe projection of a leaf. Strings quoted (so "" is visible), booleans as
@@ -266,8 +359,15 @@ function displayLeaf(v: unknown): string {
   if (v instanceof AString) return JSON.stringify(v.__string__);
   if (v instanceof ABool) return v.value ? "#t" : "#f";
   if (v instanceof AValue) return String(v);
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
   if (typeof v === "string") return JSON.stringify(v);
-  return String(v);
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (typeof v === "bigint") return `${v}n`;
+  if (typeof v === "symbol") return String(v);
+  if (typeof v === "function") return "#<function>";
+  if (typeof v === "object" && typeof (v as { then?: unknown }).then === "function") return "#<promise>";
+  return displayPlainFallback(v, new Set());
 }
 
 // ── Read-verb resolution ─────────────────────────────────────────────────────────
@@ -275,27 +375,36 @@ function displayLeaf(v: unknown): string {
 /** id → head-symbol name of the minting invocation, for every id in `want`. The
  *  head symbol of a read's form ("evidence-read", "socket/netscan") is the verb a
  *  caller can act on. One `invocationLog` pass for the whole verdict. */
-function readVerbIndex(trace: CoreEvalTrace, want: ReadonlySet<number>): Map<number, string> {
+function readVerbIndex(trace: EvalTrace, want: ReadonlySet<number>): Map<number, string> {
   const verbs = new Map<number, string>();
   if (want.size === 0) return verbs;
   for (const inv of trace.invocationLog) {
     if (!want.has(inv.id)) continue;
     const head: unknown = inv.node.car;
-    if (head instanceof ASymbol && typeof head.__name__ === "string") verbs.set(inv.id, head.__name__);
+    if (head instanceof ASymbol) verbs.set(inv.id, symSourceName(head));
   }
   return verbs;
 }
 
 // ── The typed-literal (laundering) gate ──────────────────────────────────────────
 
-/** Every string literal the program's author TYPED in the source. Scheme strings
- *  are `"…"` with backslash escapes; unescaped so a leaf value compares equal to
- *  its source spelling. */
+/** Every string literal the program's author TYPED in the source. Parsed via
+ *  `@here.build/arrival-syntax` (`parseSyntax`) so `#\"` char literals, line/block
+ *  comments, `#;`/`#_` datum comments, and `\x<hex>;` / `\a` / `\n` escapes match leaf
+ *  values accurately. */
 export function sourceStringLiterals(source: string): Set<string> {
   const out = new Set<string>();
-  const re = /"((?:[^"\\]|\\.)*)"/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source)) !== null) out.add(m[1].replaceAll(/\\(.)/g, "$1"));
+  const { forms } = parseSyntax(source, { tolerant: true });
+  const walk = (node: SyntaxNode): void => {
+    if ("list" in node) {
+      for (const child of node.list) walk(child);
+      return;
+    }
+    if (node.str === true) {
+      out.add(node.decoded ?? decodeSchemeStringTolerant(node.atom));
+    }
+  };
+  for (const form of forms) walk(form);
   return out;
 }
 
@@ -319,12 +428,51 @@ function typedLiteralLeaves(leaves: readonly unknown[], source: string): string[
 /** The reverse chain: the static backward reference-closure of the run's OUTPUT
  *  form (core `buildSlice` — the same anchor `buildUneval` uses), terminated by the
  *  output itself, so the program re-runs to exactly this finding. */
-function reverseChainOf(trace: CoreEvalTrace, forms: readonly unknown[] | undefined): ReverseChain | undefined {
-  const outputForm = forms === undefined || forms.length === 0 ? lastTopLevelForm(trace) : forms.at(-1);
-  if (outputForm === undefined) return undefined;
+function reverseChainFromTrace(
+  trace: EvalTrace,
+  forms: readonly unknown[] | undefined,
+  source: string,
+): ReverseChain | undefined {
+  const { node: outputForm, terminalText } = resolveOutputForm(trace, forms, source);
+  if (outputForm === undefined && terminalText === undefined) return undefined;
   const slice = buildSlice(trace, outputForm);
+  const terminal = outputForm === undefined ? terminalText! : (defineNameOf(outputForm) ?? writeForm(outputForm));
+  return { program: `${slice.program}\n${terminal}`.trim(), points: slice.points, scopeIds: slice.scopeIds };
+}
+
+function reverseChainFromSigma(
+  mints: readonly SigmaMintEntry[],
+  forms: readonly unknown[] | undefined,
+  source: string,
+): ReverseChain | undefined {
+  let effectiveForms: readonly unknown[];
+  if (forms !== undefined && forms.length > 0) {
+    effectiveForms = forms;
+  } else if (source.trim().length > 0) {
+    try {
+      effectiveForms = parseSync(source);
+    } catch {
+      effectiveForms = [];
+    }
+  } else {
+    effectiveForms = [];
+  }
+  const outputForm = effectiveForms.at(-1);
+  if (outputForm === undefined) return undefined;
+  const slice = buildSliceFromForms({ forms: effectiveForms, outputNode: outputForm, mints });
   const terminal = defineNameOf(outputForm) ?? writeForm(outputForm);
   return { program: `${slice.program}\n${terminal}`.trim(), points: slice.points, scopeIds: slice.scopeIds };
+}
+
+function reverseChainOf(
+  trace: EvalTrace | undefined,
+  mints: readonly SigmaMintEntry[] | undefined,
+  forms: readonly unknown[] | undefined,
+  source: string,
+): ReverseChain | undefined {
+  if (trace !== undefined) return reverseChainFromTrace(trace, forms, source);
+  if (mints !== undefined) return reverseChainFromSigma(mints, forms, source);
+  return undefined;
 }
 
 function leafStatus(leaf: Pick<VerdictLeaf, "origin" | "from">): string {
@@ -373,20 +521,44 @@ function headlineOf(leaves: readonly VerdictLeaf[]): string {
  * later gates `n/a`.
  */
 export function groundingVerdict(opts: GroundingVerdictOptions): GroundingVerdict {
-  const { result, trace, source, forms, focusLimit, leafCut, attestation = "reported" } = opts;
+  const { result, trace, mints, source, forms, focusLimit, leafCut, attestation = "reported" } = opts;
+  if (trace === undefined && mints === undefined) {
+    throw new TypeError("groundingVerdict: either `mints` (SigmaStore) or `trace` (EvalTrace) is required.");
+  }
 
   // The per-leaf walk + per-leaf report (computed once, carried on every outcome).
   const rawLeaves = verdictLeafValues(result, leafCut);
-  const allReads = new Set<number>();
-  const leafReads = rawLeaves.map((l) => {
-    const reads = l instanceof AValue ? resolveReadIds(trace, l.provenance) : [];
-    for (const id of reads) allReads.add(id);
-    return reads;
-  });
-  const verbIndex = readVerbIndex(trace, allReads);
+  const tracePoints = new Set<number>();
+  let verbIndex: Map<number, string>;
+  let leafReads: number[][];
+  if (trace === undefined) {
+    verbIndex = new Map<number, string>();
+    for (const entry of mints!) {
+      for (const id of entry.payload.stampIds) {
+        tracePoints.add(id);
+        if (entry.record.op !== undefined && !verbIndex.has(id)) {
+          verbIndex.set(id, entry.record.op);
+        }
+      }
+    }
+    leafReads = rawLeaves.map((l) =>
+      l instanceof AValue ? resolveReadIds(undefined, l.provenance).filter((id) => tracePoints.has(id)) : [],
+    );
+  } else {
+    for (const inv of trace.invocationLog) {
+      if (inv.isProvenancePoint) tracePoints.add(inv.id);
+    }
+    const allReads = new Set<number>();
+    leafReads = rawLeaves.map((l) => {
+      const reads = l instanceof AValue ? resolveReadIds(trace, l.provenance).filter((id) => tracePoints.has(id)) : [];
+      for (const id of reads) allReads.add(id);
+      return reads;
+    });
+    verbIndex = readVerbIndex(trace, allReads);
+  }
   const leaves: VerdictLeaf[] = rawLeaves.map((l, i) => {
-    const origin = leafOrigin(l);
-    const reads = leafReads[i];
+    const reads = leafReads[i]!;
+    const origin = leafOrigin(l, reads);
     const from = [...new Set(reads.map((id) => verbIndex.get(id)).filter((n): n is string => n !== undefined))];
     const partial = { value: l, display: displayLeaf(l), origin, reads, from, attested: isAttested(l) };
     return { ...partial, status: leafStatus(partial) };
@@ -438,7 +610,7 @@ export function groundingVerdict(opts: GroundingVerdictOptions): GroundingVerdic
 
   // Grounded AND read: the finding is honestly re-derivable — build the certificate
   // once; every remaining outcome (signable, scoped, required-mode refusal) keeps it.
-  const reverseChain = reverseChainOf(trace, forms);
+  const reverseChain = reverseChainOf(trace, mints, forms, source);
 
   // Gate 3 — attestation brand, opt-in (V6). Reported mode never gates ("n/a"): the
   // brand drops on compute BY DESIGN, so requiring it by default would unsign every
@@ -482,4 +654,18 @@ export function groundingVerdict(opts: GroundingVerdictOptions): GroundingVerdic
     undefined,
     reverseChain,
   );
+}
+
+/** Options for trace-free grounding verification directly from a `SigmaStore`. */
+export interface GroundingVerdictFromSigmaOptions extends Omit<GroundingVerdictOptions, "trace" | "mints"> {
+  readonly sigma: SigmaStore;
+  readonly regionId: RegionId;
+  readonly rootCoord?: OrdinalPath;
+}
+
+/** Zero-trace `groundingVerdict` reading coordinate history from `Σ`. */
+export async function groundingVerdictFromSigma(opts: GroundingVerdictFromSigmaOptions): Promise<GroundingVerdict> {
+  const { sigma, regionId, rootCoord, ...rest } = opts;
+  const mints = await sigma.readMintsByCoordinate(regionId, rootCoord);
+  return groundingVerdict({ ...rest, mints });
 }

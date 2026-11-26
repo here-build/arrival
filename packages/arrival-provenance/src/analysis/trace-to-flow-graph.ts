@@ -47,11 +47,12 @@
  * `traceToFlowGraph` (the EvalTrace producer) stays here, where the engine is.
  */
 import type { FlowGraph, FlowGraphEdge, FlowGraphNode, FlowNodeKind } from "./flow-graph.js";
+import { effectivePointSite } from "./forms.js";
 import { collapseMDL, type CollapseParams } from "./mdl-collapse.js";
 import { regionBoundariesFromEdges } from "./region-boundaries.js";
 import { traceToStatechart } from "./statechart.js";
 import { traceToForest, type CandidateBox, type ForestOptions } from "./trace-to-forest.js";
-import { scopeId, type EvalTrace, type Invocation } from "@here.build/arrival/provenance";
+import { snapshotTrace, type EvalTrace, type PlainInv } from "@here.build/arrival/provenance";
 
 export interface FlowGraphOptions extends ForestOptions, CollapseParams {
   /** v02-L2·C1 — an explicit `:fields` override, threaded straight to `traceToStatechart`
@@ -67,15 +68,18 @@ export function traceToFlowGraph(trace: EvalTrace, opts: FlowGraphOptions = {}):
   const chart = traceToStatechart(trace, { fieldEdges: opts.fieldEdges });
 
   // Bridge chart node id (numeric rep invocation id) → forest scope id (string).
-  const invById = new Map<number, Invocation>();
-  for (const rec of trace.records.values()) for (const inv of rec.bindings) invById.set(inv.id, inv);
+  const snap = snapshotTrace(trace);
+  const invById = new Map<number, PlainInv>();
+  for (const inv of snap.invocations) invById.set(inv.id, inv);
 
   const warnings: string[] = [];
   const scopeIdOfChart = new Map<number, string>(); // chart id → (bridged) scope id
   const claimedBy = new Map<string, number>(); // scope id → first chart id that claimed it
+  const unbridged = new Set<number>();
   for (const node of chart.nodes) {
     const inv = invById.get(node.id);
-    const sid = inv ? scopeId(inv.node) : `#${node.id}`;
+    const sid = inv ? effectivePointSite(inv).scope : `#${node.id}`;
+    if (!inv) unbridged.add(node.id);
     const prior = claimedBy.get(sid);
     if (prior !== undefined && prior !== node.id) {
       warnings.push(
@@ -83,6 +87,7 @@ export function traceToFlowGraph(trace: EvalTrace, opts: FlowGraphOptions = {}):
           `(distinct AST Pairs at one source location); causal layer/edges kept on the first.`,
       );
       scopeIdOfChart.set(node.id, `${sid}#${node.id}`); // distinct sentinel ⇒ unbridged
+      unbridged.add(node.id);
       continue;
     }
     claimedBy.set(sid, node.id);
@@ -92,35 +97,41 @@ export function traceToFlowGraph(trace: EvalTrace, opts: FlowGraphOptions = {}):
   // Layer per bridged leaf (sentinel ids carry no layer).
   const layerOf = new Map<string, number>();
   for (const node of chart.nodes) {
+    if (unbridged.has(node.id)) continue;
     const sid = scopeIdOfChart.get(node.id)!;
     if (claimedBy.get(sid) === node.id) layerOf.set(sid, node.layer);
   }
 
   // Flatten the forest into nodes (regions + leaves), parentId from nesting.
   const nodes: FlowGraphNode[] = [];
+  const emittedIds = new Set<string>();
   const walk = (box: CandidateBox, parentId: string | null): void => {
-    const kind: FlowNodeKind = box.children.length > 0 ? "region" : "leaf";
+    const kind: FlowNodeKind = box.type !== "leaf" && box.children.length > 0 ? "region" : "leaf";
+    const duplicate = emittedIds.has(box.id);
+    const nodeId = duplicate ? `${box.id}#dup${nodes.length}` : box.id;
+    emittedIds.add(nodeId);
     nodes.push({
-      id: box.id,
+      id: nodeId,
       kind,
       boxType: box.type,
       parentId,
       label: box.id.split("@")[0] ?? box.id,
-      count: Math.max(1, Math.round(box.n)),
-      layer: layerOf.has(box.id) ? layerOf.get(box.id)! : null,
+      count: Math.max(1, Math.ceil(box.n)),
+      layer: !duplicate && layerOf.has(box.id) ? layerOf.get(box.id)! : null,
       collapsedByDefault: (decisions.get(box.id) ?? "expanded") === "collapsed",
       forced: box.force === "collapsed",
     });
-    for (const child of box.children) walk(child, box.id);
+    for (const child of box.children) walk(child, nodeId);
   };
   for (const root of forest) walk(root, null);
 
   // Lift causal edges to scope ids (drop any touching a collision sentinel).
   const edges: FlowGraphEdge[] = [];
   for (const e of chart.edges) {
+    if (unbridged.has(e.from) || unbridged.has(e.to)) continue;
     const from = scopeIdOfChart.get(e.from);
     const to = scopeIdOfChart.get(e.to);
-    if (from === undefined || to === undefined || from.includes("#") || to.includes("#")) continue;
+    if (from === undefined || to === undefined) continue;
     edges.push(e.fields ? { from, to, kind: e.kind, fields: e.fields } : { from, to, kind: e.kind });
   }
 

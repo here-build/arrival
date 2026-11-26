@@ -5,105 +5,245 @@
 // view, built lazily by a replay-bound re-run on first ask (`handle.teleological()`). If that re-run
 // is too large to trace, `teleological()` throws a "provenance unavailable" door — the handle's VALUE
 // is unaffected, so discovery keeps operating on the data.
-//
-// why/where/how/dag all answer BACKWARD ("why is this value what it is"); `blast` is the causal
-// FORWARD complement ("what re-fires if I change this node") — the question an EDITING agent asks.
-//
-// `circuit`/`grounded?`/`attest` (T6a) are a THIRD question — "can this value be TRUSTED", not
-// "where did it come from". Per the staging law (soundness is never staged, only coverage is),
-// they ship their FINAL contract now: `grounded?`/`attest` always answer `not-attestable`, PER LEAF,
-// until the attestation machinery (J1's static leg, J2's probe leg) lands. `circuit` (T6b/#23) is
-// LIVE when the handle carries a host-injected `capabilities.circuitProvider` (mcp-worker's
-// `discovery-run.ts`, which already depends on both this analysis plane and the compiler — see
-// `circuitOf`'s doc) — and still the same architectural door otherwise. `grounded?`/`attest`'s
-// per-leaf walk (#15) reads the host-injected `capabilities.boxedValue` (the RAW pre-peel AValue)
-// when present, so a boxed container enumerates its real leaves instead of one atomic blob — the
-// verdict is per-VALUE-POSITION-LEAF (arrival-provenance's own `groundingVerdict` leaf walk), never
-// rolled up into one whole-result scalar — a mixed result (one grounded leaf beside one fabricated
-// one, e.g. `(cons (number->string (:v e)) "FABRICATED")`) must attest and refuse each leaf
-// INDEPENDENTLY. Each leaf carries its own trace-based ADVISORY, explicitly captioned as
-// approximate, never a positive verdict — enumeration coverage improves with `boxedValue`, the
-// verdict itself never does. Both verbs call `handle.attested()` first and fall back
-// to the per-leaf advisory only on its (today: guaranteed) throw, so a later wave landing
-// `attested()` for real flips them live without touching this fail-closed text.
-//
-// BC-4 — `:at` (field-granular-access.md §5): a keyword REFINEMENT of `circuit`/`grounded?`/
-// `attest`, never a new verb. `:at (segments…)` narrows the question from "the whole value/circuit"
-// to "one field" — resolved host-side (mcp-worker's discovery-run.ts, via arrival-mercury's
-// `fieldProv`, which this analysis plane does not import) through the SAME host-injection seam
-// `circuitProvider`/`attestProvider` use:
-// `circuitProvider` now takes an optional `path`, and a NEW `attestFieldProvider` capability seals
-// exactly one field. `parseFieldPathArg`/`renderFieldPath` are the shared wire-encode/decode this
-// module and its callers (mcp-worker's REFLECT_VERBS dispatch) both use, so the sugar rule (a bare
-// string/number is a 1-segment path) is defined exactly once.
 
-import { buildSlice, flowForwardCone, traceToFlowGraph } from "../analysis.js";
-import { groundingVerdict, verdictLeafValues } from "../verdict.js";
+import { parseSync, type EnvCapability, type SchemeValue } from "@here.build/arrival";
+import {
+  FrozenMints,
+  ReplayScopeError,
+  buildSliceFromForms,
+  defaultWireframeBuildOptions,
+  replayGraphEgress,
+  replayProgramWithPlayback,
+  scopeId,
+  snapshotTrace,
+  symSourceName,
+  writeForm,
+  type EvalTrace,
+  type PlainInv,
+  type SigmaMintEntry,
+} from "@here.build/arrival/provenance";
+import { encodeSchemeString, formatBarSymbol, formatCharLiteral, formatSchemeNumber } from "@here.build/arrival-syntax";
+import { buildSlice, flowForwardCone, traceToFlowGraph, wireframeToFlowGraph, type FlowGraph } from "../analysis.js";
+import { effectivePointSite } from "../analysis/forms.js";
+import { groundingVerdict, sourceStringLiterals, type VerdictLeaf } from "../verdict.js";
+import {
+  ABool,
+  ACharacter,
+  AExact,
+  AInexact,
+  ANil,
+  AString,
+  ASymbol,
+  AValue,
+  AVector,
+  AVoid,
+  APair,
+} from "@here.build/arrival/reflect-internals";
 
-import type { AttestedField, AttestedLeaf, AttestedLeafVerdict, FieldPath, ResultHandle } from "./result-handle.js";
+import {
+  abortReasonOf,
+  isAbortFailure,
+  isWireframeTeleologicalView,
+  type AttestedField,
+  type AttestedLeaf,
+  type AttestedLeafVerdict,
+  type FieldPath,
+  type ResultHandle,
+  type WireframeTeleologicalView,
+} from "./result-handle.js";
 
-/**
- * Parse the wire-safe `:at` argument carried as one extra string on the existing
- * `...rest: string[]` pipe (`REFLECT_VERBS[…].fn`/`dispatchReflect`) — a JSON-encoded `FieldPath`
- * (an array of string/number segments) OR a bare JSON scalar, the latter being the 1-segment SUGAR
- * `(grounded? h :at "score")` names (field-granular-access.md §5.1, "V's own phrasing").
- * `undefined` in ⇒ `undefined` out (no `:at` supplied — whole-artifact/whole-circuit behavior,
- * byte-identical to before `:at` existed). Throws a plain, teaching `TypeError` on malformed
- * input — never silently guesses a path.
- */
-export function parseFieldPathArg(raw: string | undefined): FieldPath | undefined {
-  if (raw === undefined) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
+/** Distinguish `:keyword` / `#:keyword` (`AKeywordSymbol`) from bar-escaped plain symbols `|:foo|`. */
+export function keywordNameOf(v: unknown): string | undefined {
+  if (
+    v instanceof ASymbol &&
+    typeof v.__name__ === "string" &&
+    v.__name__.startsWith(":") &&
+    typeof (v as unknown as Record<string, unknown>)["arrival/tagless-final/apply"] === "function"
+  ) {
+    return v.__name__;
+  }
+  return undefined;
+}
+
+function isValidFieldIndex(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+
+function normalizeFieldIndex(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function decodeSchemeSegment(verb: string, seg: unknown): string | number {
+  if (typeof seg === "string") return seg;
+  if (isValidFieldIndex(seg)) return normalizeFieldIndex(seg);
+  if (seg instanceof AString) return seg.valueOf();
+  if (seg instanceof AExact) {
+    if (seg.isInteger && isValidFieldIndex(seg.num)) return normalizeFieldIndex(seg.num);
+    throw new TypeError(`(${verb} …) field index must be a non-negative safe integer, got ${seg.toString()}.`);
+  }
+  if (seg instanceof AInexact) {
+    if (isValidFieldIndex(seg.real)) return normalizeFieldIndex(seg.real);
     throw new TypeError(
-      `:at — could not parse ${JSON.stringify(raw)} as a field path (expected a string, a number, ` +
-        `or a list of strings/numbers).`,
+      `(${verb} …) field index must be a non-negative safe integer, got ${formatSchemeNumber(seg.real)}.`,
     );
   }
-  if (typeof parsed === "string" || typeof parsed === "number") return [parsed];
-  if (Array.isArray(parsed) && parsed.every((seg) => typeof seg === "string" || typeof seg === "number")) {
-    return parsed as FieldPath;
+  if (seg instanceof ASymbol) {
+    if (typeof seg.__name__ !== "string") {
+      throw new TypeError(`(${verb} …) gensym symbols cannot address a field path.`);
+    }
+    const kw = keywordNameOf(seg);
+    return kw === undefined ? seg.__name__ : kw.slice(1);
   }
   throw new TypeError(
-    `:at — expected a field path (a bare string/number 1-segment sugar, or a list of strings/` +
-      `numbers), got ${JSON.stringify(parsed)}.`,
+    `(${verb} …) field path segment must be a string, symbol/keyword, or non-negative integer, got ${String(seg)}.`,
   );
 }
 
-/** Render a `FieldPath` as the scheme list `:at` echoes on the wire — `("scores" 0)`; `()` for the
- *  root/whole-value path. Numbers render bare, strings quoted — the same convention
- *  `circuitToSexpr`'s own `:key`/`:ctor` rendering uses (arrival-mercury's `circuit-sexpr.ts`). */
+/** Decode a Scheme/polyglot field-path argument (`'()`, `(list "a" 0)`, `#("a" 0)`, `["a" 0]`, `:k`, `'k`, `"k"`, `0`). */
+export function decodeSchemeFieldPath(verb: string, arg: unknown, allowBareSymbol = true): FieldPath {
+  if (arg instanceof ANil) return [];
+  if (arg instanceof APair) {
+    const out: (string | number)[] = [];
+    const seen = new Set<unknown>();
+    let cur: unknown = arg;
+    while (cur instanceof APair) {
+      if (seen.has(cur)) {
+        throw new TypeError(`(${verb} …) field path cannot contain a cyclic list.`);
+      }
+      seen.add(cur);
+      out.push(decodeSchemeSegment(verb, cur.car));
+      cur = cur.cdr;
+    }
+    if (!(cur instanceof ANil)) {
+      throw new TypeError(`(${verb} …) field path must be a proper list, not an improper pair.`);
+    }
+    return out;
+  }
+  if (arg instanceof AVector) {
+    return arg.__vector__.map((el) => decodeSchemeSegment(verb, el));
+  }
+  if (
+    typeof arg === "object" &&
+    arg !== null &&
+    (arg as { kind?: unknown }).kind === "vector" &&
+    Array.isArray((arg as { source?: unknown }).source)
+  ) {
+    return (arg as { source: unknown[] }).source.map((el) => decodeSchemeSegment(verb, el));
+  }
+  if (arg instanceof ASymbol && keywordNameOf(arg) === undefined && !allowBareSymbol) {
+    throw new TypeError(
+      `:at — expected a quoted string, keyword, non-negative integer, or list/vector of segments, got bare symbol ${arg.toString()}.`,
+    );
+  }
+  if (arg instanceof AString || arg instanceof AExact || arg instanceof AInexact || arg instanceof ASymbol) {
+    return [decodeSchemeSegment(verb, arg)];
+  }
+  throw new TypeError(
+    `(${verb} …) expected a field path (string, keyword, non-negative integer, or list/vector of those), got ${String(arg)}.`,
+  );
+}
+
+/** Decode trailing `(verb h ...rest)` arguments into an optional `FieldPath` (`:at <path>` or positional `<path>`). */
+export function decodeSchemeFieldPathArgs(verb: string, rest: readonly unknown[]): FieldPath | undefined {
+  if (rest.length === 0) return undefined;
+  if (rest.length === 1) {
+    const first = rest[0];
+    if (keywordNameOf(first) === ":at") {
+      throw new TypeError(`(${verb} h :at <path>) expects a field path argument after :at.`);
+    }
+    return decodeSchemeFieldPath(verb, first, true);
+  }
+  if (rest.length === 2) {
+    const [kw, target] = rest;
+    if (keywordNameOf(kw) !== ":at") {
+      throw new TypeError(
+        `(${verb} h ...) accepts either (${verb} h), (${verb} h <path>), or (${verb} h :at <path>); got unexpected second argument ${String(kw)}.`,
+      );
+    }
+    return decodeSchemeFieldPath(verb, target, true);
+  }
+  throw new TypeError(`(${verb} h ...) accepts at most 2 extra arguments (:at <path>), got ${rest.length}.`);
+}
+
+/**
+ * Parse the wire-safe `:at` argument carried on `REFLECT_VERBS[…].fn` — accepts either JSON
+ * (`"score"`, `0`, `["scores", 0]`, `[]`) or Scheme syntax (`:score`, `#:score`, `()`,
+ * `("scores" 0)`, `(:scores 0)`, `(scores 0)`, `#("scores" 0)`, `["scores" 0]`).
+ */
+export function parseFieldPathArg(raw: string | undefined): FieldPath | undefined {
+  if (raw === undefined) return undefined;
+
+  let parsedJson = false;
+  let jsonVal: unknown;
+  try {
+    jsonVal = JSON.parse(raw);
+    parsedJson = true;
+  } catch {
+    parsedJson = false;
+  }
+
+  if (parsedJson) {
+    if (typeof jsonVal === "string") return [jsonVal];
+    if (isValidFieldIndex(jsonVal)) return [normalizeFieldIndex(jsonVal)];
+    if (Array.isArray(jsonVal) && jsonVal.every((seg) => typeof seg === "string" || isValidFieldIndex(seg))) {
+      return jsonVal.map((seg) => (typeof seg === "number" ? normalizeFieldIndex(seg) : seg));
+    }
+    throw new TypeError(
+      `:at — expected a field path (a string, non-negative safe integer, or list of those), got ${JSON.stringify(jsonVal)}.`,
+    );
+  }
+
+  let forms: readonly unknown[];
+  try {
+    forms = parseSync(raw);
+  } catch {
+    throw new TypeError(
+      `:at — could not parse ${JSON.stringify(raw)} as a field path (expected a string, non-negative integer, or list of those).`,
+    );
+  }
+  if (forms.length !== 1) {
+    throw new TypeError(
+      `:at — expected a single field path form, got ${forms.length} forms in ${JSON.stringify(raw)}.`,
+    );
+  }
+  return decodeSchemeFieldPath(":at", forms[0], false);
+}
+
+/** Render a `FieldPath` as the scheme list `:at` echoes on the wire — `("scores" 0)`; `()` for root. */
 export function renderFieldPath(path: FieldPath): string {
-  return `(${path.map((seg) => (typeof seg === "number" ? String(seg) : quote(seg))).join(" ")})`;
+  return `(${path.map((seg) => (typeof seg === "number" ? String(seg) : encodeSchemeString(seg))).join(" ")})`;
 }
 
-/** why-provenance / lineage: the provenance-point ids the value depends on (the evidence reads). */
-export async function whyOf(h: ResultHandle, signal?: AbortSignal): Promise<number[]> {
-  const { trace, outputNode } = await h.teleological(signal);
-  return buildSlice(trace, outputNode).points;
+/** Build the backward slice AND ensure an inline/trailing non-`define` `outputNode` is appended. */
+function fullSliceProgram(
+  trace: EvalTrace,
+  outputNode: unknown,
+): { slice: ReturnType<typeof buildSlice>; program: string } {
+  const slice = buildSlice(trace, outputNode);
+  if (outputNode != null && !slice.formNodes.includes(outputNode)) {
+    const tail = writeForm(outputNode);
+    const program = slice.program.length > 0 ? `${slice.program}\n${tail}` : tail;
+    return { slice, program };
+  }
+  return { slice, program: slice.program };
 }
 
-/** where-provenance / location: `scopeId` (`head@line:col`) of each kept form. */
-export async function whereOf(h: ResultHandle, signal?: AbortSignal): Promise<string[]> {
-  const { trace, outputNode } = await h.teleological(signal);
-  return buildSlice(trace, outputNode).scopeIds;
+function fullSliceFromForms(
+  forms: readonly unknown[],
+  outputNode: unknown,
+  mints?: readonly SigmaMintEntry[],
+): { slice: ReturnType<typeof buildSlice>; program: string } {
+  const slice = buildSliceFromForms({ forms, outputNode, mints });
+  if (outputNode != null && !slice.formNodes.includes(outputNode)) {
+    const tail = writeForm(outputNode);
+    const program = slice.program.length > 0 ? `${slice.program}\n${tail}` : tail;
+    return { slice, program };
+  }
+  return { slice, program: slice.program };
 }
 
-/** how-provenance / derivation: a runnable Scheme slice that re-derives the value. */
-export async function howOf(h: ResultHandle, signal?: AbortSignal): Promise<string> {
-  const { trace, outputNode } = await h.teleological(signal);
-  return buildSlice(trace, outputNode).program;
-}
-
-/** The console overview: the run's computation DAG as homoiconic S-EXPRESSION data — nodes (each
- *  form's scope-id + label + box-type + fan-out count + causal layer) and edges (field-qualified
- *  dataflow, loopbacks marked). Richest for infer/effect-bearing pipelines. */
-export async function dagOf(h: ResultHandle, signal?: AbortSignal): Promise<string> {
-  const { trace } = await h.teleological(signal);
-  const g = traceToFlowGraph(trace);
-  const s = (x: string): string => JSON.stringify(x);
+function renderFlowGraphSexpr(g: FlowGraph): string {
+  const s = encodeSchemeString;
   const node = (n: (typeof g.nodes)[number]): string =>
     `    (node ${s(n.id)} :label ${s(n.label)} :box ${n.boxType}${n.count > 1 ? ` :count ${n.count}` : ""}${
       n.layer == null ? "" : ` :layer ${n.layer}`
@@ -115,16 +255,105 @@ export async function dagOf(h: ResultHandle, signal?: AbortSignal): Promise<stri
   return `(dag\n  (nodes\n${g.nodes.map(node).join("\n")})\n  (edges\n${g.edges.map(edge).join("\n")}))`;
 }
 
-/** forward-provenance / impact — the BLAST RADIUS: the dag scope-ids of every node that re-fires if
- *  `node` changes. The causal FORWARD complement of `why` (which is backward). `node` is a dag node
- *  scope-id (`head@line:col`, exactly as `dagOf` lists them and `whereOf` returns). Throws a door if
- *  the node isn't in the dag, routing a mistyped id to `(dag h)` rather than silently returning []. */
+/** why-provenance / lineage: the provenance-point ids the value depends on (the evidence reads). */
+export async function whyOf(h: ResultHandle, signal?: AbortSignal): Promise<number[]> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
+  const view = await h.teleological(signal);
+  if (isWireframeTeleologicalView(view)) {
+    const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
+    return buildSliceFromForms({ forms: view.forms, outputNode: view.outputNode, mints }).points;
+  }
+  return buildSlice(view.trace, view.outputNode).points;
+}
+
+/** where-provenance / location: `scopeId` (`head@line:col`) matching `dagOf`/`blastOf`. */
+export async function whereOf(h: ResultHandle, signal?: AbortSignal): Promise<string[]> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
+  const view = await h.teleological(signal);
+  if (isWireframeTeleologicalView(view)) {
+    const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
+    const slice = buildSliceFromForms({ forms: view.forms, outputNode: view.outputNode, mints });
+    if (slice.points.length > 0) {
+      const siteByStamp = new Map<number, string>();
+      for (const m of mints) {
+        if (m.record.site === undefined) continue;
+        for (const id of m.payload.stampIds) {
+          if (!siteByStamp.has(id)) siteByStamp.set(id, m.record.site);
+        }
+      }
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const id of slice.points) {
+        const site = siteByStamp.get(id);
+        if (site !== undefined && !seen.has(site)) {
+          seen.add(site);
+          out.push(site);
+        }
+      }
+      if (out.length > 0) return out;
+    }
+    const combined = [...slice.scopeIds];
+    if (view.outputNode != null && !slice.formNodes.includes(view.outputNode)) {
+      combined.push(scopeId(view.outputNode));
+    }
+    return [...new Set(combined)];
+  }
+  const { trace, outputNode } = view;
+  const slice = buildSlice(trace, outputNode);
+  if (slice.points.length > 0) {
+    const byId = new Map<number, PlainInv>();
+    for (const inv of snapshotTrace(trace).invocations) byId.set(inv.id, inv);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const id of slice.points) {
+      const inv = byId.get(id);
+      if (!inv) continue;
+      const siteId = effectivePointSite(inv).scope;
+      if (!seen.has(siteId)) {
+        seen.add(siteId);
+        out.push(siteId);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  const combined = [...slice.scopeIds];
+  if (outputNode != null && !slice.formNodes.includes(outputNode)) {
+    combined.push(scopeId(outputNode));
+  }
+  return [...new Set(combined)];
+}
+
+/** how-provenance / derivation: a runnable Scheme slice that re-derives the value. */
+export async function howOf(h: ResultHandle, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
+  const view = await h.teleological(signal);
+  if (isWireframeTeleologicalView(view)) {
+    return fullSliceFromForms(view.forms, view.outputNode).program;
+  }
+  return fullSliceProgram(view.trace, view.outputNode).program;
+}
+
+/** The console overview: the run's computation DAG as homoiconic S-EXPRESSION data. */
+export async function dagOf(h: ResultHandle, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
+  const view = await h.teleological(signal);
+  if (isWireframeTeleologicalView(view)) {
+    const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
+    return renderFlowGraphSexpr(wireframeToFlowGraph(view.program, mints));
+  }
+  return renderFlowGraphSexpr(traceToFlowGraph(view.trace));
+}
+
+/** forward-provenance / impact — the BLAST RADIUS: every dag node id that re-fires if `node` changes. */
 export async function blastOf(h: ResultHandle, node: string, signal?: AbortSignal): Promise<string[]> {
-  const { trace } = await h.teleological(signal);
-  const g = traceToFlowGraph(trace);
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
+  const view = await h.teleological(signal);
+  const g = isWireframeTeleologicalView(view)
+    ? wireframeToFlowGraph(view.program, await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord))
+    : traceToFlowGraph(view.trace);
   if (!g.nodes.some((n) => n.id === node)) {
     throw new TypeError(
-      `(blast … ${JSON.stringify(node)}) — no node with that scope-id in the dag. ` +
+      `(blast … ${encodeSchemeString(node)}) — no node with that scope-id in the dag. ` +
         `Call (dag h) to see the node ids (e.g. "infer@2:15").`,
     );
   }
@@ -133,56 +362,140 @@ export async function blastOf(h: ResultHandle, node: string, signal?: AbortSigna
 
 // ── circuit / grounded? / attest — the grounding trichotomy (T6a) ─────────────────────────────
 
-/** The one reason the FALLBACK path marks anything `not-attestable` — the live static∧probe
- *  conjunction (T6c, `handle.attested()`) could not run for THIS handle (no host-injected attest
- *  capability, or the causal run never finished) — never anything leaf-specific. Shared by the
- *  top-level `:reason` and (on `grounded?`) every leaf's own. */
 const UNAVAILABLE_REASON = "live-conjunction-unavailable";
 
-/** The caveat every trace-based advisory carries, verbatim: it is NOT an attestation.
- *  `groundingVerdict` answers "does this trace to a recorded read", which a SELECTED
- *  (grepped/filtered) value can satisfy just as well as a value whose CONTENT was actually
- *  produced by the read — the seal cannot tell those apart. That distinction is exactly what
- *  the static (J1) and probe (J2) legs draw when they run; when the conjunction can't run for a
- *  handle, this caveat is the honest limit of what's knowable here. */
 const ADVISORY_CAVEAT = "trace-trusting, cannot distinguish content from selection — NOT an attestation";
 
-const quote = (x: string): string => JSON.stringify(x);
+const quote = (x: string): string => encodeSchemeString(x);
 
-/**
- * The `:leaves (…)` list `grounded?`/`attest` both embed — one row per value-position leaf of
- * `h.value`, via arrival-provenance's own leaf walk (`verdictLeafValues`) and its per-leaf seal
- * (`groundingVerdict`, re-run with EACH leaf's raw value standing in as the whole "result" —
- * the same leaf enumeration/addressing `groundingVerdict` already uses internally, so a leaf's
- * `:path` here is its index into that same walk order). `renderLeaf` shapes one row differently
- * for `grounded?` (carries its own `:reason`) vs `attest` (carries `:static`/`:probe`); the walk
- * and the per-leaf advisory computation are shared. `nil` (never an empty PARSE) when the trace
- * itself is unavailable (`unavailable` carries the door text) or when `h.value` has no leaves at
- * all (a bare nil/void result — nothing to attest).
- *
- * SOURCING (T6a/#15): `h.value` is documented (result-handle.ts) as the WIRE-SAFE causal value,
- * which in every current caller (discovery-run.ts's `runCausal`, via `RunHandle.finished`) is the
- * `toJS`-PEELED projection, not the raw boxed value `groundingVerdict` is designed to read
- * provenance off. A peeled container is JS data (an array/plain object), not
- * `APair`/`AVector`/`ADict`, so the walk does not descend it — it is ONE atomic, ungrounded leaf.
- *
- * `leafSourceValue` (below) closes that gap WHEN the host injected `capabilities.boxedValue` (the
- * RAW pre-peel AValue, `RunHandle.result` per `run-program.ts`'s own doc) — the leaf walk then
- * descends the real container, so a boxed cons of two leaves enumerates two, not one. Absent the
- * capability, the walk still falls back to `h.value` — today's coarser (single-leaf) behavior,
- * unchanged. Never a FALSE positive either way — just coarser enumeration without the capability.
- * `source` is the SAME re-derivation slice `(how h)` would show (`buildSlice(trace,
- * outputNode).program`) — real Scheme text, so the typed-literal gate has something genuine to
- * scan.
- */
+/** Format a leaf value as a single R7RS/Arrival S-expression datum (DAG/cycle/null-proto-safe). */
+function renderSexprDatum(v: unknown, seen = new Set<object>()): string {
+  if (v instanceof AString) return encodeSchemeString(v.valueOf());
+  if (v instanceof ABool) return v.value ? "#t" : "#f";
+  if (v instanceof AExact) return v.toString();
+  if (v instanceof AInexact) return formatSchemeNumber(v.real);
+  if (v instanceof ACharacter) return formatCharLiteral(v.valueOf());
+  if (v instanceof ASymbol) {
+    if (v.is_gensym()) return encodeSchemeString(v.toString());
+    return keywordNameOf(v) ?? formatBarSymbol(symSourceName(v));
+  }
+  if (v instanceof ANil) return "()";
+  if (v instanceof AVoid) return encodeSchemeString("#<void>");
+  if (v instanceof AValue) {
+    try {
+      return writeForm(v);
+    } catch {
+      return encodeSchemeString(String(v));
+    }
+  }
+  if (v === null) return "()";
+  if (v === undefined) return "undefined";
+  if (typeof v === "string") return encodeSchemeString(v);
+  if (typeof v === "number") return formatSchemeNumber(v);
+  if (typeof v === "boolean") return v ? "#t" : "#f";
+  if (typeof v === "bigint") return encodeSchemeString(`${v}n`);
+  if (typeof v === "symbol") return encodeSchemeString(String(v));
+  if (typeof v === "function") return encodeSchemeString("#<function>");
+  if (typeof v === "object") {
+    if (typeof (v as { then?: unknown }).then === "function") return encodeSchemeString("#<promise>");
+    if (v instanceof Uint8Array) return `#u8(${[...v].join(" ")})`;
+    if (seen.has(v)) return encodeSchemeString("#<cycle>");
+    seen.add(v);
+    try {
+      if (Array.isArray(v)) {
+        const parts: string[] = [];
+        for (const el of v) parts.push(renderSexprDatum(el, seen));
+        return `#(${parts.join(" ")})`;
+      }
+      const proto: unknown = Object.getPrototypeOf(v);
+      if (proto === Object.prototype || proto === null) {
+        const entries = Object.keys(v).map((k) => {
+          let valStr: string;
+          try {
+            valStr = renderSexprDatum((v as Record<string, unknown>)[k], seen);
+          } catch {
+            valStr = encodeSchemeString("#<error>");
+          }
+          return `(${encodeSchemeString(k)} . ${valStr})`;
+        });
+        return `(${entries.join(" ")})`;
+      }
+      const tagName =
+        typeof (proto as { constructor?: { name?: unknown } }).constructor?.name === "string"
+          ? (proto as { constructor: { name: string } }).constructor.name
+          : "object";
+      return encodeSchemeString(`#<${tagName}>`);
+    } finally {
+      seen.delete(v);
+    }
+  }
+  return encodeSchemeString(String(v));
+}
 
-/** The value {@link leafRows} walks for leaf enumeration — the host-injected raw `boxedValue`
- *  (#15) when the handle's `capabilities` carry one, else the peeled `h.value` (the documented
- *  single-leaf fallback). `Object.hasOwn`, not `!== undefined`: a captured raw value can
- *  legitimately BE `undefined` (result-handle.ts's own doc on why that isn't an absence signal
- *  here). */
 function leafSourceValue(h: ResultHandle): unknown {
   return h.capabilities && Object.hasOwn(h.capabilities, "boxedValue") ? h.capabilities.boxedValue : h.value;
+}
+
+function perLeafAdvisoryVerdict(leaf: VerdictLeaf, literals: ReadonlySet<string>): "signable" | "unsigned" {
+  if (leaf.origin !== "grounded") return "unsigned";
+  if (leaf.value instanceof AString && literals.has(leaf.value.__string__)) return "unsigned";
+  return "signable";
+}
+
+async function ensureStampedBoxedResult(
+  h: ResultHandle,
+  view: WireframeTeleologicalView,
+  mints: readonly SigmaMintEntry[],
+): Promise<unknown> {
+  const raw = leafSourceValue(h);
+  if (view.eagerStamps === true && raw instanceof AValue) return raw;
+  if (mints.length === 0 && raw instanceof AValue) return raw;
+  if (view.forms.length === 0 && view.source.trim().length === 0) return raw;
+  if (view.boxedResult !== undefined) return view.boxedResult;
+
+  const frozen = new FrozenMints();
+  for (const { record, payload, track } of mints) {
+    if (record.op === undefined) continue;
+    frozen.push(record.op, payload, track, record.site, record.siteId);
+  }
+  frozen.declareProgram(view.program);
+
+  try {
+    const replayed = await replayGraphEgress({
+      program: view.program,
+      frozen,
+      ...(view.basePacks === undefined ? {} : { basePacks: view.basePacks }),
+      ...(view.config === undefined ? {} : { config: view.config }),
+    });
+    view.boxedResult = replayed.boxed;
+    return replayed.boxed;
+  } catch (error) {
+    if (!(error instanceof ReplayScopeError)) throw error;
+    const playback = await view.sigma.toPlayback(view.regionId, view.rootCoord);
+    const mintOps = mints.map((m) => m.record.op).filter((op): op is string => op !== undefined);
+    const wfOpts = await defaultWireframeBuildOptions({
+      mintOps,
+      ...(view.basePacks === undefined ? {} : { basePacks: view.basePacks }),
+      ...(view.config === undefined ? {} : { config: view.config }),
+    });
+    const replayed = await replayProgramWithPlayback({
+      source: view.source,
+      playback,
+      wireframe: wfOpts,
+      ...(view.rootCoord === undefined ? {} : { root: view.rootCoord }),
+      ...(view.basePacks === undefined ? {} : { basePacks: view.basePacks }),
+      ...(view.config === undefined ? {} : { config: view.config }),
+    });
+    view.boxedResult = replayed.boxed;
+    return replayed.boxed;
+  }
+}
+
+async function verdictFromWireframeView(h: ResultHandle, view: WireframeTeleologicalView) {
+  const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
+  const { program } = fullSliceFromForms(view.forms, view.outputNode, mints);
+  const stampedResult = await ensureStampedBoxedResult(h, view, mints);
+  return groundingVerdict({ result: stampedResult, mints, forms: view.forms, source: program });
 }
 
 async function leafRows(
@@ -190,39 +503,43 @@ async function leafRows(
   signal: AbortSignal | undefined,
   renderLeaf: (path: number, display: string, advisory: string) => string,
 ): Promise<{ leaves: string; unavailable?: string }> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
   try {
-    const { trace, outputNode } = await h.teleological(signal);
-    const { program } = buildSlice(trace, outputNode);
-    const rawLeaves = verdictLeafValues(leafSourceValue(h));
-    if (rawLeaves.length === 0) return { leaves: "nil" };
-    const rows = rawLeaves.map((leafValue, path) => {
-      // Re-seal with THIS leaf standing in as the whole result: an independent verdict per leaf,
-      // never a whole-result rollup (Gate 1 alone would collapse a mixed grounded/fabricated
-      // result to one "unsigned", exactly the mispairing this per-leaf shape must distinguish).
-      const perLeaf = groundingVerdict({ result: leafValue, trace, source: program });
-      const display = perLeaf.leaves[0]?.display ?? quote(String(leafValue));
-      const advisory = `(advisory :from "trace-based-grounding" :verdict ${perLeaf.verdict} :caveat ${quote(ADVISORY_CAVEAT)})`;
+    const view = await h.teleological(signal);
+    const whole = isWireframeTeleologicalView(view)
+      ? await verdictFromWireframeView(h, view)
+      : (() => {
+          const { program } = fullSliceProgram(view.trace, view.outputNode);
+          return groundingVerdict({ result: leafSourceValue(h), trace: view.trace, source: program });
+        })();
+    if (whole.leaves.length === 0) return { leaves: "nil" };
+    const { program } = isWireframeTeleologicalView(view)
+      ? fullSliceFromForms(view.forms, view.outputNode)
+      : fullSliceProgram(view.trace, view.outputNode);
+    const literals = sourceStringLiterals(program);
+    const rows = whole.leaves.map((leaf, path) => {
+      const leafVerdict = perLeafAdvisoryVerdict(leaf, literals);
+      const display = renderSexprDatum(leaf.value);
+      const advisory = `(advisory :from "trace-based-grounding" :verdict ${leafVerdict} :caveat ${quote(ADVISORY_CAVEAT)})`;
       return renderLeaf(path, display, advisory);
     });
     return { leaves: `(${rows.join(" ")})` };
   } catch (error) {
+    if (signal?.aborted || isAbortFailure(signal, error)) throw error;
     return { leaves: "nil", unavailable: error instanceof Error ? error.message : String(error) };
   }
 }
 
-/** `h.attested()`, swallowing its throw (no live `attestProvider` capability, or the run never
- *  finished). `undefined` on failure — `groundedOf`/`attestOf` fall back to the per-leaf
- *  trace-based advisory; the resolved `AttestedLeaf[]` on success (T6c — the live conjunction). */
 async function tryAttested(h: ResultHandle, signal?: AbortSignal): Promise<readonly AttestedLeaf[] | undefined> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
   try {
     return await h.attested(signal);
-  } catch {
+  } catch (error) {
+    if (signal?.aborted || isAbortFailure(signal, error)) throw error;
     return undefined;
   }
 }
 
-/** One `AttestedLeafVerdict` (result-handle.ts — a duck-typed mirror of arrival-mercury's
- *  `SealVerdict`) rendered as the sexpr fragment `groundedOf`/`attestOf` embed per leaf. */
 function renderAttestedVerdict(v: AttestedLeafVerdict): string {
   if (v.kind === "content-attested") return "content-attested";
   if (v.kind === "selection-attested")
@@ -230,15 +547,6 @@ function renderAttestedVerdict(v: AttestedLeafVerdict): string {
   return `not-attestable :reason ${quote(v.reason)}`;
 }
 
-/** Render the LIVE (T6c) leaves — `leaf.display` is already a rendered literal (`leafRows`'
- *  fallback shape, `JSON.stringify` of the leaf's baseline value), embedded verbatim rather than
- *  re-quoted.
- *
- *  `:at (…)` (BC-4, field-granular-access.md §4.2.3) is the REAL FieldPath, ADDITIVE alongside the
- *  ordinal `:path N` — the frozen `mcp-worker/src/__tests__/attest-conjunction.test.ts` pins
- *  `(leaf :path N …)` on the wire (a literal substring match), so `:path` stays exactly as it
- *  renders today; `:at` is the new, addressable, program-edit-stable field the ordinal was never
- *  able to be. The ordinal's removal awaits that frozen file's own authorization (README.md C5). */
 function renderAttestedLeaves(leaves: readonly AttestedLeaf[]): string {
   const rows = leaves.map(
     (leaf) =>
@@ -247,34 +555,9 @@ function renderAttestedLeaves(leaves: readonly AttestedLeaf[]): string {
   return `(${rows.join(" ")})`;
 }
 
-/**
- * Static attribution circuit — the compile-time attribution PLANE (as opposed to `dag`'s RUNTIME
- * computation DAG). T6b's finding: the SEAM this needs is real and traceable — `h.teleological()`
- * gives `{trace, outputNode}`, `buildSlice(trace, outputNode).program` is the SAME re-derivation
- * slice `(how h)` returns (real Scheme source text), and `@here.build/arrival-mercury` owns the
- * rest of the pipeline that source needs to become a circuit: `parseSexprs` → `desugar` →
- * `classify` → `extractProgram(forms, registry)` → `StaticProv` → `circuitToSexpr`.
- *
- * This analysis plane does not import the compiler (`arrival-mercury`): extract +
- * `circuitToSexpr` are a compiler concern, and a host that already depends on both
- * (mcp-worker) is the right place to close the seam. NEVER fabricate a circuit to
- * route around a missing provider.
- *
- * (#23) resolved this with a HOST-INJECTED bridge: `inhuman-mcp-worker` hands the
- * `ResultHandle` a `capabilities.circuitProvider` closure at CONSTRUCTION time
- * (discovery-run.ts), built over the same source text this handle's run executed.
- * `circuitOf` calls it when present; when absent (a handle built without the
- * capability — every test fixture in this package), the door below still fires,
- * routing callers to what this subpath unconditionally offers: the runtime DAG
- * (`dag`) and the backward evidence lineage (`why`). Async (like its siblings) so
- * either branch is a signature-compatible resolution.
- *
- * `path` (BC-4, `:at` — field-granular-access.md §5.1) narrows the render to one field's cone
- * (`fieldProv`, resolved host-side inside the injected provider — this subpath never sees a
- * `StaticProv`). A §2.5 QUERY REFUSAL (an absent key, a step into a scalar, …) surfaces as a
- * thrown door from the provider itself, propagated verbatim — never swallowed into a fake
- * rendering. Omitted ⇒ the whole-circuit rendering, byte-identical to before `:at` existed. */
+/** Static attribution circuit — delegates to host-injected `circuitProvider` when present. */
 export async function circuitOf(h: ResultHandle, signal?: AbortSignal, path?: FieldPath): Promise<string> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
   const provider = h.capabilities?.circuitProvider;
   if (provider) return provider(path);
   throw new TypeError(
@@ -286,30 +569,27 @@ export async function circuitOf(h: ResultHandle, signal?: AbortSignal, path?: Fi
   );
 }
 
-/** `:at`-scoped meta a resolved {@link AttestedField} carries beyond its bare verdict — the cone
- *  sexpr (absent on a §2.5 query refusal), a frontier (§2.4, a legitimate coarseness, not an
- *  error), and/or the fan sites crossed (§3.3, navigation-grade). All optional; renders to `""`
- *  when nothing is present. */
-function renderFieldMeta(field: AttestedField): string {
+/** Coarseness metadata shared by `groundedOf` and `attestOf` on `:at` queries. */
+function renderFieldCoarseness(field: AttestedField): string {
   let out = "";
-  if (field.cone !== undefined) out += ` :cone ${field.cone}`;
   if (field.frontier !== undefined) out += ` :frontier ${renderFieldPath(field.frontier)}`;
   if (field.crossedFans !== undefined && field.crossedFans.length > 0)
     out += ` :crossed-fans (${field.crossedFans.join(" ")})`;
   return out;
 }
 
-/** `h.attestedField(path)` with the SAME fail-closed catch discipline as {@link tryAttested}: a
- *  handle the field conjunction can't run for (no `attestFieldProvider` capability — every
- *  fixture in this subpath — or a provider crash) resolves to a `not-attestable` verdict carrying
- *  the door text as its reason, NEVER a throw and NEVER a positive (the T6a staging law, verbatim:
- *  soundness is never staged). The `at` echoed is the caller's parsed path — nothing resolved. */
+function renderFieldMeta(field: AttestedField): string {
+  const cone = field.cone === undefined ? "" : ` :cone ${field.cone}`;
+  return `${cone}${renderFieldCoarseness(field)}`;
+}
+
 async function fieldOrFailClosed(h: ResultHandle, path: FieldPath, signal?: AbortSignal): Promise<AttestedField> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
   try {
-    return await h.attestedField(path);
+    return await h.attestedField(path, signal);
   } catch (error) {
-    if (signal?.aborted && error instanceof Error && /abort/i.test(error.name + error.message)) {
-      throw error; // upstream cancellation — not a verdict.
+    if (signal?.aborted || isAbortFailure(signal, error)) {
+      throw error;
     }
     return {
       at: path,
@@ -321,23 +601,12 @@ async function fieldOrFailClosed(h: ResultHandle, path: FieldPath, signal?: Abor
   }
 }
 
-/**
- * Grounding verdict over a handle — the LIVE static∧probe conjunction, PER LEAF, when
- * `handle.attested()` resolves (T6c); the fail-closed per-leaf trace-based ADVISORY (see this
- * section's header doc for the staging law) when it throws (no live `attestProvider` capability,
- * or the causal run never finished).
- *
- * `path` (BC-4, `:at` — field-granular-access.md §5.1) narrows to ONE field's verdict via
- * `handle.attestedField(path)`, never the whole-artifact walk above. A capability-absent handle
- * (or a provider crash) fails CLOSED — a `not-attestable` verdict carrying the door text as its
- * reason (`fieldOrFailClosed`), the same staging-law posture the whole-artifact fallback holds; a
- * §2.5 query refusal likewise arrives as a resolved `not-attestable` whose reason IS the teaching
- * door (the provider resolves refusals, never throws them — attest-provider.ts).
- */
+/** Grounding verdict over a handle — live static∧probe conjunction when present, fail-closed advisory otherwise. */
 export async function groundedOf(h: ResultHandle, signal?: AbortSignal, path?: FieldPath): Promise<string> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
   if (path !== undefined) {
     const field = await fieldOrFailClosed(h, path, signal);
-    return `(grounding :at ${renderFieldPath(field.at)} :verdict ${renderAttestedVerdict(field.verdict)})`;
+    return `(grounding :at ${renderFieldPath(field.at)} :verdict ${renderAttestedVerdict(field.verdict)}${renderFieldCoarseness(field)})`;
   }
   const positive = await tryAttested(h, signal);
   if (positive !== undefined) return `(grounding :leaves ${renderAttestedLeaves(positive)})`;
@@ -352,15 +621,9 @@ export async function groundedOf(h: ResultHandle, signal?: AbortSignal, path?: F
   return `(grounding :reason ${quote(reason)} :leaves ${leaves})`;
 }
 
-/** The full attestation artifact over a handle — same live/fallback split as {@link groundedOf}:
- *  the real per-leaf `content-attested`/`selection-attested`/`not-attestable` verdicts when T6c's
- *  conjunction resolved, else the fail-closed per-leaf trace-based advisory (both legs `pending`).
- *
- * `path` (BC-4, `:at`) narrows to ONE field's full artifact — verdict PLUS the resolved cone
- * (`circuitToSexpr`, pre-rendered host-side) and, when applicable, the frontier/crossed-fans meta
- * (field-granular-access.md §5.1/§5.4's worked examples). Same fail-closed discipline as
- * {@link groundedOf}; a refusal's artifact carries the door text as its reason and no `:cone`. */
+/** Full attestation artifact over a handle — live verdicts + field cone/meta or fail-closed advisory. */
 export async function attestOf(h: ResultHandle, signal?: AbortSignal, path?: FieldPath): Promise<string> {
+  if (signal?.aborted) throw abortReasonOf(signal) as Error;
   if (path !== undefined) {
     const field = await fieldOrFailClosed(h, path, signal);
     return `(attestation :at ${renderFieldPath(field.at)} :verdict ${renderAttestedVerdict(field.verdict)}${renderFieldMeta(field)})`;
@@ -378,10 +641,7 @@ export async function attestOf(h: ResultHandle, signal?: AbortSignal, path?: Fie
   return `(attestation :reason ${quote(reason)} :leaves ${leaves})`;
 }
 
-/** Metadata + impl fns for the reflect verbs. Used by `dispatchReflect` (host-side application to
- *  a real ResultHandle for the mcp wire-safe `reflect(verb, handleId, …)` path). The in-process
- *  `arrivalReflectCapability` declares its rosetta symbols directly (importing the of-fns), not by
- *  mapping this list. */
+/** Metadata + impl fns for the reflect verbs (consumed by host `dispatchReflect`). */
 export interface ReflectVerb {
   readonly name: string;
   readonly type: string;
@@ -417,7 +677,7 @@ export const REFLECT_VERBS: readonly ReflectVerb[] = [
     type: "(h: ResultHandle): string",
     args: [],
     description:
-      "Console overview: the run's computation DAG as homoiconic sexpr (nodes + dataflow edges). Works on a PARTIAL trace too — a timed-out run's value is {__timeout__: #t, …} and (dag h) still shows how far it got.",
+      "Console overview: the run's computation DAG as homoiconic sexpr (nodes + dataflow edges). Timed-out or unfinished runs have no trace and throw provenance unavailable.",
     fn: (h, s) => dagOf(h, s),
   },
   {
@@ -426,7 +686,12 @@ export const REFLECT_VERBS: readonly ReflectVerb[] = [
     args: ["node"],
     description:
       "Impact / blast radius: the dag node ids that re-fire if `node` changes — the causal FORWARD complement of (why h). `node` is a head@line:col id from (dag h).",
-    fn: (h, s, node) => blastOf(h, String(node), s),
+    fn: (h, s, node) => {
+      if (typeof node !== "string" || node.length === 0) {
+        throw new TypeError("(blast h node) expects a dag node scope-id string — call (dag h) to see valid ids.");
+      }
+      return blastOf(h, node, s);
+    },
   },
   {
     name: "circuit",

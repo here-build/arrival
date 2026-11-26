@@ -1,29 +1,47 @@
 // uneval.ts — the `{result, meta, uneval}` container + the selector-eval step.
 //
-// By design (no new entity): a traced run yields a container whose `uneval` is NOT special
-// trickery — `uneval("(car result)")` evaluates the selector as ONE MORE tapped step (with the
-// program's output bound to `result`, so the effective value carries provenance intact), then
-// reverse-slices the trace by that effective value's provenance into a re-runnable Scheme program
-// that re-derives exactly it.
-//
-// Why this is sound (and why arrival was made pure): the language is pure dataflow with on-value
-// provenance, so the effective value's origin set IS its dependency set, and a program restricted
-// to that derivation reproduces the value (the Galois-slicing `uneval` of Perera–Cheney; purity is
-// the theorem that makes the least slice exist and be sound). The container's `program` is the
-// real SLICE (via `buildSlice`): only the top-level forms the effective value depends on, plus
-// the selector. Intra-form minimal slicing (sub-form re-synthesis) is the deferred increment.
-//
-// This is the RETROSPECTIVE half of the original `provenance/uneval.ts` (provenance
-// analysis-stack relocation): `buildUneval` reverse-slices a FINISHED trace. Its sibling, the
-// PROSPECTIVE wire-emission half (`unevalWire`/`WireEmission`) is a production dependency of
-// core's `wireframe/builder.ts` (called at wireframe-BUILD time, not analysis time) — so it
-// stayed in core, still at `provenance/uneval.ts`, unmoved. The two halves shared a file only
-// because both start from "a closed re-derivation of a value"; they have zero code in common
-// (verified: no shared helpers, no shared imports) and this relocation is the first point they
-// needed genuinely different homes.
-import { execState, parse, toJS, type LexicalScope, type SchemeValue } from "@here.build/arrival";
-import { buildSlice, writeForm, defineNameOf, lastTopLevelForm, type EvalTrace } from "@here.build/arrival/provenance";
-import { AValue } from "@here.build/arrival/reflect-internals";
+// By design (no new entity): a run yields a container whose `uneval` is NOT special
+// trickery — `uneval("(car result)")` evaluates the selector hermetically (`silent: true,
+// eagerStamps: true`, zero `EvalTrace`) with `result` bound in an isolated child frame, then
+// reverse-slices from `(forms, Σ)` (or legacy test `EvalTrace`) by the effective value's
+// provenance into a re-runnable Scheme program that re-derives exactly it.
+
+import {
+  deepProvenance,
+  execState,
+  parse,
+  parseSync,
+  toJS,
+  type EnvCapability,
+  type LexicalScope,
+  type SchemeValue,
+} from "@here.build/arrival";
+import {
+  FrozenMints,
+  ReplayScopeError,
+  buildSlice,
+  buildSliceFromForms,
+  buildWireframe,
+  defaultWireframeBuildOptions,
+  defineNameOf,
+  referencedSymbols,
+  replayGraphEgress,
+  replayProgramWithPlayback,
+  scopeId,
+  topLevelBindingNames,
+  writeForm,
+  type EvalTrace,
+  type OrdinalPath,
+  type RegionId,
+  type SigmaMintEntry,
+  type SigmaStore,
+  type Slice,
+  type WireframeBuildOptions,
+  type WireframeProgram,
+} from "@here.build/arrival/provenance";
+import { ASymbol, AVector } from "@here.build/arrival/reflect-internals";
+
+import { resolveOutputForm } from "./output-form.js";
 
 /** Same fusion as arrival `LexicalScopeWithInternals` (on `/host-internals` after rebuild). */
 type UnevalWritableScope = LexicalScope & { readonly env: { bind(name: string, value: SchemeValue): void } };
@@ -47,76 +65,241 @@ export interface Uneval {
   scopeIds: string[];
 }
 
-/** A traced run's return value, by design: the answer, run metadata, and `uneval`. */
 export interface UnevalContainer {
   /** The program's output value (peeled to plain JS). */
   result: unknown;
   meta: { forms: number };
-  /** Evaluate a selector ("(car result)", "(:PID (car result))") as one more tapped step and
-   *  reverse-slice the trace by the effective value's provenance. */
+  /** Evaluate a selector ("(car result)", "(:PID (car result))") hermetically and
+   *  reverse-slice by the effective value's provenance. */
   uneval: (selector: string) => Promise<Uneval>;
 }
 
-/** Build the `{result, meta, uneval}` container from a finished traced run. `result` is the run's
- *  final value as a raw AValue (provenance intact — NOT `toJS`-peeled); `scope` is the post-run
- *  lexical scope (so the selector evaluates with the run's defines visible and `result` bound, and
- *  — since Stage C Cut 3b — the selector's heads resolve through the SAME self-hosted base every
- *  run shares, `execState`'s own `BASE_ROSTER` fold, not a caller-supplied ambient handle); `trace`
- *  is the run's EvalTrace (so the selector's step records, and the slice can read the whole
- *  lineage). `source` is the original program text (the v1 program render). */
-export function buildUneval(opts: {
-  // A finished run's continuation handle is `ExecState.scope` (equivalently `RunHandle.scope`).
-  scope: LexicalScope;
-  result: unknown;
-  trace: EvalTrace;
-  source: string;
-  forms: readonly unknown[];
-}): UnevalContainer {
-  const { scope, result, trace, forms } = opts;
-  // The run's OUTPUT expression (the last top-level form) is what produces `result`. The slice is
-  // anchored on the symbols IT references, so the derivation of `result` is reproduced in full;
-  // we then bind `result` to it and append the selector — the selector picks the effective value
-  // out of the reproduced output. Anchoring on the output form (not the value's provenance cone)
-  // is what makes the slice CLOSED: its binding form + whole consumer chain are kept by reference.
-  // The run's OUTPUT form — explicit `forms` if threaded, else the trace's last top-level form
-  // (captured HERE, before any selector eval pollutes the trace with its own top-level form).
-  const outputForm = forms.length > 0 ? forms.at(-1) : lastTopLevelForm(trace);
+export interface BuildUnevalFromSigmaOptions {
+  readonly scope: LexicalScope;
+  readonly result: unknown;
+  readonly sigma: SigmaStore;
+  readonly regionId: RegionId;
+  readonly wireframe?: WireframeProgram;
+  readonly wireframeOptions?: WireframeBuildOptions;
+  readonly rootCoord?: OrdinalPath;
+  readonly basePacks?: readonly EnvCapability[];
+  readonly config?: object;
+  readonly eagerStamps?: boolean;
+  readonly source: string;
+  readonly forms: readonly SchemeValue[];
+}
+
+/** Legacy / test-only P15 oracle options backed by an `EvalTrace`. */
+export interface BuildUnevalFromTraceOptions {
+  readonly scope: LexicalScope;
+  readonly result: unknown;
+  readonly trace: EvalTrace;
+  readonly source: string;
+  readonly forms: readonly unknown[];
+}
+
+/** Merge two slices over the same trace, preserving chronological top-level form and point order. */
+function mergeTraceSlices(trace: EvalTrace, base: Slice, extra: Slice): Slice {
+  if (extra.formNodes.length === 0) return base;
+  const formId = new Map<unknown, number>();
+  for (const inv of trace.invocationLog) {
+    let root = inv;
+    while (root.parent !== null) root = root.parent;
+    const prev = formId.get(root.node);
+    if (prev === undefined || root.id < prev) formId.set(root.node, root.id);
+  }
+  const kept = new Set<unknown>(base.formNodes);
+  for (const node of extra.formNodes) kept.add(node);
+  const ordered = [...kept].toSorted((a, b) => (formId.get(a) ?? 0) - (formId.get(b) ?? 0));
+  const wantedPoints = new Set<number>(base.points);
+  for (const id of extra.points) wantedPoints.add(id);
+  const points: number[] = [];
+  for (const inv of trace.invocationLog) {
+    if (wantedPoints.has(inv.id)) points.push(inv.id);
+  }
+  return {
+    program: ordered.map((n) => writeForm(n)).join("\n"),
+    points,
+    scopeIds: ordered.map((n) => scopeId(n)),
+    formNodes: ordered,
+  };
+}
+
+/** Merge two Σ slices over `forms`, preserving chronological source and point order. */
+function mergeFormSlices(
+  forms: readonly unknown[],
+  mints: readonly SigmaMintEntry[],
+  base: Slice,
+  extra: Slice,
+): Slice {
+  if (extra.formNodes.length === 0) return base;
+  const formOrder = new Map<unknown, number>();
+  for (let i = 0; i < forms.length; i++) formOrder.set(forms[i], i);
+  const kept = new Set<unknown>(base.formNodes);
+  for (const node of extra.formNodes) kept.add(node);
+  const ordered = [...kept].toSorted((a, b) => (formOrder.get(a) ?? 0) - (formOrder.get(b) ?? 0));
+  const wantedPoints = new Set<number>(base.points);
+  for (const id of extra.points) wantedPoints.add(id);
+  const points: number[] = [];
+  const seenPoints = new Set<number>();
+  for (const m of mints) {
+    for (const id of m.payload.stampIds) {
+      if (wantedPoints.has(id) && !seenPoints.has(id)) {
+        seenPoints.add(id);
+        points.push(id);
+      }
+    }
+  }
+  return {
+    program: ordered.map((n) => writeForm(n)).join("\n"),
+    points,
+    scopeIds: ordered.map((n) => scopeId(n)),
+    formNodes: ordered,
+  };
+}
+
+function collectSelectorFreeSymbols(sel: readonly unknown[]): string[] {
+  const localNames = new Set<string>(["result"]);
+  for (const f of sel) {
+    for (const name of topLevelBindingNames(f)) localNames.add(name);
+  }
+  const freeSyms: string[] = [];
+  const seenSyms = new Set<string>();
+  for (const f of sel) {
+    for (const sym of referencedSymbols(f)) {
+      if (!localNames.has(sym) && !seenSyms.has(sym)) {
+        seenSyms.add(sym);
+        freeSyms.push(sym);
+      }
+    }
+  }
+  return freeSyms;
+}
+
+async function resolveStampedResultFromSigma(
+  opts: BuildUnevalFromSigmaOptions,
+  effectiveForms: readonly SchemeValue[],
+  mints: readonly SigmaMintEntry[],
+): Promise<unknown> {
+  if (opts.eagerStamps === true && deepProvenance(opts.result).size > 0) return opts.result;
+  if (mints.length === 0) return opts.result;
+
+  const mintOps = mints.map((m) => m.record.op).filter((op): op is string => op !== undefined);
+  const wfOpts =
+    opts.wireframeOptions ??
+    (await defaultWireframeBuildOptions({
+      mintOps,
+      ...(opts.basePacks === undefined ? {} : { basePacks: opts.basePacks }),
+      ...(opts.config === undefined ? {} : { config: opts.config }),
+    }));
+  const program = opts.wireframe ?? buildWireframe(effectiveForms, wfOpts);
+  const frozen = new FrozenMints();
+  for (const { record, payload, track } of mints) {
+    if (record.op === undefined) continue;
+    frozen.push(record.op, payload, track, record.site, record.siteId);
+  }
+  frozen.declareProgram(program);
+
+  try {
+    const replayed = await replayGraphEgress({
+      program,
+      frozen,
+      ...(opts.basePacks === undefined ? {} : { basePacks: opts.basePacks }),
+      ...(opts.config === undefined ? {} : { config: opts.config }),
+    });
+    return replayed.boxed;
+  } catch (error) {
+    // Closures/higher-order calls fall outside static Wireframe segments (`ReplayScopeError`); fall back to dynamic playback.
+    if (!(error instanceof ReplayScopeError)) throw error;
+    const playback = await opts.sigma.toPlayback(opts.regionId, opts.rootCoord);
+    const replayed = await replayProgramWithPlayback({
+      source: opts.source,
+      playback,
+      wireframe: wfOpts,
+      ...(opts.rootCoord === undefined ? {} : { root: opts.rootCoord }),
+      ...(opts.basePacks === undefined ? {} : { basePacks: opts.basePacks }),
+      ...(opts.config === undefined ? {} : { config: opts.config }),
+    });
+    return replayed.boxed;
+  }
+}
+
+/** Build `{result, meta, uneval}` from a `Σ` or traced run; selectors evaluate with `silent: true, eagerStamps: true`. */
+export function buildUneval(opts: BuildUnevalFromSigmaOptions | BuildUnevalFromTraceOptions): UnevalContainer {
+  const { scope, result, source, forms } = opts;
+  const trace = "trace" in opts ? opts.trace : undefined;
+  const { node: outputForm, terminalText } = resolveOutputForm(trace, forms, source);
   const outputName = outputForm === undefined ? null : defineNameOf(outputForm);
-  // `result` re-expressed in the slice's terms: the output's name if it's a define, else the
-  // output expression rendered back to source.
-  const resultExpr = outputForm === undefined ? "result" : (outputName ?? writeForm(outputForm));
+  const resultExpr = outputForm === undefined ? (terminalText ?? "result") : (outputName ?? writeForm(outputForm));
+
+  let effectiveFormsCache: readonly SchemeValue[] | undefined =
+    forms.length > 0 ? (forms as readonly SchemeValue[]) : undefined;
+  let cachedSigmaStamped: Promise<unknown> | undefined;
+
+  const getEffectiveForms = (): readonly SchemeValue[] => {
+    if (effectiveFormsCache !== undefined) return effectiveFormsCache;
+    effectiveFormsCache = source.trim().length > 0 ? parseSync(source) : [];
+    return effectiveFormsCache;
+  };
 
   /** One scheme→JS exit; void / absent values stay `undefined` (no soft peel of plain JS). */
   const peel = (v: unknown): unknown => (v === undefined ? undefined : toJS(v as SchemeValue));
 
   return {
-    // `result`/`v` (below) are declared `unknown` at this public boundary (this file's own
-    // `scope.define("result", result as never)` already casts the same value to bind it into
-    // the interpreter's scope — it must genuinely be a SchemeValue to be usable there).
     result: peel(result),
     meta: { forms: forms.length },
     uneval: async (selector: string): Promise<Uneval> => {
-      // Bind the run's output as `result`, then evaluate the selector as ONE more tapped step —
-      // the effective value is produced by the SAME pure evaluator, so it carries provenance and
-      // becomes a trace node, exactly like any value the program itself computed.
-      const writable = scope as UnevalWritableScope;
-      writable.env.bind("result", result as never);
       const sel = await parse(selector);
-      const lastForm = sel.at(-1);
-      if (lastForm === undefined) throw new Error(`uneval: selector "${selector}" parsed to zero forms`);
-      const state = await execState(lastForm, { scope, tap: trace });
+      if (sel.length === 0) throw new Error(`uneval: selector "${selector}" parsed to zero forms`);
+
+      const mints = "sigma" in opts ? await opts.sigma.readMintsByCoordinate(opts.regionId, opts.rootCoord) : undefined;
+      let boundResult = result;
+      if ("sigma" in opts && mints !== undefined) {
+        const effForms = getEffectiveForms();
+        cachedSigmaStamped ??= resolveStampedResultFromSigma(opts, effForms, mints);
+        boundResult = await cachedSigmaStamped;
+      }
+
+      // Bind `result` in an isolated child frame (`silent: true, eagerStamps: true`) so caller scope stays untouched and primitives carry stamps.
+      const selectorScope = scope.child("uneval-selector") as UnevalWritableScope;
+      selectorScope.env.bind("result", boundResult as never);
+      const state = await execState(selector, {
+        scope: selectorScope,
+        silent: true,
+        eagerStamps: true,
+      });
       let v: unknown = state.values.at(-1);
       if (v != null && typeof (v as { then?: unknown }).then === "function") v = await (v as Promise<unknown>);
-      const provenance = v instanceof AValue ? [...v.provenance] : [];
-      // The SLICE: the reachable derivation of the run's output (static backward reference-closure
-      // from the output's symbols), then a LET that binds `result` to the reproduced output and
-      // evaluates the selector against it. A `let` (not a top-level `(define result …)`) avoids a
-      // collision when the program's own output binding is itself named `result` (which produced a
-      // degenerate `(define result result)`). Closed + re-runnable by construction.
-      const slice = buildSlice(trace, outputForm);
-      const tail = `(let ((result ${resultExpr})) ${selector.trim()})`;
+      const provenance = [...deepProvenance(v)];
+
+      const freeSyms = collectSelectorFreeSymbols(sel);
+      let slice: Slice;
+      if ("sigma" in opts && mints !== undefined) {
+        const effForms = getEffectiveForms();
+        const anchorOutput = outputForm ?? effForms.at(-1);
+        slice = buildSliceFromForms({ forms: effForms, outputNode: anchorOutput, mints });
+        if (freeSyms.length > 0) {
+          const selAnchor = new AVector(freeSyms.map((s) => new ASymbol(s)));
+          selAnchor.evalElements = true;
+          slice = mergeFormSlices(
+            effForms,
+            mints,
+            slice,
+            buildSliceFromForms({ forms: effForms, outputNode: selAnchor, mints }),
+          );
+        }
+      } else {
+        slice = buildSlice(trace!, outputForm);
+        if (freeSyms.length > 0) {
+          const selAnchor = new AVector(freeSyms.map((s) => new ASymbol(s)));
+          selAnchor.evalElements = true;
+          slice = mergeTraceSlices(trace!, slice, buildSlice(trace!, selAnchor));
+        }
+      }
+
+      const selBody = sel.map((f) => writeForm(f)).join(" ");
+      const tail = `(let ((result ${resultExpr})) ${selBody})`;
       const program = slice.program ? `${slice.program}\n${tail}` : tail;
-      // `v` is the tapped step's result — same evaluator-output contract as `result` above.
       return {
         value: peel(v),
         provenance,

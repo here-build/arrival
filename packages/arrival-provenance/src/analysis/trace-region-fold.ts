@@ -16,18 +16,26 @@
  * value/provenance via `valueById` / `liveValueById`. Live reads into the snapshot
  * mirror deferred to Phase-2 (worker boundary); see `trace-snapshot.ts`.
  */
-import type { APair } from "@here.build/arrival/reflect-internals";
-import { toJS, type SchemeValue } from "@here.build/arrival";
+import type { SchemeValue } from "@here.build/arrival";
 
 import { carrierFieldEdges, scopedBindings, subtreeIds } from "./carrier-fields.js";
-import { scopeId, type PlainInv, type EvalTrace, type Invocation } from "@here.build/arrival/provenance";
-import { staticLoopBodyScopes, staticRecursiveHeads, STRUCTURAL_FORMS } from "./trace-to-forest.js";
+import { BRANCH_FORMS, STRUCTURAL_FORMS } from "./forms.js";
+import {
+  headOf,
+  peelSnapshotValue,
+  scopeId,
+  type PlainInv,
+  type EvalTrace,
+  type Invocation,
+} from "@here.build/arrival/provenance";
+import { staticLoopBodyScopes, staticRecursiveHeads } from "./trace-to-forest.js";
 import {
   addPointToHasse,
   appendDecisionEdges,
   appendOutput,
   attributeFieldEdges,
   attributeFromFields,
+  buildHasse,
   decisionInputProducers,
   derivePorts,
   regionsAt,
@@ -49,7 +57,7 @@ import {
 
 const EMPTY_NUM: ReadonlySet<number> = new Set();
 
-const headOf = (inv: PlainInv): string => scopeId(inv.node).split("@")[0] ?? "?";
+const headNameOf = (inv: PlainInv): string => scopeId(inv.node).split("@")[0] ?? "?";
 /** Snapshot's `errText`, inlined — kept identical so the fold's mirror deep-equals a fresh `snapshotTrace`. */
 const errText = (e: unknown): string | undefined =>
   e instanceof Error ? e.message : e == null ? undefined : String(e);
@@ -57,8 +65,6 @@ const hasSelfAncestor = (inv: PlainInv): boolean => {
   for (let p = inv.parent; p; p = p.parent) if (p.node === inv.node) return true;
   return false;
 };
-
-const BRANCH_FORMS: ReadonlySet<string> = new Set(["if", "cond", "case", "when", "unless"]);
 
 /** Set equality over strings (for live-branch membership change detection). */
 function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -164,9 +170,9 @@ export class TraceRegionFold {
    *  the GEPA loop's static tail-`if` going live at the FINAL iteration clears the whole cache
    *  and forces a full O(N) re-walk (a ~1.4s hitch at 500k) for a change altering no region. */
   readonly #dynamicCapableScopes = new Set<string>();
-  /** Scopes whose dynamic-capability was checked (wiredness is a source-structure property,
-   *  identical per scope, so the O(depth) `#isWired` walk runs once per scope). */
-  readonly #wiredChecked = new Set<string>();
+  /** When true (out-of-order nested points, late point promotion, or async settlement),
+   *  `current()` rebuilds Hasse edges via `buildHasse` instead of incremental append. */
+  #hasseDirty = false;
   /** `(define …)` seen since static loop/recursion scan last ran? Static readers depend
    *  only on defines, so re-run lazily on define. */
   #pendingDefine = false;
@@ -214,8 +220,13 @@ export class TraceRegionFold {
     this.#logCursor = log.length;
     // Refresh running mirrors even with NO new invocations — an in-flight infer can
     // resolve (running → resolved) without minting; next `current()` must reflect it.
-    this.#refreshRunning();
-    if (fresh.length === 0) return 0;
+    const refreshInfo = this.#refreshRunning();
+    if (fresh.length === 0) {
+      if (refreshInfo.promoted || refreshInfo.settledBranchIds.size > 0) {
+        this.#updateBranchSignals(refreshInfo.settledBranchIds, refreshInfo.promoted, new Map());
+      }
+      return 0;
+    }
 
     // ── pass 1: mirror each new invocation as a PlainInv (snapshotTrace's pass 1) ──
     for (const inv of fresh) {
@@ -226,32 +237,16 @@ export class TraceRegionFold {
       if (inv.parent === null) this.#rootIds.push(inv.id); // parentless top-level form
     }
     // ── pass 2: wire parent/children by id (both endpoints mirrored) ─────────────
-    // A new invocation's parent may be OLD — link both directions.
     for (const inv of fresh) {
       const plain = this.#invById.get(inv.id)!;
       if (inv.parent) {
         const parentPlain = this.#invById.get(inv.parent.id) ?? null;
         plain.parent = parentPlain;
-        // Append to parent's children IN INVOCATION ORDER. Process ascending id, so append
-        // reproduces order — but a parent gains children across MULTIPLE deltas, so guard dup.
         if (parentPlain && !parentPlain.children.includes(plain)) parentPlain.children.push(plain);
       }
-      // This invocation may also be the PARENT of an already-mirrored child (children have
-      // higher ids; within one ascending pass the parent is seen first; across deltas a child
-      // never precedes parent). Children of `inv` get linked at THEIR own pass-2 step.
     }
-    // The snapshot keeps provenance only for children-of-points + roots. A child mirrored
-    // before its parent was known to be a point would lack it. The membrane marks a
-    // rosetta point only when its host fn SETTLES; hosts that stream (the studio's
-    // inference planes) mark earlier, at the provider crossing — but that still leaves an
-    // enter→crossing window (arg evaluation, which can itself contain a slow nested
-    // point) in which a tick can mirror the parent as a non-point and its children
-    // without provenance. `#refreshRunning` repairs both when the live flag flips
-    // (`#promoteLatePoint`); the root case is stable (parentless from birth).
 
     // ── points + Hasse edges (ascending id) ───────────────────────────────────────
-    // Register new points BEFORE `#extendSignals` so `#isWired` sees newly arrived points
-    // in `#pointIds` during the same delta.
     for (const inv of fresh) {
       if (!inv.isProvenancePoint) continue;
       const plain = this.#invById.get(inv.id)!;
@@ -260,19 +255,30 @@ export class TraceRegionFold {
     }
 
     // ── recursion + branch signals (extend the monotonic sets) ────────────────────
-    this.#extendSignals(fresh);
+    this.#extendSignals(fresh, refreshInfo.promoted, refreshInfo.settledBranchIds);
 
     // ── loop spines (extend in O(Δ) so current() never re-DFSs the recursion) ──────
     this.#extendSpines(fresh);
 
-    // Hasse edges/reach extended in ascending POINT id (topological order `addPointToHasse`
-    // assumes). New points already ascending in `fresh`.
+    // Hasse edges/reach extended in ascending POINT id when strictly topological; if any
+    // upstream has a higher id (nested call), mark dirty so `current()` uses `buildHasse`.
     for (const inv of fresh) {
-      if (!inv.isProvenancePoint) continue;
+      if (!inv.isProvenancePoint || this.#hasseDirty) continue;
       const plain = this.#invById.get(inv.id)!;
       const up = upstreamOfPoint(plain, this.#pointIds, this.#liveById.get(plain.id)?.symbolContributions);
-      const { edges: added } = addPointToHasse(plain.id, up, this.#reach);
-      this.#baseEdges.push(...added);
+      let canIncremental = true;
+      for (const u of up) {
+        if (u >= plain.id || !this.#reach.has(u)) {
+          canIncremental = false;
+          break;
+        }
+      }
+      if (canIncremental) {
+        const { edges: added } = addPointToHasse(plain.id, up, this.#reach);
+        this.#baseEdges.push(...added);
+      } else {
+        this.#hasseDirty = true;
+      }
     }
 
     return fresh.length;
@@ -296,12 +302,11 @@ export class TraceRegionFold {
     }
 
     // Fresh value memo per build (mirrors from-scratch `valCache`; parity with one-shot).
-    // Live values are scheme-side — peel once with `toJS`; absent stays undefined.
     this.#valCache = new Map<number, unknown>();
     const valueById = (id: number): unknown => {
       if (this.#valCache.has(id)) return this.#valCache.get(id);
       const raw = this.#liveById.get(id)?.value;
-      const v = raw === undefined ? undefined : toJS(raw);
+      const v = raw === undefined ? undefined : peelSnapshotValue(raw);
       this.#valCache.set(id, v);
       return v;
     };
@@ -382,6 +387,17 @@ export class TraceRegionFold {
     const tops = this.#rootIds.map((id) => this.#invById.get(id)!);
     const roots = tops.flatMap((t) => regionsAt(t, ctx));
 
+    if (this.#hasseDirty) {
+      const built = buildHasse(this.#points, (p) =>
+        upstreamOfPoint(p, this.#pointIds, this.#liveById.get(p.id)?.symbolContributions),
+      );
+      this.#baseEdges.length = 0;
+      this.#baseEdges.push(...built.edges);
+      this.#reach.clear();
+      for (const [k, v] of built.reach) this.#reach.set(k, v);
+      this.#hasseDirty = false;
+    }
+
     // Field attribution over COPY of base edges (from-scratch rewrites in place; keep
     // #baseEdges pristine for next tick).
     const finalizeCtx: FinalizeCtx = {
@@ -436,7 +452,7 @@ export class TraceRegionFold {
     this.#branchRouteByInv.clear();
     this.#liveBranchScopes = new Set<string>();
     this.#dynamicCapableScopes.clear();
-    this.#wiredChecked.clear();
+    this.#hasseDirty = false;
     this.#pendingDefine = false;
     this.#valCache.clear();
     this.#iterCache.clear();
@@ -475,8 +491,10 @@ export class TraceRegionFold {
     return live ? this.#trace.symbolValues.get(live) : undefined;
   }
 
-  #refreshRunning(): void {
-    if (this.#runningIds.size === 0) return;
+  #refreshRunning(): { promoted: boolean; settledBranchIds: Set<number> } {
+    const settledBranchIds = new Set<number>();
+    let promoted = false;
+    if (this.#runningIds.size === 0) return { promoted, settledBranchIds };
     const toPromote: [Invocation, PlainInv][] = [];
     const settledIds: number[] = [];
     for (const id of this.#runningIds) {
@@ -486,32 +504,31 @@ export class TraceRegionFold {
         settledIds.push(id);
         continue;
       }
-      // LATE POINT PROMOTION — the mirror froze `isProvenancePoint` at ingest, but a
-      // streaming host marks the point at the provider crossing, which can land AFTER a
-      // tick ingested the invocation mid-arg-evaluation. Flip `plain.isProvenancePoint` in
-      // pass 1 so children settling in the same tick see their parent as a point, then run
-      // `#promoteLatePoint` in pass 2 after all children's provenance sets are refreshed.
       if (live.isProvenancePoint && !plain.isProvenancePoint) {
         plain.isProvenancePoint = true;
         plain.metadata = live.metadata;
         toPromote.push([live, plain]);
+        promoted = true;
       }
       if (live.state === "running") continue; // in flight — re-check next tick.
       const isPoint = plain.isProvenancePoint;
       const isRoot = plain.parent === null;
-      const isBranchChild = BRANCH_FORMS.has(this.#headName(plain.parent?.node) ?? "");
+      const isBranchChild = BRANCH_FORMS.has(headOf(plain.parent?.node));
       plain.state = live.state;
-      // Match `snapshotTrace`: peel at the plain-mirror boundary (scheme → JS once).
       plain.value =
-        isPoint || isRoot || isBranchChild ? (live.value === undefined ? undefined : toJS(live.value)) : undefined;
+        isPoint || isRoot || isBranchChild
+          ? live.value === undefined
+            ? undefined
+            : peelSnapshotValue(live.value)
+          : undefined;
       plain.metadata = isPoint ? live.metadata : undefined;
-      // A leaf parked while `running` may have REJECTED since — re-copy error/cache so the
-      // settled mirror matches a fresh snapshot.
       plain.error = isPoint && live.state === "rejected" ? errText(live.error) : undefined;
       plain.cached = isPoint ? live.cached : undefined;
-      // Provenance materialized for children-of-points + roots (snapshot predicate);
-      // computed at live invocation's exit, so re-copy now it has settled.
       if (plain.parent?.isProvenancePoint || isRoot) plain.provenance = new Set(live.provenance);
+      if (isPoint) this.#hasseDirty = true;
+      for (let anc: PlainInv | null = plain; anc !== null; anc = anc.parent) {
+        if (BRANCH_FORMS.has(headNameOf(anc))) settledBranchIds.add(anc.id);
+      }
       settledIds.push(id);
     }
     for (const [live, plain] of toPromote) {
@@ -520,16 +537,13 @@ export class TraceRegionFold {
     for (const id of settledIds) {
       this.#runningIds.delete(id);
     }
+    return { promoted, settledBranchIds };
   }
 
   /** Repair a mirror whose live invocation was marked a provenance point AFTER ingest
    *  (see `#refreshRunning`). Flips the mirror's flag + metadata, re-copies its direct
-   *  children's provenance (frozen EMPTY while the parent read as a non-point — exactly
-   *  what `upstreamOfPoint` reads), and inserts the point into `#points`/`#baseEdges` at
-   *  its ascending-id position so the fold's output stays deep-equal to the from-scratch
-   *  build. Downstream Hasse entries need no re-derivation: the promotion happens while
-   *  the point is still unresolved, so no later point can have consumed its output yet
-   *  (the infer-as-infer-arg upstream residual noted above is unchanged). */
+   *  children's provenance, inserts the point into `#points`, and marks `#hasseDirty` so
+   *  `current()` rebuilds exact topological Hasse edges via `buildHasse`. */
   #promoteLatePoint(live: Invocation, plain: PlainInv): void {
     plain.isProvenancePoint = true;
     plain.metadata = live.metadata;
@@ -542,13 +556,7 @@ export class TraceRegionFold {
     while (i > 0 && points[i - 1]!.id > plain.id) i--;
     points.splice(i, 0, plain);
     this.#pointIds.add(plain.id);
-    const up = upstreamOfPoint(plain, this.#pointIds, live.symbolContributions);
-    const { edges: added } = addPointToHasse(plain.id, up, this.#reach);
-    // Base edges stay grouped ascending by target point (parity with from-scratch).
-    const edges = this.#baseEdges;
-    let j = edges.length;
-    while (j > 0 && edges[j - 1]!.to > plain.id) j--;
-    edges.splice(j, 0, ...added);
+    this.#hasseDirty = true;
   }
 
   /** Mirror ONE live invocation as `snapshotTrace` pass 1 does: scalar fields + pre-derived
@@ -557,7 +565,7 @@ export class TraceRegionFold {
   #mirror(inv: Invocation): PlainInv {
     const isPoint = inv.isProvenancePoint;
     const isRoot = inv.parent === null;
-    const isBranchChild = BRANCH_FORMS.has(this.#headName(inv.parent?.node) ?? "");
+    const isBranchChild = BRANCH_FORMS.has(headOf(inv.parent?.node));
     return {
       id: inv.id,
       node: inv.node,
@@ -566,8 +574,12 @@ export class TraceRegionFold {
       children: [],
       provenance: inv.parent?.isProvenancePoint || isRoot ? new Set(inv.provenance) : EMPTY_NUM,
       isProvenancePoint: isPoint,
-      // Match `snapshotTrace`: peel at the plain-mirror boundary (scheme → JS once).
-      value: isPoint || isRoot || isBranchChild ? (inv.value === undefined ? undefined : toJS(inv.value)) : undefined,
+      value:
+        isPoint || isRoot || isBranchChild
+          ? inv.value === undefined
+            ? undefined
+            : peelSnapshotValue(inv.value)
+          : undefined,
       metadata: isPoint ? inv.metadata : undefined,
       state: inv.state,
       error: isPoint && inv.state === "rejected" ? errText(inv.error) : undefined,
@@ -575,91 +587,43 @@ export class TraceRegionFold {
     };
   }
 
-  /** Head name of a live Pair (the snapshot's `headName` helper, inlined). */
-  #headName(node: APair<SchemeValue, SchemeValue> | undefined): string | undefined {
-    const car = (node as { car?: unknown } | undefined)?.car;
-    const n = (car as { __name__?: unknown } | undefined)?.__name__;
-    return typeof n === "string" ? n : undefined;
-  }
-
-  /** Extend recursion + branch-liveness signal sets. STATIC loop/recursion readers depend
-   *  only on `(define …)` → re-run only on define; DYNAMIC scans (`hasSelfAncestor`) per new
-   *  inv; branch routes per new branch invocation. All monotonic. */
-  #extendSignals(fresh: Invocation[]): void {
-    const headsBefore = this.#recursiveHeads.size;
-    const bodiesBefore = this.#loopBodies.size;
-    // Did a define arrive? (static recursion readers depend on defines.)
-    for (const inv of fresh) {
-      if (headOf(this.#invById.get(inv.id)!) === "define") {
-        this.#pendingDefine = true;
-        break;
-      }
-    }
-    // Re-run static readers over ALL mirrored invocations when define pending. Idempotent
-    // (Set), bounded by define count not N (GEPA trace has 3 defines, scanned once).
-    if (this.#pendingDefine) {
-      const all = [...this.#invById.values()];
-      for (const h of staticRecursiveHeads(all)) this.#recursiveHeads.add(h);
-      for (const b of staticLoopBodyScopes(all)) this.#loopBodies.add(b);
-      this.#pendingDefine = false;
-    }
-    // Dynamic recursive-head scan (an application recurring on its own ancestor chain).
-    for (const inv of fresh) {
-      const plain = this.#invById.get(inv.id)!;
-      if (STRUCTURAL_FORMS.has(headOf(plain))) continue;
-      if (hasSelfAncestor(plain)) this.#recursiveHeads.add(headOf(plain));
-    }
-    // Dynamic loop-body scan (a re-entrant body under a recursive-head call).
-    for (const inv of fresh) {
-      const plain = this.#invById.get(inv.id)!;
-      if (plain.parent && hasSelfAncestor(plain) && this.#recursiveHeads.has(headOf(plain.parent))) {
-        this.#loopBodies.add(plain.node as object);
-      }
-    }
-    // Branch-route liveness (LAST evaluated child's node = taken route). A route can CHANGE
-    // across deltas (last child shifts as arm fills), so recompute for every branch inv
-    // touched this delta (a branch in `fresh`, or OLD branch whose child set grew). Route
-    // stored PER INVOCATION so a shift REPLACES the prior (no stale accumulation) — keeps
-    // `liveBranchScopes` identical to a fresh scan.
-    const branchTouched = new Set<number>();
-    for (const inv of fresh) {
-      const plain = this.#invById.get(inv.id)!;
-      if (BRANCH_FORMS.has(headOf(plain))) branchTouched.add(plain.id);
-      const par = plain.parent;
-      if (par && BRANCH_FORMS.has(headOf(par))) branchTouched.add(par.id);
-    }
-    // Transient memo for operand-value reads `decisionInputProducers` needs (live scheme → toJS).
-    const valCache = new Map<number, unknown>();
+  /** Update branch route liveness + dynamic-capability signals. */
+  #updateBranchSignals(
+    branchTouched: ReadonlySet<number>,
+    promoted: boolean,
+    valCache: Map<number, unknown>,
+    forceShapeBump = false,
+  ): void {
     const valueById = (vid: number): unknown => {
       if (valCache.has(vid)) return valCache.get(vid);
       const raw = this.#liveById.get(vid)?.value;
-      const v = raw === undefined ? undefined : toJS(raw);
+      const v = raw === undefined ? undefined : peelSnapshotValue(raw);
       valCache.set(vid, v);
       return v;
     };
     const renderableBefore = this.#renderableBranchScopes();
     for (const id of branchTouched) {
-      const plain = this.#invById.get(id)!;
+      const plain = this.#invById.get(id);
+      if (!plain) continue;
       const scope = scopeId(plain.node);
       (this.#branchInvsByScope.get(scope) ?? this.#branchInvsByScope.set(scope, new Set()).get(scope)!).add(id);
       this.#branchRouteByInv.set(id, routeOf(plain));
-      // Dynamic-capability — EXACTLY `regionsAt`'s wired test (live∩dynamic = scopes that
-      // render `<>`). Wiredness is a SOURCE-structure property, SAME per scope — check ONCE
-      // per scope (`#isWired` is O(depth), so checking all 1000 loop-`if` invocations is
-      // O(N²)). Mark "checked" only when DETERMINATE: if any tested operand's producer is
-      // still RUNNING, its provenance may be unstamped — re-check next delta (keeps streaming
-      // verdict sound for a branch fed by an in-flight infer).
-      if (!this.#wiredChecked.has(scope)) {
-        if (this.#isWired(plain, valueById)) {
-          this.#dynamicCapableScopes.add(scope);
-          this.#wiredChecked.add(scope);
-        } else if (this.#operandsResolved(plain)) {
-          this.#wiredChecked.add(scope);
+      if (!this.#dynamicCapableScopes.has(scope) && this.#isWired(plain, valueById)) {
+        this.#dynamicCapableScopes.add(scope);
+      }
+    }
+    if (promoted) {
+      for (const [scope, invs] of this.#branchInvsByScope) {
+        if (this.#dynamicCapableScopes.has(scope)) continue;
+        for (const id of invs) {
+          const plain = this.#invById.get(id);
+          if (plain && this.#isWired(plain, valueById)) {
+            this.#dynamicCapableScopes.add(scope);
+            break;
+          }
         }
       }
     }
-    // Recompute live-branch scope set (sparse). Scope live iff its invocations span ≥2
-    // DISTINCT current routes (exactly `branchLiveness`).
     const liveBranchScopes = new Set<string>();
     for (const [scope, invs] of this.#branchInvsByScope) {
       const routes = new Set<object>();
@@ -671,14 +635,50 @@ export class TraceRegionFold {
       if (routes.size >= 2) liveBranchScopes.add(scope);
     }
     this.#liveBranchScopes = liveBranchScopes;
-    // Bump shape generation iff a SHAPE-affecting signal moved — new loop body / recursive
-    // head, or change in RENDERABLE branch set (live ∩ dynamic-capable). A liveBranchScopes
-    // change for a STATIC (dissolving) branch alters no region, so must NOT invalidate the
-    // cache — prevents the terminal-iteration full re-walk on the GEPA loop's static tail-`if`.
     const renderableChanged = !sameStringSet(this.#renderableBranchScopes(), renderableBefore);
-    if (this.#recursiveHeads.size !== headsBefore || this.#loopBodies.size !== bodiesBefore || renderableChanged) {
+    if (forceShapeBump || promoted || renderableChanged) {
       this.#shapeGen += 1;
     }
+  }
+
+  /** Extend recursion + branch-liveness signal sets. STATIC loop/recursion readers depend
+   *  only on `(define …)` → re-run only on define; DYNAMIC scans (`hasSelfAncestor`) per new
+   *  inv; branch routes per new branch invocation. All monotonic. */
+  #extendSignals(fresh: Invocation[], promoted: boolean, settledBranchIds: ReadonlySet<number>): void {
+    const headsBefore = this.#recursiveHeads.size;
+    const bodiesBefore = this.#loopBodies.size;
+    for (const inv of fresh) {
+      if (headNameOf(this.#invById.get(inv.id)!) === "define") {
+        this.#pendingDefine = true;
+        break;
+      }
+    }
+    if (this.#pendingDefine) {
+      const all = [...this.#invById.values()];
+      for (const h of staticRecursiveHeads(all)) this.#recursiveHeads.add(h);
+      for (const b of staticLoopBodyScopes(all)) this.#loopBodies.add(b);
+      this.#pendingDefine = false;
+    }
+    for (const inv of fresh) {
+      const plain = this.#invById.get(inv.id)!;
+      if (STRUCTURAL_FORMS.has(headNameOf(plain))) continue;
+      if (hasSelfAncestor(plain)) this.#recursiveHeads.add(headNameOf(plain));
+    }
+    for (const inv of fresh) {
+      const plain = this.#invById.get(inv.id)!;
+      if (plain.parent && hasSelfAncestor(plain) && this.#recursiveHeads.has(headNameOf(plain.parent))) {
+        this.#loopBodies.add(plain.node as object);
+      }
+    }
+    const branchTouched = new Set<number>(settledBranchIds);
+    for (const inv of fresh) {
+      const plain = this.#invById.get(inv.id)!;
+      if (BRANCH_FORMS.has(headNameOf(plain))) branchTouched.add(plain.id);
+      const par = plain.parent;
+      if (par && BRANCH_FORMS.has(headNameOf(par))) branchTouched.add(par.id);
+    }
+    const structChanged = this.#recursiveHeads.size !== headsBefore || this.#loopBodies.size !== bodiesBefore;
+    this.#updateBranchSignals(branchTouched, promoted, new Map(), structChanged);
   }
 
   /** Scopes that render a `<>`: live AND dynamic-capable. Cache invalidates only when THIS
@@ -702,48 +702,24 @@ export class TraceRegionFold {
     return wired.size > 0;
   }
 
-  /** Every operand producer SETTLED (not running) — "not wired" verdict is final
-   *  (provenance won't grow). Decides whether to lock in or defer the dynamic-capability check. */
-  #operandsResolved(inv: PlainInv): boolean {
-    const valueById = (vid: number): unknown => {
-      const raw = this.#liveById.get(vid)?.value;
-      return raw === undefined ? undefined : toJS(raw);
-    };
-    for (const { producerId } of decisionInputProducers(inv, valueById)) {
-      if (this.#liveById.get(producerId)?.state === "running") return false;
-    }
-    for (const child of inv.children) {
-      if (this.#liveById.get(child.id)?.state === "running") return false;
-    }
-    return true;
-  }
-
-  /** Extend per-loop body-entry spines in O(Δ). For each NEW body-entry, link to its loop's
-   *  spine: nearest same-body ancestor (previous iteration's entry) found by bounded walk
-   *  (one iteration's depth, NOT spine length), append to THAT entry's spine. No same-body
-   *  ancestor → STARTS a new spine. Reconstructs the `nextSameBody` chain (inverse: B's
-   *  nearest same-body ancestor P ⟺ B = nextSameBody(P)), so `current()` reads the spine
-   *  instead of re-DFSing — turns the otherwise-O(N)-per-build walk into O(spine length). */
   #extendSpines(fresh: Invocation[]): void {
     for (const inv of fresh) {
       const plain = this.#invById.get(inv.id)!;
       if (!this.#loopBodies.has(plain.node as object)) continue;
-      // Nearest same-body ancestor (the previous iteration's body-entry), bounded depth.
       let p: PlainInv | null = plain.parent;
       while (p && p.node !== plain.node) p = p.parent;
       if (p) {
-        // A later iteration: append to the loop's spine owned by p's entry.
         const entryId = this.#bodyEntryOf.get(p.id);
         if (entryId !== undefined) {
           this.#bodyEntryOf.set(plain.id, entryId);
-          this.#loopSpines.get(entryId)?.push(plain.id);
+          const spine = this.#loopSpines.get(entryId);
+          if (spine) {
+            if (spine.at(-1) === p.id) spine.push(plain.id);
+            else this.#loopSpines.delete(entryId);
+          }
         }
-        // ELSE p mirrored BEFORE its node became a loop body (dynamic detection), so the
-        // true entry is unrecorded — DON'T start a spurious spine. `current()` sees no spine
-        // for the true entry and falls back to `walkSpine`.
         continue;
       }
-      // First body-entry of a loop instance → start a new spine.
       this.#bodyEntryOf.set(plain.id, plain.id);
       this.#loopSpines.set(plain.id, [plain.id]);
     }

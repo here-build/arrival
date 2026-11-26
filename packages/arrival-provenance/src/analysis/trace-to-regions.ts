@@ -20,21 +20,27 @@ import { APair } from "@here.build/arrival/reflect-internals";
 import { schemeToSugarcoat } from "@here.build/arrival-sugarcoat";
 
 import { carrierFieldEdges, scopedBindings, subtreeIds } from "./carrier-fields.js";
+import { BRANCH_FORMS, FANOUT_OPS, LET_FORMS, STRUCTURAL_FORMS, loweredOf } from "./forms.js";
 import {
+  bindingEntries,
+  clauseElements,
+  isSymbol,
+  peelSnapshotValue,
   userCallSite,
   snapshotTrace,
   scopeId,
+  symSourceName,
   type PlainInv,
   type PlainTrace,
   type EvalTrace,
   type Invocation,
 } from "@here.build/arrival/provenance";
-import { staticLoopBodyScopes, staticRecursiveHeads, STRUCTURAL_FORMS } from "./trace-to-forest.js";
+import { staticLoopBodyScopes, staticRecursiveHeads } from "./trace-to-forest.js";
 
 /** A producer crossing a region's boundary — the region-model's first-class PORT.
  *  Keyed by producer's STRUCTURAL scope-id, NOT per-value: a N-times body emits
  *  ONE port per structural producer. */
-interface RegionPort {
+export interface RegionPort {
   /** Producer's structural scope-id (`head@line:col`) crossing the boundary. */
   producer: string;
   /** Consumer's named input slot the value flowed into (a `.prompt` kwarg) — off the
@@ -153,26 +159,6 @@ export interface RegionGraph {
 
 export type RegionEdge = RegionGraph["edges"][number];
 
-/** Heads that fan out: each applies a function across a collection. */
-const FANOUT: ReadonlySet<string> = new Set([
-  "map",
-  "filter",
-  "fold",
-  "fold-left",
-  "fold-right",
-  "for-each",
-  "mapcat",
-  "flat-map",
-  "flatmap",
-]);
-
-/** DNF control forms — the branching shapes. A branch is INVISIBLE plumbing by
- *  default (the taken arm flattens through), and becomes a rendered container
- *  ONLY when the SAME source-location branch was exercised ≥2 distinct ways
- *  across the whole trace (see `liveBranchScopes`). An always-one-way branch is
- *  seamless — in THIS run it never decided anything, so it isn't a decision. */
-const BRANCH_FORMS: ReadonlySet<string> = new Set(["if", "cond", "case", "when", "unless"]);
-
 const headOf = (inv: PlainInv): string => scopeId(inv.node).split("@")[0] ?? "?";
 
 // Recover a human phrase from a branch's test Pair. Known shapes → tidy phrase;
@@ -183,19 +169,11 @@ interface PairLike {
 }
 const asPair = (v: unknown): PairLike | null =>
   v !== null && typeof v === "object" && "car" in v && "cdr" in v ? (v as PairLike) : null;
-const symOf = (v: unknown): string | undefined => {
-  const n = (v as { __name__?: unknown } | null)?.__name__;
-  return typeof n === "string" ? n : undefined;
-};
+const symOf = (v: unknown): string | undefined => (isSymbol(v) ? symSourceName(v) : undefined);
 const listOf = (v: unknown): unknown[] => {
   const out: unknown[] = [];
   for (let c = asPair(v); c; c = asPair(c.cdr)) out.push(c.car);
   return out;
-};
-const seqOf = (v: unknown): unknown[] => {
-  if (asPair(v)) return listOf(v);
-  const vec = (v as { __vector__?: unknown } | null)?.__vector__;
-  return Array.isArray(vec) ? vec : [];
 };
 /** Annotate a symbol with its resolved runtime value — `(sym) => "(value)" | ""`. */
 type Annotate = (sym: string) => string;
@@ -289,19 +267,16 @@ function readablePolar(test: unknown, taken: boolean, ann: Annotate = NO_ANNOTAT
 // invisible node. Instead we resolve each operand to its binding site and read the
 // actual value: `fails (∅)`, `pair (#f)`. This is "where it came from" made legible
 // inline, the faithful form of operand-wiring when the producer isn't a drawn node.
-const LET_FORMS: ReadonlySet<string> = new Set(["let", "let*", "letrec"]);
-
-/** The value-expression a let-family node binds `sym` to, or undefined. */
-const bindingValueExpr = (letNode: unknown, sym: string): { valExpr: unknown } | undefined => {
-  const parts = listOf(letNode);
-  // named let: slot 1 is the loop name (a symbol), bindings shift to slot 2.
-  const bindings = symOf(parts[1]) === undefined ? parts[1] : parts[2];
-  for (const b of seqOf(bindings)) {
-    const bp = seqOf(b); // (name valExpr) or [name valExpr]
-    if (symOf(bp[0]) === sym) return { valExpr: bp[1] };
+function peelLiteral(v: unknown): unknown {
+  if (v !== null && typeof v === "object" && "arrival/toJS" in v) {
+    try {
+      return toJS(v as SchemeValue);
+    } catch {
+      return v;
+    }
   }
-  return undefined;
-};
+  return v;
+}
 
 /** Resolve a free symbol in a decision's test to its runtime value, by walking up to
  *  the enclosing let that bound it and reading that binding's producer invocation. */
@@ -311,36 +286,45 @@ const resolveRaw = (
   valueById: (id: number) => unknown,
 ): { value: unknown; producerId?: number } | undefined => {
   let curSym = sym;
+  const seenSyms = new Set<string>([sym]);
   for (let anc = decision.parent; anc; anc = anc.parent) {
-    if (!LET_FORMS.has(headOf(anc))) continue;
-    const isStar = headOf(anc) === "let*" || headOf(anc) === "letrec";
-    let found = bindingValueExpr(anc.node, curSym);
-    while (found !== undefined && isStar) {
-      const alias = symOf(found.valExpr);
-      if (alias === undefined || alias.startsWith(":") || alias === curSym) break;
-      curSym = alias;
-      const next = bindingValueExpr(anc.node, curSym);
-      if (next === undefined) break;
-      found = next;
+    const ancHead = headOf(anc);
+    if (!LET_FORMS.has(ancHead)) continue;
+    const parts = listOf(anc.node);
+    const bindingsNode = symOf(parts[1]) === undefined ? parts[1] : parts[2];
+    const entries = bindingEntries(bindingsNode);
+    let searchLimit = entries.length;
+    for (;;) {
+      let matchIdx = -1;
+      for (let i = searchLimit - 1; i >= 0; i--) {
+        if (entries[i]!.name === curSym) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx === -1) break;
+      const valExpr = entries[matchIdx]!.rest[0];
+      if (valExpr === undefined) break;
+      const alias = symOf(valExpr);
+      if (alias !== undefined && !alias.startsWith(":")) {
+        if (seenSyms.has(alias)) return undefined;
+        seenSyms.add(alias);
+        curSym = alias;
+        if (ancHead === "let") break;
+        if (ancHead === "let*") {
+          searchLimit = matchIdx;
+          continue;
+        }
+        continue;
+      }
+      const lowered = loweredOf(valExpr);
+      const producer = anc.children.find((c) => c.node === valExpr || c.node === lowered);
+      if (producer) {
+        return { value: valueById(producer.id), producerId: producer.id };
+      }
+      if (asPair(valExpr) || asPair(lowered)) return undefined;
+      return { value: peelLiteral(valExpr) };
     }
-    if (found === undefined) continue;
-    const alias = symOf(found.valExpr);
-    if (alias !== undefined && !alias.startsWith(":")) {
-      curSym = alias;
-      continue;
-    }
-    const lowered =
-      (found.valExpr as { "arrival/tagless-final/lower"?: () => unknown } | null)?.[
-        "arrival/tagless-final/lower"
-      ]?.() ?? found.valExpr;
-    if (asPair(lowered)) {
-      const producer = anc.children.find((c) => c.node === lowered);
-      // `producerId` is the invocation that computed the binding — a candidate
-      // data-input wire (drawn only when it's a rendered provenance point).
-      return producer ? { value: valueById(producer.id), producerId: producer.id } : undefined;
-    }
-    // A literal-bound symbol (`(x 0.6)`) — the value IS the literal.
-    return { value: found.valExpr };
   }
   return undefined;
 };
@@ -361,7 +345,8 @@ const fmtVal = (v: unknown): string => {
  *  test → a child invocation carries the boolean); else, for a bare-symbol test,
  *  the resolved operand value. Scheme truthiness: only `#f` is false. */
 const outcomeOf = (inv: PlainInv, testNode: unknown, valueById: (id: number) => unknown): "yes" | "no" | undefined => {
-  const child = inv.children.find((c) => c.node === testNode);
+  const loweredTest = loweredOf(testNode);
+  const child = inv.children.find((c) => c.node === testNode || c.node === loweredTest);
   if (child?.value !== undefined) return child.value === false ? "no" : "yes";
   const sym = symOf(testNode);
   if (sym !== undefined) {
@@ -374,11 +359,17 @@ const outcomeOf = (inv: PlainInv, testNode: unknown, valueById: (id: number) => 
   // Prune-proof: the taken branch actually ran, so its arm expression is a child invocation.
   // `(if TEST THEN ELSE)` → THEN ran ⇒ "yes", ELSE ran ⇒ "no". Recovers polarity for an operand
   // whose value was pruned (the same field-pluck-off-infer case the wiring gate handles).
-  if (headOf(inv) === "if") {
-    const parts = listOf(inv.node);
-    if (inv.children.some((c) => c.node === parts[2])) return "yes";
-    if (parts[3] !== undefined && inv.children.some((c) => c.node === parts[3])) return "no";
+  const head = headOf(inv);
+  const parts = listOf(inv.node);
+  if (head === "if") {
+    if (inv.children.some((c) => c.node === parts[2] || c.node === loweredOf(parts[2]))) return "yes";
+    if (parts[3] !== undefined && inv.children.some((c) => c.node === parts[3] || c.node === loweredOf(parts[3])))
+      return "no";
+    return undefined;
   }
+  const hasTakenBody = parts.slice(2).some((b) => inv.children.some((c) => c.node === b || c.node === loweredOf(b)));
+  if (head === "when" && hasTakenBody) return "yes";
+  if (head === "unless" && hasTakenBody) return "no";
   return undefined;
 };
 
@@ -404,12 +395,35 @@ const conditionOf = (
       return r === undefined ? "" : fmtVal(r.value);
     };
     // The realized condition is the test under its taken polarity: an undetermined
-    // outcome falls back to the as-written (true) form.
+    // outcome defaults to false for `unless`, true for `if`/`when`.
     const outcome = outcomeOf(inv, test, valueById);
-    return readablePolar(test, outcome !== "no", ann);
+    const taken = outcome === undefined ? head !== "unless" : outcome !== "no";
+    return readablePolar(test, taken, ann);
   }
   return undefined;
 };
+
+/** Test / scrutinee expressions inspected by a branch form (`if`, `when`, `unless`, `cond`, `case`). */
+function branchTestNodes(node: unknown): unknown[] {
+  const head = symOf(asPair(node)?.car);
+  const parts = listOf(node);
+  if (head === "if" || head === "when" || head === "unless" || head === "case") {
+    return parts[1] === undefined ? [] : [parts[1]];
+  }
+  if (head === "cond") {
+    const tests: unknown[] = [];
+    for (const cl of parts.slice(1)) {
+      const els = clauseElements(cl);
+      if (!els || els.length === 0) continue;
+      const first = els[0];
+      const name = symOf(first);
+      if (name === "else" || name === ":else") continue;
+      tests.push(first);
+    }
+    return tests;
+  }
+  return [];
+}
 
 /** The provenance set carried by a raw scheme VALUE — non-empty when it's an AValue
  *  stamped by a producer (a field-pluck off an infer, an infer result). Read
@@ -430,28 +444,22 @@ const symbolsIn = (node: unknown): string[] => {
 };
 
 /** The decision's DATA-input PRODUCERS: the invocations that computed the let-bound
- *  operands its test reads. A bare symbol `pair` or a compound `(> score 0.6)` both
- *  resolve through the enclosing lets to whichever invocation produced each operand.
- *  Every operand is, by construction, either literal-rooted (STATIC — no dataflow)
- *  or derived from an inference (then it ALWAYS carries that inference in TRANSITIVE
- *  provenance). So the caller follows provenance back to the inference origin(s)
- *  and wires from THOSE — a plumbing producer that derived from inferences still wires;
- *  a literal-only one wires nothing. */
+ *  operands its test reads. */
 export const decisionInputProducers = (
   inv: PlainInv,
   valueById: (id: number) => unknown,
 ): { sym: string; producerId: number }[] => {
-  const head = headOf(inv);
-  if (head !== "if" && head !== "when" && head !== "unless") return [];
-  const test = listOf(inv.node)[1];
-  if (test === undefined) return [];
+  const tests = branchTestNodes(inv.node);
+  if (tests.length === 0) return [];
   const out: { sym: string; producerId: number }[] = [];
   const seen = new Set<string>();
-  for (const sym of symbolsIn(test)) {
-    if (seen.has(sym)) continue;
-    seen.add(sym);
-    const r = resolveRaw(inv, sym, valueById);
-    if (r?.producerId !== undefined) out.push({ sym, producerId: r.producerId });
+  for (const test of tests) {
+    for (const sym of symbolsIn(test)) {
+      if (seen.has(sym)) continue;
+      seen.add(sym);
+      const r = resolveRaw(inv, sym, valueById);
+      if (r?.producerId !== undefined) out.push({ sym, producerId: r.producerId });
+    }
   }
   return out;
 };
@@ -534,8 +542,40 @@ export function addPointToHasse(
     }
     if (!redundant) out.push({ from: u, to: x, kind: "data" });
   }
+  out.sort((a, b) => a.from - b.from);
   reach.set(x, closure);
   return { edges: out, closure };
+}
+
+/** Build the Hasse transitive reduction over points in real DAG topological order. */
+export function buildHasse(
+  points: readonly PlainInv[],
+  upstreamOf: (p: PlainInv) => ReadonlySet<number>,
+): { edges: RegionEdge[]; reach: Map<number, Set<number>> } {
+  const sortedPoints = [...points].sort((a, b) => a.id - b.id);
+  const upById = new Map<number, ReadonlySet<number>>();
+  for (const p of sortedPoints) upById.set(p.id, upstreamOf(p));
+
+  const order: number[] = [];
+  const state = new Map<number, 1 | 2>();
+  const visit = (id: number): void => {
+    if (state.has(id)) return;
+    state.set(id, 1);
+    const ups = [...(upById.get(id) ?? EMPTY)].sort((a, b) => a - b);
+    for (const u of ups) visit(u);
+    state.set(id, 2);
+    order.push(id);
+  };
+  for (const p of sortedPoints) visit(p.id);
+
+  const reach = new Map<number, Set<number>>();
+  const edges: RegionEdge[] = [];
+  for (const id of order) {
+    const { edges: added } = addPointToHasse(id, upById.get(id)!, reach);
+    edges.push(...added);
+  }
+  edges.sort((a, b) => a.to - b.to || a.from - b.from);
+  return { edges, reach };
 }
 
 /** x's in-graph upstream origin set: ⋃ over x's children of child.provenance, origin-
@@ -696,7 +736,11 @@ function filterDecision(inv: PlainInv, applChildren: PlainInv[], ctx: RegionWalk
   const addOrigins = (ps: Iterable<number>): void => resolveInto(ps, origins);
   // Per-element: pred invocation provenance (prune-exempt for filter children).
   for (const c of applChildren) addOrigins(ctx.liveProvenanceById(c.id));
-  const argNodes = new Set(astArgs(inv.node));
+  const argNodes = new Set<unknown>();
+  for (const arg of astArgs(inv.node)) {
+    argNodes.add(arg);
+    argNodes.add(loweredOf(arg));
+  }
   const argChildren = inv.children.filter((arg) => argNodes.has(arg.node));
   // Fallback: eval'd-once args' values, DEEP — covers pred whose comparisons happened
   // outside this subtree (including compound inline collection args and bare symbol args).
@@ -738,10 +782,9 @@ function filterDecision(inv: PlainInv, applChildren: PlainInv[], ctx: RegionWalk
           return [{ kept: schemeTruth(ctx.liveValueById(c.id)) !== false, origins: [...elementOrigins] }];
         })
       : undefined;
-  // A non-point pred application never becomes a region itself — free id; if every pred
-  // application IS a provenance point, mint a non-colliding negative id below OUTPUT_ID (-1).
-  const nonPointAppl = applChildren.find((c) => !c.isProvenancePoint);
-  const id = nonPointAppl ? nonPointAppl.id : -inv.id - 2;
+  // Always mint a unique negative decision id below OUTPUT_ID (-1) so it never collides
+  // with inner predicate `if` / `fanout` / `leaf` regions.
+  const id = -inv.id - 2;
   for (const from of origins) ctx.knotInputs.push({ knot: id, from });
   return {
     kind: "decision",
@@ -786,7 +829,15 @@ function predParamOf(node: unknown): string | undefined {
   const head = pred.car as { __name__?: unknown } | null;
   if (head === null || typeof head !== "object" || head.__name__ !== "lambda") return undefined;
   const params = pred.cdr instanceof APair ? pred.cdr.car : undefined;
-  const first = params instanceof APair ? (params.car as { __name__?: unknown } | null) : undefined;
+  const first =
+    params instanceof APair
+      ? (params.car as { __name__?: unknown } | null)
+      : params !== null &&
+          typeof params === "object" &&
+          (params as { evalElements?: unknown }).evalElements === true &&
+          Array.isArray((params as { __vector__?: unknown[] }).__vector__)
+        ? ((params as { __vector__: unknown[] }).__vector__[0] as { __name__?: unknown } | null)
+        : undefined;
   return first !== null && first !== undefined && typeof first === "object" && typeof first.__name__ === "string"
     ? first.__name__
     : undefined;
@@ -815,9 +866,9 @@ export function wireBranchDecision(
     wired.add(sym);
     inputs.push(...origins);
   }
-  const testNode = listOf(inv.node)[1];
-  if (testNode !== undefined) {
-    const testChild = asPair(testNode) ? inv.children.find((c) => c.node === testNode) : undefined;
+  for (const testNode of branchTestNodes(inv.node)) {
+    const lowered = loweredOf(testNode);
+    const testChild = asPair(lowered) ? inv.children.find((c) => c.node === testNode || c.node === lowered) : undefined;
     for (const sym of symbolsIn(testNode)) {
       if (wired.has(sym)) continue;
       const symVal =
@@ -914,15 +965,12 @@ export function regionsAt(inv: PlainInv, ctx: RegionWalkCtx): Region[] {
     ];
   }
 
-  if (FANOUT.has(headOf(inv))) {
-    // Iterations = the application children (those carrying a body). The eval'd-once args
-    // (lambda, collection) are excluded TWO ways: most have no children, but an INLINE
-    // collection expression (`(filter pred (map list …))`) does — its subtree made gepa's
-    // failing-filter read `kept 6 of 11` over a 10-element collection (the 11th "element"
-    // was the collection itself, its truthy list value counted kept). An evaluated
-    // ARGUMENT is recognized by its node being one of the form's own argument ASTs;
-    // element applications' nodes are the lambda/body, never an argument position.
-    const argNodes = new Set(astArgs(inv.node));
+  if (FANOUT_OPS.has(headOf(inv))) {
+    const argNodes = new Set<unknown>();
+    for (const arg of astArgs(inv.node)) {
+      argNodes.add(arg);
+      argNodes.add(loweredOf(arg));
+    }
     const isFilter = headOf(inv) === "filter";
     const applChildren = inv.children.filter(
       (c) => (isFilter || c.children.length > 0 || c.isProvenancePoint) && !argNodes.has(c.node),
@@ -984,11 +1032,15 @@ export function regionsAt(inv: PlainInv, ctx: RegionWalkCtx): Region[] {
   // marker just says "here's where the decision was made". An arm with no rendered
   // content this time (a bare-atom route) yields nothing → no marker either.
   if (BRANCH_FORMS.has(headOf(inv)) && ctx.liveBranchScopes.has(scopeId(inv.node))) {
-    const testNode = listOf(inv.node)[1];
-    const testChild =
-      testNode !== undefined && asPair(testNode) ? inv.children.find((c) => c.node === testNode) : undefined;
-    const testRegions = testChild ? regionsAt(testChild, ctx) : [];
-    const inner = inv.children.filter((c) => c !== testChild).flatMap((c) => regionsAt(c, ctx));
+    const testChildNodes = new Set<unknown>();
+    for (const t of branchTestNodes(inv.node)) {
+      testChildNodes.add(t);
+      testChildNodes.add(loweredOf(t));
+    }
+    const testChildren = inv.children.filter((c) => testChildNodes.has(c.node));
+    const testChildSet = new Set(testChildren);
+    const testRegions = testChildren.flatMap((c) => regionsAt(c, ctx));
+    const inner = inv.children.filter((c) => !testChildSet.has(c)).flatMap((c) => regionsAt(c, ctx));
     if (inner.length === 0) return testRegions;
     // Data-in: each operand traces (through plumbing) to the inference(s) that
     // produced it. Follow the operand back to its inference origin(s) and wire those
@@ -1133,15 +1185,15 @@ export function attributeFieldEdges(edges: RegionEdge[], ctx: FinalizeCtx): Regi
     v != null && typeof (v as { valueOf?: () => unknown }).valueOf === "function"
       ? (v as { valueOf: () => unknown }).valueOf()
       : v;
-  const valuePresent = (needle: unknown, hay: unknown, depth = 0): boolean => {
+  const valuePresent = (needle: unknown, hay: unknown, depth = 0, allowSubstring = true): boolean => {
     if (depth > 6) return false;
     const n = unwrap(needle);
     const h = unwrap(hay);
     const nj = asJson(n);
     if (nj !== undefined && nj !== "null" && asJson(h) === nj) return true;
-    if (Array.isArray(h)) return h.some((e) => valuePresent(n, e, depth + 1));
-    if (h && typeof h === "object") return Object.values(h).some((e) => valuePresent(n, e, depth + 1));
-    if (typeof h === "string" && typeof n === "string" && n.length > 0) return h.includes(n);
+    if (Array.isArray(h)) return h.some((e) => valuePresent(n, e, depth + 1, allowSubstring));
+    if (h && typeof h === "object") return Object.values(h).some((e) => valuePresent(n, e, depth + 1, allowSubstring));
+    if (allowSubstring && typeof h === "string" && typeof n === "string" && n.length > 0) return h.includes(n);
     return false;
   };
   const out: RegionEdge[] = [];
@@ -1164,7 +1216,8 @@ export function attributeFieldEdges(edges: RegionEdge[], ctx: FinalizeCtx): Regi
             // value-flowed-FROM, either direction: the producer embeds into the slot (slot ⊇ producer,
             // e.g. `(list a b)`) OR a MEMBER of the producer is the slot (slot ⊆ producer, a field pluck
             // `(field a "idea")`). Both are "producer's value flows into slot k".
-            (valuePresent(producerValue, meta.inputs?.[k]) || valuePresent(meta.inputs?.[k], producerValue)),
+            (valuePresent(producerValue, meta.inputs?.[k], 0, true) ||
+              valuePresent(meta.inputs?.[k], producerValue, 0, false)),
         )
         .map(([k]) => k);
       if (fields.length > 0) {
@@ -1183,7 +1236,7 @@ export function attributeFieldEdges(edges: RegionEdge[], ctx: FinalizeCtx): Regi
     // over EVERY slot, so a producer feeding several slots (or embedded/plucked rather
     // than exactly-equal) still emits one field-qualified edge per matching slot.
     const fields = Object.entries(meta.inputs)
-      .filter(([, v]) => valuePresent(producer.value, v) || valuePresent(v, producer.value))
+      .filter(([, v]) => valuePresent(producer.value, v, 0, true) || valuePresent(v, producer.value, 0, false))
       .map(([k]) => k);
     if (fields.length > 0) {
       for (const field of fields) out.push({ ...e, field });
@@ -1345,7 +1398,7 @@ function buildRegions(snap: PlainTrace, trace: EvalTrace): RegionGraph {
   const valueById = (id: number): unknown => {
     if (valCache.has(id)) return valCache.get(id);
     const raw = liveById.get(id)?.value;
-    const v = raw === undefined ? undefined : toJS(raw);
+    const v = raw === undefined ? undefined : peelSnapshotValue(raw);
     valCache.set(id, v);
     return v;
   };
@@ -1386,14 +1439,10 @@ function buildRegions(snap: PlainTrace, trace: EvalTrace): RegionGraph {
     return live ? trace.symbolValues.get(live) : undefined;
   };
 
-  // Edges (Hasse transitive reduction) over the points, in ascending id order.
-  const reach = new Map<number, Set<number>>();
-  const edges: RegionEdge[] = [];
-  for (const x of [...points].sort((a, b) => a.id - b.id)) {
-    const up = upstreamOfPoint(x, pointIds, liveById.get(x.id)?.symbolContributions);
-    const { edges: added } = addPointToHasse(x.id, up, reach);
-    edges.push(...added);
-  }
+  // Edges (Hasse transitive reduction) over the points in real DAG topological order.
+  const { edges, reach } = buildHasse(points, (x) =>
+    upstreamOfPoint(x, pointIds, liveById.get(x.id)?.symbolContributions),
+  );
 
   // Recursion + branch-liveness signals.
   const { loopBodies } = recursionSignals(snap.invocations);

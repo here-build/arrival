@@ -35,11 +35,12 @@
  * Distinguishing parallel-region-within-loop-region needs a mark hierarchy and
  * is a v1 follow-up; this v0 is the flat collapsed causal DAG.
  */
-import type { APair, ASymbol } from "@here.build/arrival/reflect-internals";
+import type { APair } from "@here.build/arrival/reflect-internals";
 import type { SchemeValue } from "@here.build/arrival";
 
 import { carrierFieldEdges } from "./carrier-fields.js";
-import { snapshotTrace, type PlainInv, type EvalTrace } from "@here.build/arrival/provenance";
+import { effectivePointSite } from "./forms.js";
+import { isSymbol, snapshotTrace, symSourceName, type PlainInv, type EvalTrace } from "@here.build/arrival/provenance";
 
 export type EdgeKind = "forward" | "loopback";
 
@@ -90,11 +91,7 @@ export interface Statechart {
  *  to `"?"` for shapes without a symbol head (rare for tracked infer nodes). */
 function leadingSymbol(node: APair<SchemeValue, SchemeValue>): string {
   const head = (node as { car: unknown }).car;
-  if (head !== null && typeof head === "object" && "__name__" in head) {
-    const name = (head as ASymbol as { __name__: unknown }).__name__;
-    if (typeof name === "string") return name;
-  }
-  return "?";
+  return isSymbol(head) ? symSourceName(head) : "?";
 }
 
 /**
@@ -124,9 +121,8 @@ function resolvePoint(points: Map<number, PlainInv>, u: number): { origin: numbe
  * step 5 is unchanged.
  */
 export function traceToStatechart(trace: EvalTrace, opts: { fieldEdges?: Map<string, Set<string>> } = {}): Statechart {
-  // De-proxy the observable trace into plain data once; everything below runs on
-  // plain Sets/arrays (no MobX per-read cost). The single read pass inside
-  // snapshotTrace is the reactive boundary the React observer tracks for live-fill.
+  // Snapshot the trace into plain Sets/arrays once so the traversal below reads an
+  // immutable view decoupled from any in-flight trace mutations.
   const snap = snapshotTrace(trace);
 
   // 1. Gather every provenance-point invocation, indexed by id.
@@ -162,25 +158,36 @@ export function traceToStatechart(trace: EvalTrace, opts: { fieldEdges?: Map<str
     upstream.set(id, ups);
   }
 
-  // 3. Lamport layer per invocation = longest upstream chain. The id order is a
-  //    valid topological order (an infer's id is minted after every infer it can
-  //    depend on), so a single ascending-id pass resolves all longest paths.
+  // 3. Lamport layer per invocation = longest upstream chain in real DAG
+  //    topological order (note: enter-minted `id` runs outer→inner on nested
+  //    calls, opposite of dataflow, so ascending `id` cannot be used).
   const layerOf = new Map<number, number>();
-  for (const id of [...points.keys()].sort((a, b) => a - b)) {
+  const visitState = new Map<number, 1 | 2>(); // 1 = active path (cycle guard), 2 = done
+  const computeLayer = (id: number): number => {
+    const cached = layerOf.get(id);
+    if (cached !== undefined) return cached;
+    if (visitState.get(id) === 1) return 0;
+    visitState.set(id, 1);
     let layer = 0;
-    for (const u of upstream.get(id)!) layer = Math.max(layer, (layerOf.get(u) ?? 0) + 1);
+    for (const u of upstream.get(id)!) {
+      if (visitState.get(u) === 1) continue;
+      layer = Math.max(layer, computeLayer(u) + 1);
+    }
+    visitState.set(id, 2);
     layerOf.set(id, layer);
-  }
+    return layer;
+  };
+  for (const id of [...points.keys()].sort((a, b) => a - b)) computeLayer(id);
 
-  // 4. Collapse by Pair identity → one cell per AST node. Representative = lowest
-  //    id; cell layer = lowest member layer (where the construct first fires).
+  // 4. Collapse by Pair identity (projected via effectivePointSite for `.prompt`
+  //    points) → one cell per AST node. Representative = lowest id; cell layer = lowest member layer.
   const cellByNode = new Map<
     APair<SchemeValue, SchemeValue>,
     { rep: number; count: number; layer: number; label: string }
   >();
   const cellIdOf = new Map<number, number>(); // invocation id → representative id
   for (const [id, inv] of points) {
-    const node = inv.node;
+    const node = effectivePointSite(inv).node;
     let cell = cellByNode.get(node);
     if (!cell) {
       cell = { rep: id, count: 0, layer: layerOf.get(id)!, label: leadingSymbol(node) };
@@ -190,7 +197,7 @@ export function traceToStatechart(trace: EvalTrace, opts: { fieldEdges?: Map<str
     if (id < cell.rep) cell.rep = id;
     cell.layer = Math.min(cell.layer, layerOf.get(id)!);
   }
-  for (const [id, inv] of points) cellIdOf.set(id, cellByNode.get(inv.node)!.rep);
+  for (const [id, inv] of points) cellIdOf.set(id, cellByNode.get(effectivePointSite(inv).node)!.rep);
 
   const nodes: ChartNode[] = [...cellByNode.values()].map((c) => ({
     id: c.rep,
@@ -222,7 +229,6 @@ export function traceToStatechart(trace: EvalTrace, opts: { fieldEdges?: Map<str
     const to = cellIdOf.get(id)!;
     for (const u of ups) {
       const from = cellIdOf.get(u)!;
-      if (from === to && layerByCell.get(from) === layerByCell.get(to)) continue; // intra-cell, not a loop
       const key = `${from}>${to}`;
       if (seen.has(key)) continue;
       seen.add(key);

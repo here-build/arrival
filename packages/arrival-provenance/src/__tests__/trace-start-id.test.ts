@@ -2,7 +2,7 @@ import { execState } from "@here.build/arrival";
 import { describe, expect, it } from "vitest";
 import { EvalTrace } from "../trace.js";
 
-describe("observable EvalTrace forwards the core constructor params", () => {
+describe("EvalTrace forwards the core constructor params", () => {
   it("startId floors the minted invocation ids", async () => {
     const trace = new EvalTrace(1000, 100);
     await execState("(+ 1 2)", { tap: trace });

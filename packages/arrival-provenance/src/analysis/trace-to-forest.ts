@@ -8,8 +8,8 @@
  * children *through* the plumbing. Meaningful (the chosen box vocabulary,
  * scheme "A" + promotable defines):
  *   - provenance points (infer/query) — repeated `leaf` boxes
- *   - recognized control forms — map/filter/for-each (unfold), reduce/fold
- *     (fold), cond/case/when/unless (dnf)
+ *   - recognized control forms — map/filter/for-each/vector-map/mapcat (unfold),
+ *     reduce/fold (fold), cond/case/when/unless (dnf)
  *   - self-recursion — the BODY of a self-recursive function (loop), ×K iters
  *   - promoted user `define`s — opted-in via `opts.promoted` (suggested/forced)
  * User function calls are otherwise TRANSPARENT (their children re-parent up).
@@ -23,27 +23,24 @@
  *
  * Ids are STRUCTURAL (`head@line:col`) so the layout is stable across runs
  * (for stability) — not derived from iteration order.
- *
- * v1 approximations (documented, not hidden):
- *   - `localBits` is a proxy (count of a representative instance's immediate
- *     plumbing children); `distinctShapes` defaults to 1 (structural shape-class
- *     detection across instances is the next step).
- *   - Loop bodies nest correctly: the loop box is the recursive function's BODY
- *     scope — entered ×K, including the first call — so the per-iteration work
- *     nests under one box (see the loop-detection comment below).
- *   - Accessor macros (`field`/`@`) expand to a `cond` the classifier currently
- *     sees as a dnf box (minor noise; refine by skipping macro-internal forms).
  */
-import { headOf, scopeId, snapshotTrace, type PlainInv, type EvalTrace } from "@here.build/arrival/provenance";
+import {
+  chain,
+  clauseElements,
+  headOf,
+  isPair,
+  isSymbol,
+  scopeId,
+  snapshotTrace,
+  symSourceName,
+  type EvalTrace,
+  type PlainInv,
+} from "@here.build/arrival/provenance";
 
-// scopeId lives in a cycle-neutral leaf (scope-id.ts) — trace-snapshot needs it too, and
-// trace-to-forest imports trace-snapshot, so a reverse import would close a loop. Re-exported
-// here so downstream `from "./trace-to-forest.js"` importers keep the same surface.
+import { BRANCH_FORMS, CONTROL_TYPE, STRUCTURAL_FORMS, effectivePointSite, loweredOf } from "./forms.js";
 
-// CandidateBox/BoxType describe the forest's own vocabulary (the candidate boxes
-// this module produces for the MDL collapse optimizer to decide over) — they live
-// here, not in mdl-collapse.ts, so the primitive layer (this file) doesn't type-import
-// from the analysis layer (mdl-collapse.ts). mdl-collapse.ts imports them back.
+export { STRUCTURAL_FORMS } from "./forms.js";
+
 export type BoxType = "unfold" | "loop" | "dnf" | "fold" | "leaf";
 
 /** A collapse/expand verdict for a candidate box — the shape `CandidateBox.force`
@@ -78,66 +75,6 @@ export interface CandidateBox {
   children: CandidateBox[];
 }
 
-const CONTROL_TYPE: Record<string, BoxType> = {
-  map: "unfold",
-  filter: "unfold",
-  "for-each": "unfold",
-  reduce: "fold",
-  fold: "fold",
-  "fold-left": "fold",
-  "fold-right": "fold",
-  cond: "dnf",
-  case: "dnf",
-  when: "dnf",
-  unless: "dnf",
-};
-
-/** Non-control special forms — binding/sequencing/branching machinery that is
- *  never a user box, and (crucially) must be excluded from loop detection: a
- *  recursive function's body re-enters its `let`/`if`/`begin` every iteration,
- *  so "any same-Pair ancestor" would mistake those for loops. A loop is a
- *  recursive APPLICATION, not a special form. (cond/case/when/unless are NOT
- *  here — they're dnf control forms.) */
-export const STRUCTURAL_FORMS = new Set([
-  "let",
-  "let*",
-  "letrec",
-  "if",
-  "begin",
-  "lambda",
-  "define",
-  "and",
-  "or",
-  "quote",
-  "quasiquote",
-  "set!",
-]);
-
-// ── Static tail-recursion detection ──────────────────────────────────────────
-// `hasSelfAncestor` can only call a function a loop AFTER it has recursed at least
-// once — which, when the recursive arg is an async `(infer …)`, is not until the
-// CURRENT iteration finishes. So a streaming loop renders with no container until
-// its successor fires, then snaps into one (for stability: the structure
-// must not reshape mid-run). The fix is static: a function whose body tail-calls
-// ITSELF is a loop the moment it's defined — knowable from the AST, before any
-// iteration runs. We read it straight off the `(define …)` forms in the trace.
-
-interface PairLike {
-  car: unknown;
-  cdr: unknown;
-}
-const isPair = (v: unknown): v is PairLike => v !== null && typeof v === "object" && "car" in v && "cdr" in v;
-const symName = (v: unknown): string | null =>
-  v !== null && typeof v === "object" && "__name__" in v && typeof (v as { __name__: unknown }).__name__ === "string"
-    ? (v as { __name__: string }).__name__
-    : null;
-/** Proper-list elements of a Pair chain (stops at a non-pair cdr). */
-const listOf = (p: unknown): unknown[] => {
-  const out: unknown[] = [];
-  for (let cur = p; isPair(cur); cur = cur.cdr) out.push(cur.car);
-  return out;
-};
-
 /** Does `form`, evaluated in tail position, tail-call `fname`? Walks only the tail
  *  arms of the structural forms (R7RS §3.5): the chosen-arm of `if`/`cond`, the
  *  last form of `begin`/`let*`/`when`/`and`/…; a bare application in tail position
@@ -145,16 +82,31 @@ const listOf = (p: unknown): unknown[] => {
  *  a self-call there grows the stack but is still detected dynamically. */
 function tailCallsSelf(form: unknown, fname: string): boolean {
   if (!isPair(form)) return false;
-  const items = listOf(form);
-  const head = symName(form.car);
-  const last = (xs: unknown[]): boolean => xs.length > 0 && tailCallsSelf(xs.at(-1), fname);
+  const items = chain(form);
+  const head = isSymbol(form.car) ? symSourceName(form.car) : null;
+  const last = (xs: readonly unknown[]): boolean => xs.length > 0 && tailCallsSelf(xs.at(-1), fname);
   switch (head) {
     case "if": // (if c then else) — both arms are tail
       return tailCallsSelf(items[2], fname) || tailCallsSelf(items[3], fname);
-    case "cond": // each clause's last expr is tail
-      return items.slice(1).some((cl) => last(listOf(cl)));
-    case "case": // (case key (datums expr…)…) — each clause body's last is tail
-      return items.slice(2).some((cl) => last(listOf(cl).slice(1)));
+    case "cond": // each clause's last expr (or `=> proc`) is tail, bracket clauses included
+      return items.slice(1).some((cl) => {
+        const els = clauseElements(cl);
+        if (!els || els.length === 0) return false;
+        if (els.length === 3 && isSymbol(els[1]) && symSourceName(els[1]) === "=>") {
+          return isSymbol(els[2]) && symSourceName(els[2]) === fname;
+        }
+        return last(els);
+      });
+    case "case": // (case key (datums expr…)…) — each clause body's last (or `=> proc`) is tail
+      return items.slice(2).some((cl) => {
+        const els = clauseElements(cl);
+        if (!els || els.length <= 1) return false;
+        const body = els.slice(1);
+        if (body.length === 2 && isSymbol(body[0]) && symSourceName(body[0]) === "=>") {
+          return isSymbol(body[1]) && symSourceName(body[1]) === fname;
+        }
+        return last(body);
+      });
     case "begin":
     case "when":
     case "unless":
@@ -163,7 +115,8 @@ function tailCallsSelf(form: unknown, fname: string): boolean {
       return last(items.slice(1));
     case "let":
     case "let*":
-    case "letrec": // (let [name] bindings body…) — the LAST body form is tail
+    case "letrec":
+    case "letrec*": // (let [name] bindings body…) — the LAST body form is tail
       return last(items);
     default:
       return head === fname; // a tail-position application of the function itself
@@ -176,14 +129,14 @@ function tailCallsSelf(form: unknown, fname: string): boolean {
  *  Returns null for anything that isn't a function define. */
 function defineShape(node: unknown): { fname: string; body: unknown[] } | null {
   if (headOf(node) !== "define") return null;
-  const [, target, ...rest] = listOf(node);
+  const [, target, ...rest] = chain(node);
   if (isPair(target)) {
-    const fname = symName(target.car);
+    const fname = isSymbol(target.car) ? symSourceName(target.car) : null;
     return fname ? { fname, body: rest } : null;
   }
-  const fname = symName(target);
-  if (fname && isPair(rest[0]) && symName((rest[0] as PairLike).car) === "lambda") {
-    return { fname, body: listOf(rest[0]).slice(2) };
+  const fname = isSymbol(target) ? symSourceName(target) : null;
+  if (fname && isPair(rest[0]) && isSymbol(rest[0].car) && symSourceName(rest[0].car) === "lambda") {
+    return { fname, body: chain(rest[0]).slice(2) };
   }
   return null;
 }
@@ -200,12 +153,7 @@ export function staticRecursiveHeads(invs: PlainInv[]): Set<string> {
 }
 
 /** The exact body-form Pairs of statically-recursive functions — the scopes a loop
- *  re-enters each iteration. This is the PRECISE loop-body set: unlike "any child
- *  of a recursive-head call" (which also catches the recursive call's ARGUMENT
- *  evaluations, e.g. `(loop (next x) …)`'s `(next x)`), the body Pair is exactly
- *  what the function evaluates per call, shared by identity across every iteration
- *  INCLUDING the first. The evaluator runs the literal body Pair from the source,
- *  so its runtime invocation node is identity-equal to these AST Pairs. */
+ *  re-enters each iteration. */
 export function staticLoopBodyScopes(invs: PlainInv[]): Set<object> {
   const scopes = new Set<object>();
   for (const inv of invs) {
@@ -222,48 +170,44 @@ export interface ForestOptions {
   promoted?: Map<string, "suggested" | "forced">;
 }
 
+function lcaPrefix(chains: readonly (readonly object[])[]): object | null {
+  if (chains.length === 0) return null;
+  let minLen = chains[0]!.length;
+  for (let i = 1; i < chains.length; i++) {
+    if (chains[i]!.length < minLen) minLen = chains[i]!.length;
+  }
+  let shared = 0;
+  while (shared < minLen) {
+    const cand = chains[0]![shared]!;
+    if (chains.every((c) => c[shared] === cand)) shared++;
+    else break;
+  }
+  return shared > 0 ? chains[0]![shared - 1]! : null;
+}
+
+function argAstNodes(node: unknown): Set<unknown> {
+  const set = new Set<unknown>();
+  if (!isPair(node)) return set;
+  for (const arg of chain(node.cdr)) {
+    set.add(arg);
+    set.add(loweredOf(arg));
+  }
+  return set;
+}
+
 export function traceToForest(trace: EvalTrace, opts: ForestOptions = {}): CandidateBox[] {
   const promoted = opts.promoted ?? new Map<string, "suggested" | "forced">();
-
-  // Snapshot the live trace once; the classification passes below then walk
-  // plain parent/children/node refs on an immutable copy. Signature unchanged.
   const all: PlainInv[] = snapshotTrace(trace).invocations;
 
-  // A loop = a self-recursive function. We box its BODY (the lambda-body scope,
-  // entered once per iteration — INCLUDING the first, top-level call), NOT the
-  // recursive call-site. The body Pair telescopes all K iterations into one ×K
-  // box and the per-iteration work (map / infer / …) nests under it; boxing the
-  // call-site instead would fire only K−1 times and orphan the first iteration's
-  // body at root (the trace shape: `loop`-call ⊃ `let`-body ⊃ {work, `if` ⊃
-  // recursive `loop`-call ⊃ `let`-body ⊃ …}).
-  //
-  // Two steps:
-  //  1. recursive functions — a (non-structural) APPLICATION whose Pair recurs on
-  //     its own ancestor chain; its head names the recursive function.
-  //  2. loop bodies — a re-entrant scope whose PARENT is a recursive-function
-  //     application (the form that function evaluates each call). The first,
-  //     top-level body entry isn't itself re-entrant but shares the body Pair, so
-  //     it joins the same box via grouping. Works for tail- AND stack-recursion
-  //     (the body Pair is entered K times either way; multiplicity collapses it).
   const hasSelfAncestor = (inv: PlainInv): boolean => {
     for (let p = inv.parent; p; p = p.parent) if (p.node === inv.node) return true;
     return false;
   };
-  // Recursive-function heads come from TWO sources, unioned: the static AST scan
-  // (`staticRecursiveHeads`) knows a function loops the moment it's defined — so a
-  // streaming loop boxes from iteration 0, before its successor fires; the dynamic
-  // `hasSelfAncestor` scan catches anything the static reader misses (e.g. mutual
-  // recursion, or a loop the define-form heuristic doesn't match).
   const recursiveFnHeads = staticRecursiveHeads(all);
   for (const inv of all) {
     if (STRUCTURAL_FORMS.has(headOf(inv.node))) continue;
     if (hasSelfAncestor(inv)) recursiveFnHeads.add(headOf(inv.node));
   }
-  // Loop body scopes, two sources. The STATIC set is the exact body Pairs of
-  // statically-recursive defines — present from iteration 0 (box midway, not only
-  // on completion) without mis-tagging the recursive call's argument evaluations.
-  // The DYNAMIC rule (parent is a recursive call AND the body re-entered) covers
-  // loops the static reader can't see (mutual recursion).
   const loopScopes = staticLoopBodyScopes(all);
   for (const inv of all) {
     if (inv.parent && hasSelfAncestor(inv) && recursiveFnHeads.has(headOf(inv.parent.node))) {
@@ -271,47 +215,120 @@ export function traceToForest(trace: EvalTrace, opts: ForestOptions = {}): Candi
     }
   }
 
-  const meaningful = (inv: PlainInv): boolean =>
-    inv.isProvenancePoint ||
-    headOf(inv.node) in CONTROL_TYPE ||
-    promoted.has(headOf(inv.node)) ||
-    loopScopes.has(inv.node as object);
+  const isContainer = (inv: PlainInv): boolean =>
+    headOf(inv.node) in CONTROL_TYPE || promoted.has(headOf(inv.node)) || loopScopes.has(inv.node as object);
 
-  // Box-parent: nearest ancestor that is meaningful AND a DIFFERENT scope —
-  // skipping same-scope ancestors collapses self-recursion into one loop box.
-  const boxParent = (inv: PlainInv): object | null => {
-    for (let p = inv.parent; p; p = p.parent) {
-      if (meaningful(p) && p.node !== inv.node) return p.node as object;
+  const meaningful = (inv: PlainInv): boolean => inv.isProvenancePoint || isContainer(inv);
+
+  // Container ancestor chain for one invocation (outermost-first, skipping non-container
+  // provenance points and `keyNode` itself).
+  const containerChain = (inv: PlainInv, keyNode: object): object[] => {
+    const start = effectivePointSite(inv).parent;
+    const raw: object[] = [];
+    for (let p = start; p; p = p.parent) {
+      if (p.node !== keyNode && isContainer(p)) raw.push(p.node as object);
     }
-    return null;
+    raw.reverse();
+    const out: object[] = [];
+    const seen = new Set<object>();
+    for (const node of raw) {
+      if (!seen.has(node)) {
+        seen.add(node);
+        out.push(node);
+      }
+    }
+    return out;
   };
 
-  // Group meaningful invocations by scope (Pair identity).
-  const groups = new Map<object, PlainInv[]>();
+  interface Group {
+    invs: PlainInv[];
+    scope: string;
+    container: boolean;
+  }
+  const groups = new Map<object, Group>();
   for (const inv of all) {
     if (!meaningful(inv)) continue;
-    const g = groups.get(inv.node as object);
-    if (g) g.push(inv);
-    else groups.set(inv.node as object, [inv]);
+    const site = effectivePointSite(inv);
+    const keyNode = site.node as object;
+    const g = groups.get(keyNode);
+    if (g) {
+      g.invs.push(inv);
+      if (isContainer(inv)) g.container = true;
+    } else {
+      groups.set(keyNode, { invs: [inv], scope: site.scope, container: isContainer(inv) });
+    }
   }
 
-  const occ = (scope: object): number => groups.get(scope)?.length ?? 0;
+  const occ = (scope: object): number => groups.get(scope)?.invs.length ?? 0;
   const parentOf = new Map<object, object | null>();
-  for (const [scope, invs] of groups) parentOf.set(scope, boxParent(invs[0]!));
+  for (const [scope, g] of groups) {
+    parentOf.set(scope, lcaPrefix(g.invs.map((inv) => containerChain(inv, scope))));
+  }
+  // Break any mutual-recursion cycle in parentOf by lifting the back-link to root.
+  for (const [scope] of groups) {
+    const visited = new Set<object>([scope]);
+    let cur = parentOf.get(scope) ?? null;
+    while (cur !== null) {
+      if (visited.has(cur)) {
+        parentOf.set(scope, null);
+        break;
+      }
+      visited.add(cur);
+      cur = parentOf.get(cur) ?? null;
+    }
+  }
 
-  // Build a box per scope.
+  // Structural topology signature for one instance (pure AST/scope shape, zero values).
+  const shapeSig = (inst: PlainInv, rootScope: object): string => {
+    const tokens: string[] = [];
+    const walk = (n: PlainInv): void => {
+      for (const c of n.children) {
+        if (c.node === rootScope) continue;
+        if (meaningful(c)) {
+          tokens.push(effectivePointSite(c).scope);
+          continue;
+        }
+        if (BRANCH_FORMS.has(headOf(c.node))) {
+          tokens.push(`{${scopeId(c.node)}`);
+          walk(c);
+          tokens.push("}");
+          continue;
+        }
+        walk(c);
+      }
+    };
+    walk(inst);
+    return tokens.join(",");
+  };
+
   const boxes = new Map<object, CandidateBox>();
-  for (const [scope, invs] of groups) {
-    const rep = invs[0]!;
+  for (const [scope, g] of groups) {
+    const rep = g.invs[0]!;
     const head = headOf(scope);
     const type: BoxType = loopScopes.has(scope) ? "loop" : (CONTROL_TYPE[head] ?? "leaf");
     const mode = promoted.get(head);
+
+    let distinctShapes = 1;
+    if (g.container) {
+      const ctrl = CONTROL_TYPE[head];
+      const instances =
+        ctrl === "unfold" || ctrl === "fold"
+          ? g.invs.flatMap((inv) => {
+              const args = argAstNodes(inv.node);
+              return inv.children.filter((c) => !args.has(c.node));
+            })
+          : g.invs;
+      if (instances.length > 1) {
+        distinctShapes = Math.max(1, new Set(instances.map((inst) => shapeSig(inst, scope))).size);
+      }
+    }
+
     boxes.set(scope, {
-      id: scopeId(scope),
+      id: g.scope,
       type,
       n: 1, // filled below once parent occurrences are known
       localBits: 1 + rep.children.filter((c) => !meaningful(c)).length,
-      distinctShapes: 1,
+      distinctShapes,
       ...(mode === "forced" ? { force: "collapsed" as const } : {}),
       children: [],
     });
@@ -327,5 +344,61 @@ export function traceToForest(trace: EvalTrace, opts: ForestOptions = {}): Candi
     if (parentBox) parentBox.children.push(box);
     else roots.push(box);
   }
+
+  // Derive boundaryPorts per region box from point-to-point causal crossings.
+  const ancestorsOf = new Map<string, string[]>();
+  const regions = new Set<CandidateBox>();
+  const walkAnc = (box: CandidateBox, ancestors: string[]): void => {
+    ancestorsOf.set(box.id, ancestors);
+    const isReg = box.type !== "leaf" && box.children.length > 0;
+    if (isReg) regions.add(box);
+    const nextAnc = isReg ? [...ancestors, box.id] : ancestors;
+    for (const child of box.children) walkAnc(child, nextAnc);
+  };
+  for (const r of roots) walkAnc(r, []);
+
+  if (regions.size > 0) {
+    const pointScopeById = new Map<number, string>();
+    const points: PlainInv[] = [];
+    for (const inv of all) {
+      if (inv.isProvenancePoint) {
+        points.push(inv);
+        pointScopeById.set(inv.id, effectivePointSite(inv).scope);
+      }
+    }
+    const symbolsOf = new Map<number, Iterable<ReadonlySet<number>>>();
+    for (const rec of trace.records.values()) {
+      for (const inv of rec.bindings) {
+        if (inv.isProvenancePoint && inv.symbolContributions) symbolsOf.set(inv.id, inv.symbolContributions);
+      }
+    }
+    const entrance = new Map<string, Set<string>>();
+    const exit = new Map<string, Set<string>>();
+    const addPort = (map: Map<string, Set<string>>, reg: string, producer: string): void => {
+      (map.get(reg) ?? map.set(reg, new Set<string>()).get(reg)!).add(producer);
+    };
+    for (const inv of points) {
+      const toScope = pointScopeById.get(inv.id);
+      if (toScope === undefined) continue;
+      const toAnc = ancestorsOf.get(toScope) ?? [];
+      const toSet = new Set(toAnc);
+      const take = (u: number): void => {
+        if (u === inv.id) return;
+        const fromScope = pointScopeById.get(u);
+        if (fromScope === undefined) return;
+        const fromAnc = ancestorsOf.get(fromScope) ?? [];
+        const fromSet = new Set(fromAnc);
+        for (const r of toAnc) if (!fromSet.has(r)) addPort(entrance, r, fromScope);
+        for (const r of fromAnc) if (!toSet.has(r)) addPort(exit, r, fromScope);
+      };
+      for (const ch of inv.children) for (const u of ch.provenance) take(u);
+      for (const s of symbolsOf.get(inv.id) ?? []) for (const u of s) take(u);
+    }
+    for (const reg of regions) {
+      const count = (entrance.get(reg.id)?.size ?? 0) + (exit.get(reg.id)?.size ?? 0);
+      if (count > 0) reg.boundaryPorts = count;
+    }
+  }
+
   return roots;
 }

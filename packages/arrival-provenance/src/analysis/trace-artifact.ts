@@ -45,7 +45,9 @@ export class TraceArtifactVersionError extends ArrivalError {
     public readonly maxVersion: number,
   ) {
     super(
-      `Trace artifact version ${version} is newer than this visualizer supports (${maxVersion}). Update the visualizer.`,
+      typeof version === "number" && Number.isFinite(version) && version > maxVersion
+        ? `Trace artifact version ${version} is newer than this visualizer supports (${maxVersion}). Update the visualizer.`
+        : `Invalid trace artifact version ${String(version)}: expected an integer in 1..${maxVersion}.`,
     );
   }
 }
@@ -72,42 +74,101 @@ export interface TraceArtifact {
   graph: RegionGraph;
 }
 
+function cloneFallback<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== "object") return value;
+  const hit = seen.get(value);
+  if (hit !== undefined) return hit as T;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (const item of value) out.push(cloneFallback(item, seen));
+    return out as T;
+  }
+  if (value instanceof Date) return new Date(value) as T;
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags) as T;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
+  const out: Record<string, unknown> = {};
+  seen.set(value, out);
+  for (const key of Object.keys(value)) {
+    out[key] = cloneFallback((value as Record<string, unknown>)[key], seen);
+  }
+  return out as T;
+}
+
+function clonePlain<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    return cloneFallback(value);
+  }
+}
+
 /**
- * Own the region tree so later live-trace mutation cannot touch the artifact.
- * Values/meta are already plain; only fanout nesting needs structural copy.
+ * Own the region tree deeply so later mutation cannot touch the artifact or alias nested
+ * payload/metadata across builds.
  */
 function cloneRegion(region: Region): Region {
   switch (region.kind) {
     case "fanout":
-      return { ...region, iterations: region.iterations.map((body) => body.map(cloneRegion)) };
+      return {
+        ...region,
+        stages: region.stages.map((s) => ({ ...s })),
+        iterations: region.iterations.map((body) => body.map(cloneRegion)),
+        inputs: region.inputs.map((p) => ({ ...p })),
+        outputs: region.outputs.map((p) => ({ ...p })),
+      };
     case "leaf":
+      return {
+        ...region,
+        ...(region.meta === undefined ? {} : { meta: clonePlain(region.meta) }),
+        ...(region.value === undefined ? {} : { value: clonePlain(region.value) }),
+      };
     case "output":
+      return {
+        ...region,
+        value: clonePlain(region.value),
+      };
     case "decision":
-      return { ...region };
+      return {
+        ...region,
+        ...(region.verdicts === undefined
+          ? {}
+          : { verdicts: region.verdicts.map((v) => ({ kept: v.kept, origins: [...v.origins] })) }),
+      };
   }
 }
 
 /**
  * Emit a `TraceArtifact` from a finished `EvalTrace`. Graph construction
- * (`traceToRegions` → `snapshotTrace`) already exited the membrane; this only
- * versions + owns the tree. The only emitter-side format-aware function.
+ * (`traceToRegions` → `snapshotTrace`) already exited the membrane; this versions and
+ * deeply clones the tree/edges/warnings. The only emitter-side format-aware function.
  */
 export function serializeTrace(trace: EvalTrace): TraceArtifact {
   const graph = traceToRegions(trace);
   return {
     version: TRACE_PROTOCOL_VERSION,
-    graph: { ...graph, roots: graph.roots.map(cloneRegion) },
+    graph: {
+      roots: graph.roots.map(cloneRegion),
+      edges: graph.edges.map((e) => ({ ...e })),
+      warnings: [...graph.warnings],
+    },
   };
 }
 
 /**
  * Read a `TraceArtifact` into the `{ graph }` the visualizer mounts. The only
  * consumer-side format-aware function: gate on `version` here so the renderer
- * never branches on the wire shape. A future major-version artifact is rejected
- * loudly rather than rendered wrong.
+ * never branches on the wire shape. Any non-integer, out-of-range, or future
+ * version is rejected loudly rather than rendered wrong.
  */
 export function loadTraceArtifact(artifact: TraceArtifact): { graph: RegionGraph } {
-  if (artifact.version > TRACE_PROTOCOL_VERSION) {
+  if (
+    typeof artifact.version !== "number" ||
+    !Number.isInteger(artifact.version) ||
+    artifact.version < 1 ||
+    artifact.version > TRACE_PROTOCOL_VERSION
+  ) {
     throw new TraceArtifactVersionError(artifact.version, TRACE_PROTOCOL_VERSION);
   }
   // v1 is the floor — no older format exists to migrate from yet. When one does,

@@ -16,8 +16,9 @@
  * boundary, computed once — not elk-layout's "lift each edge to the nearest visible
  * ancestor" heuristic.
  */
+import { effectivePointSite } from "./forms.js";
 import { traceToStatechart } from "./statechart.js";
-import { snapshotTrace, type PlainInv, scopeId, type EvalTrace } from "@here.build/arrival/provenance";
+import { snapshotTrace, type PlainInv, type EvalTrace } from "@here.build/arrival/provenance";
 import { traceToForest, type CandidateBox } from "./trace-to-forest.js";
 
 export interface RegionBoundary {
@@ -47,7 +48,7 @@ export function regionBoundariesFromEdges(
   const regions = new Set<string>();
   const walk = (box: CandidateBox, ancestors: string[]): void => {
     ancestorsOf.set(box.id, ancestors);
-    const isRegion = box.children.length > 0;
+    const isRegion = box.type !== "leaf" && box.children.length > 0;
     if (isRegion) regions.add(box.id);
     const childAncestors = isRegion ? [...ancestors, box.id] : ancestors;
     for (const child of box.children) walk(child, childAncestors);
@@ -89,7 +90,7 @@ export function regionBoundaries(trace: EvalTrace): RegionBoundary[] {
   for (const e of chart.edges) {
     const from = invById.get(e.from);
     const to = invById.get(e.to);
-    if (from && to) edges.push({ from: scopeId(from.node), to: scopeId(to.node) });
+    if (from && to) edges.push({ from: effectivePointSite(from).scope, to: effectivePointSite(to).scope });
   }
   return regionBoundariesFromEdges(forest, edges);
 }

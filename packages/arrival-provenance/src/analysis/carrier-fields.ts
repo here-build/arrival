@@ -27,9 +27,16 @@
  * keyword-only runtime `accessorField` (trace.ts) recognizes nothing — the carrier is the faithful side.
  */
 import {
+  bindingEntries,
+  chain,
   classify,
+  clauseElements,
   fieldResolve,
+  headOf,
+  isPair,
+  isSymbol,
   slotsOf,
+  symSourceName,
   type Bindings,
   type Classifier,
   type LineageNode,
@@ -38,13 +45,11 @@ import {
   type Invocation,
 } from "@here.build/arrival/provenance";
 
+import { FANOUT_OPS, LET_FORMS, loweredOf } from "./forms.js";
+
 // The AST type `classify` actually accepts — derived from its own signature (via indexed
 // access) rather than named, so this file never needs to import the value union directly.
 type Ast = Parameters<typeof classify>[0];
-
-/** Structural pair test — local, so the reader needs no `is_pair` import (mirrors statechart.ts). */
-const isPair = (v: unknown): v is { readonly car: Ast; readonly cdr: Ast } =>
-  v !== null && typeof v === "object" && "car" in v && "cdr" in v;
 
 /** The operand expressions of a call AST `(head a b c)` → `[a, b, c]`. */
 export function operandsOf(node: unknown): Ast[] {
@@ -65,6 +70,7 @@ function hasKeywordField(n: LineageNode): boolean {
     case "field":
       return "field" in n.step || hasKeywordField(n.child);
     case "pipe":
+    case "transparent":
       return hasKeywordField(n.child);
     case "closure":
       return hasKeywordField(n.body);
@@ -74,6 +80,8 @@ function hasKeywordField(n: LineageNode): boolean {
       return hasKeywordField(n.selector) || n.arms.some(hasKeywordField);
     case "merge":
     case "opaque":
+    case "sink":
+    case "binder":
       return n.children.some(hasKeywordField);
     default:
       return false; // leaf / source / literal
@@ -94,6 +102,7 @@ function collectFieldNodes(n: LineageNode, out: LineageNode[] = []): LineageNode
       collectFieldNodes(n.child, out);
       break;
     case "pipe":
+    case "transparent":
       collectFieldNodes(n.child, out);
       break;
     case "closure":
@@ -109,10 +118,12 @@ function collectFieldNodes(n: LineageNode, out: LineageNode[] = []): LineageNode
       break;
     case "merge":
     case "opaque":
+    case "sink":
+    case "binder":
       n.children.forEach((ch) => collectFieldNodes(ch, out));
       break;
     default:
-      // leaf / source / literal / sink / transparent / binder carry no pluck.
+      // leaf / source / literal carry no pluck.
       break;
   }
   return out;
@@ -154,64 +165,280 @@ export function scopedBindings(auto: AutoBindings, scope: Set<number>, slots: It
   return b;
 }
 
-/** Leading op-symbol of a call AST `(head . args)` → its `__name__`, else null. */
+/** Leading op-symbol of a call AST `(head . args)` → its source name, else null. */
 function headSymbol(node: unknown): string | null {
   if (!isPair(node)) return null;
-  const head = node.car;
-  if (head !== null && typeof head === "object" && "__name__" in head) {
-    const n = (head as { __name__: unknown }).__name__;
-    if (typeof n === "string") return n;
-  }
-  return null;
-}
-
-/** Collection ops `classify` models as a per-element fan template (mirrors the arrival
- *  classifier's FAN_OPS — fan-ness is not structural, so it's a tiny enumerated set). */
-const FAN_OPS: ReadonlySet<string> = new Set(["map", "filter", "vector-map"]);
-const LET_HEADS: ReadonlySet<string> = new Set(["let", "let*", "letrec", "letrec*"]);
-
-function symName(v: unknown): string | null {
-  if (v !== null && typeof v === "object" && "__name__" in v) {
-    const n = (v as { __name__: unknown }).__name__;
-    if (typeof n === "string") return n;
-  }
-  return null;
-}
-
-function seqElements(v: unknown): Ast[] {
-  if (isPair(v)) {
-    const out: Ast[] = [];
-    let cur: unknown = v;
-    while (isPair(cur)) {
-      out.push(cur.car);
-      cur = cur.cdr;
-    }
-    return out;
-  }
-  const vec = (v as { __vector__?: unknown } | null)?.__vector__;
-  return Array.isArray(vec) ? (vec as Ast[]) : [];
-}
-
-function loweredNode(v: unknown): unknown {
-  return (v as { "arrival/tagless-final/lower"?: () => unknown } | null)?.["arrival/tagless-final/lower"]?.() ?? v;
+  return isSymbol(node.car) ? symSourceName(node.car) : null;
 }
 
 function letBindingsOf(node: unknown): { name: string; valExpr: Ast }[] {
   const parts = operandsOf(node);
   if (parts.length === 0) return [];
-  const bindingsNode = symName(parts[0]) === null ? parts[0] : parts[1];
+  const bindingsNode = isSymbol(parts[0]) ? parts[1] : parts[0];
   const out: { name: string; valExpr: Ast }[] = [];
-  for (const b of seqElements(bindingsNode)) {
-    const bp = seqElements(b);
-    const name = symName(bp[0]);
-    if (name !== null && bp.length >= 2) {
-      out.push({ name, valExpr: bp[1]! });
+  for (const b of bindingEntries(bindingsNode)) {
+    if (b.rest.length > 0) {
+      out.push({ name: b.name, valExpr: b.rest[0] as Ast });
     }
   }
   return out;
 }
 
-function letContextFor(
+function paramNamesOf(params: unknown): string[] {
+  const names: string[] = [];
+  if (isPair(params)) {
+    let cur: unknown = params;
+    while (isPair(cur)) {
+      if (isSymbol(cur.car)) names.push(symSourceName(cur.car));
+      cur = cur.cdr;
+    }
+    if (isSymbol(cur)) names.push(symSourceName(cur));
+    return names;
+  }
+  if (isSymbol(params)) {
+    names.push(symSourceName(params));
+    return names;
+  }
+  const vec = params as { kind?: string; evalElements?: boolean; __vector__?: unknown[] } | null;
+  if (vec !== null && typeof vec === "object" && vec.kind === "vector" && vec.evalElements === true) {
+    for (const el of vec.__vector__ ?? []) {
+      if (isSymbol(el)) names.push(symSourceName(el));
+    }
+  }
+  return names;
+}
+
+function descendFindTarget(
+  node: unknown,
+  target: unknown,
+  bound: ReadonlySet<string>,
+  seen: Set<unknown>,
+): Set<string> | null {
+  if (node === null || typeof node !== "object" || seen.has(node)) return null;
+  if (node === target || loweredOf(node) === target) {
+    return new Set(bound);
+  }
+  seen.add(node);
+  try {
+    if (isPair(node)) {
+      const head = isSymbol(node.car) ? symSourceName(node.car) : null;
+      if (head === "quote") return null;
+
+      if (head === "lambda" && isPair(node.cdr)) {
+        const nextBound = new Set(bound);
+        for (const p of paramNamesOf(node.cdr.car)) nextBound.add(p);
+        for (const form of chain(node.cdr.cdr)) {
+          const hit = descendFindTarget(form, target, nextBound, seen);
+          if (hit !== null) return hit;
+        }
+        return null;
+      }
+
+      if (head !== null && LET_FORMS.has(head) && isPair(node.cdr)) {
+        const items = chain(node.cdr);
+        const isNamed = isSymbol(items[0]);
+        const bindings = isNamed ? items[1] : items[0];
+        const body = items.slice(isNamed ? 2 : 1);
+        const entries = bindingEntries(bindings);
+        const allNames = entries.map((e) => e.name);
+        const nextBound = new Set(bound);
+        if (isNamed && isSymbol(items[0])) nextBound.add(symSourceName(items[0]));
+
+        if (head === "let") {
+          for (const e of entries) {
+            for (const init of e.rest) {
+              const hit = descendFindTarget(init, target, bound, seen);
+              if (hit !== null) return hit;
+            }
+          }
+        } else if (head === "let*") {
+          const seqBound = new Set(bound);
+          for (const e of entries) {
+            for (const init of e.rest) {
+              const hit = descendFindTarget(init, target, seqBound, seen);
+              if (hit !== null) return hit;
+            }
+            seqBound.add(e.name);
+          }
+        } else {
+          const recBound = new Set(nextBound);
+          for (const n of allNames) recBound.add(n);
+          for (const e of entries) {
+            for (const init of e.rest) {
+              const hit = descendFindTarget(init, target, recBound, seen);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+        for (const n of allNames) nextBound.add(n);
+        for (const form of body) {
+          const hit = descendFindTarget(form, target, nextBound, seen);
+          if (hit !== null) return hit;
+        }
+        return null;
+      }
+
+      if (head === "do" && isPair(node.cdr)) {
+        const items = chain(node.cdr);
+        const entries = bindingEntries(items[0], false);
+        const nextBound = new Set(bound);
+        for (const e of entries) {
+          if (e.rest[0] !== undefined) {
+            const hit = descendFindTarget(e.rest[0], target, bound, seen);
+            if (hit !== null) return hit;
+          }
+          nextBound.add(e.name);
+        }
+        for (const e of entries) {
+          if (e.rest[1] !== undefined) {
+            const hit = descendFindTarget(e.rest[1], target, nextBound, seen);
+            if (hit !== null) return hit;
+          }
+        }
+        for (const restForm of items.slice(1)) {
+          const els = clauseElements(restForm);
+          if (els) {
+            for (const x of els) {
+              const hit = descendFindTarget(x, target, nextBound, seen);
+              if (hit !== null) return hit;
+            }
+          } else {
+            const hit = descendFindTarget(restForm, target, nextBound, seen);
+            if (hit !== null) return hit;
+          }
+        }
+        return null;
+      }
+
+      if (head === "guard" && isPair(node.cdr)) {
+        const items = chain(node.cdr);
+        if (isPair(items[0])) {
+          const guardBound = new Set(bound);
+          if (isSymbol(items[0].car)) guardBound.add(symSourceName(items[0].car));
+          for (const cl of chain(items[0].cdr)) {
+            for (const x of clauseElements(cl) ?? [cl]) {
+              const hit = descendFindTarget(x, target, guardBound, seen);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+        for (const form of items.slice(1)) {
+          const hit = descendFindTarget(form, target, bound, seen);
+          if (hit !== null) return hit;
+        }
+        return null;
+      }
+
+      if (head === "try" && isPair(node.cdr)) {
+        for (const item of chain(node.cdr)) {
+          if (isPair(item) && isSymbol(item.car) && symSourceName(item.car) === "catch" && isPair(item.cdr)) {
+            const catchBound = new Set(bound);
+            const varSpec = item.cdr.car;
+            if (isPair(varSpec) && isSymbol(varSpec.car)) catchBound.add(symSourceName(varSpec.car));
+            for (const form of chain(item.cdr.cdr)) {
+              const hit = descendFindTarget(form, target, catchBound, seen);
+              if (hit !== null) return hit;
+            }
+            continue;
+          }
+          const hit = descendFindTarget(item, target, bound, seen);
+          if (hit !== null) return hit;
+        }
+        return null;
+      }
+
+      if ((head === "cond" || head === "case") && isPair(node.cdr)) {
+        const items = chain(node.cdr);
+        if (head === "case" && items.length > 0) {
+          const keyHit = descendFindTarget(items[0], target, bound, seen);
+          if (keyHit !== null) return keyHit;
+        }
+        const start = head === "case" ? 1 : 0;
+        for (const cl of items.slice(start)) {
+          const els = clauseElements(cl);
+          if (els) {
+            const body = head === "case" ? els.slice(1) : els;
+            for (const x of body) {
+              const hit = descendFindTarget(x, target, bound, seen);
+              if (hit !== null) return hit;
+            }
+          } else {
+            const hit = descendFindTarget(cl, target, bound, seen);
+            if (hit !== null) return hit;
+          }
+        }
+        return null;
+      }
+
+      for (let cur: unknown = node; isPair(cur); cur = cur.cdr) {
+        const hit = descendFindTarget(cur.car, target, bound, seen);
+        if (hit !== null) return hit;
+      }
+      return null;
+    }
+
+    const vecOrDict = node as {
+      kind?: string;
+      evalElements?: boolean;
+      __vector__?: unknown[];
+      literalForms?: readonly unknown[];
+    };
+    const els =
+      vecOrDict.kind === "vector" && vecOrDict.evalElements === true
+        ? vecOrDict.__vector__
+        : vecOrDict.kind === "dict"
+          ? vecOrDict.literalForms
+          : undefined;
+    if (els !== undefined) {
+      for (const el of els) {
+        const hit = descendFindTarget(el, target, bound, seen);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  } finally {
+    seen.delete(node);
+  }
+}
+
+interface LetTargetPlacement {
+  /** Which entries of this `let` are in scope at `targetNode` (excluding any shadowed below). */
+  visibleCount: number;
+  /** Variable names shadowed by inner forms strictly below `letNode` along the path to `targetNode`. */
+  innerShadowed: Set<string>;
+}
+
+/** Check whether `targetNode` lies lexically inside `letNode` (either an init or body),
+ *  returning which bindings of `letNode` are visible and any inner parameter shadows. */
+function lexicalPlacementInLet(letNode: unknown, targetNode: unknown): LetTargetPlacement | null {
+  const head = headSymbol(letNode);
+  if (head === null || !LET_FORMS.has(head) || !isPair(letNode)) return null;
+  const items = operandsOf(letNode);
+  const isNamed = isSymbol(items[0]);
+  const bindingsNode = isNamed ? items[1] : items[0];
+  const body = items.slice(isNamed ? 2 : 1);
+  const entries = bindingEntries(bindingsNode);
+  const seen = new Set<unknown>();
+
+  for (let i = 0; i < entries.length; i++) {
+    for (const init of entries[i]!.rest) {
+      const hit = descendFindTarget(init, targetNode, new Set(), seen);
+      if (hit !== null) {
+        const visibleCount = head === "let" ? 0 : head === "let*" ? i : entries.length;
+        return { visibleCount, innerShadowed: hit };
+      }
+    }
+  }
+  for (const form of body) {
+    const hit = descendFindTarget(form, targetNode, new Set(), seen);
+    if (hit !== null) {
+      return { visibleCount: entries.length, innerShadowed: hit };
+    }
+  }
+  return null;
+}
+
+export function letContextFor(
   inv: Invocation,
   classifier: Classifier,
 ): {
@@ -220,7 +447,7 @@ function letContextFor(
 } {
   const ancestors: Invocation[] = [];
   for (let p = inv.parent; p !== null; p = p.parent) {
-    if (LET_HEADS.has(headSymbol(p.node) ?? "")) ancestors.push(p);
+    if (LET_FORMS.has(headSymbol(p.node) ?? "")) ancestors.push(p);
   }
   ancestors.reverse();
 
@@ -229,13 +456,17 @@ function letContextFor(
   const depsByName = new Map<string, Set<string>>();
 
   for (const anc of ancestors) {
+    const placement = lexicalPlacementInLet(anc.node, inv.node);
+    if (placement === null) continue;
     const isSeq = headSymbol(anc.node) !== "let";
     const outerSubst = new Map(subst);
-    for (const { name, valExpr } of letBindingsOf(anc.node)) {
+    const bindings = letBindingsOf(anc.node);
+    for (let i = 0; i < placement.visibleCount && i < bindings.length; i++) {
+      const { name, valExpr } = bindings[i]!;
       const rawSlots = slotsOf(classify(valExpr, classifier));
       const rhsNode = classify(valExpr, classifier, isSeq ? subst : outerSubst);
-      const lowered = loweredNode(valExpr);
-      const rhsInv = anc.children.find((c) => c.node === lowered);
+      const lowered = loweredOf(valExpr);
+      const rhsInv = anc.children.find((c) => c.node === valExpr || c.node === lowered);
       if (collectFieldNodes(rhsNode).length > 0) {
         subst.set(name, rhsNode);
         rhsInvByName.set(name, rhsInv);
@@ -246,11 +477,16 @@ function letContextFor(
         depsByName.delete(name);
       }
     }
+    for (const shadowed of placement.innerShadowed) {
+      subst.delete(shadowed);
+      rhsInvByName.delete(shadowed);
+      depsByName.delete(shadowed);
+    }
   }
 
   const scopeForArg = (argExpr: Ast, baseScope: Set<number>): { scope: Set<number>; roots: Invocation[] } => {
-    const loweredArg = loweredNode(argExpr);
-    const argInv = inv.children.find((c) => c.node === loweredArg);
+    const loweredArg = loweredOf(argExpr);
+    const argInv = inv.children.find((c) => c.node === argExpr || c.node === loweredArg);
     if (subst.size === 0) {
       return { scope: baseScope, roots: argInv ? [argInv] : [] };
     }
@@ -278,7 +514,7 @@ function letContextFor(
   return { subst, scopeForArg };
 }
 
-function inlineSourceProducers(
+export function inlineSourceProducers(
   roots: readonly Invocation[],
   key: string,
   classifier: Classifier,
@@ -307,6 +543,25 @@ function inlineSourceProducers(
   return [...producers];
 }
 
+/** Collect topmost provenance-point ids inside `roots` (excluding `consumer`) grouped by source op head. */
+export function inlineSourcesByOp(roots: readonly Invocation[], consumer: number): Map<string, number[]> {
+  const byOp = new Map<string, Set<number>>();
+  const stack: Invocation[] = [...roots];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.id === consumer) continue;
+    if (cur.isProvenancePoint) {
+      const op = headOf(cur.node);
+      (byOp.get(op) ?? byOp.set(op, new Set<number>()).get(op)!).add(cur.id);
+      continue;
+    }
+    stack.push(...cur.children);
+  }
+  const out = new Map<string, number[]>();
+  for (const [op, ids] of byOp) out.set(op, [...ids]);
+  return out;
+}
+
 /**
  * A `Classifier` derived from the TRACE — no env, no caller-supplied source list. The source ops
  * (`roleOf(op) === "source"`) are exactly the head-symbols of the run's provenance-point
@@ -329,7 +584,7 @@ export function classifierFromTrace(trace: EvalTrace): Classifier {
     if (head !== null) sources.add(head);
   }
   return {
-    roleOf: (op) => (sources.has(op) ? "source" : FAN_OPS.has(op) ? "fan" : undefined),
+    roleOf: (op) => (sources.has(op) ? "source" : FANOUT_OPS.has(op) ? "fan" : undefined),
   };
 }
 

@@ -14,7 +14,11 @@ export {
   type AttestedLeaf,
   type AttestedLeafVerdict,
   type FieldPath,
+  type LegacyTraceTeleologicalView,
   type ResultHandleCapabilities,
+  type ResultHandleFromSigmaOptions,
+  type TeleologicalView,
+  type WireframeTeleologicalView,
 } from "./reflect/result-handle.js";
 export {
   whyOf,

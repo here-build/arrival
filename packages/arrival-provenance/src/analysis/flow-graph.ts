@@ -83,16 +83,27 @@ export interface FlowGraph {
  *  statechart's `cone`, in the flow-graph's string id space (what the renderer
  *  selects on). */
 function flowCone(graph: FlowGraph, startId: string, direction: "forward" | "backward"): Set<string> {
+  const seeds = new Set<string>([startId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const node of graph.nodes) {
+      if (node.parentId !== null && seeds.has(node.parentId) && !seeds.has(node.id)) {
+        seeds.add(node.id);
+        grew = true;
+      }
+    }
+  }
   const adj = new Map<string, string[]>();
   for (const e of graph.edges) {
     const [from, to] = direction === "forward" ? [e.from, e.to] : [e.to, e.from];
     (adj.get(from) ?? adj.set(from, []).get(from)!).push(to);
   }
   const out = new Set<string>();
-  const queue = [startId];
+  const queue = [...seeds];
   while (queue.length > 0) {
     for (const next of adj.get(queue.shift()!) ?? []) {
-      if (next === startId || out.has(next)) continue;
+      if (seeds.has(next) || out.has(next)) continue;
       out.add(next);
       queue.push(next);
     }

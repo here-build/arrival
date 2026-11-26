@@ -10,11 +10,6 @@
 // entry still draws its capture-primitive re-exports from. Subpaths:
 // default / `/analysis` / `/verdict` / `/reflect`. `/reflect` is not
 // re-exported from here — opt in at the subpath.
-//
-// The only non-passthrough export is `EvalTrace`: this file keeps the local
-// mobx-reactive `ObservableEvalTrace` (from `./trace.js`) so studio/UI
-// consumers keep byte-identical reactive semantics without core taking on
-// a mobx dependency.
 
 export { EvalTrace, Invocation, NodeRecord, type InvocationState } from "./trace.js";
 export { scopeId, type SourceLocation } from "@here.build/arrival/provenance";
@@ -25,17 +20,22 @@ export {
   type BoxType,
   type Decision,
 } from "./analysis/trace-to-forest.js";
-export { traceToRegions, type Region, type RegionGraph } from "./analysis/trace-to-regions.js";
+export {
+  traceToRegions,
+  type Region,
+  type RegionEdge,
+  type RegionGraph,
+  type RegionPort,
+} from "./analysis/trace-to-regions.js";
 // Incremental twin of `traceToRegions` — maintains the same RegionGraph in O(Δ) per streamed tick (vs O(N) full rebuild) for the live blueprint render. Parity-locked to traceToRegions.
 export { TraceRegionFold } from "./analysis/trace-region-fold.js";
 export {
   serializeTrace,
   loadTraceArtifact,
   TRACE_PROTOCOL_VERSION,
+  TraceArtifactVersionError,
   type TraceArtifact,
 } from "./analysis/trace-artifact.js";
 // Plain (serializable) trace snapshot + structural clone — consumed by trace
-// tooling and tests that round-trip a trace without the mobx-reactive class.
-// (`snapshotTrace` accepts core's plain `EvalTrace`; this package's
-// `ObservableEvalTrace` is a subclass, so passing either works.)
+// tooling and tests that round-trip a trace.
 export { snapshotTrace, type PlainTrace, type PlainInv } from "@here.build/arrival/provenance";

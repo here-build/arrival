@@ -14,18 +14,18 @@
  * nests under an expanded one (the exact binding-residual regime the design leans
  * on) — the def/ref split is what avoids that double-count.
  *
- * ── Why it's optimal AND a cheap two-pass DP ─────────────────────────────────
+ * ── Why it's optimal AND a linear two-state tree DP ─────────────────────────
  * Candidates are GIVEN by the AST (every map/reduce=unfold/fold, cond/case=dnf,
- * named-let=loop) and NEST → a laminar family = containment forest. The number
- * of trace-slots a scope occupies, `ancestorMult(s)` = ∏ strict-ancestor
- * multiplicities, is a pure structural product, independent of any
- * collapse/expand decision. Precompute it top-down; then each scope's decision
- * (compare its COLLAPSED vs EXPANDED total contribution, given `ancestorMult`
- * and its children's already-resolved placements) is INDEPENDENT of every other
- * scope's decision — so greedy bottom-up local minimization is globally
- * optimal. No search, no global budget, polynomial. (Refs: VoG additive
- * L(M)+L(E) — Koutra et al., https://arxiv.org/abs/1406.3411 — NOT SUBDUE's
- * ratio, which doesn't decompose over the DP; SLP/grammar compression — Lohrey.)
+ * named-let=loop) and NEST → a laminar family = containment forest. When an
+ * ancestor box COLLAPSES, its body is defined ONCE as a nonterminal, so direct
+ * children occupy 1 slot inside that single definition; when an ancestor box
+ * EXPANDS, its children are inlined `mult * n` times. Thus each box's subproblem
+ * depends only on the enclosing template multiplicity `mult` (at most two states
+ * per node: inside a collapsed ancestor with `mult = 1`, or uncollapsed down to
+ * the root with `mult = ∏ ancestor multiplicities`), so top-down memoized DP
+ * finds the global optimum in O(V) time. (Refs: VoG additive L(M)+L(E) —
+ * Koutra et al., https://arxiv.org/abs/1406.3411 — NOT SUBDUE's ratio, which
+ * doesn't decompose over the DP; SLP/grammar compression — Lohrey.)
  *
  * ── Stability (grouping is run-invariant up to topology) ─────────────────────
  * Every quantity in the objective is STRUCTURAL: `localBits` (a scope's own
@@ -81,7 +81,12 @@ function countScopes(forest: CandidateBox[]): number {
 interface Ctx {
   lambda: number;
   refBits: number;
-  out: Map<string, Decision>;
+}
+
+interface DpEntry {
+  cost: number;
+  decision: Decision;
+  childMult: number;
 }
 
 /** Per-occurrence reference cost: name the nonterminal + its ×n count + bind its
@@ -89,51 +94,6 @@ interface Ctx {
 function refCost(box: CandidateBox, ctx: Ctx): number {
   const ports = box.boundaryPorts ?? 0;
   return ctx.lambda * (ctx.refBits + universalIntBits(box.n) + ports * ctx.refBits);
-}
-
-/**
- * Post-order DP. `ancestorMult` = ∏ strict-ancestor multiplicities = the number
- * of trace-slots this scope occupies (precomputed structurally — independent of
- * decisions). Returns `{ defBits, placeBits }`:
- *   - defBits  = total one-time definition bits in this subtree (collapsed
- *     nonterminals' bodies, each counted once).
- *   - placeBits = cost to place ONE occurrence of this scope in its parent's
- *     body: a reference if collapsed, else n inlined body copies.
- * Decision per scope: COLLAPSED iff its total contribution is cheaper.
- *   COLLAPSED total = defBody(once) + ancestorMult·refCost + shape-selector
- *   EXPANDED total  = ancestorMult · n · defBody
- * (defBody = localBits + Σ children placeBits; a collapsed child contributes a
- * cheap reference here, NOT its whole body — this is the fix to the double-count.)
- */
-function solve(box: CandidateBox, ancestorMult: number, ctx: Ctx): { defBits: number; placeBits: number } {
-  let childDefBits = 0;
-  let childPlaceBits = 0;
-  const childMult = ancestorMult * box.n; // each child occupies this many slots
-  for (const child of box.children) {
-    const r = solve(child, childMult, ctx);
-    childDefBits += r.defBits;
-    childPlaceBits += r.placeBits;
-  }
-
-  const defBody = box.localBits + childPlaceBits; // one instance of this box's body
-  const shapeSelector = ancestorMult * box.n * log2(box.distinctShapes ?? 1);
-
-  const collapsedTotal = defBody + ancestorMult * refCost(box, ctx) + shapeSelector;
-  const expandedTotal = ancestorMult * box.n * defBody;
-
-  // `force` overrides the MDL decision (a "forced" promoted define, or a human
-  // force-expand). Otherwise COLLAPSED wins ties (bias to the compressed view).
-  const collapse = box.force ? box.force === "collapsed" : collapsedTotal <= expandedTotal;
-
-  if (collapse) {
-    ctx.out.set(box.id, "collapsed");
-    // Definition paid once here; parent pays only a reference per slot.
-    return { defBits: childDefBits + defBody, placeBits: refCost(box, ctx) };
-  }
-  ctx.out.set(box.id, "expanded");
-  // No nonterminal; parent inlines n copies of the body (children defs still
-  // counted once via childDefBits — that's the double-count fix).
-  return { defBits: childDefBits, placeBits: box.n * defBody };
 }
 
 /** Fully-expanded (raw) description length: every instance's local structure
@@ -159,12 +119,63 @@ export function collapseMDL(forest: CandidateBox[], params: CollapseParams = {})
       .map((b) => ({ ...b, children: sortById(b.children) }));
   const sorted = sortById(forest);
 
-  const ctx: Ctx = { lambda: params.lambda ?? 1, refBits: log2(countScopes(sorted)) || 1, out: new Map() };
+  const ctx: Ctx = { lambda: params.lambda ?? 1, refBits: log2(countScopes(sorted)) || 1 };
+  const memo = new Map<CandidateBox, Map<number, DpEntry>>();
+
+  // Memoized top-down DP over `(box, mult)` where `mult` is the number of enclosing
+  // template copies (`1` when directly inside a collapsed ancestor, else `ancestorMult`).
+  const dp = (box: CandidateBox, mult: number): DpEntry => {
+    let byMult = memo.get(box);
+    const hit = byMult?.get(mult);
+    if (hit !== undefined) return hit;
+
+    const computeCollapsed = (): number => {
+      let body = box.localBits;
+      for (const child of box.children) body += dp(child, 1).cost;
+      const shapeSelector = mult * box.n * log2(box.distinctShapes ?? 1);
+      return body + mult * refCost(box, ctx) + shapeSelector;
+    };
+
+    const computeExpanded = (): number => {
+      const nextMult = mult * box.n;
+      let cost = nextMult * box.localBits;
+      for (const child of box.children) cost += dp(child, nextMult).cost;
+      return cost;
+    };
+
+    let entry: DpEntry;
+    if (box.force === "collapsed") {
+      entry = { cost: computeCollapsed(), decision: "collapsed", childMult: 1 };
+    } else if (box.force === "expanded") {
+      entry = { cost: computeExpanded(), decision: "expanded", childMult: mult * box.n };
+    } else {
+      const collapsedCost = computeCollapsed();
+      const expandedCost = computeExpanded();
+      entry =
+        collapsedCost <= expandedCost
+          ? { cost: collapsedCost, decision: "collapsed", childMult: 1 }
+          : { cost: expandedCost, decision: "expanded", childMult: mult * box.n };
+    }
+
+    if (byMult === undefined) {
+      byMult = new Map();
+      memo.set(box, byMult);
+    }
+    byMult.set(mult, entry);
+    return entry;
+  };
+
+  const decisions = new Map<string, Decision>();
+  const assignDecisions = (box: CandidateBox, mult: number): void => {
+    const entry = dp(box, mult);
+    decisions.set(box.id, entry.decision);
+    for (const child of box.children) assignDecisions(child, entry.childMult);
+  };
 
   let totalBits = 0;
   for (const root of sorted) {
-    const r = solve(root, 1, ctx);
-    totalBits += r.defBits + r.placeBits; // start symbol places each root once
+    totalBits += dp(root, 1).cost;
+    assignDecisions(root, 1);
   }
-  return { decisions: ctx.out, totalBits, rawBits: rawCost(sorted) };
+  return { decisions, totalBits, rawBits: rawCost(sorted) };
 }

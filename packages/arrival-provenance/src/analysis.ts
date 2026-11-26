@@ -27,15 +27,10 @@ export {
   type EdgeKind,
 } from "./analysis/statechart.js";
 export { carrierFieldEdges } from "./analysis/carrier-fields.js";
-export {
-  traceToLineage,
-  producerPluckFields,
-  wireOpChains,
-  type LineageGraph,
-  type LineageWire,
-} from "./analysis/trace-to-lineage.js";
+export { traceToLineage, type LineageGraph, type LineageWire } from "./analysis/trace-to-lineage.js";
 export { collapseMDL, type CollapseParams, type CollapseResult } from "./analysis/mdl-collapse.js";
 export { traceToFlowGraph, type FlowGraphOptions } from "./analysis/trace-to-flow-graph.js";
+export { wireframeToFlowGraph, type WireframeFlowGraphOptions } from "./analysis/wireframe-to-flow-graph.js";
 export {
   flowForwardCone,
   flowBackwardCone,
@@ -48,11 +43,20 @@ export { traceToChain, type ProvenanceChain, type ChainNode, type ChainEdge } fr
 export { regionBoundaries, type RegionBoundary } from "./analysis/region-boundaries.js";
 export {
   buildSlice,
+  buildSliceFromForms,
   writeForm,
   referencedSymbols,
   defineNameOf,
   lastTopLevelForm,
   resolveReadIds,
+  type FormSliceMint,
   type Slice,
+  type SliceMintInput,
 } from "@here.build/arrival/provenance";
-export { buildUneval, type Uneval, type UnevalContainer } from "./analysis/uneval.js";
+export {
+  buildUneval,
+  type BuildUnevalFromSigmaOptions,
+  type BuildUnevalFromTraceOptions,
+  type Uneval,
+  type UnevalContainer,
+} from "./analysis/uneval.js";

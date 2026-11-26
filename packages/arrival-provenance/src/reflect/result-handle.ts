@@ -11,71 +11,210 @@
 // does it surfaces a "provenance unavailable here" door while `(result-value h)` still returns the data.
 //
 // A THIRD view, `attested()`, answers a different question — can this value be TRUSTED, not
-// where did it come from. Same memoize-once discipline as `teleological()`. THIS WAVE (T6c): the
-// attestation machinery (J1's static circuit, J2's live probe) has landed and is wired live via
-// the host-injected `attestProvider` capability below — `attested()` resolves with a REAL,
-// per-leaf verdict when the capability is present, and still throws (unchanged) when it is not
-// (a run that never finished has no derivation to attest either — `attestProviderFor`,
-// mcp-worker's discovery-run.ts, omits the capability whenever it omits `boxedValue`, mirroring
-// the "present iff finished" contract those two already share). `grounded?`/`attest`
-// (handle-provenance.ts) call this FIRST and fall back to a per-leaf, trace-based ADVISORY on the
-// throw — unchanged by this wave; only the THROW's conditions changed, not that fallback path.
+// where did it come from. Same single-flight memoize-once discipline as `teleological()`.
+// `attested()` resolves with a REAL, per-leaf verdict when the host-injected `attestProvider`
+// capability is present, and throws when it is not; `grounded?`/`attest` call it first and fall
+// back to a per-leaf trace-based advisory on unavailable errors (while rethrowing cancellations).
 //
 // HOST-INJECTED CAPABILITIES (#23/#15/T6c) — `capabilities` is the seam a host that already
 // depends on both this analysis plane and the compiler (mcp-worker's `discovery-run.ts`) uses to
 // hand this handle wiring `/reflect` must not build for itself:
 //   - `circuitProvider` lets `circuitOf` (handle-provenance.ts) render a REAL static attribution
-//     circuit instead of its architectural door — see that function's doc for exactly why
-//     this subpath does not import `@here.build/arrival-mercury`.
-//   - `boxedValue` is the RAW pre-`toJS`-peel AValue behind `value` (`RunHandle.result`,
-//     `run-program.ts`'s own doc), which lets `leafRows` enumerate a container's real leaves
-//     instead of treating a peeled JS blob as one atomic leaf.
-//   - `attestProvider` (T6c) is the live static∧probe conjunction, per leaf — see `attested()`'s
-//     own doc below. Its verdict shape (`AttestedLeafVerdict`) is a LOCAL, duck-typed mirror of
-//     `@here.build/arrival-mercury/seal.ts`'s `SealVerdict` — never imported (same cycle
-//     `circuitProvider` avoids by returning a plain `string`; this returns plain data instead).
-// All three are ADDITIVE: absent capabilities leave every existing fail-closed behavior —
-// `circuitOf`'s door, `leafRows`' single-peeled-leaf fallback, `attested()`'s throw — exactly as
-// it was before this wave.
+//     circuit instead of its architectural door.
+//   - `boxedValue` is the RAW pre-`toJS`-peel AValue behind `value`.
+//   - `attestProvider` (T6c) is the live static∧probe conjunction, per leaf.
+//   - `attestFieldProvider` (BC-4) seals one addressed field (`:at <path>`).
+
+import { parse, type EnvCapability, type SchemeValue } from "@here.build/arrival";
+import { arrival } from "@here.build/arrival/host-internals";
+import {
+  buildWireframe,
+  defaultWireframeBuildOptions,
+  type OrdinalPath,
+  type RegionId,
+  type SigmaStore,
+  type WireframeBuildOptions,
+  type WireframeProgram,
+} from "@here.build/arrival/provenance";
 
 import type { EvalTrace } from "../trace.js";
-import { arrival } from "@here.build/arrival/host-internals";
+import { detachEgressProxies } from "./wire-safe.js";
 
-const RESULT_HANDLE = Symbol.for("arrival.ResultHandle");
+/** Extract an explicit cancellation reason from an aborted `AbortSignal`. */
+export function abortReasonOf(signal: AbortSignal): unknown {
+  const reason: unknown = signal.reason;
+  return reason === undefined ? new DOMException("The operation was aborted.", "AbortError") : reason;
+}
+
+/** True iff `signal` aborted and `error` represents cancellation (not a permanent runtime failure). */
+export function isAbortFailure(signal: AbortSignal | undefined, error: unknown): boolean {
+  if (!signal?.aborted) return false;
+  const reason: unknown = signal.reason;
+  if (reason !== undefined && error === reason) return true;
+  if (error instanceof DOMException && error.name === "AbortError") return true;
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.name === "TimeoutError" || /abort/i.test(error.name))
+  );
+}
+
+function raceWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort?: () => void,
+  onSettle?: () => void,
+): Promise<T> {
+  if (signal === undefined) {
+    return onSettle === undefined
+      ? promise
+      : promise.finally(() => {
+          onSettle();
+        });
+  }
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(abortReasonOf(signal) as Error);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onSignalAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      onAbort?.();
+      reject(abortReasonOf(signal) as Error);
+    };
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onSignalAbort);
+        onSettle?.();
+        resolve(val);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onSignalAbort);
+        onSettle?.();
+        reject(error as Error);
+      },
+    );
+  });
+}
+
+async function runFlightStart<T>(start: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+  return await start(signal);
+}
+
+interface InFlight<T> {
+  promise: Promise<T>;
+  readonly controller: AbortController;
+  waiters: number;
+}
+
+function driveSingleFlight<T>(opts: {
+  signal: AbortSignal | undefined;
+  cachedValue: T | undefined;
+  cachedError: Error | undefined;
+  missingError: () => Error;
+  start: ((signal: AbortSignal) => Promise<T>) | undefined;
+  wrapError: (error: unknown) => Error;
+  getFlight: () => InFlight<T> | undefined;
+  setFlight: (f: InFlight<T> | undefined) => void;
+  setSuccess: (v: T) => void;
+  setPermanentError: (e: Error) => void;
+}): Promise<T> {
+  const {
+    signal,
+    cachedValue,
+    cachedError,
+    missingError,
+    start,
+    wrapError,
+    getFlight,
+    setFlight,
+    setSuccess,
+    setPermanentError,
+  } = opts;
+
+  if (signal?.aborted) return Promise.reject(abortReasonOf(signal) as Error);
+  if (cachedError !== undefined) return Promise.reject(cachedError);
+  if (cachedValue !== undefined) return Promise.resolve(cachedValue);
+  if (!start) {
+    const err = missingError();
+    setPermanentError(err);
+    return Promise.reject(err);
+  }
+
+  let flight = getFlight();
+  if (flight === undefined) {
+    const controller = new AbortController();
+    const raw = runFlightStart(start, controller.signal);
+    const created: InFlight<T> = { promise: raw, controller, waiters: 0 };
+    const promise = raw.then(
+      (value) => {
+        // Guard against clearing a newer flight already started after an all-waiters-abort reset.
+        if (getFlight() === created) setFlight(undefined);
+        setSuccess(value);
+        return value;
+      },
+      (error: unknown) => {
+        if (getFlight() === created) setFlight(undefined);
+        if (controller.signal.aborted && isAbortFailure(controller.signal, error)) {
+          throw error;
+        }
+        const wrapped = wrapError(error);
+        setPermanentError(wrapped);
+        throw wrapped;
+      },
+    );
+    created.promise = promise;
+    flight = created;
+    setFlight(flight);
+    // Prevent unhandled-rejection noise if every waiter aborts before `raw` settles.
+    promise.catch(() => {});
+  }
+
+  const activeFlight = flight;
+  activeFlight.waiters++;
+  let released = false;
+  const release = (abortReason?: unknown): void => {
+    if (released) return;
+    released = true;
+    activeFlight.waiters--;
+    // Last waiter aborting cancels the shared underlying flight and vacates the slot so future callers start fresh.
+    if (abortReason !== undefined && activeFlight.waiters === 0) {
+      if (getFlight() === activeFlight) setFlight(undefined);
+      activeFlight.controller.abort(abortReason);
+    }
+  };
+
+  return raceWithSignal(
+    activeFlight.promise,
+    signal,
+    () => release(signal ? abortReasonOf(signal) : undefined),
+    () => release(),
+  );
+}
 
 /**
  * A field's address inside a (possibly nested) VALUE: an object key or an array index,
  * root-to-field. `[]` addresses the root value itself. Structurally identical to
- * `@here.build/arrival-mercury`'s `FieldPath` (verdict/field-prov.ts) and mcp-worker's
- * `attest-provider.ts`'s `LeafPath` — re-declared, not imported (this analysis plane does not
- * import the compiler, see `circuitOf`'s doc): a deliberate Nth non-declaration of the
- * SAME grammar, not a new one (field-prov.ts's own header already lists three; this is the
- * reflect-side copy the `:at` verbs thread through).
+ * `@here.build/arrival-mercury`'s `FieldPath`.
  */
 export type FieldPath = readonly (string | number)[];
 
 /**
  * One leaf's sealed verdict — structurally identical to `@here.build/arrival-mercury`'s
- * `SealVerdict` (seal.ts), duck-typed here rather than imported (this analysis plane does not
- * import the compiler — see this file's header). `content-attested`/`selection-attested` are the only
- * two POSITIVE kinds; everything else is `not-attestable` (the seal never distinguishes "provably
- * fake" from "unprovable" to a consumer — seal.ts's own doc on why).
+ * `SealVerdict`, duck-typed here rather than imported. `content-attested`/`selection-attested`
+ * are the only two POSITIVE kinds; everything else is `not-attestable`.
  */
 export type AttestedLeafVerdict =
   | { readonly kind: "content-attested" }
   | { readonly kind: "selection-attested"; readonly vocabulary: ReadonlySet<string> }
   | { readonly kind: "not-attestable"; readonly reason: string };
 
-/** One value-position leaf's full attested row: its sequential `path` (the same enumeration order
- *  `leafRows`/`verdictLeafValues` already document leaf paths against), a display string for the
- *  leaf's baseline value, and its sealed verdict.
- *
- *  `at` (BC-4, field-granular-access.md §4.2.3/§5.1) is the REAL `FieldPath` this leaf addresses
- *  (mcp-worker's `staticLeavesOf` already computes it per leaf; it used to be discarded in favor
- *  of the ordinal `path`). ADDITIVE, alongside `path` — the frozen
- *  `mcp-worker/src/__tests__/attest-conjunction.test.ts` pins the ordinal `:path N` on the wire, so
- *  `path: number` stays exactly as it renders today; the ordinal's removal awaits that file's own
- *  authorization (see README.md C5 / field-granular-access.md §4.2.3). */
 export interface AttestedLeaf {
   readonly path: number;
   readonly at: FieldPath;
@@ -84,178 +223,248 @@ export interface AttestedLeaf {
 }
 
 /**
- * One `(… :at <path>)`-scoped field query's full result (BC-4, field-granular-access.md §4/§5) —
- * the SINGLE-FIELD sibling of {@link AttestedLeaf}'s whole-artifact enumeration. `cone` is a
- * PRE-RENDERED sexpr string (`circuitToSexpr`'s output over the resolved field's `StaticProv`
- * cone) — never the `StaticProv` object itself: this subpath does not hold an arrival-mercury
- * type, the SAME boundary `circuitProvider`'s plain-string return already crosses.
+ * One `(… :at <path>)`-scoped field query's full result — the single-field sibling of
+ * {@link AttestedLeaf}'s whole-artifact enumeration. `cone` is a pre-rendered sexpr string.
  */
 export interface AttestedField {
-  /** Echoed canonically from the RESOLVED query (field-granular-access.md §4.2.3), never the
-   *  caller's own spelling — the parsed `FieldPath` after sugar expansion (a bare `"score"`
-   *  echoes as `("score")`). */
   readonly at: FieldPath;
   readonly verdict: AttestedLeafVerdict;
-  /** `circuitToSexpr(cone)`, pre-rendered host-side — see this type's own doc for why a string,
-   *  never a StaticProv. Absent on a §2.5 QUERY REFUSAL (an absent key has no cone at all —
-   *  the verdict's reason carries the door text instead). */
+  /** `circuitToSexpr(cone)`, pre-rendered host-side. Absent on a §2.5 query refusal. */
   readonly cone?: string;
-  /** Present iff the static descent stopped before consuming the whole path (§2.4's frontier) —
-   *  the unconsumed suffix. A frontier is a legitimate, often-positive outcome, not an error. */
+  /** Present iff the static descent stopped before consuming the whole path (§2.4 frontier). */
   readonly frontier?: FieldPath;
-  /** `StaticProv` NodeIds (bare numbers — the same "no head@line:col" honesty `circuitToSexpr`'s
-   *  own `:site` already keeps) of every fan the descent crossed, root to leaf. Navigation-grade
-   *  only; a non-empty list is why `verdict` is `not-attestable` (per-element seals are not sound
-   *  yet — field-granular-access.md §4.1). */
+  /** `StaticProv` NodeIds of every fan the descent crossed, root to leaf. */
   readonly crossedFans?: readonly number[];
 }
 
-/** Host-injected capabilities (#23/#15/T6c) — see this file's header for the seam these close. */
+/** Host-injected capabilities (#23/#15/T6c). */
 export interface ResultHandleCapabilities {
-  /** Renders the static attribution circuit for the SAME source this handle's run executed.
-   *  Sync — the circuit is a pure fold over an already-parsed program (I1's totality proof), no
-   *  further await needed. `path` (BC-4, `:at` — field-granular-access.md §5.1) narrows to one
-   *  field's cone instead of the whole circuit; absent ⇒ the whole-circuit rendering, byte-
-   *  identical to before `:at` existed. */
+  /** Renders the static attribution circuit for the same source this handle's run executed (sync). */
   readonly circuitProvider?: (path?: FieldPath) => string;
   /**
    * The RAW pre-`toJS`-peel AValue. Presence is checked with `Object.hasOwn` at the read
-   * site, NEVER `!== undefined` — a captured raw result CAN legitimately be the bare JS
-   * `undefined` (e.g. `RunHandle.result` on a program with no evaluated top-level forms), so
-   * `undefined` must still read as "the host captured this value", not as an absence signal. A
-   * construction site that never captured a raw value at all (e.g. a timed-out causal run, which
-   * has no derivation to grasp) must omit this key entirely, never set it to `undefined`.
+   * site, NEVER `!== undefined` — a captured raw result can legitimately be `undefined`.
    */
   readonly boxedValue?: unknown;
+  /** T6c — the live static∧probe conjunction, per leaf. Present iff the causal run finished. */
+  readonly attestProvider?: (signal?: AbortSignal) => Promise<readonly AttestedLeaf[]>;
   /**
-   * T6c — the live static∧probe conjunction, per leaf. Present iff the causal run finished (same
-   * discipline as `boxedValue` — a timed-out run has nothing to attest). `attested()` calls this
-   * once and memoizes the result.
+   * BC-4 — seals the one field `path` addresses (`sealField`). Present iff the causal run
+   * finished. Under the §2.5 contract, a query refusal (an absent key, a step into a scalar,
+   * etc.) resolves normally as `{ at, verdict: { kind: "not-attestable", reason } }` with `cone`
+   * omitted; a conservatism (dead mux, fan crossing, frontier) resolves with coarseness in
+   * `verdict`/`frontier`/`crossedFans`; only provider crashes/cancellation reject. Not memoized.
    */
-  readonly attestProvider?: () => Promise<readonly AttestedLeaf[]>;
-  /**
-   * BC-4 — the per-FIELD sibling of {@link attestProvider}: seals exactly the one field `path`
-   * addresses (field-granular-access.md §4.1's `sealField`), rather than every build-decomposed
-   * leaf of the whole value. Present under the SAME "iff the causal run finished" discipline as
-   * `attestProvider`/`boxedValue`. Rejects (never resolves a fabricated positive) on a QUERY
-   * refusal (an absent key, a step into a scalar, …, §2.5) — the caller sees a thrown door naming
-   * the problem, mirroring `circuitOf`'s existing "no provider" door style; a CONSERVATISM (a dead
-   * mux, a fan crossing, a frontier) still resolves normally, with the coarseness reflected in the
-   * verdict/`frontier`/`crossedFans` fields, never a throw. NOT memoized (unlike `attestProvider`'s
-   * `attested()`) — Wave 1 defers the per-run probe memo (field-granular-access.md §4.3, open Q6);
-   * correctness first, a repeated `:at` ask simply re-resolves.
-   */
-  readonly attestFieldProvider?: (path: FieldPath) => Promise<AttestedField>;
+  readonly attestFieldProvider?: (path: FieldPath, signal?: AbortSignal) => Promise<AttestedField>;
+}
+
+export interface WireframeTeleologicalView {
+  readonly kind: "wireframe";
+  readonly trace?: undefined;
+  readonly program: WireframeProgram;
+  readonly sigma: SigmaStore;
+  readonly regionId: RegionId;
+  readonly forms: readonly SchemeValue[];
+  readonly source: string;
+  readonly outputNode: unknown;
+  readonly rootCoord?: OrdinalPath;
+  readonly basePacks?: readonly EnvCapability[];
+  readonly config?: object;
+  readonly eagerStamps?: boolean;
+  boxedResult?: SchemeValue;
+}
+
+/** Legacy / test-only P15 oracle teleological view backed by an in-memory `EvalTrace`. */
+export interface LegacyTraceTeleologicalView {
+  readonly kind?: "trace";
+  readonly trace: EvalTrace;
+  readonly outputNode: unknown;
+}
+
+export type TeleologicalView = WireframeTeleologicalView | LegacyTraceTeleologicalView;
+
+export function isWireframeTeleologicalView(v: TeleologicalView): v is WireframeTeleologicalView {
+  return v.kind === "wireframe";
+}
+
+export interface ResultHandleFromSigmaOptions {
+  readonly value: unknown;
+  readonly sigma: SigmaStore;
+  readonly regionId: RegionId;
+  readonly source: string;
+  readonly forms?: readonly SchemeValue[];
+  readonly outputNode?: unknown;
+  readonly rootCoord?: OrdinalPath;
+  readonly wireframe?: WireframeProgram;
+  readonly wireframeOptions?: WireframeBuildOptions;
+  readonly basePacks?: readonly EnvCapability[];
+  readonly config?: object;
+  readonly eagerStamps?: boolean;
+  readonly capabilities?: ResultHandleCapabilities;
 }
 
 /** A run's value, plus a lazy door to its teleological (provenance) view. Not wire-safe by design. */
 export class ResultHandle {
-  readonly [RESULT_HANDLE] = true;
-  #teleological?: { trace: EvalTrace; outputNode: unknown };
+  readonly #brand = true;
+  readonly value: unknown;
+  readonly #build?: (signal?: AbortSignal) => Promise<TeleologicalView>;
+  readonly capabilities?: ResultHandleCapabilities;
+
+  #teleological?: TeleologicalView;
   #error?: Error;
+  #teleologicalFlight?: InFlight<TeleologicalView>;
   #attestedError?: Error;
   #attested?: readonly AttestedLeaf[];
+  #attestedFlight?: InFlight<readonly AttestedLeaf[]>;
 
   constructor(
-    /** The wire-safe causal value (already wire-safe-checked at the choke). */
-    readonly value: unknown,
-    /** Lazily builds the trace (a replay-bound teleological re-run), under the ASKING call's signal.
-     *  Absent if the causal run didn't finish (a timed-out run has no derivation to grasp). */
-    private readonly build?: (signal?: AbortSignal) => Promise<{ trace: EvalTrace; outputNode: unknown }>,
-    /** Host-injected capabilities (#23/#15) — see this file's header. Absent by default; every
-     *  existing construction site (and every existing caller) is unaffected. */
-    readonly capabilities?: ResultHandleCapabilities,
-  ) {}
+    /** The wire-safe causal value (egress proxies detached on entry so child run identity cannot leak). */
+    value: unknown,
+    build?: (signal?: AbortSignal) => Promise<TeleologicalView>,
+    capabilities?: ResultHandleCapabilities,
+  ) {
+    this.value = detachEgressProxies(value);
+    this.#build = build;
+    this.capabilities = capabilities === undefined ? undefined : Object.freeze({ ...capabilities });
+    Object.freeze(this);
+  }
 
-  /** The teleological view: the trace + output node `why`/`where`/`how`/`dag` project. Built once
-   *  (memoized). `signal` fans the ASKING call's cancellation into the replay-bound re-run. Throws a
-   *  "provenance unavailable" door if the run is too large to trace or never finished — the VALUE is
-   *  unaffected. An UPSTREAM abort is NOT memoized (transient — a later ask under a live signal may
-   *  succeed); only a genuine too-large/didn't-finish verdict sticks. */
-  async teleological(signal?: AbortSignal): Promise<{ trace: EvalTrace; outputNode: unknown }> {
-    if (this.#error) throw this.#error;
-    if (!this.#teleological) {
-      if (!this.build) {
-        throw (this.#error = new Error(
-          "provenance unavailable: this run did not finish (timed out / too large), so it has no derivation to grasp.",
-        ));
-      }
-      try {
-        this.#teleological = await this.build(signal);
-      } catch (error) {
-        if (signal?.aborted && error instanceof Error && /abort/i.test(error.name + error.message)) {
-          throw error; // upstream cancellation — do NOT poison the handle; the value still stands.
+  static fromSigma(opts: ResultHandleFromSigmaOptions): ResultHandle {
+    return new ResultHandle(
+      opts.value,
+      async (signal?: AbortSignal): Promise<WireframeTeleologicalView> => {
+        if (signal?.aborted) throw abortReasonOf(signal) as Error;
+        let forms: readonly SchemeValue[];
+        if (opts.forms !== undefined && opts.forms.length > 0) {
+          forms = opts.forms;
+        } else if (opts.source.trim().length > 0) {
+          forms = await parse(opts.source);
+        } else {
+          forms = [];
         }
-        throw (this.#error = new Error(
+        if (signal?.aborted) throw abortReasonOf(signal) as Error;
+
+        let program = opts.wireframe;
+        if (program === undefined) {
+          let wfOpts = opts.wireframeOptions;
+          if (wfOpts === undefined) {
+            const mints = await opts.sigma.readMintsByCoordinate(opts.regionId, opts.rootCoord);
+            if (signal?.aborted) throw abortReasonOf(signal) as Error;
+            const mintOps = mints.map((m) => m.record.op).filter((op): op is string => op !== undefined);
+            wfOpts = await defaultWireframeBuildOptions({
+              mintOps,
+              ...(opts.basePacks === undefined ? {} : { basePacks: opts.basePacks }),
+              ...(opts.config === undefined ? {} : { config: opts.config }),
+            });
+            if (signal?.aborted) throw abortReasonOf(signal) as Error;
+          }
+          program = buildWireframe(forms, wfOpts);
+        }
+
+        const outputNode = opts.outputNode === undefined ? forms.at(-1) : opts.outputNode;
+        return {
+          kind: "wireframe",
+          program,
+          sigma: opts.sigma,
+          regionId: opts.regionId,
+          forms,
+          source: opts.source,
+          outputNode,
+          ...(opts.rootCoord === undefined ? {} : { rootCoord: opts.rootCoord }),
+          ...(opts.basePacks === undefined ? {} : { basePacks: opts.basePacks }),
+          ...(opts.config === undefined ? {} : { config: opts.config }),
+          ...(opts.eagerStamps === undefined ? {} : { eagerStamps: opts.eagerStamps }),
+        };
+      },
+      opts.capabilities,
+    );
+  }
+
+  /** Unforgeable private-field brand check — cannot be spoofed with plain `{ [Symbol.for(...)]: true }`. */
+  static is(v: unknown): v is ResultHandle {
+    return typeof v === "object" && v !== null && #brand in v;
+  }
+
+  /** The teleological view: `(WireframeProgram, Σ)` (or legacy trace) + output node. Single-flight + memoized once; upstream aborts do not poison. */
+  async teleological(signal?: AbortSignal): Promise<TeleologicalView> {
+    return driveSingleFlight({
+      signal,
+      cachedValue: this.#teleological,
+      cachedError: this.#error,
+      missingError: () =>
+        new Error(
+          "provenance unavailable: this run did not finish (timed out / too large), so it has no derivation to grasp.",
+        ),
+      start: this.#build ? (flightSignal) => this.#build!(flightSignal) : undefined,
+      wrapError: (error) =>
+        new Error(
           `provenance unavailable: the run is too large to trace (${error instanceof Error ? error.message : String(error)}).`,
-        ));
-      }
-    }
-    return this.#teleological;
+        ),
+      getFlight: () => this.#teleologicalFlight,
+      setFlight: (f) => {
+        this.#teleologicalFlight = f;
+      },
+      setSuccess: (val) => {
+        this.#teleological = val;
+      },
+      setPermanentError: (err) => {
+        this.#error = err;
+      },
+    });
   }
 
-  /**
-   * The attestation view: can this value be TRUSTED (not just where it came from). Memoized
-   * once, like {@link teleological}. T6c: when the host injected an `attestProvider` capability
-   * (present iff the causal run finished — mirrors `boxedValue`'s own discipline), this calls it
-   * ONCE and resolves with the real, per-leaf `AttestedLeaf[]` — the static∧probe conjunction
-   * (seal.ts's `seal()`), never a bare positive/negative rollup (a mixed result must attest and
-   * refuse each leaf independently, `handle-provenance.ts`'s own doc). Absent the capability (no
-   * host wired one, or the run never finished), this throws exactly as it always has — a thrown
-   * door is cached too, so repeat calls don't re-attempt. `grounded?`/`attest`
-   * (handle-provenance.ts) call this FIRST and render its resolved leaves, falling back to the
-   * per-leaf trace-based ADVISORY only on the throw.
-   */
+  /** The attestation view: single-flight + memoized once like {@link teleological}; upstream aborts do not poison. */
   async attested(signal?: AbortSignal): Promise<readonly AttestedLeaf[]> {
-    if (this.#attestedError) throw this.#attestedError;
-    if (this.#attested) return this.#attested;
-    if (!this.capabilities?.attestProvider) {
-      throw (this.#attestedError = new Error(
-        "attestation unavailable: no live attestProvider capability on this handle — " +
-          "(grounded? h) returns the fail-closed verdict with a trace-based advisory.",
-      ));
-    }
-    try {
-      this.#attested = await this.capabilities.attestProvider();
-      return this.#attested;
-    } catch (error) {
-      if (signal?.aborted && error instanceof Error && /abort/i.test(error.name + error.message)) {
-        throw error; // upstream cancellation — do NOT poison the handle; a later ask may succeed.
-      }
-      throw (this.#attestedError = new Error(
-        `attestation unavailable: the live conjunction failed (${error instanceof Error ? error.message : String(error)}).`,
-      ));
-    }
+    const provider = this.capabilities?.attestProvider;
+    return driveSingleFlight({
+      signal,
+      cachedValue: this.#attested,
+      cachedError: this.#attestedError,
+      missingError: () =>
+        new Error(
+          "attestation unavailable: no live attestProvider capability on this handle — " +
+            "(grounded? h) returns the fail-closed verdict with a trace-based advisory.",
+        ),
+      start: provider ? (flightSignal) => provider(flightSignal) : undefined,
+      wrapError: (error) =>
+        new Error(
+          `attestation unavailable: the live conjunction failed (${error instanceof Error ? error.message : String(error)}).`,
+        ),
+      getFlight: () => this.#attestedFlight,
+      setFlight: (f) => {
+        this.#attestedFlight = f;
+      },
+      setSuccess: (val) => {
+        this.#attested = val;
+      },
+      setPermanentError: (err) => {
+        this.#attestedError = err;
+      },
+    });
   }
 
   /**
-   * BC-4 — seal exactly the field `path` addresses (field-granular-access.md §4/§5). Unlike
-   * {@link attested}, NEVER memoized: Wave 1 defers the per-run probe memo (§4.3's open Q6), and a
-   * different `path` per call would make a single memo slot actively wrong, not just stale. Throws
-   * (never resolves a bare fail-closed placeholder) when no `attestFieldProvider` capability is
-   * present — mirrors `circuitOf`'s own "no provider" door style — and propagates the provider's
-   * own rejection verbatim otherwise (a §2.5 query refusal surfaces here as a thrown door; a
-   * conservatism resolves normally, see `ResultHandleCapabilities.attestFieldProvider`'s doc).
+   * BC-4 — seal the field `path` addresses. Not memoized. Throws when no `attestFieldProvider`
+   * capability is present, on upstream cancellation, or on unexpected provider crash; under §2.5,
+   * query refusals resolve normally as a `not-attestable` {@link AttestedField} with no `cone`.
    */
-  async attestedField(path: FieldPath): Promise<AttestedField> {
-    if (!this.capabilities?.attestFieldProvider) {
+  async attestedField(path: FieldPath, signal?: AbortSignal): Promise<AttestedField> {
+    if (signal?.aborted) throw abortReasonOf(signal);
+    const provider = this.capabilities?.attestFieldProvider;
+    if (!provider) {
       throw new Error(
         "attestation unavailable: no live attestFieldProvider capability on this handle — " +
           "(grounded?/attest h) (without :at) still returns the whole-artifact fail-closed advisory.",
       );
     }
-    return this.capabilities.attestFieldProvider(path);
+    const pending = signal === undefined ? provider(path) : provider(path, signal);
+    return raceWithSignal(pending, signal);
   }
 }
 
-// `@arrival.private` (capability.ts's own `z.instance(ResultHandle)` contract, mirroring
-// llm-plane-arrival-env/src/classes.ts's `McpServer`/`McpTool`/`LLMModel`): crosses the membrane
-// as an opaque `AOpaqueHandle` — mint/reuse per run, `#<ResultHandle>` print, no structural
-// `(:field h)` read. Additive alongside `is_result_handle`'s own `Symbol.for` brand (wire-safe.ts
-// and other cross-module duck-typing call sites keep using that; this stamp is CONSUMED by the
-// scheme-zod `instance(Ctor)` codec specifically, a different mechanism for a different crossing).
+// `@arrival.private` crosses the membrane as an opaque `AOpaqueHandle`.
 arrival.private(ResultHandle);
 
 export function is_result_handle(v: unknown): v is ResultHandle {
-  return typeof v === "object" && v !== null && (v as Record<symbol, unknown>)[RESULT_HANDLE] === true;
+  return ResultHandle.is(v);
 }
