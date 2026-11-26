@@ -23,15 +23,13 @@ import {
   type TransactionSpec,
 } from "@codemirror/state";
 import { keymap, type KeyBinding } from "@codemirror/view";
-import { parseSexprs, type Node } from "@here.build/arrival-sugarcoat";
+import { lexScheme, LineIndex, parseSexprs, TokenKind, type Node } from "@here.build/arrival-syntax";
 
 // ── structure kernel ────────────────────────────────────────────────────────
 
 /** Parse the doc into the sexp forest, memoized per doc (CM `Text` is
- *  immutable — a WeakMap key). `null` = no usable structure: unbalanced
- *  mid-edit text, or syntax outside the reader's vocabulary (`#\…` char
- *  literals / `#|…|#` block comments would MIS-parse rather than throw, so
- *  their mere presence disables structure — conservative by design). */
+ *  immutable — a WeakMap key). `null` = no usable structure (unbalanced
+ *  mid-edit or unparseable text). */
 const forestCache = new WeakMap<object, Node[] | null>();
 function forestOf(state: EditorState): Node[] | null {
   const key = state.doc as unknown as object;
@@ -39,14 +37,10 @@ function forestOf(state: EditorState): Node[] | null {
   if (hit !== undefined || forestCache.has(key)) return hit ?? null;
   const src = state.doc.toString();
   let forest: Node[] | null;
-  if (/#[\\|]/.test(src)) {
+  try {
+    forest = parseSexprs(src);
+  } catch {
     forest = null;
-  } else {
-    try {
-      forest = parseSexprs(src);
-    } catch {
-      forest = null;
-    }
   }
   forestCache.set(key, forest);
   return forest;
@@ -70,7 +64,6 @@ function pathAt(forest: readonly Node[], from: number, to: number): Node[] {
 /** The verify-reparse net: would the doc still parse after `changes`? */
 function appliedParses(state: EditorState, changes: ChangeSpec): boolean {
   const next = state.changes(changes).apply(state.doc).toString();
-  if (/#[\\|]/.test(next)) return false;
   try {
     parseSexprs(next);
     return true;
@@ -223,7 +216,9 @@ export const barfForward: StateCommand = ({ state, dispatch }) => {
     const prev = kids.at(-2);
     // With one element the close lands right after the OPEN delimiter (which
     // may sit behind quote-sugar prefix chars — scan for it).
-    const openPos = state.doc.sliceString(span[0], last.span![0]).search(/[([]/) + span[0];
+    const relOpen = state.doc.sliceString(span[0], last.span![0]).search(/[([{]/);
+    if (relOpen < 0) continue;
+    const openPos = span[0] + relOpen;
     const insertAt = prev === undefined ? openPos + 1 : prev.span![1];
     const closeCh = state.doc.sliceString(span[1] - 1, span[1]);
     return dispatchChanges(
@@ -250,7 +245,9 @@ export const spliceForm: StateCommand = ({ state, dispatch }) => {
     const n = path[i]!;
     if (!("list" in n) || n.span === undefined) continue;
     const [from, to] = spanWithSugar(path, i);
-    const openPos = state.doc.sliceString(from, to).search(/[([]/) + from;
+    const relOpen = state.doc.sliceString(from, to).search(/[([{]/);
+    if (relOpen < 0) continue;
+    const openPos = from + relOpen;
     return dispatchChanges(
       state,
       dispatch,
@@ -322,7 +319,7 @@ const strictDeleteFilter = EditorState.transactionFilter.of((tr) => {
   let firstFrom = -1;
   tr.changes.iterChanges((fromA, toA) => {
     if (firstFrom < 0) firstFrom = fromA;
-    if (/[()[\]"]/.test(tr.startState.doc.sliceString(fromA, toA))) touchesStructure = true;
+    if (/[()[\]{}"]/.test(tr.startState.doc.sliceString(fromA, toA))) touchesStructure = true;
   });
   if (!touchesStructure) return tr;
   try {
@@ -342,55 +339,42 @@ const strictDeleteFilter = EditorState.transactionFilter.of((tr) => {
 // ── structural auto-indent ──────────────────────────────────────────────────
 
 /** Indent for a line = column of the innermost unclosed opener + 2; top level
- *  = 0. Pure paren-depth over a string/comment-aware scan — no tree needed.
- *  Exported for tests. Returns null (defer to defaults) when the prefix uses
- *  syntax outside the scanner's vocabulary. */
+ *  = 0. Backed by `@here.build/arrival-syntax` so char literals, bar-quoted
+ *  symbols, and nested block comments are scanned identically to the reader.
+ *  Returns null (defer to defaults) inside an unclosed string, block comment,
+ *  or bar symbol. */
 export function schemeIndentAt(prefix: string): number | null {
-  if (/#[\\|]/.test(prefix)) return null;
+  const lex = lexScheme(prefix, { tolerant: true });
+  if (
+    lex.unterminatedKind === "string" ||
+    lex.unterminatedKind === "block-comment" ||
+    lex.unterminatedKind === "bar-symbol"
+  ) {
+    return null;
+  }
+  const lines = new LineIndex(prefix);
   const stack: number[] = [];
-  let col = 0;
-  let inStr = false;
-  let esc = false;
-  let inLine = false;
-  for (const ch of prefix) {
-    if (ch === "\n") {
-      col = 0;
-      inLine = false;
-      continue;
-    }
-    const at = col;
-    col += 1;
-    if (inLine) continue;
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    switch (ch) {
-      case '"': {
-        inStr = true;
+  for (const tok of lex.tokens) {
+    switch (tok.kind) {
+      case TokenKind.LParen:
+      case TokenKind.LBracket:
+      case TokenKind.LBrace:
+      case TokenKind.VectorOpen:
+      case TokenKind.BytevectorOpen: {
+        stack.push(lines.offsetToLineCol(tok.span[0]).col);
         break;
       }
-      case ";": {
-        inLine = true;
+      case TokenKind.RParen:
+      case TokenKind.RBracket:
+      case TokenKind.RBrace: {
+        stack.pop();
         break;
       }
-      case "(":
-      case "[": {
-        stack.push(at);
+      default: {
         break;
       }
-      case ")":
-      case "]":
-        {
-          stack.pop();
-          // No default
-        }
-        break;
     }
   }
-  if (inStr) return null; // inside a multi-line string: don't touch it
   const top = stack.at(-1);
   return top === undefined ? 0 : top + 2;
 }

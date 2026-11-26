@@ -209,4 +209,39 @@ describe("structural auto-indent", () => {
   it("defers inside a multi-line string", () => {
     expect(schemeIndentAt(`(f "open\n`)).toBeNull();
   });
+
+  it("handles char literals, bar-quoted symbols, dict braces, and nested block comments", () => {
+    expect(schemeIndentAt(`${String.raw`(define ch #\()`}\n`)).toBe(0);
+    expect(schemeIndentAt("(f |a ( b|\n")).toBe(2);
+    expect(schemeIndentAt("{:a 1\n")).toBe(2);
+    expect(schemeIndentAt("#| outer #| ( |#\n")).toBeNull();
+    expect(schemeIndentAt("#| outer #| ( |# still\n")).toBeNull();
+    expect(schemeIndentAt("#| outer #| ( |# still |# (f\n")).toBe(28);
+  });
+});
+
+describe("curly and char/comment literal structural ops", () => {
+  it("supports barfForward, spliceForm, and strict delete on {...} dict forms", () => {
+    expect(run(stateOf("{:a|}"), barfForward)?.doc.toString()).toBe("{}:a");
+    expect(run(stateOf("{:a| 1}"), barfForward)?.doc.toString()).toBe("{:a} 1");
+    expect(run(stateOf("(dict-like {:a| 1})"), spliceForm)?.doc.toString()).toBe("(dict-like :a 1)");
+    const s = EditorState.create({
+      doc: "{:a 1}",
+      selection: EditorSelection.cursor(6),
+      extensions: [schemeStructural()],
+    });
+    const afterDel = del(s, 5, 6);
+    expect(afterDel.doc.toString()).toBe("{:a 1}");
+    expect(afterDel.selection.main.head).toBe(5);
+  });
+
+  it("preserves structural ops in buffers with char literals and nested block comments", () => {
+    const doc = `${String.raw`(define ch #\()`}\n#| a #| ( |# b |#\n(a b c)`;
+    const s = EditorState.create({
+      doc,
+      selection: EditorSelection.cursor(doc.lastIndexOf("a") + 1),
+      extensions: [schemeStructural()],
+    });
+    expect(run(s, barfForward)?.doc.toString()).toBe(`${String.raw`(define ch #\()`}\n#| a #| ( |# b |#\n(a b) c`);
+  });
 });

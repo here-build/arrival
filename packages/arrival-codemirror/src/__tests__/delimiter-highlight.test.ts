@@ -144,3 +144,39 @@ describe("DelimKind surface", () => {
     expect(kinds).toHaveLength(6);
   });
 });
+
+describe("R7RS char literals, nested block comments, and bar-quoted symbols", () => {
+  it(String.raw`tokenizes #\" and #\; as character literals without bleeding strings or comments`, () => {
+    expect(tokens(String.raw`(list #\" #\; x)`).filter(([, tag]) => tag !== "")).toEqual([
+      ["(", "paren"],
+      ["list", "variableName"],
+      [String.raw`#\"`, "character"],
+      [String.raw`#\;`, "character"],
+      ["x", "variableName"],
+      [")", "paren"],
+    ]);
+  });
+
+  it("tracks multi-line nested #| outer #| inner |# still |# block comment depth", () => {
+    const toks = tokens("#| outer #| inner\nstill |# outer2 |# (define x 1)");
+    expect(
+      toks
+        .filter(([txt]) => txt.includes("outer2") || txt.includes("still"))
+        .every(([, tag]) => tag === "blockComment"),
+    ).toBe(true);
+    expect(toks.some(([txt, tag]) => txt === "define" && tag === "definitionKeyword")).toBe(true);
+    expect(toks.some(([txt, tag]) => txt === "1" && tag === "number")).toBe(true);
+  });
+
+  it('tokenizes |a " ; b| bar symbols without string or comment bleed, and #true/#false as single atoms', () => {
+    const toks = tokens('(list |a " ; b| #true #false)').filter(([, tag]) => tag !== "");
+    expect(toks).toEqual([
+      ["(", "paren"],
+      ["list", "variableName"],
+      ['|a " ; b|', "variableName"],
+      ["#true", "atom"],
+      ["#false", "atom"],
+      [")", "paren"],
+    ]);
+  });
+});

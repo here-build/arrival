@@ -24,7 +24,7 @@ const ATOM_TAIL = /[\w\-!$%&*+./<=>?@^~]*$/;
  *  accepting it would splice a symbol into existing text. */
 export function lineTailIsSafe(state: EditorState, pos: number): boolean {
   const line = state.doc.lineAt(pos);
-  return /^[\s)\]]*$/.test(state.doc.sliceString(pos, line.to));
+  return /^[\s)\]}]*$/.test(state.doc.sliceString(pos, line.to));
 }
 
 /** Best prefix-extending candidate (exported for tests).

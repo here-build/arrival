@@ -42,7 +42,15 @@
  *   collection kind vector/dict) is preserved. See `__tests__/polyglot-normalize.test.ts`.
  */
 
-import { parseSexprs, type Node } from "@here.build/arrival-syntax";
+import {
+  lexScheme,
+  LineIndex,
+  normalizePolyglotScheme,
+  parseSexprs,
+  TokenFlags,
+  TokenKind,
+  type Node,
+} from "@here.build/arrival-syntax";
 import invariant from "tiny-invariant";
 
 export { parseSexprs, type Node } from "@here.build/arrival-syntax";
@@ -67,188 +75,12 @@ const childList = (nd: Node): Node[] => {
   return nd.list;
 };
 
-// ── polyglot / free-surface → Scheme image ───────────────────────────────────
-//
-// Arrival grammar.md supersets + sugarcoat free `[]`/`{}` lower here once, so the
-// renderer only ever sees pure Scheme heads (`list`/`dict`/paren bindings). Intent
-// (names, values, clause structure, collection kind) is preserved; tolerant spellings
-// are not.
-
-const POLY_LET_FAMILY = new Set(["let", "let*", "letrec", "letrec*"]);
-const POLY_CLAUSE_HEADS = new Set(["cond", "case"]);
-const POLY_QUOTE_HEADS = new Set(["quote", "quasiquote"]);
-
-/** Binding pair shape `(name value)` — same gate as isBindingShaped, local to avoid
- *  forward-ref into the render section. */
-const isPairBinding = (nd: Node): boolean => !isAtom(nd) && nd.list.length === 2 && isAtom(nd.list[0]);
-
-/** Suffix keyword flip for dict keys: `name:` → `:name` (grammar.md §SUFFIX-FLIP). */
-const flipSuffixKey = (nd: Node): Node => {
-  if (!isAtom(nd) || nd.str) return nd;
-  const a = nd.atom;
-  if (a.length > 1 && a.endsWith(":") && !a.startsWith(":")) {
-    return { ...nd, atom: `:${a.slice(0, -1)}` };
-  }
-  return nd;
-};
-
-/** Free even `{k v …}` → `(dict …)`; free odd `{a op b op …}` → `(op a b …)` when ops match. */
-function lowerBrace(items: Node[], mapChild: (n: Node) => Node): Node {
-  const kids = items.map(mapChild);
-  if (kids.length % 2 === 0) {
-    // Dict: flip suffix keys in key slots (even indices).
-    const out: Node[] = [{ atom: "dict" }];
-    for (const [i, kid] of kids.entries()) {
-      out.push(i % 2 === 0 ? flipSuffixKey(kid!) : kid!);
-    }
-    return { list: out };
-  }
-  // N-expr: a op b [op c …] — operators sit at odd indices and must all agree.
-  if (kids.length >= 3 && kids.length % 2 === 1) {
-    const op0 = kids[1];
-    if (isAtom(op0) && !op0.str) {
-      const op = op0.atom;
-      let ok = true;
-      for (let i = 1; i < kids.length; i += 2) {
-        const o = kids[i];
-        if (!isAtom(o) || o.str || o.atom !== op) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        const operands: Node[] = [];
-        for (let i = 0; i < kids.length; i += 2) operands.push(kids[i]!);
-        return { list: [{ atom: op }, ...operands] };
-      }
-    }
-  }
-  // Fallback: bare paren group (preserves children; render won't invent a head).
-  return { list: kids };
-}
-
-/** BG2 bindings slot → cons-list-of-pairs. Whole-list `[a 1 b 2]` pairs; per-element
- *  `[a 1]` / paren `(a 1)` pass through as pairs. `do` keeps whole-list untouched (BG2a
- *  exclusion — eval doors; we don't invent a wrong step shape). */
-function lowerBindings(binds: Node, form: string, mapChild: (n: Node) => Node): Node {
-  if (isAtom(binds)) return binds;
-  const open = binds.open ?? "(";
-  const els = binds.list;
-
-  // BG2a whole-list: bindings container is `[…]` and elements are NOT already pairs.
-  if (open === "[" && (els.length === 0 || !els.every(isPairBinding))) {
-    if (form === "do") {
-      // Leave vector-shaped whole-list on `do` as a free vector so the glyph stays
-      // visible (eval would door). Prefer vector head over silent wrong pairing.
-      return { list: [{ atom: "vector" }, ...els.map(mapChild)] };
-    }
-    if (els.length % 2 !== 0) {
-      // Odd whole-list — leave as free vector (malformed; don't invent a value).
-      return { list: [{ atom: "vector" }, ...els.map(mapChild)] };
-    }
-    const pairs: Node[] = [];
-    for (let i = 0; i < els.length; i += 2) {
-      pairs.push({ list: [mapChild(els[i]!), mapChild(els[i + 1]!)] });
-    }
-    return { list: pairs };
-  }
-
-  // BG2b / paren list of pairs (and mixed): lower each element; bracket pairs → plain.
-  return {
-    list: els.map((el) => {
-      if (isAtom(el)) return el;
-      // A bracket or paren 2-list (or do's 3-list step) → plain paren pair/step.
-      if (el.list.length === 2 || (form === "do" && el.list.length === 3)) {
-        return { list: el.list.map(mapChild) };
-      }
-      return mapChild(el);
-    }),
-  };
-}
-
 /**
  * Lower arrival polyglot supersets + sugar free `[]`/`{}` to Scheme R7RS-shaped nodes.
- * Pure tree rewrite; comments/spans on atoms are preserved via map of children only.
+ * Delegates to shared `normalizePolyglotScheme` in `@here.build/arrival-syntax`.
  */
 export function normalizePolyglot(forms: Node[]): Node[] {
-  const mapExpr = (nd: Node): Node => mapNode(nd, "expr");
-
-  function mapNode(nd: Node, ctx: "expr" | "quote"): Node {
-    if (isAtom(nd)) return nd;
-    const open = nd.open ?? "(";
-    const items = nd.list;
-
-    // Under quote/quasiquote: still lower free []/{} so sweet data round-trips as
-    // vector/dict, but do not special-case let/cond heads (they're data).
-    if (ctx === "quote") {
-      if (open === "[") return { list: [{ atom: "vector" }, ...items.map((c) => mapNode(c, "quote"))] };
-      if (open === "{") return lowerBrace(items, (c) => mapNode(c, "quote"));
-      if (items.length > 0 && isAtom(items[0]) && !items[0].str && POLY_QUOTE_HEADS.has(items[0].atom)) {
-        return {
-          list: [items[0], ...items.slice(1).map((c) => mapNode(c, "quote"))],
-        };
-      }
-      return { list: items.map((c) => mapNode(c, "quote")) };
-    }
-
-    // Special forms with binding / clause slots (grammar.md §BINDINGS / §CLAUSES).
-    if (items.length > 0 && isAtom(items[0]) && !items[0].str) {
-      const h = items[0].atom;
-
-      if (POLY_QUOTE_HEADS.has(h) && items.length >= 2) {
-        return { list: [items[0], mapNode(items[1]!, "quote"), ...items.slice(2).map(mapExpr)] };
-      }
-
-      if (POLY_LET_FAMILY.has(h) || h === "do") {
-        // (let bindings body…) | (let name bindings body…) | (do steps test body…)
-        const named = h !== "do" && items.length > 2 && isAtom(items[1]) && !items[1].str;
-        const bindIdx = named ? 2 : 1;
-        if (items.length > bindIdx && items[bindIdx] !== undefined) {
-          const out: Node[] = [items[0]!];
-          if (named) out.push(items[1]!);
-          out.push(lowerBindings(items[bindIdx]!, h, mapExpr));
-          for (const rest of items.slice(bindIdx + 1)) {
-            // do's test clause may be a bracket vector — lower as a plain clause
-            // list (BG9), not a collection literal.
-            if (h === "do" && rest === items[bindIdx + 1] && !isAtom(rest) && rest.open === "[") {
-              out.push({ list: rest.list.map(mapExpr) });
-            } else {
-              out.push(mapExpr(rest));
-            }
-          }
-          return { list: out };
-        }
-      }
-
-      if (POLY_CLAUSE_HEADS.has(h)) {
-        // (cond clause…) | (case key clause…)
-        const clauseStart = h === "case" ? 2 : 1;
-        const out: Node[] = items.slice(0, clauseStart).map((c, i) => (i === 0 ? c : mapExpr(c)));
-        for (const cl of items.slice(clauseStart)) {
-          if (!isAtom(cl) && (cl.open === "[" || cl.open === undefined)) {
-            // BG9: clause wrapper only — element 0 of case datum list stays as-is.
-            out.push({ list: cl.list.map(mapExpr) });
-          } else {
-            out.push(mapExpr(cl));
-          }
-        }
-        return { list: out };
-      }
-    }
-
-    // Free surface containers at expression position.
-    if (open === "[") {
-      return { list: [{ atom: "vector" }, ...items.map(mapExpr)] };
-    }
-    if (open === "{") {
-      return lowerBrace(items, mapExpr);
-    }
-
-    // Plain paren: recurse.
-    return { list: items.map(mapExpr) };
-  }
-
-  return forms.map(mapExpr);
+  return normalizePolyglotScheme(forms, { allowCurlyInfix: true, lowerContainersInQuote: true });
 }
 
 // ── renderer ──────────────────────────────────────────────────────────────────
@@ -1133,6 +965,9 @@ export function inlineSugarcoat(nd: Node, o: SugarcoatOpts): string {
   // by the arrow-lambda branch, never routed through here). Render it `=?>` so the case
   // form matches cond; the reader folds `=?>` back to the `=>` symbol.
   if (isAtom(nd)) return nd.str ? `"${nd.atom}"` : nd.atom === "=>" ? condArrow(o) : escSym(nd.atom);
+  if (nd.open === "#(" || nd.open === "#u8(") {
+    return `${nd.open}${nd.list.map((it) => inlineSugarcoat(it, o)).join(" ")})`;
+  }
   const items = nd.list;
   if (items.length === 0) return "()";
   if (o.nilGlyph && isEmptyQuote(items)) return "nil";
@@ -1321,6 +1156,7 @@ function formatSugarcoatCore(nd: Node, col: number, o: SugarcoatOpts): string {
   )
     return flat;
   if (isAtom(nd)) return flat;
+  if (nd.open === "#(" || nd.open === "#u8(") return flat;
   const items = nd.list;
   if (items.length === 0) return "()";
   // A 1-element list `(X)` can't break via indentation — a lone indented child
@@ -1587,48 +1423,6 @@ function formatSugarcoatCore(nd: Node, col: number, o: SugarcoatOpts): string {
   return out.join("\n");
 }
 
-// ── the pairing bijection (the bifunctor's core, as homoiconic tree-rewrites) ──
-//
-// inflate: flat canonical → view tree, grouping each `:key value` run under a
-//   kwarg-head into a `(=> key value)` pair node (the internal tag is `=>`, at
-//   index 0 — never confusable with a cond clause's `=>` at index 1; the DISPLAY
-//   is always the trailing-colon `key: value`, no glyph choice).
-// flatten: view tree → flat canonical, splicing every pair node back to `key value`.
-// Law: flatten(inflate(t)) ≡ t. Storage stays flat (lowest entropy); the paired
-// form exists only in the view. Odd-arity/non-keyword simply doesn't pair (and is
-// already dict's own runtime error), so the transform is total AND lossless.
-const PAIR_TAG = "=>";
-const isPairNode = (nd: Node): boolean =>
-  !isAtom(nd) && nd.list.length === 3 && isAtom(nd.list[0]) && !nd.list[0].str && nd.list[0].atom === PAIR_TAG;
-
-export function inflateKwargs(nd: Node, heads: Set<string>): Node {
-  if (isAtom(nd)) return nd;
-  const items = nd.list.map((c) => inflateKwargs(c, heads));
-  if (!isKwargHead(items, { ...DEFAULT_OPTS, kwargHeads: heads })) return { list: items };
-  const out: Node[] = [items[0]];
-  let i = 1;
-  while (i < items.length) {
-    if (isKeyword(items[i]) && i + 1 < items.length) {
-      out.push({ list: [{ atom: PAIR_TAG }, items[i], items[i + 1]] });
-      i += 2;
-    } else {
-      out.push(items[i]);
-      i++;
-    }
-  }
-  return { list: out };
-}
-
-export function flattenKwargs(nd: Node): Node {
-  if (isAtom(nd)) return nd;
-  const out: Node[] = [];
-  for (const c of nd.list) {
-    if (isPairNode(c)) out.push(flattenKwargs(childList(c)[1]), flattenKwargs(childList(c)[2]));
-    else out.push(flattenKwargs(c));
-  }
-  return { list: out };
-}
-
 /** Structural equality on parsed trees (atom text + string-ness; list shape). */
 export function nodeEq(a: Node, b: Node): boolean {
   if (isAtom(a) && isAtom(b)) return a.atom === b.atom && !!a.str === !!b.str;
@@ -1641,6 +1435,9 @@ export function nodeEq(a: Node, b: Node): boolean {
  *  as inlineSugarcoat does and as parseSexprs decodes them, so the AST round-trips. */
 export function inlineScheme(nd: Node): string {
   if (isAtom(nd)) return nd.str ? `"${nd.atom}"` : nd.atom;
+  if (nd.open === "#(" || nd.open === "#u8(") {
+    return `${nd.open}${nd.list.map(inlineScheme).join(" ")})`;
+  }
   return `(${nd.list.map(inlineScheme).join(" ")})`;
 }
 
@@ -1733,35 +1530,93 @@ export function registerSugarcoatReader(fn: (src: string) => Node[]): void {
  * braces, method-dot neoteric, cond receiver arrows. Free `[]`/`{}` alone do NOT
  * force this — normalize handles those.
  */
+const I_EXPR_HEADS = new Set([
+  "define",
+  "let",
+  "let*",
+  "letrec",
+  "letrec*",
+  "if",
+  "cond",
+  "case",
+  "lambda",
+  "begin",
+  "do",
+  "when",
+  "unless",
+  "and",
+  "or",
+]);
+
+/**
+ * True when `src` uses orthography the Scheme spine cannot recover even with
+ * opener stamps + normalizePolyglot: I-expressions, at-expressions, arrow-lambda
+ * braces, method-dot neoteric, cond receiver arrows. Token-aware via `lexScheme`
+ * so `=>` / `@` inside string literals or comments and standard `(cond ... => ...)`
+ * never trigger the sweet reader on pure R7RS files.
+ */
 export function surfaceNeedsSugarReader(src: string): boolean {
-  // At-expressions: @{…} / @word{…} / @word(…)
-  if (/@(?:[A-Z!$%&*/:<=>?^_~][\w!$%&*/:<=>?^~+-]*|[({])/i.test(src)) return true;
-  // Arrow lambda or cond/case receiver in a brace/line surface
-  if (/=>|↦|=\?>|⇀/.test(src)) return true;
-  // Method-dot with tight args/lambda: .map{ / .fold(
-  if (/\.\w+[({[]/.test(src)) return true;
-  // I-expression heads: a line whose first non-space is a special-form word (not `(`)
-  // — e.g. `let*\n  a\n    1` or `if #t\n  …`. Scheme parseSexprs would see top-level atoms.
-  if (
-    /(?:^|\n)[ \t]*(?:define|let\*?|letrec\*?|if|cond|case|lambda|begin|do|when|unless|and|or)\b(?![^\n]*\))/.test(
-      src,
-    ) &&
-    !/^\s*;/.test(src)
-  ) {
-    // Only when there's real indent structure or a head-only first line (not a Scheme `(define …)`).
-    const codeLines = src.split("\n").filter((l) => {
-      const t = l.trim();
-      return t.length > 0 && !t.startsWith(";");
-    });
-    if (codeLines.some((l) => /^[ \t]+/.test(l))) return true;
+  const { tokens } = lexScheme(src, { tolerant: true });
+  const lines = new LineIndex(src);
+  const stack: string[] = [];
+  let hasTopLevelBareHead = false;
+  let lastLine = -1;
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const tok = tokens[idx]!;
+    const next = tokens[idx + 1];
+    const startLc = lines.offsetToLineCol(tok.span[0]);
+    const isLineFirst = startLc.line !== lastLine;
+    if (isLineFirst) {
+      if (stack.length === 0 && tok.kind === TokenKind.Symbol && I_EXPR_HEADS.has(tok.raw)) {
+        hasTopLevelBareHead = true;
+      }
+      lastLine = startLc.line;
+    }
+
+    if (tok.kind === TokenKind.Symbol) {
+      // At-expressions: `@word`, `@{…}`, `@(…)`, NOT bare `@` or `@?`.
+      if (tok.raw.startsWith("@") && tok.raw.length > 1 && tok.raw !== "@?") return true;
+      if (
+        tok.raw === "@" &&
+        next &&
+        (next.flags & TokenFlags.AdjacentToPrev) !== 0 &&
+        (next.kind === TokenKind.LBrace || next.kind === TokenKind.LParen)
+      ) {
+        return true;
+      }
+      // Sweet lambda arrow or explicit cond receiver glyph; `=>` counts only inside `{...}`.
+      if (tok.raw === "↦" || tok.raw === "=?>" || tok.raw === "⇀" || tok.raw === "⇸") return true;
+      if (tok.raw === "=>" && stack[stack.length - 1] === "{") return true;
+      // Method-dot tight call/brace: `xs.map{...}` / `.fold(...)`.
+      if (
+        next &&
+        (next.flags & TokenFlags.AdjacentToPrev) !== 0 &&
+        (next.kind === TokenKind.LParen || next.kind === TokenKind.LBracket || next.kind === TokenKind.LBrace) &&
+        !tok.raw.startsWith("..") &&
+        /\.\w+$/.test(tok.raw)
+      ) {
+        return true;
+      }
+    }
+
     if (
-      codeLines.some(
-        (l) => /^(define|let\*?|letrec\*?|if|cond|case|lambda|begin|do)\b/.test(l.trim()) && !l.trim().startsWith("("),
-      )
-    )
-      return true;
+      tok.kind === TokenKind.LParen ||
+      tok.kind === TokenKind.LBracket ||
+      tok.kind === TokenKind.LBrace ||
+      tok.kind === TokenKind.VectorOpen ||
+      tok.kind === TokenKind.BytevectorOpen
+    ) {
+      stack.push(tok.kind === TokenKind.LBrace ? "{" : "(");
+    } else if (
+      (tok.kind === TokenKind.RParen || tok.kind === TokenKind.RBracket || tok.kind === TokenKind.RBrace) &&
+      stack.length > 0
+    ) {
+      stack.pop();
+    }
   }
-  return false;
+
+  return hasTopLevelBareHead;
 }
 
 /** Render a whole source file's top-level forms as sugarcoat, blank-line separated.

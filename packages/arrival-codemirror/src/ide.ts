@@ -243,14 +243,35 @@ const SECTION_SCOPE = { name: "in scope", rank: 2 };
 const SECTION_BUILTINS = { name: "builtins", rank: 3 };
 const SECTION_FORMS = { name: "forms", rank: 4 };
 
+const DOORED_OR_UNSUPPORTED_FORMS = new Set([
+  "set!",
+  "call/cc",
+  "call-with-current-continuation",
+  "dynamic-wind",
+  "delay",
+  "force",
+  "case-lambda",
+  "define-values",
+  "let-values",
+  "let*-values",
+  "defmacro",
+  "define-class",
+  "opt-lambda",
+  "let/ec",
+  "let/cc",
+  "syntax-case",
+]);
+
 // Section is load-bearing for ORDER: CM puts unsectioned items first, so an
 // unsectioned keyword would rank above the sectioned "fits"/scope entries.
 // Forms deliberately last.
-const FORM_COMPLETIONS: Completion[] = [...DEFINITION_KEYWORDS, ...CONTROL_KEYWORDS].map((name) => ({
-  label: name,
-  type: "keyword",
-  section: SECTION_FORMS,
-}));
+const FORM_COMPLETIONS: Completion[] = [...DEFINITION_KEYWORDS, ...CONTROL_KEYWORDS]
+  .filter((name) => !DOORED_OR_UNSUPPORTED_FORMS.has(name))
+  .map((name) => ({
+    label: name,
+    type: "keyword",
+    section: SECTION_FORMS,
+  }));
 
 // ── Σ∩T-ranked completion ────────────────────────────────────────────────
 // Craft rules (anti-patterns called out):

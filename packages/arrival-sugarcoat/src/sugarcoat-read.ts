@@ -17,9 +17,11 @@
  * SRFI-105 space-significance: inside n-expr `{}` an operator is a whitespace-isolated
  * token equal to an operator string (so `config/min-for-boundary` is one atom).
  */
+import { parseSyntax } from "@here.build/arrival-syntax";
 import invariant from "tiny-invariant";
 
 import {
+  normalizePolyglot,
   parseSexprs,
   nodeEq,
   printScheme,
@@ -606,6 +608,62 @@ function parseAtBody(src: string, i: number): { parts: Node[]; end: number } {
   return { parts, end: i };
 }
 
+const CHAR_DELIM_RE = /[\s()[\]{}',";`]/;
+
+function readCharLiteralEnd(src: string, hashIdx: number): number {
+  const n = src.length;
+  if (hashIdx + 2 >= n) return n;
+  const cp = src.codePointAt(hashIdx + 2)!;
+  const step = cp > 0xff_ff ? 2 : 1;
+  if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
+    let j = hashIdx + 2 + step;
+    while (j < n && !CHAR_DELIM_RE.test(src[j]!)) j++;
+    return j;
+  }
+  return hashIdx + 2 + step;
+}
+
+function readBarSymbolEnd(src: string, barIdx: number): number {
+  const n = src.length;
+  let j = barIdx + 1;
+  while (j < n) {
+    const ch = src[j]!;
+    if (ch === "\\") {
+      j += 2;
+      continue;
+    }
+    if (ch === "|") return j + 1;
+    j++;
+  }
+  return n;
+}
+
+function readBlockCommentEnd(src: string, hashIdx: number): number {
+  const n = src.length;
+  let j = hashIdx + 2;
+  let depth = 1;
+  while (j < n && depth > 0) {
+    if (src[j] === "#" && src[j + 1] === "|") {
+      depth++;
+      j += 2;
+      continue;
+    }
+    if (src[j] === "|" && src[j + 1] === "#") {
+      depth--;
+      j += 2;
+      continue;
+    }
+    j++;
+  }
+  return j;
+}
+
+function matchAtHeadBraceEnd(src: string, atIdx: number): number {
+  let j = atIdx + 1;
+  while (j < src.length && !/[\s{}()[\]"@.]/.test(src[j]!)) j++;
+  return src[j] === "{" ? j + 1 : -1;
+}
+
 function tokenize(src: string, base?: number): Tok[] {
   const toks: Tok[] = [];
   let i = 0;
@@ -618,6 +676,29 @@ function tokenize(src: string, base?: number): Tok[] {
       continue;
     }
     const s = i;
+    if (c === "#" && src[i + 1] === "|") {
+      i = readBlockCommentEnd(src, i);
+      continue;
+    }
+    if (c === "#" && src[i + 1] === "\\") {
+      const end = readCharLiteralEnd(src, i);
+      toks.push({ t: "word", v: src.slice(i, end), ...at(s, end) });
+      i = end;
+      continue;
+    }
+    if (
+      c === ":" &&
+      i > 0 &&
+      src[i - 1] === '"' &&
+      src[i + 1] !== ":" &&
+      toks.length > 0 &&
+      toks[toks.length - 1]!.t === "word" &&
+      (toks[toks.length - 1]! as { str?: boolean }).str === true
+    ) {
+      i++;
+      toks.push({ t: "word", v: ":", ...at(s, i) });
+      continue;
+    }
     if (c === "(" || c === ")" || c === "{" || c === "}" || c === "[" || c === "]") {
       i++;
       const tight = s > 0 && !/\s/.test(src[s - 1]);
@@ -662,15 +743,31 @@ function tokenize(src: string, base?: number): Tok[] {
       }
     }
     let j = i;
-    while (j < src.length && !/\s/.test(src[j]) && !'(){}[]"'.includes(src[j])) j++;
-    for (const tk of splitMethodDots(src.slice(i, j), s, base)) toks.push(tk);
+    let hasBar = false;
+    while (j < src.length) {
+      const ch = src[j]!;
+      if (ch === "|") {
+        hasBar = true;
+        j = readBarSymbolEnd(src, j);
+        continue;
+      }
+      if (/\s/.test(ch) || '(){}[]"'.includes(ch)) break;
+      j++;
+    }
+    const raw = src.slice(i, j);
+    if (hasBar) {
+      toks.push({ t: "word", v: raw, ...at(s, j) });
+    } else {
+      for (const tk of splitMethodDots(raw, s, base)) toks.push(tk);
+    }
     i = j;
   }
   return toks;
 }
 
-/** Racket `#:limit` ≡ arrival `:limit` — same identity as ASymbol keyword mint. */
-const canonKeyword = (w: string): string => (w.length > 2 && w.startsWith("#:") ? `:${w.slice(2)}` : w);
+/** Racket `#:limit` ≡ arrival `:limit` — same identity as ASymbol keyword mint (`#::` rejected). */
+const canonKeyword = (w: string): string =>
+  w.length > 2 && w.startsWith("#:") && !w.startsWith("#::") ? `:${w.slice(2)}` : w;
 const atom = (w: string, str?: boolean): Node => (str ? { atom: w, str: true } : { atom: canonKeyword(w) });
 const isColonKey = (t: Tok): t is Extract<Tok, { t: "word" }> =>
   t.t === "word" && !t.str && t.v.length > 1 && t.v.endsWith(":") && !t.v.slice(0, -1).includes(":");
@@ -959,23 +1056,34 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
     const start = pos;
     const items: Node[] = [];
     while (peek() && peek()!.t !== "}") items.push(curlyFlatItem());
-    const kind = classifyCurly(items);
+    const compact: Node[] = [];
+    for (let k = 0; k < items.length; k++) {
+      const cur = items[k]!;
+      if (compact.length % 2 === 1 && isAtomNode(cur) && !cur.str && cur.atom === ":" && k + 1 < items.length) {
+        const keyNode = compact[compact.length - 1]!;
+        if (isAtomNode(keyNode) && (keyNode.str || keyNode.atom.startsWith(":"))) {
+          continue;
+        }
+      }
+      compact.push(cur);
+    }
+    const kind = classifyCurly(compact);
     if (kind === "dict") {
       invariant(peek()?.t === "}", "unbalanced {");
       next();
-      return { list: [atom("dict"), ...normalizeDictKeys(items)] };
+      return { list: [atom("dict"), ...normalizeDictKeys(compact)] };
     }
     if (kind === "unwrap") {
       invariant(peek()?.t === "}", "unbalanced {");
       next();
-      return items[0]!;
+      return compact[0]!;
     }
     if (kind === "infix") {
       // LICENSELESS boolean mixing (doctrine §5.2): a bare chain that mixes `and`
       // and `or` without braces is ambiguous to humans even when precedence is
       // defined. Render always containerizes (`{{a and b} or c}`); read doors the
       // unbraced mix so the exit is "brace the groups".
-      if (hasBareMixedLogicals(items)) {
+      if (hasBareMixedLogicals(compact)) {
         invariant(
           false,
           () =>
@@ -992,7 +1100,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
     // Broken shape — name the rule so the door teaches odd/even separation.
     // Prefer the unknown-operator phrasing when an odd slot holds a non-op word
     // (`{a ?? b}`), so mid-edit typos still point at the operator vocabulary.
-    const oddSlot = items.find((it, i) => i % 2 === 1 && isAtomNode(it) && !it.str && !isOp(it.atom));
+    const oddSlot = compact.find((it, i) => i % 2 === 1 && isAtomNode(it) && !it.str && !isOp(it.atom));
     if (oddSlot && isAtomNode(oddSlot)) {
       invariant(
         false,
@@ -1055,39 +1163,88 @@ export interface ReadOpts {
 
 const leadingSpaces = (s: string): number => s.length - s.trimStart().length;
 
-/** Net bracket depth of a string, ignoring brackets inside "strings". */
+/** Net bracket depth of a string, ignoring strings, `#\...`, `|...|`, `;`/`#|...|#` comments, and `@head{...}` prose. */
 function bracketDepth(s: string): number {
-  let d = 0,
-    inStr = false;
+  let d = 0;
+  let inStr = false;
+  let atDepth = -1;
   for (let i = 0; i < s.length; i++) {
-    const c = s[i];
+    const c = s[i]!;
     if (inStr) {
       if (c === "\\") i++;
       else if (c === '"') inStr = false;
       continue;
     }
-    switch (c) {
-      case '"': {
-        inStr = true;
-        break;
+    if (atDepth >= 0) {
+      if (c === "{") {
+        atDepth++;
+        continue;
       }
-      case "(":
-      case "{":
-      case "[": {
-        d++;
-        break;
+      if (c === "}") {
+        if (atDepth === 0) atDepth = -1;
+        else atDepth--;
+        continue;
       }
-      case ")":
-      case "}":
-      case "]":
-        {
-          d--;
-          // No default
-        }
-        break;
+      if (c === "@" && s[i + 1] === "(") {
+        i = scanGraftBalance(s, i + 2);
+      }
+      continue;
     }
+    if (c === '"') {
+      inStr = true;
+      continue;
+    }
+    if (c === "#" && s[i + 1] === "\\") {
+      i = readCharLiteralEnd(s, i) - 1;
+      continue;
+    }
+    if (c === "|") {
+      i = readBarSymbolEnd(s, i) - 1;
+      continue;
+    }
+    if (c === ";") {
+      while (i < s.length && s[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "#" && s[i + 1] === "|") {
+      i = readBlockCommentEnd(s, i) - 1;
+      continue;
+    }
+    if (c === "@") {
+      const bodyStart = matchAtHeadBraceEnd(s, i);
+      if (bodyStart !== -1) {
+        atDepth = 0;
+        i = bodyStart - 1;
+        continue;
+      }
+    }
+    if (c === "(" || c === "{" || c === "[") d++;
+    else if (c === ")" || c === "}" || c === "]") d--;
   }
-  return d;
+  return d + (atDepth >= 0 ? atDepth + 1 : 0);
+}
+
+function scanGraftBalance(s: string, start: number): number {
+  let depth = 1;
+  let gStr = false;
+  let i = start;
+  for (; i < s.length && depth > 0; i++) {
+    const g = s[i]!;
+    if (gStr) {
+      if (g === "\\") i++;
+      else if (g === '"') gStr = false;
+      continue;
+    }
+    if (g === '"') gStr = true;
+    else if (g === "#" && s[i + 1] === "\\") i = readCharLiteralEnd(s, i) - 1;
+    else if (g === "|") i = readBarSymbolEnd(s, i) - 1;
+    else if (g === ";") {
+      while (i < s.length && s[i] !== "\n") i++;
+    } else if (g === "#" && s[i + 1] === "|") i = readBlockCommentEnd(s, i) - 1;
+    else if (g === "(") depth++;
+    else if (g === ")") depth--;
+  }
+  return i - 1;
 }
 
 /** `base` = absolute offset of `content[0]` in the original sugarcoat text, for span
@@ -1205,15 +1362,15 @@ function parseNode(lines: LogLine[], idx: number, accessorDepth?: number): { ele
 function stripComments(text: string): string {
   let out = "";
   let inStr = false;
-  // -1 = code; ≥0 = at-body brace depth (0 = body, ready to close on `}`)
   let atDepth = -1;
+  const blankRange = (from: number, end: number): number => {
+    for (let k = from; k < end; k++) out += text[k] === "\n" ? "\n" : " ";
+    return end - 1;
+  };
   const blankComment = (from: number): number => {
-    let i = from;
-    while (i < text.length && text[i] !== "\n") {
-      out += " ";
-      i++;
-    }
-    return i - 1; // caller for-loop i++ re-lands on \n / end
+    let k = from;
+    while (k < text.length && text[k] !== "\n") k++;
+    return blankRange(from, k);
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
@@ -1226,7 +1383,6 @@ function stripComments(text: string): string {
       continue;
     }
     if (atDepth >= 0) {
-      // ── at-expression text body ──
       if (c === "{") {
         atDepth++;
         out += c;
@@ -1239,7 +1395,6 @@ function stripComments(text: string): string {
         continue;
       }
       if (c === "@" && text[i + 1] === "(") {
-        // graft: code mode until the balanced `)`
         out += "@(";
         i += 2;
         let depth = 1;
@@ -1259,6 +1414,22 @@ function stripComments(text: string): string {
             out += g;
             continue;
           }
+          if (g === "#" && text[i + 1] === "\\") {
+            const end = readCharLiteralEnd(text, i);
+            out += text.slice(i, end);
+            i = end - 1;
+            continue;
+          }
+          if (g === "|") {
+            const end = readBarSymbolEnd(text, i);
+            out += text.slice(i, end);
+            i = end - 1;
+            continue;
+          }
+          if (g === "#" && text[i + 1] === "|") {
+            i = blankRange(i, readBlockCommentEnd(text, i));
+            continue;
+          }
           if (g === ";") {
             i = blankComment(i);
             continue;
@@ -1267,10 +1438,9 @@ function stripComments(text: string): string {
           else if (g === ")") depth--;
           out += g;
         }
-        i--; // outer for-loop advances
+        i--;
         continue;
       }
-      // `;` is literal prose in at-body (not a comment)
       out += c;
       continue;
     }
@@ -1280,7 +1450,22 @@ function stripComments(text: string): string {
       out += c;
       continue;
     }
-    // `@head{` / `@{` — enter at-body after the opening brace
+    if (c === "#" && text[i + 1] === "\\") {
+      const end = readCharLiteralEnd(text, i);
+      out += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (c === "|") {
+      const end = readBarSymbolEnd(text, i);
+      out += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (c === "#" && text[i + 1] === "|") {
+      i = blankRange(i, readBlockCommentEnd(text, i));
+      continue;
+    }
     if (c === "@" && /^[^\s{}()[\]"@]*\{/.test(text.slice(i + 1))) {
       out += "@";
       i++;
@@ -1330,7 +1515,7 @@ export function readSugarcoat(text: string, opts: ReadOpts = {}): Node[] {
   return splitFormsWithBase(text)
     .map(({ text: f, base }) => ({ text: stripComments(f), base }))
     .filter(({ text: f }) => f.trim().length > 0)
-    .map(({ text: formText, base: formBase }) => {
+    .flatMap(({ text: formText, base: formBase }) => {
       // Physical lines with absolute bases — blank lines dropped, but offsets keep
       // counting (incl. each consumed "\n") so a kept line's base is exact.
       const physical: { text: string; base: number }[] = [];
@@ -1340,69 +1525,25 @@ export function readSugarcoat(text: string, opts: ReadOpts = {}): Node[] {
         off += lineText.length + 1;
       }
       const lines = coalesce(physical);
-      const { elems } = parseNode(lines, 0, opts.accessorDepth);
-      return elems.length === 1 ? elems[0] : { list: elems };
+      const forms: Node[] = [];
+      let idx = 0;
+      while (idx < lines.length) {
+        const { elems, next } = parseNode(lines, idx, opts.accessorDepth);
+        for (const el of elems) forms.push(el);
+        idx = next;
+      }
+      return forms;
     });
 }
 
 // ── save-back: sugarcoat → Scheme, preserving unchanged forms ──────────────────────
 
-/** Byte spans of the top-level forms in Scheme source, in order. Inter-form
- *  whitespace and `;` line-comments are NOT part of any span (preserved verbatim
- *  on splice). String- and comment-aware so brackets inside them don't miscount. */
+/** Byte spans of the top-level forms in Scheme source, derived from `@here.build/arrival-syntax`.
+ *  `parseSyntax` skips inter-form whitespace, `;` / `#|...|#` comments, and `#;` datum comments
+ *  identically to `parseSexprs`, keeping `#;` and surrounding formatting intact on splice. */
 export function topFormSpans(src: string): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = [];
-  const n = src.length;
-  let i = 0;
-  while (i < n) {
-    // Skip inter-form whitespace + line comments.
-    while (i < n) {
-      if (/\s/.test(src[i])) {
-        i++;
-        continue;
-      }
-      if (src[i] === ";") {
-        while (i < n && src[i] !== "\n") i++;
-        continue;
-      }
-      break;
-    }
-    if (i >= n) break;
-    const start = i;
-    // A form may carry leading quote/quasiquote/unquote prefixes (they bind tight).
-    while (i < n && (src[i] === "'" || src[i] === "`" || src[i] === ","))
-      i += src[i] === "," && src[i + 1] === "@" ? 2 : 1;
-    if (i < n && (src[i] === "(" || src[i] === "[")) {
-      // Balanced bracket group, string- & comment-aware.
-      let depth = 0;
-      let inStr = false;
-      for (; i < n; i++) {
-        const c = src[i];
-        if (inStr) {
-          if (c === "\\") i++;
-          else if (c === '"') inStr = false;
-          continue;
-        }
-        if (c === '"') inStr = true;
-        else if (c === ";") {
-          while (i + 1 < n && src[i + 1] !== "\n") i++;
-        } else if (c === "(" || c === "[") depth++;
-        else if ((c === ")" || c === "]") && --depth === 0) {
-          i++;
-          break;
-        }
-      }
-    } else if (i < n && src[i] === '"') {
-      i++;
-      while (i < n && src[i] !== '"') i += src[i] === "\\" ? 2 : 1;
-      i++;
-    } else {
-      // Bare atom (symbol / number).
-      while (i < n && !/\s/.test(src[i]) && !'()[];"'.includes(src[i])) i++;
-    }
-    spans.push({ start, end: i });
-  }
-  return spans;
+  const { forms } = parseSyntax(src, { tolerant: true });
+  return forms.filter((f) => f.span != null).map((f) => ({ start: f.span![0], end: f.span![1] }));
 }
 
 /**
@@ -1429,7 +1570,9 @@ export function sugarcoatToScheme(sugarcoatText: string, prevScheme: string, opt
   // spans' offsets stay valid; unchanged forms (and all inter-form bytes) survive.
   let out = prevScheme;
   for (let i = spans.length - 1; i >= 0; i--) {
-    if (nodeEq(sugarcoatForms[i], prevParsed[i][0])) continue; // unchanged → keep original bytes
+    const prevNode = prevParsed[i]![0]!;
+    const prevNorm = normalizePolyglot([prevNode])[0]!;
+    if (nodeEq(sugarcoatForms[i]!, prevNode) || nodeEq(sugarcoatForms[i]!, prevNorm)) continue; // unchanged → keep original bytes
     out = out.slice(0, spans[i].start) + printScheme(sugarcoatForms[i]) + out.slice(spans[i].end);
   }
   return out;

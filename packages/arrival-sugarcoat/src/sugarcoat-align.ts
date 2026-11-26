@@ -61,7 +61,12 @@ function collectPairs(sugarcoat: Node, scheme: Node, out: SugarcoatSpanPair[]): 
   const cAtom = isAtomNode(scheme);
   if (sAtom !== cAtom) return;
   if (sugarcoat.span && scheme.span) {
-    const exact = sAtom && cAtom && sugarcoat.atom === scheme.atom && !!sugarcoat.str === !!scheme.str;
+    const exact =
+      sAtom &&
+      cAtom &&
+      sugarcoat.atom === scheme.atom &&
+      Boolean(sugarcoat.str) === Boolean(scheme.str) &&
+      sugarcoat.span[1] - sugarcoat.span[0] === scheme.span[1] - scheme.span[0];
     out.push({
       sugarcoatStart: sugarcoat.span[0],
       sugarcoatEnd: sugarcoat.span[1],

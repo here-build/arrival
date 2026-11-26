@@ -18,8 +18,6 @@ export {
   inlineScheme,
   formatSugarcoat,
   collectKwargHeads,
-  inflateKwargs,
-  flattenKwargs,
   nodeEq,
   normalizePolyglot,
   DEFAULT_OPTS,

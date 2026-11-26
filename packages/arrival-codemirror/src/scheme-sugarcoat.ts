@@ -1,4 +1,5 @@
 import { LanguageSupport, StreamLanguage, type StreamParser, type StringStream } from "@codemirror/language";
+import { isDelimiterCharCode } from "@here.build/arrival-syntax";
 import { tags as t } from "@lezer/highlight";
 
 /**
@@ -37,15 +38,15 @@ export const CONTROL_KEYWORDS = set(`
   set! require import
 `);
 
-// ── number matchers (lifted from the CodeMirror scheme mode) ──────────────────
+// ── number matchers ──────────────────────────────────────────────────────────
 const binaryMatcher =
-  /^(?:[-+]i|[-+][01]+#*(?:\/[01]+#*)?i|[-+]?[01]+#*(?:\/[01]+#*)?@[-+]?[01]+#*(?:\/[01]+#*)?|[-+]?[01]+#*(?:\/[01]+#*)?[-+](?:[01]+#*(?:\/[01]+#*)?)?i|[-+]?[01]+#*(?:\/[01]+#*)?)(?=[()\s;"]|$)/i;
+  /^(?:[-+]i|[-+][01]+#*(?:\/[01]+#*)?i|[-+]?[01]+#*(?:\/[01]+#*)?@[-+]?[01]+#*(?:\/[01]+#*)?|[-+]?[01]+#*(?:\/[01]+#*)?[-+](?:[01]+#*(?:\/[01]+#*)?)?i|[-+]?[01]+#*(?:\/[01]+#*)?)(?=[()[\]{}\s;",'`]|$)/i;
 const octalMatcher =
-  /^(?:[-+]i|[-+][0-7]+#*(?:\/[0-7]+#*)?i|[-+]?[0-7]+#*(?:\/[0-7]+#*)?@[-+]?[0-7]+#*(?:\/[0-7]+#*)?|[-+]?[0-7]+#*(?:\/[0-7]+#*)?[-+](?:[0-7]+#*(?:\/[0-7]+#*)?)?i|[-+]?[0-7]+#*(?:\/[0-7]+#*)?)(?=[()\s;"]|$)/i;
+  /^(?:[-+]i|[-+][0-7]+#*(?:\/[0-7]+#*)?i|[-+]?[0-7]+#*(?:\/[0-7]+#*)?@[-+]?[0-7]+#*(?:\/[0-7]+#*)?|[-+]?[0-7]+#*(?:\/[0-7]+#*)?[-+](?:[0-7]+#*(?:\/[0-7]+#*)?)?i|[-+]?[0-7]+#*(?:\/[0-7]+#*)?)(?=[()[\]{}\s;",'`]|$)/i;
 const hexMatcher =
-  /^(?:[-+]i|[-+][\da-f]+#*(?:\/[\da-f]+#*)?i|[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?@[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?|[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?[-+](?:[\da-f]+#*(?:\/[\da-f]+#*)?)?i|[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?)(?=[()\s;"]|$)/i;
+  /^(?:[-+]i|[-+][\da-f]+#*(?:\/[\da-f]+#*)?i|[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?@[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?|[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?[-+](?:[\da-f]+#*(?:\/[\da-f]+#*)?)?i|[-+]?[\da-f]+#*(?:\/[\da-f]+#*)?)(?=[()[\]{}\s;",'`]|$)/i;
 const decimalMatcher =
-  /^(?:[-+]i|[-+](?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)i|[-+]?(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)@[-+]?(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)|[-+]?(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)[-+](?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)?i|(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*))(?=[()\s;"]|$)/i;
+  /^(?:[-+]i|[-+](?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)i|[-+]?(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)@[-+]?(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)|[-+]?(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)[-+](?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*)?i|(?:(?:(?:\d+#+\.?#*|\d+\.\d*#*|\.\d+#*|\d+)(?:[esfdl][-+]?\d+)?)|\d+#*\/\d+#*))(?=[()[\]{}\s;",'`]|$)/i;
 
 // A symbol body — same character class the sugarcoat reader treats as atom chars,
 // minus the colon (colon is handled separately so `k:` / `:key` can tokenize).
@@ -56,11 +57,60 @@ export type DelimKind = "dict" | "nexpr" | "list" | "sub" | "ambig" | "err";
 
 interface SchemeSugarcoatState {
   mode: false | "string" | "comment" | "attext" | "atgraft";
+  blockCommentDepth: number;
   afterDefineHead: boolean; // next atom after `(define ...` → DEFNAME
   atDepth: number; // literal {} depth inside @head{...} (0 closes the body)
   graftDepth: number; // paren depth inside @() graft (0 = just closed)
   /** Code-context brace/bracket stack (not at-body). Close tags match open kind. */
   delimStack: DelimKind[];
+}
+
+function consumeCharLiteralBody(stream: StringStream): void {
+  const ch = stream.peek();
+  if (ch == null) return;
+  const cp = stream.string.codePointAt(stream.pos)!;
+  if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
+    stream.next();
+    while (!stream.eol()) {
+      const next = stream.peek()!;
+      if (isDelimiterCharCode(next.charCodeAt(0))) break;
+      stream.next();
+    }
+    return;
+  }
+  const units = cp > 0xff_ff ? 2 : 1;
+  for (let k = 0; k < units && !stream.eol(); k++) stream.next();
+}
+
+function consumeBarSymbol(stream: StringStream): void {
+  let next: string | void;
+  while ((next = stream.next()) != null) {
+    if (next === "\\") {
+      stream.next();
+      continue;
+    }
+    if (next === "|") break;
+  }
+}
+
+function scanNestedBlockComment(stream: StringStream, state: SchemeSugarcoatState): string {
+  while (!stream.eol()) {
+    if (stream.match("#|")) {
+      state.blockCommentDepth++;
+      continue;
+    }
+    if (stream.match("|#")) {
+      state.blockCommentDepth--;
+      if (state.blockCommentDepth <= 0) {
+        state.blockCommentDepth = 0;
+        state.mode = false;
+        break;
+      }
+      continue;
+    }
+    stream.next();
+  }
+  return "blockComment";
 }
 
 // ── delimiter discrimination (mirrors arrival-sugarcoat reader) ─────────────
@@ -129,6 +179,72 @@ function forcedNexprCurly(stream: StringStream): boolean {
   return false;
 }
 
+function skipCurlyNonCode(
+  src: string,
+  i: number,
+): { next: number; text: string; closed: boolean; comment?: boolean } | null {
+  const c = src[i]!;
+  if (c === ";") return { next: src.length, text: "", closed: false, comment: true };
+  if (c === "#" && src[i + 1] === "|") {
+    let depth = 1;
+    let j = i + 2;
+    while (j < src.length && depth > 0) {
+      if (src[j] === "#" && src[j + 1] === "|") {
+        depth++;
+        j += 2;
+      } else if (src[j] === "|" && src[j + 1] === "#") {
+        depth--;
+        j += 2;
+      } else {
+        j++;
+      }
+    }
+    return depth > 0
+      ? { next: j, text: "", closed: false, comment: true }
+      : { next: j, text: "", closed: true, comment: true };
+  }
+  if (c === "#" && src[i + 1] === "\\") {
+    let j = i + 2;
+    if (j < src.length) {
+      const cp = src.codePointAt(j)!;
+      if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
+        j++;
+        while (j < src.length && !isDelimiterCharCode(src.charCodeAt(j))) j++;
+      } else {
+        j += cp > 0xff_ff ? 2 : 1;
+      }
+    }
+    return { next: j, text: src.slice(i, j), closed: true };
+  }
+  if (c === "|" && src[i + 1] !== "|") {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === "\\") j += j + 1 < src.length ? 2 : 1;
+      else if (src[j] === "|") {
+        j++;
+        break;
+      } else j++;
+    }
+    return { next: j, text: src.slice(i, j), closed: true };
+  }
+  if (c === '"') {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === "\\") {
+        j += j + 1 < src.length ? 2 : 1;
+        continue;
+      }
+      if (src[j] === '"') {
+        j++;
+        break;
+      }
+      j++;
+    }
+    return { next: j, text: src.slice(i, j), closed: true };
+  }
+  return null;
+}
+
 /**
  * Scan top-level forms inside a curly body (same line). Depth-aware, string-aware.
  * Returns forms up to depth-0 `}` or EOL. `closed` = saw matching close.
@@ -136,7 +252,6 @@ function forcedNexprCurly(stream: StringStream): boolean {
 export function scanCurlyBody(src: string, from: number): { forms: string[]; closed: boolean } {
   const forms: string[] = [];
   let i = from;
-  const depth = 0; // nested {} () [] relative to body (body itself is depth 0 content)
   let form = "";
   const flush = () => {
     const t = form.trim();
@@ -145,26 +260,19 @@ export function scanCurlyBody(src: string, from: number): { forms: string[]; clo
   };
   while (i < src.length) {
     const c = src[i]!;
-    if (c === "}" && depth === 0) {
+    if (c === "}") {
       flush();
       return { forms, closed: true };
     }
-    if (c === '"') {
-      form += c;
-      i++;
-      while (i < src.length) {
-        form += src[i];
-        if (src[i] === "\\" && i + 1 < src.length) {
-          form += src[i + 1];
-          i += 2;
-          continue;
-        }
-        if (src[i] === '"') {
-          i++;
-          break;
-        }
-        i++;
+    const skip = skipCurlyNonCode(src, i);
+    if (skip !== null) {
+      if (!skip.closed) {
+        flush();
+        return { forms, closed: false };
       }
+      if (skip.comment) flush();
+      else form += skip.text;
+      i = skip.next;
       continue;
     }
     if (c === "(" || c === "[" || c === "{") {
@@ -174,35 +282,25 @@ export function scanCurlyBody(src: string, from: number): { forms: string[]; clo
       form += c;
       i++;
       while (i < src.length && d > 0) {
-        const x = src[i]!;
-        form += x;
-        if (x === '"') {
-          i++;
-          while (i < src.length) {
-            form += src[i];
-            if (src[i] === "\\" && i + 1 < src.length) {
-              form += src[i + 1];
-              i += 2;
-              continue;
-            }
-            if (src[i] === '"') {
-              i++;
-              break;
-            }
-            i++;
+        const inner = skipCurlyNonCode(src, i);
+        if (inner !== null) {
+          if (!inner.closed) {
+            flush();
+            return { forms, closed: false };
           }
+          form += inner.text;
+          i = inner.next;
           continue;
         }
+        const x = src[i]!;
+        form += x;
         if (x === open) d++;
         else if (x === close) d--;
-        // nested different brackets still nest for depth of THIS pair only —
-        // track per-type would be more accurate; mixed nests are rare in form
-        // heads. For form-splitting we treat any open/close of same pair.
         i++;
       }
       continue;
     }
-    if (/\s/.test(c) && depth === 0) {
+    if (/\s/.test(c)) {
       flush();
       i++;
       continue;
@@ -412,6 +510,40 @@ const DEFNAME = "sugarcoatDefName"; // defined name → definition(variableName)
 const ATOPEN = "sugarcoatAtOpen"; // @head{ opener → keyword (the tagged-template head)
 const INTERP = "sugarcoatInterp"; // @id / @(…) / @|…| inside a text body → variableName pop
 
+function tokenizeSharpForm(stream: StringStream, onBlockOpen: () => string): string {
+  if (stream.eat("|")) return onBlockOpen();
+  if (stream.eat("\\")) {
+    consumeCharLiteralBody(stream);
+    return "character";
+  }
+  if (stream.eat(";") || stream.eat("_")) return "meta";
+  if (stream.eat(":")) {
+    if (stream.peek() === "|") {
+      stream.next();
+      consumeBarSymbol(stream);
+      return KEY;
+    }
+    if (SYMBOL_BODY.test(stream.peek() ?? "")) {
+      stream.eatWhile(SYMBOL_BODY);
+      return KEY;
+    }
+    return "atom";
+  }
+  if (stream.match(/^(?:true|false|[tf])(?=[()[\]{}\s;",'`|]|$)/i)) return "atom";
+  // NB: `stream.match(re)` CONSUMES the matched run — `re.test(...)` is not
+  // equivalent (unicorn/prefer-regexp-test autofix breaks this; rule off in
+  // eslint.config.mjs for this file).
+  if (stream.eat(/b/i)) {
+    if (stream.match(binaryMatcher)) return "number";
+  } else if (stream.eat(/o/i)) {
+    if (stream.match(octalMatcher)) return "number";
+  } else if (stream.eat(/x/i)) {
+    if (stream.match(hexMatcher)) return "number";
+  } else if (stream.eat(/d/i) && stream.match(decimalMatcher)) return "number";
+  stream.eatWhile(SYMBOL_BODY);
+  return "atom";
+}
+
 /**
  * Code-mode token inside an `@()` graft. Mirrors the main code tokenizer for
  * strings, comments, symbols, keywords — but never enters attext (a `@head{`
@@ -460,14 +592,16 @@ function tokenizeGraftCode(stream: StringStream, state: SchemeSugarcoatState): s
     return "lineComment";
   }
 
-  if (ch === "#" && stream.eat("|")) {
-    let maybeEnd = false;
-    let next: string | void;
-    while ((next = stream.next()) != null) {
-      if (next === "#" && maybeEnd) break;
-      maybeEnd = next === "|";
-    }
-    return "blockComment";
+  if (ch === "#") {
+    return tokenizeSharpForm(stream, () => {
+      let depth = 1;
+      while (!stream.eol() && depth > 0) {
+        if (stream.match("#|")) depth++;
+        else if (stream.match("|#")) depth--;
+        else stream.next();
+      }
+      return "blockComment";
+    });
   }
 
   if (ch === "'" || ch === "`") return "meta";
@@ -476,9 +610,16 @@ function tokenizeGraftCode(stream: StringStream, state: SchemeSugarcoatState): s
     return "meta";
   }
 
-  if (ch === ":" && SYMBOL_BODY.test(stream.peek() ?? "")) {
-    stream.eatWhile(SYMBOL_BODY);
-    return KEY;
+  if (ch === ":") {
+    if (stream.peek() === "|") {
+      stream.next();
+      consumeBarSymbol(stream);
+      return KEY;
+    }
+    if (SYMBOL_BODY.test(stream.peek() ?? "")) {
+      stream.eatWhile(SYMBOL_BODY);
+      return KEY;
+    }
   }
 
   if (ch === "=" && stream.peek() === ">") {
@@ -493,9 +634,13 @@ function tokenizeGraftCode(stream: StringStream, state: SchemeSugarcoatState): s
     stream.next();
     return LOGIC;
   }
-  if (ch === "|" && stream.peek() === "|") {
-    stream.next();
-    return LOGIC;
+  if (ch === "|") {
+    if (stream.peek() === "|") {
+      stream.next();
+      return LOGIC;
+    }
+    consumeBarSymbol(stream);
+    return "variableName";
   }
 
   if (/[-+0-9.]/.test(ch)) {
@@ -517,7 +662,18 @@ function tokenizeGraftCode(stream: StringStream, state: SchemeSugarcoatState): s
 
 export const parser: StreamParser<SchemeSugarcoatState> = {
   name: "scheme-sugarcoat",
-  startState: () => ({ mode: false, afterDefineHead: false, atDepth: 0, graftDepth: 0, delimStack: [] }),
+  startState: () => ({
+    mode: false,
+    blockCommentDepth: 0,
+    afterDefineHead: false,
+    atDepth: 0,
+    graftDepth: 0,
+    delimStack: [],
+  }),
+  copyState: (state) => ({
+    ...state,
+    delimStack: [...state.delimStack],
+  }),
 
   token(stream, state): string | null {
     // ── inside @() graft: code-highlight until the balanced close ──
@@ -560,18 +716,9 @@ export const parser: StreamParser<SchemeSugarcoatState> = {
       }
       return "string";
     }
-    // continue #| |# block comment
+    // continue #| |# block comment (nested)
     if (state.mode === "comment") {
-      let maybeEnd = false;
-      let next: string | void;
-      while ((next = stream.next()) != null) {
-        if (next === "#" && maybeEnd) {
-          state.mode = false;
-          break;
-        }
-        maybeEnd = next === "|";
-      }
-      return "blockComment";
+      return scanNestedBlockComment(stream, state);
     }
     // continue an `@…{…}` text body (possibly multi-line)
     if (state.mode === "attext") return tokenizeAtText(stream, state);
@@ -604,25 +751,13 @@ export const parser: StreamParser<SchemeSugarcoatState> = {
       return "meta";
     }
 
-    // # forms: block comment, booleans, radix numbers
+    // # forms: block comment, char literals, datum comments, keywords, booleans, radix numbers
     if (ch === "#") {
-      if (stream.eat("|")) {
+      return tokenizeSharpForm(stream, () => {
         state.mode = "comment";
-        return "blockComment";
-      }
-      if (stream.eat(/[tf]/i)) return "atom"; // #t / #f
-      // NB: `stream.match(re)` CONSUMES the matched run — `re.test(...)` is not
-      // equivalent (unicorn/prefer-regexp-test autofix breaks this; rule off in
-      // eslint.config.mjs for this file).
-      if (stream.eat(/b/i)) {
-        if (stream.match(binaryMatcher)) return "number";
-      } else if (stream.eat(/o/i)) {
-        if (stream.match(octalMatcher)) return "number";
-      } else if (stream.eat(/x/i)) {
-        if (stream.match(hexMatcher)) return "number";
-      } else if (stream.eat(/d/i) && stream.match(decimalMatcher)) return "number";
-      stream.eatWhile(SYMBOL_BODY);
-      return "atom";
+        state.blockCommentDepth = 1;
+        return scanNestedBlockComment(stream, state);
+      });
     }
 
     // line comment
@@ -661,9 +796,16 @@ export const parser: StreamParser<SchemeSugarcoatState> = {
     if (ch === "]") return closeBracket(state);
 
     // ── leading-colon accessor `:key` ──
-    if (ch === ":" && SYMBOL_BODY.test(stream.peek() ?? "")) {
-      stream.eatWhile(SYMBOL_BODY);
-      return KEY;
+    if (ch === ":") {
+      if (stream.peek() === "|") {
+        stream.next();
+        consumeBarSymbol(stream);
+        return KEY;
+      }
+      if (SYMBOL_BODY.test(stream.peek() ?? "")) {
+        stream.eatWhile(SYMBOL_BODY);
+        return KEY;
+      }
     }
 
     // ── sugarcoat glyph operators (only when they are standalone tokens) ──
@@ -679,9 +821,17 @@ export const parser: StreamParser<SchemeSugarcoatState> = {
       stream.next();
       return LOGIC; // &&
     }
-    if (ch === "|" && stream.peek() === "|") {
-      stream.next();
-      return LOGIC; // ||
+    if (ch === "|") {
+      if (stream.peek() === "|") {
+        stream.next();
+        return LOGIC; // ||
+      }
+      consumeBarSymbol(stream);
+      if (state.afterDefineHead) {
+        state.afterDefineHead = false;
+        return DEFNAME;
+      }
+      return "variableName";
     }
 
     // ── at-expression opener `@head{` / `@{` ── enter the text-body sub-mode. A bare

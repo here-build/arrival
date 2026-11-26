@@ -106,9 +106,9 @@ describe("dedicated surface outranks peel (vector/dict/list/str are not method s
   });
 });
 
-describe("R7RS #(…) is not a constant-vector datum on this forest", () => {
-  it("parseSexprs splits # from the parens", () => {
-    expect(parseSexprs("#(1 2 3)").map((n) => printScheme(n))).toEqual(["#", "(1 2 3)"]);
+describe("R7RS #(…) constant-vector datum on parseSexprs vs sugarcoat-read", () => {
+  it("parseSexprs keeps #(1 2 3) as one constant-vector datum", () => {
+    expect(parseSexprs("#(1 2 3)").map((n) => printScheme(n))).toEqual(["#(1 2 3)"]);
   });
   it("sugarcoat-read I-expr groups them as a call of #", () => {
     expect(readSugarcoat("#(1 2 3)").map((n) => printScheme(n))).toEqual(["(# (1 2 3))"]);
