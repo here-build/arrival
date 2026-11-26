@@ -253,7 +253,6 @@ nav.sidebar .top-level > li + li {
   margin-top: 2.75rem;
 }
 
-.sl-markdown-content .sl-heading-wrapper.level-h1,
 .sl-markdown-content > .sl-heading-wrapper:first-child {
   margin-top: 0;
 }

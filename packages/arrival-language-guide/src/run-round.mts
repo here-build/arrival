@@ -118,14 +118,7 @@ async function execProgram(
   const source = `${fixture}\n${program}`;
   try {
     const values = await exec(source);
-    // last non-nullish-ish form; define returns null/undefined-ish
-    let last: unknown = undefined;
-    for (const v of values) {
-      if (v !== null && v !== undefined) last = v;
-      else if (last === undefined) last = v;
-    }
-    // Prefer last defined value; if all null (only defines), take last
-    last = values.length > 0 ? values[values.length - 1] : undefined;
+    let last: unknown = values.length > 0 ? values[values.length - 1] : undefined;
     // Skip trailing void from defines: walk back to first non-null
     for (let i = values.length - 1; i >= 0; i--) {
       if (values[i] !== null && values[i] !== undefined) {

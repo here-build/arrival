@@ -3,6 +3,7 @@
  * Classifiers are intentional regex floors — good enough to steer the guide.
  */
 import { createHash } from "node:crypto";
+import { lexScheme, TokenKind } from "@here.build/arrival-syntax";
 
 export type Invite =
   | "dict"
@@ -88,9 +89,20 @@ const PREFERRED_PATTERNS: Array<[string, RegExp]> = [
   ["cond", /\bcond\b/],
 ];
 
-/** Strip ;-to-EOL comments so prose like "return values" does not trip oddity scans. */
+/** Blank Scheme comments and replace string literals with `""` so prose like "return values" or "; print" does not trip oddity scans. */
 function stripComments(src: string): string {
-  return src.replaceAll(/;.*$/gm, "");
+  const { tokens } = lexScheme(src, { flatStream: true, tolerant: true });
+  let out = "";
+  for (const tok of tokens) {
+    if (tok.kind === TokenKind.LineComment || tok.kind === TokenKind.BlockComment) {
+      out += tok.raw.replaceAll(/[^\n]/g, " ");
+    } else if (tok.kind === TokenKind.String) {
+      out += '""';
+    } else {
+      out += tok.raw;
+    }
+  }
+  return out;
 }
 
 function hits(src: string, patterns: Array<[string, RegExp]>): string[] {

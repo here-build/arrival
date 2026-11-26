@@ -17,7 +17,7 @@
   {
     "path": "src/values/primitives/ARosettaProcedure.ts",
     "class": "load-time wiring seam",
-    "why": "hostProjectionOf / membraneApply: assigned once at module init to break an import cycle; no run data."
+    "why": "hostProjectionOf / membraneApply / rosettaExitHook: assigned once at module init to break an import cycle; no run data."
   },
   {
     "path": "src/env/AmbientRuntime.ts",

@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@here.build/arrival": "workspace:^"
+    "@here.build/arrival": "workspace:^",
+    "@here.build/arrival-syntax": "workspace:^"
   },
   "devDependencies": {
     "@here.build/eslint-configs": "0.9.0",

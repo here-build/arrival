@@ -23,21 +23,20 @@ npm install @here.build/arrival-env
 
 ```typescript
 // shared-models/src/button.ts
-import '@here.build/arrival-env';
+import "@here.build/arrival-env";
 
 export class Button {
-  constructor(public label: string, public disabled: boolean) {
-  }
+  constructor(
+    public label: string,
+    public disabled: boolean,
+  ) {}
 
   [Symbol.SExpr]() {
-    return 'Button';
+    return "Button";
   }
 
   [Symbol.toSExpr]({ keyword }) {
-    return [
-      keyword('label'), this.label,
-      keyword('disabled'), this.disabled
-    ];
+    return [keyword("label"), this.label, keyword("disabled"), this.disabled];
   }
 }
 ```
@@ -54,7 +53,7 @@ export class Button {
       symbol(this.name), // produces clickme. No semantic value found, added for totality
       quote(this.uuid), // produces 'abc123. Semantic meaning - unique identifier to reference
       string(this.description), // produces "description" - always quoted even when quotes are optional. Semantic meaning - explicit text entity
-      expr("onClick", this.clickHandler) // produces (onClick ...). Semantic meaning - isolated statement
+      expr("onClick", this.clickHandler), // produces (onClick ...). Semantic meaning - isolated statement
     ];
   }
 }
@@ -68,10 +67,10 @@ allowing to make certain entities more expressive and compact.
 ### In environments that need serialization (MCP server):
 
 ```typescript
-import { toSExprString } from '@here.build/arrival-serializer';
-import { Button } from 'shared-models';
+import { toSExprString } from "@here.build/arrival-serializer";
+import { Button } from "shared-models";
 
-const btn = new Button('Click me', false);
+const btn = new Button("Click me", false);
 toSExprString(btn);
 // => (Button
 //      :label "Click me"
@@ -81,7 +80,7 @@ toSExprString(btn);
 ### In environments that don't (browser):
 
 ```typescript
-import { Button } from 'shared-models';
+import { Button } from "shared-models";
 // No arrival runtime bundled, just the class
 ```
 

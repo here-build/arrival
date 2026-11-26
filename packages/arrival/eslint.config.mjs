@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { nodejs } from "@here.build/eslint-configs";
 // eslint-disable-next-line import-x/no-relative-packages -- repo-root overlay, not a package
-import { arrivalOverlay } from "../../eslint.arrival.mjs";
+import { arrivalOverlay, noNewEvalTrace } from "../../eslint.arrival.mjs";
 
 // The arrow-fn trap: a symbol.native/symbol.rosetta impl must be `function (this: CallCtx, …)`, never an arrow.
 const arrowFnTrap = {
@@ -65,8 +65,13 @@ export default [
     extraConfigs: [
       {
         files: SRC_FILES,
+        ignores: TEST_FILES,
+        rules: { "no-restricted-syntax": ["error", arrowFnTrap, reexportBan, noNewEvalTrace] },
+      },
+      {
+        files: SRC_FILES,
         ignores: [...TEST_FILES, ...MODULE_LET_ALLOWLIST],
-        rules: { "no-restricted-syntax": ["error", arrowFnTrap, reexportBan, noModuleLet] },
+        rules: { "no-restricted-syntax": ["error", arrowFnTrap, reexportBan, noModuleLet, noNewEvalTrace] },
       },
       {
         files: ["**/index.ts"],
@@ -74,8 +79,29 @@ export default [
       },
       {
         files: ["src/**/index.ts"],
+        ignores: TEST_FILES,
+        rules: { "no-restricted-syntax": ["error", arrowFnTrap, noNewEvalTrace] },
+      },
+      {
+        files: ["src/**/index.ts"],
         ignores: [...TEST_FILES, ...MODULE_LET_ALLOWLIST],
-        rules: { "no-restricted-syntax": ["error", arrowFnTrap, noModuleLet] },
+        rules: { "no-restricted-syntax": ["error", arrowFnTrap, noModuleLet, noNewEvalTrace] },
+      },
+      {
+        files: ["src/provenance/replay-walk.ts"],
+        rules: {
+          "no-restricted-imports": [
+            "error",
+            {
+              patterns: [
+                {
+                  group: ["./replay-memo", "./replay-memo.*", "**/replay-memo", "**/replay-memo.*"],
+                  message: "replay-walk.ts must stay decoupled from replay-memo.ts.",
+                },
+              ],
+            },
+          ],
+        },
       },
     ],
   }),
