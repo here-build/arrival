@@ -173,13 +173,13 @@ const DATA_PARSERS: Record<string, (text: string) => unknown> = {
       .map((line) => parseJsonc(line)),
 };
 
-/** Project a parsed value onto its JSON shape (Dates → ISO strings, drops undefined) so a required
- *  data file enters the program as plain JSON-shaped data. NOT a deep clone — `structuredClone`
- *  would preserve the very non-JSON types this is meant to drop. Exported so the dep-bearing ext
- *  capabilities (`ext/yaml`, `ext/toml`) project their parsed value through the SAME projection the
- *  builtin data resolvers use — one definition, no drift. */
+/** Project a parsed value onto its JSON shape (Dates → ISO strings, drops undefined,
+ *  empty/undefined root → null) so a required data file enters the program as plain JSON-shaped
+ *  data. NOT a deep clone — `structuredClone` would preserve the very non-JSON types this is
+ *  meant to drop. Exported so the dep-bearing ext capabilities (`ext/yaml`, `ext/toml`) project
+ *  their parsed value through the SAME projection the builtin data resolvers use. */
 // eslint-disable-next-line unicorn/prefer-structured-clone -- JSON projection, not a clone
-export const normalizeToJson = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
+export const normalizeToJson = (v: unknown): unknown => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
 
 /** Decode loader contents to source text — the ONE coercion every
  *  {@link ContentResolver} must use, in place of `String(contents)`.

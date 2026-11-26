@@ -11,15 +11,32 @@ import { EnvCapability } from "@here.build/arrival/capability";
 import { parse as parseYaml } from "yaml";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
-import { contentsToText } from "../loader.js";
+import { contentsToText, dataToScheme, normalizeToJson, valueToTsType, type ExtensionHandler } from "../loader.js";
+
+/** Standalone `.yaml`/`.yml` extension handler for host loaders and editor `resolveRequireType`. */
+export const yamlExtensionHandler: ExtensionHandler = {
+  resolve: (contents) => ({
+    kind: "value",
+    value: normalizeToJson(parseYaml(contentsToText(contents))),
+  }),
+  type: (source) => {
+    try {
+      return valueToTsType(normalizeToJson(parseYaml(source)));
+    } catch {
+      return null;
+    }
+  },
+};
 
 export const arrivalYamlCapability = EnvCapability.define("yaml", {
   // Loader first in C3: prelude calls require/register-extension (preludeOnly on loader).
   deps: [arrivalLoaderCapability],
   symbols: (symbol, z) => ({
-    "yaml/parse": symbol.rosetta`yaml/parse: parse .yaml/.yml contents to a dict`(
-      { input: [z.union([z.string, z.bytevector])], output: [z.dynamic] },
-      (contents) => parseYaml(contentsToText(contents)),
+    "yaml/parse": symbol.native`yaml/parse: parse .yaml/.yml contents to Scheme data with .json parity`(
+      { input: [z.union([z.string, z.bytevector])], output: [z.schemeValue] },
+      function (contents) {
+        return dataToScheme(normalizeToJson(parseYaml(contentsToText(contents))));
+      },
     ),
   }),
   // Bare symbol — `require/register-extension` is a MACRO so the resolver name is

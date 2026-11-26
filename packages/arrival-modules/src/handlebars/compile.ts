@@ -3,56 +3,40 @@
  * and the pure `/handlebars/runtime` export mercury emits against.
  */
 import { ANil } from "@here.build/arrival";
-import Handlebars from "handlebars";
+import { LRUCache } from "lru-cache";
 import invariant from "tiny-invariant";
 
-import { analyzeTemplate, coerceShape, type TemplateInfo, validateShape } from "./template-analyze.js";
+import { analyzeTemplate, coerceShape, hbs, type TemplateInfo, validateShape } from "./template-analyze.js";
 
-export interface CompiledTemplate {
-  render: HandlebarsTemplateDelegate;
-  info: TemplateInfo;
+/** Opaque handle wrapping a compiled Handlebars template and its analyzed shape.
+ *  Stamped as an interop boundary so Scheme cannot inspect `:info` or `:render`. */
+export class CompiledTemplate {
+  constructor(
+    readonly render: HandlebarsTemplateDelegate,
+    readonly info: TemplateInfo,
+  ) {}
 }
 
+Object.defineProperty(CompiledTemplate, Symbol.for("scheme:interop-boundary"), { value: true });
+
 /**
- * Pure memo: `source` → compiled template. A compiled template is a function of its source
- * text alone (no run state, no capability config), and `compileTemplate` is also reached from
- * the pure `/handlebars/runtime` export with no RunContext in sight — so a per-run resource
- * is unavailable on that path. The memo is therefore a BOUNDED LRU (insertion-ordered Map,
- * oldest evicted), not an unbounded process-lifetime table.
+ * Pure bounded memo: `source` → compiled template. `compileTemplate` is also reached
+ * from the pure `/handlebars/runtime` export with no RunContext in sight.
  */
 const TEMPLATE_CACHE_LIMIT = 256;
-const TEMPLATE_CACHE = new Map<string, CompiledTemplate>();
-
-/** Structural re-recognition after a scheme round-trip (borrowed box unwrap). */
-const isCompiledTemplate = (v: unknown): v is CompiledTemplate =>
-  v !== null &&
-  typeof v === "object" &&
-  typeof (v as CompiledTemplate).render === "function" &&
-  typeof (v as CompiledTemplate).info === "object";
+const TEMPLATE_CACHE = new LRUCache<string, CompiledTemplate>({ max: TEMPLATE_CACHE_LIMIT });
 
 export function asCompiledTemplate(v: unknown): CompiledTemplate {
-  invariant(isCompiledTemplate(v), "expected a compiled template handle (from handlebars/parse)");
+  invariant(v instanceof CompiledTemplate, "expected a compiled template handle (from handlebars/parse)");
   return v;
 }
 
 export function compileTemplate(source: string): CompiledTemplate {
-  let tm = TEMPLATE_CACHE.get(source);
-  if (tm) {
-    // LRU touch: re-insert so the entry becomes the newest.
-    TEMPLATE_CACHE.delete(source);
-    TEMPLATE_CACHE.set(source, tm);
-    return tm;
-  }
-  tm = {
-    render: Handlebars.compile(source, { noEscape: true }),
-    info: analyzeTemplate(source),
-  };
-  TEMPLATE_CACHE.set(source, tm);
-  if (TEMPLATE_CACHE.size > TEMPLATE_CACHE_LIMIT) {
-    const oldest = TEMPLATE_CACHE.keys().next();
-    if (!oldest.done) TEMPLATE_CACHE.delete(oldest.value);
-  }
-  return tm;
+  const cached = TEMPLATE_CACHE.get(source);
+  if (cached !== undefined) return cached;
+  const compiled = new CompiledTemplate(hbs.compile(source, { noEscape: true }), analyzeTemplate(source));
+  TEMPLATE_CACHE.set(source, compiled);
+  return compiled;
 }
 
 const isPrimitiveLike = (v: unknown): boolean =>

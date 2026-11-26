@@ -24,9 +24,11 @@ import {
   applyCallback,
   createRuntimeAssembler,
   ensurePreludeDefineFrame,
+  expandProgram,
   type EnvPack,
   type EnvWithInternals,
   getCapabilityResources,
+  HYGIENE_BINDINGS_KEY,
   is_applyable,
   isAmbientRuntime,
   type ResolvingAmbient,
@@ -73,27 +75,23 @@ const isLoader = (v: unknown): v is Loader =>
   typeof (v as Loader).read === "function" &&
   (v as Loader).resolvers instanceof Map;
 
-/** Single-flight module cache + `.scm` cycle/loading bookkeeping. Fresh per RunContext —
- *  dropping the bag at teardown IS the cache reset. */
+/** Per-branch require state key carried immutably on `Resolver.meta`. */
+const REQUIRE_FRAME_KEY = Symbol.for("arrival-modules:require-frame");
+
+interface RequireBranchFrame {
+  readonly dir: string;
+  readonly chain: readonly string[];
+}
+
+/** Single-flight module cache for a RunContext. Branch-specific `dir` and `chain`
+ *  ride immutably on `Resolver.meta` so concurrent requires across different directories
+ *  never overwrite each other or trigger false cycles. */
 interface RequireSession {
   /** Each resolved path loads EXACTLY ONCE; sequential repeats and concurrent siblings
    *  await that one promise. */
   readonly inflight: Map<string, Promise<SchemeValue>>;
-  /** Paths whose module forms are mid-evaluation (`.scm` load only): re-entrant require is
-   *  a genuine R7RS cycle (awaiting would deadlock). */
-  readonly evaluating: Set<string>;
-  /** `.scm` require chain, for cycle / requireChain message. */
-  readonly loadingStack: string[];
-  /** Current module dir for relative resolves (seeded with entry `dirname`). SHARED stack
-   *  assumes resolve dir stable across concurrent requires — true for same-dir fan-out.
-   *  Concurrent cross-dir nested relative requires can mis-resolve (two chains share one stack).
-   *
-   *  deferred: correct fix threads dir per require-chain via EvalContext, but EvalContext
-   *  has no per-eval dir field and execExpr exposes no passthrough; a dynamic-parameter
-   *  mechanism would also need core-side support. A dir-carrying child scope is NOT viable
-   *  (`.scm` defines must spill into the shared run env). Shared stack stays — correct for
-   *  common same-dir case, racy only for concurrent cross-dir nested requires. */
-  readonly dirStack: string[];
+  /** Initial directory from capability configuration (`dirname ?? ""`). */
+  readonly rootDir: string;
 }
 
 /** Per-RunContext resources bag for every loader verb. Built once per run;
@@ -163,9 +161,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
     return {
       session: {
         inflight: new Map(),
-        evaluating: new Set(),
-        loadingStack: [],
-        dirStack: [(config as { dirname?: string }).dirname ?? ""],
+        rootDir: (config as { dirname?: string }).dirname ?? "",
       },
       loader: loader ?? (fs ? makeFsLoader(fs) : undefined),
       extensionResolvers: new Map(),
@@ -223,14 +219,18 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
             );
             const { tap } = this.configuration as { tap?: EvalTap };
             const resolver = runResolverOf(this, "require");
-            const { inflight, evaluating, loadingStack, dirStack } = session;
+            const { inflight, rootDir } = session;
+            const frame = (resolver.meta?.get(REQUIRE_FRAME_KEY) as RequireBranchFrame | undefined) ?? {
+              dir: rootDir,
+              chain: [],
+            };
             const specifierArg = args[0];
-            const path = await loader.resolve(String(specifierArg), dirStack.at(-1)!);
+            const path = await loader.resolve(String(specifierArg), frame.dir);
 
+            // Real cycle iff `path` is already an active ancestor on THIS branch's require chain.
+            RequireCycleError.invariant(!frame.chain.includes(path), [...frame.chain, path]);
             const pending = inflight.get(path);
             if (pending) {
-              // Own ancestor → real cycle. Else settled hit or concurrent sibling — share.
-              RequireCycleError.invariant(!evaluating.has(path), [...loadingStack, path]);
               return await pending;
             }
 
@@ -243,8 +243,8 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               const resolverName = lookupExtensionResolverIn(loaderRegistryOf(this.runCtx), path);
               const registered = resolverName === undefined ? undefined : resolver.lookup(resolverName);
               if (is_applyable(registered)) {
-                // Scheme verb: contents boxed, return IS the module value (yaml/toml rosetta
-                // encode the parse; handlebars native returns the pretreat lambda).
+                // Scheme verb: contents boxed, return IS the module value (yaml/toml native
+                // returns dataToScheme; handlebars native returns the pretreat lambda).
                 const boxed = typeof contents === "string" ? new AString(contents) : new ABytevector(contents);
                 return applyCallback(registered, [boxed], this);
               }
@@ -258,23 +258,22 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
                 // would void (CALLABLE RULE, loader.ts); callables use kind:"eval" + scheme lambda.
                 value = dataToScheme(result.value);
               } else {
-                // load/eval: forms into run env; only load enters cycle domain.
+                // load/eval: thread immutable branch frame on Resolver.meta so nested requires
+                // see this module's directory and ancestry without racing sibling fibers.
                 const isLoad = result.kind === "load";
-                dirStack.push(dirOf(path));
-                if (isLoad) {
-                  evaluating.add(path);
-                  loadingStack.push(path);
-                }
-                try {
-                  // Composed resolver keeps capability base (null-rooted lexical alone loses stdlib).
-                  // Thread this.runCtx so nested require shares vocabulary/meter/extension registry.
-                  for (const form of result.forms) value = await execExpr(form, { resolver, tap, runCtx: this.runCtx });
-                } finally {
-                  if (isLoad) {
-                    loadingStack.pop();
-                    evaluating.delete(path);
-                  }
-                  dirStack.pop();
+                const baseModuleResolver = resolver.withMeta(REQUIRE_FRAME_KEY, {
+                  dir: dirOf(path),
+                  chain: isLoad ? [...frame.chain, path] : frame.chain,
+                } satisfies RequireBranchFrame);
+                const expanded = await expandProgram(result.forms, baseModuleResolver, this.runCtx, {
+                  sitePrefix: `mod:${path}`,
+                });
+                const moduleResolver =
+                  expanded.hygieneBindings.size > 0
+                    ? baseModuleResolver.withMeta(HYGIENE_BINDINGS_KEY, expanded.hygieneBindings)
+                    : baseModuleResolver;
+                for (const form of expanded.forms) {
+                  value = await execExpr(form, { resolver: moduleResolver, tap, runCtx: this.runCtx });
                 }
                 // load returns void singleton, not raw JS undefined.
                 if (isLoad) value = theVoid;
@@ -291,7 +290,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               inflight.delete(path);
               if (error !== null && typeof error === "object" && !("requireChain" in error)) {
                 try {
-                  (error as { requireChain?: string[] }).requireChain = [...loadingStack, path];
+                  (error as { requireChain?: string[] }).requireChain = [...frame.chain, path];
                 } catch {
                   /* frozen/sealed error — annotation is best-effort */
                 }

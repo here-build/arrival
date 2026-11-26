@@ -16,6 +16,7 @@
 import { describe, expect, it } from "vitest";
 import { EnvCapability, exec, execState, toJS, type SchemeValue } from "@here.build/arrival";
 import { AmbientRuntime, execInFrame, type EnvPack } from "@here.build/arrival/host-internals";
+import { siteIdOf } from "@here.build/arrival/provenance";
 import invariant from "tiny-invariant";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
@@ -182,6 +183,69 @@ describe("arrivalLoaderCapability — the declarative module system", () => {
         },
       });
       expect(results.at(-1)).toMatchObject({ name: "world" });
+    });
+  });
+
+  describe("Wave 1 — pre-execution macro expansion & SITE_ID in .scm modules", () => {
+    it("expands syntax-rules once before execution in a required .scm module and preserves hygiene across shadows", async () => {
+      const libSrc = `
+        (define base 10)
+        (define-syntax emit-tag
+          (syntax-rules ()
+            ((_) '(tag))))
+        (define-syntax add-base
+          (syntax-rules ()
+            ((_ expr) (+ base expr))))
+        (define (get-tag) (emit-tag))
+        (define (compute-hygienic x)
+          (let ((base 1000))
+            (list (add-base x) base)))
+      `;
+      const config = { loader: files({ "lib.scm": libSrc }) };
+      const results = await exec(`(require "lib.scm") (list (eq? (get-tag) (get-tag)) (compute-hygienic 5))`, {
+        capabilities: [arrivalLoaderCapability],
+        config,
+      });
+      const out = results.at(-1) as [boolean, [number, number]];
+      expect(out[0]).toBe(true);
+      expect(out[1]).toEqual([15, 1000]);
+    });
+
+    it("stamps mod:<path> SITE_IDs onto expanded .scm forms and datums", async () => {
+      const helperSrc = `
+        (define-syntax helper-pair
+          (syntax-rules ()
+            ((_ v) (quote (nested v)))))
+        (define (make-helper-pair) (helper-pair 1))
+      `;
+      const libSrc = `
+        (require "sub/helper.scm")
+        (define-syntax local-pair
+          (syntax-rules ()
+            ((_) (quote (from-lib)))))
+        (define (lib-pair) (local-pair))
+      `;
+      const config = {
+        loader: files({
+          "lib.scm": libSrc,
+          "sub/helper.scm": helperSrc,
+        }),
+      };
+      const libState = await execState(`(require "lib.scm") (lib-pair)`, {
+        capabilities: [arrivalLoaderCapability],
+        config,
+      });
+      const libSite = siteIdOf(libState.values.at(-1));
+      expect(libSite).toBeDefined();
+      expect(libSite?.startsWith("mod:lib.scm:")).toBe(true);
+
+      const helperState = await execState(`(require "lib.scm") (make-helper-pair)`, {
+        capabilities: [arrivalLoaderCapability],
+        config,
+      });
+      const helperSite = siteIdOf(helperState.values.at(-1));
+      expect(helperSite).toBeDefined();
+      expect(helperSite?.startsWith("mod:sub/helper.scm:")).toBe(true);
     });
   });
 });

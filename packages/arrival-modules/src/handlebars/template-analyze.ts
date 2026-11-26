@@ -16,7 +16,10 @@
  * ignored for the purpose of structure inference.
  */
 import Handlebars from "handlebars";
-import invariant from "tiny-invariant";
+
+/** Isolated Handlebars environment shared across analyze + compile — prevents user code
+ *  or host mutations on the global `Handlebars` singleton from leaking into Arrival templates. */
+export const hbs = Handlebars.create();
 
 export type Shape =
   | { kind: "any"; optional?: boolean }
@@ -40,128 +43,170 @@ interface HbsNode {
   [k: string]: unknown;
 }
 
+/** Mutable slot reference into a parent Shape (field Map entry, array element, or root)
+ *  so nested blocks (`#each`, `#with`) upgrade `"any"` → `"object"`/`"array"` IN PLACE. */
+interface ScopeRef {
+  get(): Shape;
+  set(next: Shape): void;
+}
+
 function asNode(n: unknown): HbsNode {
   return n as HbsNode;
 }
 
-function objShape(optional = false): Shape {
+function objShape(optional = false): Extract<Shape, { kind: "object" }> {
   return { kind: "object", fields: new Map(), optional };
 }
-function anyShape(optional = false): Shape {
+function anyShape(optional = false): Extract<Shape, { kind: "any" }> {
   return { kind: "any", optional };
 }
 
-function ensureObject(s: Shape): Map<string, Shape> {
-  // Caller error — an object shape MUST exist before descending.
-  invariant(s.kind === "object", () => `template analyze: expected object shape, got ${s.kind}`);
-  return s.fields;
+function fieldRef(fields: Map<string, Shape>, key: string, defaultOptional: boolean): ScopeRef {
+  return {
+    get: () => fields.get(key) ?? anyShape(defaultOptional),
+    set: (next) => {
+      fields.set(key, next);
+    },
+  };
+}
+
+function arrayElementRef(arr: Extract<Shape, { kind: "array" }>): ScopeRef {
+  return {
+    get: () => arr.element,
+    set: (next) => {
+      arr.element = next;
+    },
+  };
+}
+
+function ensureObject(ref: ScopeRef, optional = false): Map<string, Shape> {
+  const cur = ref.get();
+  if (cur.kind === "object") {
+    if (cur.optional && !optional) cur.optional = false;
+    return cur.fields;
+  }
+  if (cur.kind === "array") {
+    return ensureObject(arrayElementRef(cur), optional);
+  }
+  const made = objShape(optional);
+  ref.set(made);
+  return made.fields;
 }
 
 /**
- * Add a required path to a shape tree. Returns the updated shape (mutated
- * in place — calling code keeps the root reference). For the path
- * `["user", "name"]`, we make root contain `user: object`, and `user`
- * contain `name: any`.
- *
- * `optional` makes both the leaf and any intermediate nodes created on
- * this insertion optional. Pre-existing required intermediates are not
- * downgraded; pre-existing optional intermediates stay optional.
+ * Add a required path to a shape slot. Required wins over optional on existing nodes.
  */
-function addPath(root: Shape, path: string[], optional = false): void {
+function addPath(ref: ScopeRef, path: string[], optional = false): void {
   if (path.length === 0) return;
-  if (root.kind !== "object") {
-    root = objShape();
-  }
-  let cursor = ensureObject(root);
+  let curRef = ref;
   for (let i = 0; i < path.length; i++) {
     const key = path[i]!;
     const last = i === path.length - 1;
-    const existing = cursor.get(key);
+    const fields = ensureObject(curRef, optional);
+    const existing = fields.get(key);
     if (last) {
-      if (!existing) cursor.set(key, anyShape(optional));
-      // If existing is object/array, leave it as the more specific shape.
-      // Required wins over optional: if the field was previously required,
-      // keep it required even if this reference is conditional.
+      if (!existing) fields.set(key, anyShape(optional));
       else if (existing.optional && !optional) existing.optional = false;
       return;
     }
-    if (!existing || existing.kind === "any") {
-      const next = { kind: "object" as const, fields: new Map<string, Shape>(), optional };
-      cursor.set(key, next);
-      cursor = next.fields;
-    } else if (existing.kind === "object") {
+    if (existing) {
       if (existing.optional && !optional) existing.optional = false;
-      cursor = existing.fields;
+      curRef = existing.kind === "array" ? arrayElementRef(existing) : fieldRef(fields, key, optional);
     } else {
-      const el = existing.element;
-      if (el.kind !== "object") {
-        existing.element = objShape();
-      }
-      cursor = (existing.element as { fields: Map<string, Shape> }).fields;
+      const next = objShape(optional);
+      fields.set(key, next);
+      curRef = fieldRef(fields, key, optional);
     }
   }
 }
 
-/** Mark a path as an array root (used by {{#each items}}). Returns the
- *  array's element shape so the caller can keep adding required fields. */
-function addArrayPath(root: Shape, path: string[], optional = false): Shape {
-  if (root.kind !== "object" || path.length === 0) {
-    return root;
-  }
-  let cursor = ensureObject(root);
-  for (let i = 0; i < path.length - 1; i++) {
-    const key = path[i]!;
-    const existing = cursor.get(key);
-    if (existing?.kind === "object") {
-      cursor = existing.fields;
-    } else {
-      const next = { kind: "object" as const, fields: new Map<string, Shape>(), optional };
-      cursor.set(key, next);
-      cursor = next.fields;
+/** Mark a path (or current slot when `path` is empty, e.g. `{{#each this}}`) as an array,
+ *  and return a mutable ScopeRef pointing directly to the array's element shape slot. */
+function addArrayPath(ref: ScopeRef, path: string[], optional = false): ScopeRef {
+  if (path.length === 0) {
+    const cur = ref.get();
+    if (cur.kind === "array") {
+      if (cur.optional && !optional) cur.optional = false;
+      return arrayElementRef(cur);
     }
+    const arr: Extract<Shape, { kind: "array" }> = { kind: "array", element: anyShape(), optional };
+    ref.set(arr);
+    return arrayElementRef(arr);
   }
+  let curRef = ref;
+  for (let i = 0; i < path.length - 1; i++) {
+    const fields = ensureObject(curRef, optional);
+    const key = path[i]!;
+    const existing = fields.get(key);
+    if (!existing || existing.kind === "any") {
+      fields.set(key, objShape(optional));
+    } else if (existing.optional && !optional) {
+      existing.optional = false;
+    }
+    const next = fields.get(key)!;
+    curRef = next.kind === "array" ? arrayElementRef(next) : fieldRef(fields, key, optional);
+  }
+  const fields = ensureObject(curRef, optional);
   const last = path.at(-1)!;
-  const existing = cursor.get(last);
-  if (existing?.kind === "array") return existing.element;
-  const arr: Shape = { kind: "array", element: anyShape(), optional };
-  cursor.set(last, arr);
-  return arr.element;
+  const existing = fields.get(last);
+  if (existing?.kind === "array") {
+    if (existing.optional && !optional) existing.optional = false;
+    return arrayElementRef(existing);
+  }
+  const arr: Extract<Shape, { kind: "array" }> = { kind: "array", element: anyShape(), optional };
+  fields.set(last, arr);
+  return arrayElementRef(arr);
+}
+
+/** Resolve a mutable ScopeRef for `{{#with ...}}` so nested statements upgrade the
+ *  target slot inside its owning container Map or array element. */
+function descendPath(ref: ScopeRef, path: string[], optional = false): ScopeRef {
+  let curRef = ref;
+  for (const seg of path) {
+    const fields = ensureObject(curRef, optional);
+    const existing = fields.get(seg);
+    if (!existing) {
+      fields.set(seg, anyShape(optional));
+    } else if (existing.optional && !optional) {
+      existing.optional = false;
+    }
+    curRef = fieldRef(fields, seg, optional);
+  }
+  return curRef;
 }
 
 /**
- * Recursive walker. `scope` is the shape that `{{path}}` references attach
- * to (i.e. the current context as a Handlebars block would see it).
- * `optional` is true when we are inside an `{{#if}}` / `{{#unless}}` body
- * — paths added here aren't strictly required at the call-site.
+ * Recursive walker. `scope` is the mutable ScopeRef that `{{path}}` references attach to.
+ * `optional` is true when inside `{{#if}}` / `{{#unless}}` bodies.
  */
-function walkProgram(program: unknown, scope: Shape, root: Shape, rootFields: string[], optional = false): void {
+function walkProgram(program: unknown, scope: ScopeRef, root: ScopeRef, rootFields: string[], optional = false): void {
   if (!program) return;
   const body = (program as { body?: unknown[] }).body ?? [];
   for (const stmt of body) walkStatement(stmt, scope, root, rootFields, optional);
 }
 
-function pathParts(node: unknown): { parts: string[]; data: boolean } {
+function pathParts(node: unknown): { parts: string[]; data: boolean; isSelf: boolean } {
   const n = asNode(node);
-  if (n.type !== "PathExpression") return { parts: [], data: false };
-  return {
-    parts: (n.parts as string[] | undefined) ?? [],
-    data: Boolean(n.data),
-  };
+  if (n.type !== "PathExpression") return { parts: [], data: false, isSelf: false };
+  const parts = (n.parts as string[] | undefined) ?? [];
+  const data = Boolean(n.data);
+  const original = n.original;
+  const isSelf = !data && parts.length === 0 && (original === "this" || original === ".");
+  return { parts, data, isSelf };
 }
 
-function trackRootField(scope: Shape, root: Shape, rootFields: string[], parts: string[]): void {
+function trackRootField(scope: ScopeRef, root: ScopeRef, rootFields: string[], parts: string[]): void {
   if (scope === root && parts.length > 0 && !rootFields.includes(parts[0]!)) {
     rootFields.push(parts[0]!);
   }
 }
 
-function walkStatement(stmt: unknown, scope: Shape, root: Shape, rootFields: string[], optional = false): void {
+function walkStatement(stmt: unknown, scope: ScopeRef, root: ScopeRef, rootFields: string[], optional = false): void {
   const n = asNode(stmt);
   switch (n.type) {
     case "MustacheStatement": {
       const { parts, data } = pathParts(n.path);
-      if (data) return; // @index, @key, @first, etc.
-      if (parts.length === 0) return;
+      if (data || parts.length === 0) return; // @index/@key or {{this}}
       addPath(scope, parts, optional);
       trackRootField(scope, root, rootFields, parts);
       return;
@@ -169,9 +214,9 @@ function walkStatement(stmt: unknown, scope: Shape, root: Shape, rootFields: str
     case "BlockStatement": {
       const helperName = (asNode(n.path).original as string | undefined) ?? "";
       const blockArg = Array.isArray(n.params) ? n.params[0] : null;
-      const { parts } = pathParts(blockArg);
+      const { parts, isSelf } = pathParts(blockArg);
 
-      if (KNOWN_BLOCK_HELPERS.has(helperName) && parts.length > 0) {
+      if (KNOWN_BLOCK_HELPERS.has(helperName) && (parts.length > 0 || isSelf)) {
         trackRootField(scope, root, rootFields, parts);
         if (helperName === "each") {
           const elementScope = addArrayPath(scope, parts, optional);
@@ -181,23 +226,8 @@ function walkStatement(stmt: unknown, scope: Shape, root: Shape, rootFields: str
         }
         if (helperName === "with") {
           addPath(scope, parts, optional);
-          let cursor: Shape = scope;
-          for (const seg of parts) {
-            if (cursor.kind !== "object") {
-              const made = objShape(optional);
-              cursor = made;
-              continue;
-            }
-            const next = cursor.fields.get(seg);
-            if (next) {
-              cursor = next;
-            } else {
-              const made = objShape(optional);
-              cursor.fields.set(seg, made);
-              cursor = made;
-            }
-          }
-          walkProgram(n.program, cursor, root, rootFields, optional);
+          const withScope = parts.length === 0 ? scope : descendPath(scope, parts, optional);
+          walkProgram(n.program, withScope, root, rootFields, optional);
           if (n.inverse) walkProgram(n.inverse, scope, root, rootFields, optional);
           return;
         }
@@ -227,12 +257,18 @@ function walkStatement(stmt: unknown, scope: Shape, root: Shape, rootFields: str
 }
 
 export function analyzeTemplate(source: string): TemplateInfo {
-  const ast = Handlebars.parse(source);
-  const root: Shape = objShape();
+  const ast = hbs.parse(source);
+  let root: Shape = objShape();
+  const rootRef: ScopeRef = {
+    get: () => root,
+    set: (next) => {
+      root = next;
+    },
+  };
   const rootFields: string[] = [];
-  walkProgram(ast, root, root, rootFields);
+  walkProgram(ast, rootRef, rootRef, rootFields);
   return {
-    shape: root,
+    shape: rootRef.get(),
     rootFields,
     singleVarName: rootFields.length === 1 ? rootFields[0]! : null,
   };
@@ -240,19 +276,11 @@ export function analyzeTemplate(source: string): TemplateInfo {
 
 // ── runtime validator ──────────────────────────────────────────────────
 
-export interface ValidationOk {
-  ok: true;
-}
-export interface ValidationErr {
-  ok: false;
-  message: string;
-}
-
 /**
  * Verify `value` satisfies the required `shape`. Errors return a human-
  * readable path (e.g. `user.name`, `items[2].name`).
  */
-export function validateShape(shape: Shape, value: unknown, path = ""): ValidationOk | ValidationErr {
+export function validateShape(shape: Shape, value: unknown, path = ""): { ok: true } | { ok: false; message: string } {
   // Optional + absent → no constraint. Optional + present still must match
   // the inner shape (e.g. if the field is supplied, an array stays an array).
   if (value === undefined && shape.optional) return { ok: true };
@@ -312,6 +340,6 @@ function typeName(v: unknown): string {
   return typeof v;
 }
 
-function err(path: string, msg: string): ValidationErr {
+function err(path: string, msg: string): { ok: false; message: string } {
   return { ok: false, message: `${path} ${msg}` };
 }

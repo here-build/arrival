@@ -14,7 +14,7 @@ import { Call, type EmitRule, type R } from "@here.build/arrival/emit";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
 import { contentsToText, runResolverOf } from "../loader.js";
-import { asCompiledTemplate, compileTemplate, renderTemplateCall, runCompiledTemplate } from "./compile.js";
+import { CompiledTemplate, compileTemplate, renderTemplateCall, runCompiledTemplate } from "./compile.js";
 import { hbsContentsToSchemeSource } from "./scheme.js";
 
 /** Emit as RuntimeRef(shim) — mercury materializes via RUNTIME_MANIFEST pkg rows. */
@@ -37,7 +37,7 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
           provenance: "pipe",
           emit: runtimeEmit("template/handlebars"),
         },
-        (source, args) => {
+        function (source, args) {
           const a = toJS(args as SchemeValue);
           return renderTemplateCall(source, Array.isArray(a) ? a : [a]);
         },
@@ -54,37 +54,27 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
     ),
     "handlebars/parse": symbol.rosetta`handlebars/parse: compiles a handlebars template source once (cached by source)`(
       {
-        // TODO(@arrival.private): `CompiledTemplate` is a plain interface (render fn + info),
-        // not yet a branded class — once it is, this becomes `instance(CompiledTemplateClass)`
-        // (a real codec, the whiteroom opaque-crossing contract). Until then z.dynamic is the
-        // honest escape hatch: the raw box crosses untouched (jsToScheme/toJS).
         input: [z.string],
-        output: [z.dynamic],
+        output: [z.instance(CompiledTemplate)],
         provenance: "pipe",
         type: "(source: string): CompiledTemplate",
         emit: runtimeEmit("handlebars/parse"),
       },
       function (source) {
-        // WORLD-FLIP RULING (2026-08-13): return the PLAIN compiled template — the membrane
-        // boxes by reference (z.dynamic output), so JS-side consumers (`runCompiledTemplate`)
-        // still peel back to THIS object — the borrowed-identity contract holds.
         return compileTemplate(source);
       },
     ),
     "handlebars/run": symbol.rosetta`handlebars/run: renders a previously compiled handlebars template with args`(
       {
-        // TODO(@arrival.private): `compiled` is the same not-yet-branded CompiledTemplate handle
-        // as handlebars/parse's output (see that comment); `args` is genuinely runtime-shaped.
-        // Both z.dynamic — the rosetta escape hatch, not real codecs.
-        input: [z.dynamic, z.dynamic],
+        input: [z.instance(CompiledTemplate), z.dynamic],
         output: [z.string],
         provenance: "pipe",
         type: "(compiled: CompiledTemplate, args: unknown): string",
         emit: runtimeEmit("handlebars/run"),
       },
-      (compiledRaw, argsRaw) => {
+      function (compiled, argsRaw) {
         const a = toJS(argsRaw as SchemeValue);
-        return runCompiledTemplate(asCompiledTemplate(toJS(compiledRaw as SchemeValue)), Array.isArray(a) ? a : [a]);
+        return runCompiledTemplate(compiled, Array.isArray(a) ? a : [a]);
       },
     ),
   }),

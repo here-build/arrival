@@ -79,14 +79,14 @@ describe("S-Expression Serializer", () => {
       expect(result).toContain("(subtract 10 6)");
     });
 
-    it("symbol helper creates proper keywords", () => {
+    it("symbol helper emits bare symbols while keyword helper emits :keywords", () => {
       class Stateful {
         [Symbol.toSExpr](context: SExprSerializationContext) {
-          return [context.symbol("state"), context.symbol("active")];
+          return [context.symbol("state"), context.keyword("active")];
         }
       }
 
-      expect(toSExprString(new Stateful())).toBe("(Stateful :state :active)");
+      expect(toSExprString(new Stateful())).toBe("(Stateful state :active)");
     });
   });
 

@@ -39,10 +39,45 @@ export const SEXPR_TAG = Symbol.for("expression");
 
 // Unique symbols for serialization markers
 const QUOTED_MARKER = Symbol.for("arrival:quoted");
+const SYMBOL_MARKER = Symbol.for("arrival:symbol");
 const FORCE_QUOTED_STRING_MARKER = Symbol.for("arrival:force_quoted_string");
 const EXPR_MARKER = Symbol.for("arrival:expr");
 const TAGGED_MARKER = Symbol.for("arrival:tagged");
 const TRUNCATED_MARKER = Symbol.for("arrival:truncated");
+const CHAR_MARKER = Symbol.for("arrival:char");
+const BYTEVECTOR_MARKER = Symbol.for("arrival:bytevector");
+const RAW_TOKEN_MARKER = Symbol.for("arrival:raw");
+
+const BARE_SYMBOL_RE =
+  /^(?:\+|-|\.\.\.|[a-z!$%&*/<=>?^_~][\w!$%&*/:<=>?^~+\-.@]*|[+-][a-z!$%&*/<=>?^_~][\w!$%&*/:<=>?^~+\-.@]*)$/i;
+
+/** Render a Scheme symbol token: bare if R7RS-safe, else `|...|` with mnemonic escapes. */
+const formatSymbolToken = (name: string): string => {
+  if (BARE_SYMBOL_RE.test(name)) return name;
+  const escaped = name
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", String.raw`\|`)
+    .replaceAll("\n", String.raw`\n`)
+    .replaceAll("\r", String.raw`\r`)
+    .replaceAll("\t", String.raw`\t`)
+    .replaceAll("\u0007", String.raw`\a`)
+    .replaceAll("\b", String.raw`\b`);
+  return `|${escaped}|`;
+};
+
+const NAMED_CHAR_LITERALS: Record<string, string> = {
+  "\u0007": String.raw`#\alarm`,
+  "\b": String.raw`#\backspace`,
+  "\u007F": String.raw`#\delete`,
+  "\u001B": String.raw`#\escape`,
+  "\n": String.raw`#\newline`,
+  "\0": String.raw`#\null`,
+  "\r": String.raw`#\return`,
+  " ": String.raw`#\space`,
+  "\t": String.raw`#\tab`,
+};
+
+const formatCharLiteral = (ch: string): string => NAMED_CHAR_LITERALS[ch] ?? `#\\${ch}`;
 
 /**
  * Per-render truncation budget. Serialization is SYNCHRONOUS, so a module-level
@@ -415,6 +450,14 @@ type PrimarySelection = { array: readonly unknown[]; kind: "top" | "second" } | 
  *  SINGLE array-valued one longer than `maxItems` (zero or multiple such arrays ⇒ no
  *  elevation — ambiguity means every array falls back to `defaultLimit`). */
 function selectPrimaryArray(root: unknown, maxItems: number): PrimarySelection {
+  if (
+    root !== null &&
+    typeof root === "object" &&
+    (root as { constructor?: { name?: string }; __vector__?: unknown }).constructor?.name === "AVector" &&
+    Array.isArray((root as { __vector__?: unknown }).__vector__)
+  ) {
+    return { array: (root as { __vector__: readonly unknown[] }).__vector__, kind: "top" };
+  }
   const unwrapped = unwrapForSelection(root);
   if (Array.isArray(unwrapped)) return { array: unwrapped, kind: "top" };
   if (unwrapped !== null && typeof unwrapped === "object") {
@@ -505,8 +548,8 @@ export type SExprDefinition = [typeof SEXPR_TAG, string, ...any[]];
 // Context object for Symbol.toSExpr implementations
 const serializationContext = {
   symbol: (value: string): SExprSerializable => {
-    // Return a special marker that won't be quoted
-    return Symbol(value);
+    // Emit an explicit unquoted Scheme symbol marker (never a :keyword).
+    return { [SYMBOL_MARKER]: value };
   },
   keyword: (value: string): string => `:${value}`,
   quote: (value: string): SExprSerializable => {
@@ -514,7 +557,7 @@ const serializationContext = {
     return { [QUOTED_MARKER]: value };
   },
   string: (value: string): SExprSerializable => {
-    // Return a special marker that will always be quoted
+    // Return a special marker that will always be quoted as an escaped Scheme string
     return { [FORCE_QUOTED_STRING_MARKER]: value };
   },
   expr: (head: string | SExprSerializable, ...args: SExprSerializable[]): SExprSerializable => {
@@ -559,6 +602,21 @@ export function toSExpr(obj: any, visited: Set<any> = new Set()): SExpr {
   }
 }
 
+function callableNameOf(obj: Record<string, unknown>, ctorName: string | undefined): string | undefined {
+  let raw: unknown;
+  if (ctorName === "ALambda") {
+    raw = obj.__name__ ?? obj.name;
+    if (raw === "lambda") return undefined;
+  } else if (ctorName === "DoorProcedure") {
+    raw = (obj.door as { name?: unknown } | undefined)?.name ?? obj.name;
+  } else {
+    raw = obj.name;
+  }
+  if (typeof raw === "symbol") return raw.description || undefined;
+  if (typeof raw === "string" && raw.length > 0) return raw;
+  return undefined;
+}
+
 /**
  * Dispatch a value to its s-expression form. Always called by toSExpr with `obj`
  * already registered in `visited` (the cycle path-set), so recursive calls share
@@ -572,101 +630,128 @@ function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
       const expr = obj as any;
       return [toSExpr(expr.head, visited), ...expr.args.map((arg: any) => toSExpr(arg, visited))];
     }
+    if (SYMBOL_MARKER in obj) {
+      return { [SYMBOL_MARKER]: String(obj[SYMBOL_MARKER]) };
+    }
     if (QUOTED_MARKER in obj) {
-      // Quoted string created by context.quote - wrap to force quoting
+      // Quoted symbol created by context.quote
       return { [QUOTED_MARKER]: obj[QUOTED_MARKER] };
     }
     if (FORCE_QUOTED_STRING_MARKER in obj) {
-      // Quoted string created by context.quote - wrap to force quoting
-      return { [FORCE_QUOTED_STRING_MARKER]: obj[FORCE_QUOTED_STRING_MARKER] };
+      // Quoted string created by context.string
+      return { [FORCE_QUOTED_STRING_MARKER]: capString(String(obj[FORCE_QUOTED_STRING_MARKER])) };
     }
     if (TAGGED_MARKER in obj) {
       // Tagged literal — pass through
       return obj;
     }
+    if (CHAR_MARKER in obj || BYTEVECTOR_MARKER in obj || RAW_TOKEN_MARKER in obj || TRUNCATED_MARKER in obj) {
+      return obj;
+    }
   }
 
-  // Handle scheme value types before generic Symbol.toSExpr
+  // Handle scheme value types directly before generic Symbol.toSExpr / toJS
   if (obj && typeof obj === "object") {
-    // SchemeExact (exact integers/rationals) — num/denom are safe-integer `number`s,
-    // never bigint: exact is a gcd-normalized (num, denom) ratio of `number`s, and the
-    // class invariant keeps both components safe-integer at all times, so the
-    // out-of-range branch below is unreachable for a well-formed AExact. It stays as a
-    // defensive fallback because this file duck-types the shape rather than
-    // `instanceof`-checking it.
-    if (obj.constructor?.name === "AExact" && "num" in obj && "denom" in obj) {
-      if (obj.denom === 1) {
-        const value = obj.num as number;
-        if (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER) {
-          return `${value.toString()}`;
-        }
-        return value;
+    const ctorName: string | undefined = obj.constructor?.name;
+    const showLineageEnvelope = activeLineageEnvelopes && obj.provenance instanceof Set && obj.provenance.size > 0;
+
+    if (!showLineageEnvelope) {
+      // SchemeExact (exact integers/rationals) — num/denom are safe-integer `number`s.
+      if (ctorName === "AExact" && "num" in obj && "denom" in obj) {
+        return obj.denom === 1 ? (obj.num as number) : { [RAW_TOKEN_MARKER]: `${obj.num}/${obj.denom}` };
       }
-      // Rational: num/denom
-      return `${obj.num}/${obj.denom}`;
-    }
 
-    // SchemeInexact (floats/complex)
-    if (obj.constructor?.name === "AInexact" && "real" in obj) {
-      if ("imag" in obj && obj.imag !== 0) {
-        return `${obj.real}+${obj.imag}i`;
+      // SchemeInexact (floats/reals)
+      if (ctorName === "AInexact" && "real" in obj) {
+        return obj.real;
       }
-      return obj.real;
-    }
 
-    // SchemeSymbol
-    if (obj.constructor?.name === "ASymbol" && "__name__" in obj) {
-      return obj.__name__; // Return symbol name as-is (includes : for keywords)
-    }
+      // SchemeBoolean
+      if (ctorName === "ABool" && typeof obj.value === "boolean") {
+        return obj.value;
+      }
 
-    // SchemeString — R7RS double-quoted, fully escaped, so it re-parses through
-    // arrival's own reader (see `escapeSchemeString` above for the verified escape set).
-    // The elision suffix `capString` may append lands inside the quotes as ordinary
-    // content, escaped like anything else.
-    if (obj.constructor?.name === "AString" && "__string__" in obj) {
-      const str = capString(obj.__string__);
-      return `"${escapeSchemeString(str)}"`;
-    }
+      // SchemeSymbol / AKeywordSymbol
+      if ((ctorName === "ASymbol" || ctorName === "AKeywordSymbol") && "__name__" in obj) {
+        const name = String(obj.__name__);
+        return name.startsWith(":") ? name : { [SYMBOL_MARKER]: name };
+      }
 
-    // SchemeCharacter
-    if (obj.constructor?.name === "ACharacter" && "__char__" in obj) {
-      return `#\\${obj.__char__}`; // Return character with #\ prefix
-    }
+      // SchemeString — always emits an escaped R7RS double-quoted string.
+      if (ctorName === "AString" && "__string__" in obj) {
+        return { [FORCE_QUOTED_STRING_MARKER]: capString(String(obj.__string__)) };
+      }
 
-    // Values (multiple return values)
-    if (obj.constructor?.name === "Values" && "__values__" in obj) {
-      // Convert to array of values
-      return ["values", ...capItems(obj.__values__, (v: any) => toSExpr(v, visited))];
-    }
+      // SchemeCharacter
+      if (ctorName === "ACharacter" && "__char__" in obj) {
+        return { [CHAR_MARKER]: String(obj.__char__) };
+      }
 
-    // Pair (linked list structure)
-    if (obj.constructor?.name === "APair" && "car" in obj && "cdr" in obj) {
-      return ["list", ...convertPairToArray(obj, visited)];
-    }
+      // Pair (linked list structure)
+      if (ctorName === "APair" && "car" in obj && "cdr" in obj) {
+        return ["list", ...convertPairToArray(obj, visited)];
+      }
 
-    // Nil (empty list) - be more specific to avoid catching plain objects
-    if (obj.constructor?.name === "ANil") {
-      return []; // Return empty list
-    }
+      // Nil (empty list)
+      if (ctorName === "ANil") {
+        return "nil";
+      }
 
-    // EOF (end of file marker)
-    if (obj.constructor?.name === "EOF") {
-      return "#<eof>";
-    }
+      // Void
+      if (ctorName === "AVoid") {
+        return "undefined";
+      }
 
-    // Macro (macro objects)
-    if (obj.constructor?.name === "Macro") {
-      return ["macro", obj.name || "<anonymous>"];
-    }
+      // Vector — serialized as `[...]` directly from `__vector__` (no toJS copy)
+      if (ctorName === "AVector" && Array.isArray(obj.__vector__)) {
+        return ["list", ...capItems(obj.__vector__ as readonly unknown[], (item) => toSExpr(item, visited))];
+      }
 
-    // Syntax (special syntax objects)
-    if (obj.constructor?.name === "Syntax") {
-      return ["syntax", obj.name || "<syntax>"];
-    }
+      // Bytevector — serialized directly as `#u8(...)`
+      if (ctorName === "ABytevector" && obj.__bytevector__ instanceof Uint8Array) {
+        return { [BYTEVECTOR_MARKER]: capItems([...obj.__bytevector__], (b) => b) };
+      }
 
-    // Input/Output Ports
-    if (obj.constructor?.name === "InputPort" || obj.constructor?.name === "OutputPort") {
-      return `#<${obj.constructor.name.toLowerCase()}>`;
+      // ADict — serialized directly from `keys()`/`get()` so nested ANil/AExact preserve exact shape
+      if (ctorName === "ADict" && typeof obj.keys === "function" && typeof obj.get === "function") {
+        const keys = obj.keys() as string[];
+        const entries = capEntriesWithElision(keys, activeCaps.defaultLimit, (key) => [
+          `:${key}`,
+          toSExpr(obj.get(key), visited),
+        ]);
+        return ["dict", ...entries];
+      }
+
+      // Callables (ALambda, ANativeProcedure, ARosettaProcedure, DoorProcedure)
+      if (
+        ctorName === "ALambda" ||
+        ctorName === "ANativeProcedure" ||
+        ctorName === "ARosettaProcedure" ||
+        ctorName === "DoorProcedure"
+      ) {
+        const name = callableNameOf(obj as Record<string, unknown>, ctorName);
+        return name ? ["procedure", { [SYMBOL_MARKER]: name }] : "<function>";
+      }
+
+      // Opaque handle
+      if (ctorName === "AOpaqueHandle" && typeof obj.className === "string") {
+        return ["opaque", { [SYMBOL_MARKER]: obj.className }];
+      }
+
+      // EOF (end of file marker)
+      if (ctorName === "EOF") {
+        return { [RAW_TOKEN_MARKER]: "#<eof>" };
+      }
+
+      // Macro (macro objects)
+      if (ctorName === "Macro") {
+        return ["macro", obj.name || "<anonymous>"];
+      }
+
+      // Syntax (special syntax objects)
+      if (ctorName === "Syntax") {
+        return ["syntax", obj.name || "<syntax>"];
+      }
     }
   }
 
@@ -829,10 +914,16 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
       const spaces = " ".repeat(indent);
       const pairs: string[] = [];
 
-      // Process key-value pairs
+      // Process key-value pairs (plus inline truncation/elision block-comment markers).
       for (let i = 0; i < tail.length; i += 2) {
+        const item = tail[i];
+        if (item && typeof item === "object" && !Array.isArray(item) && TRUNCATED_MARKER in item) {
+          pairs.push(formatSExpr(item, 0));
+          i -= 1; // consumed ONE entry, not a pair
+          continue;
+        }
         if (i + 1 < tail.length) {
-          const key = formatSExpr(tail[i], 0);
+          const key = formatSExpr(item, 0);
           const value = formatSExpr(tail[i + 1], 0);
 
           // Check if value needs to be on new line
@@ -861,24 +952,6 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
     // Special handling for special values
     if (strHead === "<function>") {
       return "<function>";
-    }
-
-    // Handle unquoted symbols (from context.symbol)
-    if (typeof head === "string" && !head.startsWith(":") && !head.startsWith('"')) {
-      // Check if this looks like a symbol that shouldn't be quoted
-      const isSymbol = tail.some((item) => typeof item === "string" && !item.startsWith(":") && !item.includes(" "));
-      if (isSymbol && (head === "Stateful" || head === "Calculator")) {
-        // These are known to use symbols
-        const formattedTail = tail
-          .map((item) => {
-            if (typeof item === "string" && !item.startsWith(":") && !item.includes(" ")) {
-              return item; // Don't quote symbols
-            }
-            return formatSExpr(item, 0);
-          })
-          .join(" ");
-        return `(${strHead} ${formattedTail})`;
-      }
     }
 
     // Special formatting for specific operators
@@ -955,23 +1028,40 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
     return `#| ${(sexpr as Record<symbol, string>)[TRUNCATED_MARKER]} |#`;
   }
 
-  // Handle force-quoted marker (must be checked before typeof === "string")
-  if (sexpr && typeof sexpr === "object" && QUOTED_MARKER in sexpr) {
-    const value = (sexpr as any)[QUOTED_MARKER];
-    return /^[a-z_>?!][\w>?!-]*$/i.test(value) ? `'${value}` : `'|${value}|`;
+  if (sexpr && typeof sexpr === "object" && RAW_TOKEN_MARKER in sexpr) {
+    return String((sexpr as Record<symbol, string>)[RAW_TOKEN_MARKER]);
   }
 
-  // Handle force-quoted marker (must be checked before typeof === "string")
+  if (sexpr && typeof sexpr === "object" && CHAR_MARKER in sexpr) {
+    return formatCharLiteral(String((sexpr as Record<symbol, string>)[CHAR_MARKER]));
+  }
+
+  if (sexpr && typeof sexpr === "object" && BYTEVECTOR_MARKER in sexpr) {
+    const items = (sexpr as Record<symbol, SExpr[]>)[BYTEVECTOR_MARKER] ?? [];
+    return `#u8(${items.map((item) => formatSExpr(item, 0)).join(" ")})`;
+  }
+
+  if (sexpr && typeof sexpr === "object" && SYMBOL_MARKER in sexpr) {
+    return formatSymbolToken(String((sexpr as Record<symbol, string>)[SYMBOL_MARKER]));
+  }
+
+  // Handle force-quoted symbol marker (must be checked before typeof === "string")
+  if (sexpr && typeof sexpr === "object" && QUOTED_MARKER in sexpr) {
+    const value = String((sexpr as Record<symbol, unknown>)[QUOTED_MARKER]);
+    return `'${formatSymbolToken(value)}`;
+  }
+
+  // Handle force-quoted string marker (must be checked before typeof === "string")
   if (sexpr && typeof sexpr === "object" && FORCE_QUOTED_STRING_MARKER in sexpr) {
-    const value = (sexpr as any)[FORCE_QUOTED_STRING_MARKER];
-    return `"${value.replaceAll('"', String.raw`\"`)}"`;
+    const value = String((sexpr as Record<symbol, unknown>)[FORCE_QUOTED_STRING_MARKER]);
+    return `"${escapeSchemeString(value)}"`;
   }
 
   // Handle tagged literal: #tag "value" (Clojure-style)
   if (sexpr && typeof sexpr === "object" && TAGGED_MARKER in sexpr) {
-    const { value } = sexpr as any;
-    const tag = (sexpr as any)[TAGGED_MARKER];
-    return `#${tag} "${value.replaceAll('"', String.raw`\"`)}"`;
+    const value = String((sexpr as { value?: unknown }).value ?? "");
+    const tag = String((sexpr as Record<symbol, unknown>)[TAGGED_MARKER]);
+    return `#${tag} "${escapeSchemeString(value)}"`;
   }
 
   // Format primitives
@@ -982,27 +1072,11 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
     if (sexpr === "nil" || sexpr === "undefined") return sexpr;
     // Special values
     if (sexpr === "<function>") return sexpr;
-    // BigInt notation (ends with n) - don't quote
-    if (sexpr.endsWith("n") && /^\d+n$/.test(sexpr)) return sexpr;
-    // Template strings (wrapped in backticks) - don't quote. Passthrough: the
-    // AString branch above no longer emits this shape, but old already-rendered data
-    // may still flow through formatSExpr, so this stays dead-but-harmless.
-    if (sexpr.startsWith("`") && sexpr.endsWith("`")) return sexpr;
-    // Single-quoted strings - don't quote (already quoted). Passthrough, same
-    // reason as above — the AString branch no longer produces this shape either.
-    if (sexpr.startsWith("'") && sexpr.endsWith("'")) return sexpr;
-    // Double-quoted strings - don't re-quote (already quoted). This IS the live shape:
-    // the AString branch above now emits `"..."` directly (R7RS double quotes, already
-    // escaped via `escapeSchemeString`) as the SExpr node itself; formatSExpr must pass
-    // it through unchanged or it would escape-and-wrap an already-escaped string,
-    // corrupting the round-trip (e.g. `"hello"` → `"\"hello\""`).
-    if (sexpr.startsWith('"') && sexpr.endsWith('"') && sexpr.length >= 2) return sexpr;
-    // Character literals (start with #\) - don't quote
-    if (sexpr.startsWith("#\\")) return sexpr;
-    // Bare symbols (no quotes, no special chars) - don't quote
+    // Bare symbols (AI-readable JS identifiers — pinned by R0 fixtures) don't need quotes.
+    // Strings like "10n", "'hello'", "`hello`", or '"foo" "bar"' fall through to full R7RS
+    // string quoting below so they always parse as a single string literal.
     if (/^[a-z][\w-]*$/i.test(sexpr)) return sexpr;
-    // All other strings are quoted — full R7RS escaping (not just `"`), so the
-    // rendered string re-parses (see `escapeSchemeString`).
+    // All other strings are quoted — full R7RS escaping, so the rendered string re-parses.
     return `"${escapeSchemeString(sexpr)}"`;
   }
 
@@ -1099,23 +1173,6 @@ function convertPairToArray(pair: any, visited: Set<any>): SExpr[] {
 
 // Helper to process items from Symbol.toSExpr
 function processItem(item: any, visited: Set<any>): SExpr {
-  // Handle special serializable values from context helpers
-  if (item && typeof item === "object" && EXPR_MARKER in item) {
-    // Expression created by context.expr
-    const expr = item as any;
-    return [toSExpr(expr.head, visited), ...expr.args.map((arg: any) => toSExpr(arg, visited))];
-  }
-  if (item && typeof item === "object" && QUOTED_MARKER in item) {
-    // Quoted string created by context.quote - wrap to force quoting
-    return { [QUOTED_MARKER]: (item as any)[QUOTED_MARKER] };
-  }
-  if (item && typeof item === "object" && TAGGED_MARKER in item) {
-    return item; // Tagged literal — pass through
-  }
-  if (Array.isArray(item) && item[0] === SEXPR_TAG) {
-    const [_, head, ...args] = item;
-    return toSExpr([head, ...args], visited);
-  }
   return toSExpr(item, visited);
 }
 
@@ -1158,6 +1215,120 @@ export const toSExprString = (obj: any, optsOrIndent: number | SerializeOpts = 0
     activeReduced = previousReduced;
   }
 };
+
+function isTruncatedNode(node: unknown): boolean {
+  return node !== null && typeof node === "object" && !Array.isArray(node) && TRUNCATED_MARKER in node;
+}
+
+function collectAttachmentIds(tree: SExpr, out: Set<string>): void {
+  if (Array.isArray(tree)) {
+    for (const item of tree) collectAttachmentIds(item, out);
+    return;
+  }
+  if (tree !== null && typeof tree === "object") {
+    if (TAGGED_MARKER in tree && (tree as Record<symbol, unknown>)[TAGGED_MARKER] === "attachment") {
+      const val = String((tree as { value?: unknown }).value ?? "");
+      const match = /^(att-\d+)\b/.exec(val);
+      if (match) out.add(match[1]!);
+      return;
+    }
+    if (BYTEVECTOR_MARKER in tree) {
+      const items = (tree as Record<symbol, SExpr[]>)[BYTEVECTOR_MARKER] ?? [];
+      for (const item of items) collectAttachmentIds(item, out);
+    }
+  }
+}
+
+/** Trim an SExpr tree structurally so that formatted output keeps balanced delimiters
+ *  and valid Scheme syntax even when shrink-to-fit floors cannot meet `budget`. */
+function pruneTreeToBudget(
+  tree: SExpr,
+  budget: number,
+  marker: SExpr,
+  formatFn: (sexpr: SExpr) => string,
+  innerBudget = false,
+): { tree: SExpr; standaloneText?: string } {
+  if (Array.isArray(tree)) {
+    if (tree.length === 0) return { tree };
+    const head = tree[0];
+    const tail = tree.slice(1).filter((item) => !isTruncatedNode(item));
+
+    if (head === "dict" || head === "map") {
+      const kept: SExpr[] = [];
+      for (let i = 0; i + 1 < tail.length; i += 2) {
+        const key = tail[i]!;
+        const val = tail[i + 1]!;
+        const candidate: SExpr = [head, ...kept, key, val, marker];
+        if (formatFn(candidate).length <= budget) {
+          kept.push(key, val);
+          continue;
+        }
+        if (kept.length === 0) {
+          const innerMarker = truncatedMarker("…");
+          const emptyWrapperLen = formatFn([head, key, innerMarker, marker]).length;
+          const childBudget = Math.max(0, budget - emptyWrapperLen);
+          const child = pruneTreeToBudget(val, childBudget, innerMarker, formatFn, true);
+          if (child.standaloneText === undefined && formatFn([head, key, child.tree, marker]).length <= budget) {
+            kept.push(key, child.tree);
+          }
+        }
+        break;
+      }
+      return { tree: [head, ...kept, marker] };
+    }
+
+    const kept: SExpr[] = [];
+    for (const item of tail) {
+      const candidate: SExpr = [head, ...kept, item, marker];
+      if (formatFn(candidate).length <= budget) {
+        kept.push(item);
+        continue;
+      }
+      if (kept.length === 0) {
+        const innerMarker = truncatedMarker("…");
+        const emptyWrapperLen = formatFn([head, innerMarker, marker]).length;
+        const childBudget = Math.max(0, budget - emptyWrapperLen);
+        const child = pruneTreeToBudget(item, childBudget, innerMarker, formatFn, true);
+        if (child.standaloneText === undefined && formatFn([head, child.tree, marker]).length <= budget) {
+          kept.push(child.tree);
+        }
+      }
+      break;
+    }
+    return { tree: [head, ...kept, marker] };
+  }
+
+  if (tree !== null && typeof tree === "object" && BYTEVECTOR_MARKER in tree) {
+    const items = ((tree as Record<symbol, SExpr[]>)[BYTEVECTOR_MARKER] ?? []).filter((item) => !isTruncatedNode(item));
+    const kept: SExpr[] = [];
+    for (const item of items) {
+      const candidate: SExpr = { [BYTEVECTOR_MARKER]: [...kept, item, marker] };
+      if (formatFn(candidate).length <= budget) kept.push(item);
+      else break;
+    }
+    return { tree: { [BYTEVECTOR_MARKER]: [...kept, marker] } };
+  }
+
+  const isForcedStr = tree !== null && typeof tree === "object" && FORCE_QUOTED_STRING_MARKER in tree;
+  if (isForcedStr || (typeof tree === "string" && !tree.startsWith(":") && tree !== "nil" && tree !== "undefined")) {
+    const raw = isForcedStr ? String((tree as Record<symbol, unknown>)[FORCE_QUOTED_STRING_MARKER]) : (tree as string);
+    const markerText = formatFn(marker);
+    const textBudget = Math.max(0, budget - (innerBudget ? 0 : markerText.length + 1) - 4);
+    const chars = [...raw];
+    const sliced = chars.slice(0, textBudget).join("");
+    const shortened: SExpr = isForcedStr
+      ? { [FORCE_QUOTED_STRING_MARKER]: `${sliced}…` }
+      : chars.length > textBudget
+        ? `${sliced}…`
+        : tree;
+    return innerBudget
+      ? { tree: shortened }
+      : { tree: shortened, standaloneText: `${formatFn(shortened)}\n${markerText}` };
+  }
+
+  if (innerBudget) return { tree };
+  return { tree, standaloneText: `${formatFn(tree)}\n${formatFn(marker)}` };
+}
 
 function toSExprStringImpl(obj: any, opts: SerializeOpts, format: (sexpr: SExpr) => string): string {
   // No caps requested → unchanged behaviour. (`beginCollectorPass` is a no-op unless the render
@@ -1220,12 +1391,15 @@ function toSExprStringImpl(obj: any, opts: SerializeOpts, format: (sexpr: SExpr)
       defaultLimit: maxItems,
     };
     try {
-      return format(toSExpr(obj));
+      const tree = toSExpr(obj);
+      lastTree = tree;
+      return format(tree);
     } finally {
       activeCaps = NO_CAPS;
     }
   };
 
+  let lastTree: SExpr = null;
   let out = render();
   // Shrink-to-fit: tighten BOTH caps toward the floor and re-render. Each pass is itself
   // capped, so a re-run never re-walks a huge tail. Fair across siblings — no tail-cut.
@@ -1241,14 +1415,19 @@ function toSExprStringImpl(obj: any, opts: SerializeOpts, format: (sexpr: SExpr)
     out = render();
   }
 
-  // Floor still over budget (pathological nesting) → hard-cut the CONTENT as the genuine
-  // last resort. The reduction is still signaled INLINE (errors-as-doors: a shrink must
-  // never be silent) via this hard-cut marker plus the per-collection/per-string elision
-  // markers `capItems`/`capString` already wove into the content itself — there is
-  // deliberately no separate top-of-output banner; the inline markers carry the signal.
+  // Floor still over budget (pathological nesting) → structural hard-cut over the last tree
+  // so delimiters stay balanced and the output STILL parses cleanly into a single form.
   if (out.length > maxTotalChars) {
-    markReduced();
-    out = `${out.slice(0, maxTotalChars)}\n#| … output hard-truncated at ${maxTotalChars} chars |#`;
+    const hardMarker = truncatedMarker(`… output hard-truncated at ${maxTotalChars} chars`);
+    const pruned = pruneTreeToBudget(lastTree, maxTotalChars, hardMarker, format);
+    if (activeCollector !== null) {
+      const keptIds = new Set<string>();
+      collectAttachmentIds(pruned.tree, keptIds);
+      const filtered = activeCollector.extras.filter((extra) => keptIds.has(extra.id));
+      activeCollector.extras.length = 0;
+      activeCollector.extras.push(...filtered);
+    }
+    out = pruned.standaloneText ?? format(pruned.tree);
   }
   return out;
 }

@@ -9,15 +9,32 @@ import { EnvCapability } from "@here.build/arrival/capability";
 import { parse as parseToml } from "smol-toml";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
-import { contentsToText } from "../loader.js";
+import { contentsToText, dataToScheme, normalizeToJson, valueToTsType, type ExtensionHandler } from "../loader.js";
+
+/** Standalone `.toml` extension handler for host loaders and editor `resolveRequireType`. */
+export const tomlExtensionHandler: ExtensionHandler = {
+  resolve: (contents) => ({
+    kind: "value",
+    value: normalizeToJson(parseToml(contentsToText(contents))),
+  }),
+  type: (source) => {
+    try {
+      return valueToTsType(normalizeToJson(parseToml(source)));
+    } catch {
+      return null;
+    }
+  },
+};
 
 export const arrivalTomlCapability = EnvCapability.define("toml", {
   // Loader first in C3: prelude calls require/register-extension (preludeOnly on loader).
   deps: [arrivalLoaderCapability],
   symbols: (symbol, z) => ({
-    "toml/parse": symbol.rosetta`toml/parse: parse .toml contents to a dict`(
-      { input: [z.union([z.string, z.bytevector])], output: [z.dynamic] },
-      (contents) => parseToml(contentsToText(contents)),
+    "toml/parse": symbol.native`toml/parse: parse .toml contents to Scheme data with .json parity`(
+      { input: [z.union([z.string, z.bytevector])], output: [z.schemeValue] },
+      function (contents) {
+        return dataToScheme(normalizeToJson(parseToml(contentsToText(contents))));
+      },
     ),
   }),
   // Bare symbol — `require/register-extension` is a MACRO (unevaluated resolver name).

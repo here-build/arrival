@@ -25,12 +25,6 @@ export const isPair = (v: unknown): v is { car: unknown; cdr: unknown } =>
 export const isSymbol = (v: unknown): v is { __name__: string | symbol } =>
   v !== null && typeof v === "object" && "__name__" in v;
 
-export const isString = (v: unknown): v is { __string__: string } =>
-  v !== null &&
-  typeof v === "object" &&
-  "__string__" in v &&
-  typeof (v as { __string__: unknown }).__string__ === "string";
-
 export const symName = (s: { __name__: string | symbol }): string =>
   typeof s.__name__ === "string" ? s.__name__ : (s.__name__.description ?? String(s.__name__));
 
