@@ -70,7 +70,7 @@ export type ANativeProcedureContract =
 const callableEquals = (self: object, other: unknown): boolean => other === self;
 
 function displayName(name: string | symbol): string {
-  return typeof name === "symbol" ? name.toString().replace(/^Symbol\((?:#:)?([^)]+)\)$/, "$1") : name;
+  return typeof name === "symbol" ? (name.description ?? "").replace(/^#:/, "") : name;
 }
 
 // Linked from ACallable.ts after hostProjectionOf is defined.

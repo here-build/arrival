@@ -34,6 +34,8 @@
 import { APair } from "../values/primitives/APair.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { AVector } from "../values/primitives/AVector.js";
+import { ADict } from "../values/primitives/ADict.js";
+import { isUnquoteForm } from "../reader/dict-grammar.js";
 import type { SourceLocation } from "../errors.js";
 import type { SchemeValue } from "../values/types.js";
 
@@ -59,9 +61,11 @@ export interface CollectReferencesOptions {
    *  `"expression"` walks arguments normally, `"opaque"`/`"binder"` firewall the
    *  interior, `undefined` means "not a macro" (ordinary application walk). */
   readonly macroPolicyOf?: (name: string) => MacroWalkAttribute | undefined;
+  /** Top-level keyword aliases `(define fn lambda)` mapping alias -> kernel form name. */
+  readonly keywordAliases?: ReadonlyMap<string, string>;
 }
 
-const DEFINE_HEADS: ReadonlySet<string> = new Set(["define", "define-macro", "define-syntax"]);
+const DEFINE_HEADS: ReadonlySet<string> = new Set(["define", "define-syntax", "define-syntax-rule"]);
 
 /** Interned symbol's string name; null for a gensym (never a lexical variable). */
 function nameOf(s: ASymbol): string | null {
@@ -113,12 +117,21 @@ function readBindings(bindings: unknown, allowWholeList: boolean): BindingEntry[
   return out;
 }
 
-/** Formal-parameter names of a lambda formals datum (proper/improper/bare-rest). */
+/** Formal-parameter names of a lambda formals datum (proper/improper/bare-rest/bracket). */
 function formalNames(formals: unknown): string[] {
   const out: string[] = [];
   if (formals instanceof ASymbol) {
     const n = nameOf(formals);
     if (n !== null) out.push(n);
+    return out;
+  }
+  if (formals instanceof AVector && formals.evalElements) {
+    for (const el of formals.__vector__) {
+      if (el instanceof ASymbol) {
+        const n = nameOf(el);
+        if (n !== null) out.push(n);
+      }
+    }
     return out;
   }
   let cur: unknown = formals;
@@ -136,13 +149,7 @@ function formalNames(formals: unknown): string[] {
   return out;
 }
 
-/** The name a top-level-shaped `define`/`define-macro`/`define-syntax` form binds —
- *  `(define (f . a) …)` / `(define f …)` / `(define-macro (m . a) …)` /
- *  `(define-syntax s …)` — with WHICH head bound it (the first sweep needs the
- *  kind split: `define` names are values, the other two are macros). Null for
- *  anything else. The same recognizer shape as define-bake.ts's private
- *  `defineHeadNameOf` (the local-copy convention — each file re-derives its tiny
- *  walker; that one reads reader duck-shapes, this one the real classes). */
+/** The name a top-level-shaped `define`/`define-syntax`/`define-syntax-rule` form binds. Null for anything else. */
 export function definitionOf(form: unknown): { readonly name: string; readonly head: string } | null {
   if (!(form instanceof APair) || !(form.car instanceof ASymbol)) return null;
   const head = nameOf(form.car);
@@ -151,6 +158,10 @@ export function definitionOf(form: unknown): { readonly name: string; readonly h
   const target = form.cdr.car;
   if (target instanceof APair && target.car instanceof ASymbol) {
     const n = nameOf(target.car);
+    return n === null ? null : { name: n, head };
+  }
+  if (target instanceof AVector && target.evalElements && target.__vector__[0] instanceof ASymbol) {
+    const n = nameOf(target.__vector__[0]);
     return n === null ? null : { name: n, head };
   }
   if (target instanceof ASymbol) {
@@ -171,6 +182,7 @@ export function collectReferences(form: SchemeValue, opts: CollectReferencesOpti
   const out: ReferenceOccurrence[] = [];
   const seen = new Set<unknown>(); // cyclic-datum guard (mirrors free-vars)
   const initial = opts.initialBound ?? new Set<string>();
+  const keywordAliases = opts.keywordAliases ?? new Map<string, string>();
   const macroPolicyOf = opts.macroPolicyOf ?? ((): undefined => undefined);
 
   const emit = (name: string, span: SourceLocation | undefined): void => {
@@ -179,37 +191,84 @@ export function collectReferences(form: SchemeValue, opts: CollectReferencesOpti
 
   /** Walk a BODY SEQUENCE with the internal-define letrec* pre-pass: the
    *  sequence's own definition names bind for EVERY form in it, both directions. */
-  const walkForms = (forms: readonly unknown[], bound: ReadonlySet<string>, span: SourceLocation | undefined): void => {
+  const walkForms = (
+    forms: readonly unknown[],
+    bound: ReadonlySet<string>,
+    localMacros: ReadonlySet<string>,
+    span: SourceLocation | undefined,
+  ): void => {
     const names: string[] = [];
+    const mNames: string[] = [];
     const collect = (fs: readonly unknown[]): void => {
       for (const f of fs) {
         const def = definitionOf(f);
-        if (def !== null) names.push(def.name);
-        // `(begin (define …))` splices into the enclosing body (R7RS §5.3.2).
-        else if (f instanceof APair && f.car instanceof ASymbol && nameOf(f.car) === "begin") collect(chainOf(f.cdr));
+        if (def !== null && !bound.has(def.head)) {
+          if (def.head === "define") names.push(def.name);
+          else mNames.push(def.name);
+        } else if (f instanceof APair && f.car instanceof ASymbol && nameOf(f.car) === "begin" && !bound.has("begin")) {
+          // `(begin (define …))` splices into the enclosing body (R7RS §5.3.2).
+          collect(chainOf(f.cdr));
+        }
       }
     };
     collect(forms);
     const inner = names.length === 0 ? bound : new Set([...bound, ...names]);
-    for (const f of forms) walk(f, inner, span);
+    const innerMacros = mNames.length === 0 ? localMacros : new Set([...localMacros, ...mNames]);
+    for (const f of forms) walk(f, inner, innerMacros, span);
   };
-  const walkBody = (body: unknown, bound: ReadonlySet<string>, span: SourceLocation | undefined): void => {
-    walkForms(chainOf(body), bound, span);
+  const walkBody = (
+    body: unknown,
+    bound: ReadonlySet<string>,
+    localMacros: ReadonlySet<string>,
+    span: SourceLocation | undefined,
+  ): void => {
+    walkForms(chainOf(body), bound, localMacros, span);
   };
-  /** A cond/case clause body: `=>` is structural, not a variable. */
-  const walkClauseBody = (body: unknown, bound: ReadonlySet<string>, span: SourceLocation | undefined): void => {
-    walkForms(
-      chainOf(body).filter((f) => !(f instanceof ASymbol && nameOf(f) === "=>")),
-      bound,
-      span,
-    );
+  /** A cond/case clause body: unshadowed leading `=>` is structural, not a variable. */
+  const walkClauseBodyItems = (
+    items: readonly unknown[],
+    bound: ReadonlySet<string>,
+    localMacros: ReadonlySet<string>,
+    span: SourceLocation | undefined,
+  ): void => {
+    const filtered =
+      items.length === 2 && !bound.has("=>") && items[0] instanceof ASymbol && nameOf(items[0]) === "=>"
+        ? [items[1]]
+        : items;
+    walkForms(filtered, bound, localMacros, span);
   };
 
-  const walk = (n: unknown, bound: ReadonlySet<string>, span: SourceLocation | undefined): void => {
+  const walk = (
+    n: unknown,
+    bound: ReadonlySet<string>,
+    localMacros: ReadonlySet<string>,
+    span: SourceLocation | undefined,
+  ): void => {
     if (n instanceof ASymbol) {
       const name = nameOf(n);
       if (name === null || isKeywordName(name)) return;
-      if (!bound.has(name) && !initial.has(name)) emit(name, span);
+      if (!bound.has(name) && !localMacros.has(name) && !initial.has(name)) emit(name, span);
+      return;
+    }
+    if (n instanceof AVector && n.evalElements) {
+      if (seen.has(n)) return;
+      seen.add(n);
+      const loc = n.location ?? span;
+      for (const el of n.__vector__) walk(el, bound, localMacros, loc);
+      return;
+    }
+    if (ADict.isDictLiteral(n)) {
+      if (seen.has(n)) return;
+      seen.add(n);
+      const loc = n.location ?? span;
+      const forms = n.literalForms;
+      for (let i = 0; i + 1 < forms.length; i += 2) {
+        const k = forms[i];
+        if (isUnquoteForm(k) && k instanceof APair) {
+          walk(k.cdr instanceof APair ? k.cdr.car : k.cdr, bound, localMacros, loc);
+        }
+        walk(forms[i + 1], bound, localMacros, loc);
+      }
       return;
     }
     if (!(n instanceof APair)) return;
@@ -220,214 +279,237 @@ export function collectReferences(form: SchemeValue, opts: CollectReferencesOpti
     const head = n.car;
     if (head instanceof ASymbol) {
       const form_ = nameOf(head);
-      // Special-form / macro dispatch only when the head is not locally shadowed.
-      // `initialBound` deliberately does NOT suppress dispatch: a program-level
-      // `(define lambda 5)` is out of the modeled grammar either way.
       if (form_ !== null && !bound.has(form_)) {
-        switch (form_) {
-          case "quote":
-            return;
-          case "quasiquote": {
-            const arg = n.cdr instanceof APair ? n.cdr.car : undefined;
-            walkQuasi(arg, 1, bound, loc);
-            return;
-          }
-          case "lambda": {
-            if (!(n.cdr instanceof APair)) return;
-            const params = formalNames(n.cdr.car);
-            walkBody(n.cdr.cdr, new Set([...bound, ...params]), loc);
-            return;
-          }
-          case "let": {
-            if (!(n.cdr instanceof APair)) return;
-            // Named let: (let loop ((v init)…) body…) — loop + vars bound in body;
-            // inits evaluate in the OUTER scope.
-            if (n.cdr.car instanceof ASymbol) {
-              const loopName = nameOf(n.cdr.car);
-              const afterName = n.cdr.cdr;
-              if (!(afterName instanceof APair)) return;
-              const names: string[] = loopName === null ? [] : [loopName];
-              for (const b of readBindings(afterName.car, true)) {
+        if (localMacros.has(form_)) return;
+        const effectiveForm = initial.has(form_) ? keywordAliases.get(form_) : form_;
+        if (effectiveForm !== undefined) {
+          switch (effectiveForm) {
+            case "quote":
+              return;
+            case "quasiquote": {
+              const arg = n.cdr instanceof APair ? n.cdr.car : undefined;
+              walkQuasi(arg, 1, bound, localMacros, loc);
+              return;
+            }
+            case "lambda": {
+              if (!(n.cdr instanceof APair)) return;
+              const params = formalNames(n.cdr.car);
+              walkBody(n.cdr.cdr, new Set([...bound, ...params]), localMacros, loc);
+              return;
+            }
+            case "let": {
+              if (!(n.cdr instanceof APair)) return;
+              if (n.cdr.car instanceof ASymbol) {
+                const loopName = nameOf(n.cdr.car);
+                const afterName = n.cdr.cdr;
+                if (!(afterName instanceof APair)) return;
+                const names: string[] = loopName === null ? [] : [loopName];
+                for (const b of readBindings(afterName.car, true)) {
+                  if (b.name !== null) names.push(b.name);
+                  if (b.rest.length > 0) walk(b.rest[0], bound, localMacros, loc);
+                }
+                walkBody(afterName.cdr, new Set([...bound, ...names]), localMacros, loc);
+                return;
+              }
+              const names: string[] = [];
+              for (const b of readBindings(n.cdr.car, true)) {
                 if (b.name !== null) names.push(b.name);
-                if (b.rest.length > 0) walk(b.rest[0], bound, loc);
+                if (b.rest.length > 0) walk(b.rest[0], bound, localMacros, loc);
               }
-              walkBody(afterName.cdr, new Set([...bound, ...names]), loc);
+              walkBody(n.cdr.cdr, new Set([...bound, ...names]), localMacros, loc);
               return;
             }
-            const names: string[] = [];
-            for (const b of readBindings(n.cdr.car, true)) {
-              if (b.name !== null) names.push(b.name);
-              if (b.rest.length > 0) walk(b.rest[0], bound, loc); // parallel: inits see outer
-            }
-            walkBody(n.cdr.cdr, new Set([...bound, ...names]), loc);
-            return;
-          }
-          case "let*": {
-            if (!(n.cdr instanceof APair)) return;
-            let cur: ReadonlySet<string> = bound;
-            for (const b of readBindings(n.cdr.car, true)) {
-              if (b.rest.length > 0) walk(b.rest[0], cur, loc); // sequential: init sees priors
-              if (b.name !== null) cur = new Set([...cur, b.name]);
-            }
-            walkBody(n.cdr.cdr, cur, loc);
-            return;
-          }
-          case "letrec":
-          case "letrec*": {
-            if (!(n.cdr instanceof APair)) return;
-            const names: string[] = [];
-            const inits: unknown[] = [];
-            for (const b of readBindings(n.cdr.car, true)) {
-              if (b.name !== null) names.push(b.name);
-              if (b.rest.length > 0) inits.push(b.rest[0]);
-            }
-            const all = new Set([...bound, ...names]); // recursive: all names bind everywhere
-            for (const init of inits) walk(init, all, loc);
-            walkBody(n.cdr.cdr, all, loc);
-            return;
-          }
-          case "do": {
-            // (do ((var init step…)…) (test result…) body…) — inits outer; vars
-            // bound for steps/test/results/body.
-            if (!(n.cdr instanceof APair)) return;
-            const names: string[] = [];
-            const laters: unknown[] = [];
-            for (const b of readBindings(n.cdr.car, false)) {
-              if (b.name !== null) names.push(b.name);
-              if (b.rest.length > 0) walk(b.rest[0], bound, loc); // init: outer scope
-              for (const step of b.rest.slice(1)) laters.push(step);
-            }
-            const inner = new Set([...bound, ...names]);
-            for (const step of laters) walk(step, inner, loc);
-            walkBody(n.cdr.cdr, inner, loc); // (test result…) clause + body commands
-            return;
-          }
-          case "define": {
-            if (!(n.cdr instanceof APair)) return;
-            const target = n.cdr.car;
-            if (target instanceof APair) {
-              // (define (f . formals) body…)
-              const fnName = target.car instanceof ASymbol ? nameOf(target.car) : null;
-              const params = formalNames(target.cdr);
-              const inner = new Set([
-                ...bound,
-                // eslint-disable-next-line unicorn/no-negated-condition -- include the define name only when it is a symbol
-                ...(fnName !== null ? [fnName] : []),
-                ...params,
-              ]);
-              walkBody(n.cdr.cdr, inner, loc);
-              return;
-            }
-            if (target instanceof ASymbol) {
-              const dn = nameOf(target);
-              const inner = dn === null ? bound : new Set([...bound, dn]);
-              walkBody(n.cdr.cdr, inner, loc);
-              return;
-            }
-            break; // malformed — fall through to application walk
-          }
-          case "define-macro":
-          case "define-syntax":
-            // A macro body's "free variables" name the EXPANSION env —
-            // categorically outside this pass. The bound NAME is collected by the
-            // first sweep / body pre-pass; the interior contributes nothing.
-            return;
-          case "try": {
-            // (try body (catch (var) handler…) [(finally expr…)]) — evalTry's exact
-            // shape (evaluator.ts): ONE body form, then clauses. `catch`/`finally`
-            // markers are structural literals; the catch VARIABLE binds for its
-            // handlers. Unrecognized clauses are ignored by the evaluator — skipped
-            // here too (walking them would claim crash sites the runtime never runs).
-            if (!(n.cdr instanceof APair)) return;
-            walk(n.cdr.car, bound, loc);
-            for (const clause of chainOf(n.cdr.cdr)) {
-              if (!(clause instanceof APair) || !(clause.car instanceof ASymbol)) continue;
-              const marker = nameOf(clause.car);
-              if (marker === "catch") {
-                const rest = clause.cdr;
-                if (!(rest instanceof APair)) continue;
-                const varSpec = rest.car; // (var)
-                const varName = varSpec instanceof APair && varSpec.car instanceof ASymbol ? nameOf(varSpec.car) : null;
-                const inner = varName === null ? bound : new Set([...bound, varName]);
-                walkBody(rest.cdr, inner, loc);
-              } else if (marker === "finally") {
-                walkBody(clause.cdr, bound, loc);
+            case "let*": {
+              if (!(n.cdr instanceof APair)) return;
+              let cur: ReadonlySet<string> = bound;
+              for (const b of readBindings(n.cdr.car, true)) {
+                if (b.rest.length > 0) walk(b.rest[0], cur, localMacros, loc);
+                if (b.name !== null) cur = new Set([...cur, b.name]);
               }
-            }
-            return;
-          }
-          case "cond": {
-            for (const clause of chainOf(n.cdr)) {
-              if (!(clause instanceof APair)) continue;
-              const test = clause.car;
-              if (!(test instanceof ASymbol && nameOf(test) === "else")) walk(test, bound, loc);
-              walkClauseBody(clause.cdr, bound, loc);
-            }
-            return;
-          }
-          case "case": {
-            const parts = chainOf(n.cdr);
-            if (parts.length > 0) walk(parts[0], bound, loc);
-            for (const clause of parts.slice(1)) {
-              if (!(clause instanceof APair)) continue;
-              // clause.car is a datum list (or `else`) — data, skipped.
-              walkClauseBody(clause.cdr, bound, loc);
-            }
-            return;
-          }
-          case "when":
-          case "unless":
-          case "while": {
-            // (when test body…): the test is an expression, the body a define-capable sequence.
-            if (!(n.cdr instanceof APair)) return;
-            walk(n.cdr.car, bound, loc);
-            walkBody(n.cdr.cdr, bound, loc);
-            return;
-          }
-          case "begin":
-          case "if":
-          case "and":
-          case "or": {
-            // Non-binding special forms: the head is evaluator syntax, never a
-            // variable — walk operands only. `begin` bodies get the internal-define
-            // pre-pass (R7RS splicing).
-            if (form_ === "begin") {
-              walkBody(n.cdr, bound, loc);
+              walkBody(n.cdr.cdr, cur, localMacros, loc);
               return;
             }
-            for (const el of chainOf(n.cdr)) walk(el, bound, loc);
-            return;
-          }
-          default: {
-            // The macro firewall. The head ITSELF is still a reference (a
-            // doored macro name must reach the graph), emitted through the ordinary
-            // symbol walk below when unbound-at-this-scope... except it IS by
-            // construction resolvable (the policy came from the vocabulary), so
-            // emit it explicitly and dispatch the interior by attribute.
-            const policy = macroPolicyOf(form_);
-            if (policy !== undefined) {
-              if (!initial.has(form_)) emit(form_, loc);
-              if (policy === "expression") {
-                for (const el of chainOf(n.cdr)) walk(el, bound, loc);
+            case "letrec":
+            case "letrec*": {
+              if (!(n.cdr instanceof APair)) return;
+              const names: string[] = [];
+              const inits: unknown[] = [];
+              for (const b of readBindings(n.cdr.car, true)) {
+                if (b.name !== null) names.push(b.name);
+                if (b.rest.length > 0) inits.push(b.rest[0]);
               }
-              // "opaque" | "binder": interior contributes NOTHING (under-report,
-              // never lie) — binder walks need per-macro binding metadata a
-              // one-of-three enum cannot carry.
+              const all = new Set([...bound, ...names]);
+              for (const init of inits) walk(init, all, localMacros, loc);
+              walkBody(n.cdr.cdr, all, localMacros, loc);
               return;
             }
-            break; // unknown head → application walk below
+            case "let-syntax":
+            case "letrec-syntax": {
+              if (!(n.cdr instanceof APair)) return;
+              const mNames: string[] = [];
+              for (const b of readBindings(n.cdr.car, false)) {
+                if (b.name !== null) mNames.push(b.name);
+              }
+              // Do NOT walk transformer specs in b.rest (syntax-symbol-define-migration.test.ts);
+              // DO walk the body with claw names bound as local opaque macros.
+              walkBody(n.cdr.cdr, bound, new Set([...localMacros, ...mNames]), loc);
+              return;
+            }
+            case "do": {
+              if (!(n.cdr instanceof APair)) return;
+              const names: string[] = [];
+              const laters: unknown[] = [];
+              for (const b of readBindings(n.cdr.car, false)) {
+                if (b.name !== null) names.push(b.name);
+                if (b.rest.length > 0) walk(b.rest[0], bound, localMacros, loc);
+                for (const step of b.rest.slice(1)) laters.push(step);
+              }
+              const inner = new Set([...bound, ...names]);
+              for (const step of laters) walk(step, inner, localMacros, loc);
+              walkBody(n.cdr.cdr, inner, localMacros, loc);
+              return;
+            }
+            case "define": {
+              if (!(n.cdr instanceof APair)) return;
+              const target = n.cdr.car;
+              if (target instanceof APair) {
+                const fnName = target.car instanceof ASymbol ? nameOf(target.car) : null;
+                const params = formalNames(target.cdr);
+                const inner = new Set([
+                  ...bound,
+                  // eslint-disable-next-line unicorn/no-negated-condition -- include the define name only when it is a symbol
+                  ...(fnName !== null ? [fnName] : []),
+                  ...params,
+                ]);
+                walkBody(n.cdr.cdr, inner, localMacros, loc);
+                return;
+              }
+              if (target instanceof ASymbol) {
+                const dn = nameOf(target);
+                const inner = dn === null ? bound : new Set([...bound, dn]);
+                walkBody(n.cdr.cdr, inner, localMacros, loc);
+                return;
+              }
+              break;
+            }
+            case "define-syntax":
+            case "define-syntax-rule":
+              return;
+            case "try": {
+              if (!(n.cdr instanceof APair)) return;
+              walk(n.cdr.car, bound, localMacros, loc);
+              for (const clause of chainOf(n.cdr.cdr)) {
+                if (!(clause instanceof APair) || !(clause.car instanceof ASymbol)) continue;
+                const marker = nameOf(clause.car);
+                if (marker === null || bound.has(marker)) continue;
+                if (marker === "catch") {
+                  const rest = clause.cdr;
+                  if (!(rest instanceof APair)) continue;
+                  const varSpec = rest.car;
+                  const varName =
+                    varSpec instanceof APair && varSpec.car instanceof ASymbol ? nameOf(varSpec.car) : null;
+                  const inner = varName === null ? bound : new Set([...bound, varName]);
+                  walkBody(rest.cdr, inner, localMacros, loc);
+                } else if (marker === "finally") {
+                  walkBody(clause.cdr, bound, localMacros, loc);
+                }
+              }
+              return;
+            }
+            case "cond": {
+              for (const clause of chainOf(n.cdr)) {
+                const parts =
+                  clause instanceof AVector && clause.evalElements
+                    ? [...clause.__vector__]
+                    : clause instanceof APair
+                      ? chainOf(clause)
+                      : null;
+                if (parts === null || parts.length === 0) continue;
+                const test = parts[0];
+                const isElse =
+                  test instanceof ASymbol &&
+                  ((!bound.has("else") && nameOf(test) === "else") || nameOf(test) === ":else");
+                if (!isElse) walk(test, bound, localMacros, loc);
+                walkClauseBodyItems(parts.slice(1), bound, localMacros, loc);
+              }
+              return;
+            }
+            case "case": {
+              const parts = chainOf(n.cdr);
+              if (parts.length > 0) walk(parts[0], bound, localMacros, loc);
+              for (const clause of parts.slice(1)) {
+                const clauseParts =
+                  clause instanceof AVector && clause.evalElements
+                    ? [...clause.__vector__]
+                    : clause instanceof APair
+                      ? chainOf(clause)
+                      : null;
+                if (clauseParts === null || clauseParts.length === 0) continue;
+                walkClauseBodyItems(clauseParts.slice(1), bound, localMacros, loc);
+              }
+              return;
+            }
+            case "when":
+            case "unless":
+            case "while": {
+              if (!(n.cdr instanceof APair)) return;
+              walk(n.cdr.car, bound, localMacros, loc);
+              walkBody(n.cdr.cdr, bound, localMacros, loc);
+              return;
+            }
+            case "begin":
+            case "if":
+            case "and":
+            case "or": {
+              if (effectiveForm === "begin") {
+                walkBody(n.cdr, bound, localMacros, loc);
+                return;
+              }
+              for (const el of chainOf(n.cdr)) walk(el, bound, localMacros, loc);
+              return;
+            }
+            default: {
+              const policy = macroPolicyOf(effectiveForm);
+              if (policy !== undefined) {
+                if (!initial.has(effectiveForm)) emit(effectiveForm, loc);
+                if (policy === "expression") {
+                  for (const el of chainOf(n.cdr)) walk(el, bound, localMacros, loc);
+                }
+                return;
+              }
+              break;
+            }
           }
         }
       }
     }
-    // Application (or unmodeled form): every element is expression space — head
-    // included (an op name IS a variable reference).
-    for (const el of chainOf(n)) walk(el, bound, loc);
+    // Application (or unmodeled / shadowed form): every element is expression space.
+    for (const el of chainOf(n)) walk(el, bound, localMacros, loc);
   };
 
-  /** Quasiquote space: symbols are data except under `unquote`/`unquote-splicing`
+  /** Quasiquote space: symbols are data except under unshadowed `unquote`/`unquote-splicing`
    *  at depth 1; nested quasiquote increments depth (R7RS nesting). */
-  const walkQuasi = (n: unknown, depth: number, bound: ReadonlySet<string>, span: SourceLocation | undefined): void => {
+  const walkQuasi = (
+    n: unknown,
+    depth: number,
+    bound: ReadonlySet<string>,
+    localMacros: ReadonlySet<string>,
+    span: SourceLocation | undefined,
+  ): void => {
+    if (n instanceof AVector) {
+      if (seen.has(n)) return;
+      seen.add(n);
+      const loc = n.location ?? span;
+      for (const el of n.__vector__) walkQuasi(el, depth, bound, localMacros, loc);
+      return;
+    }
+    if (ADict.isDictLiteral(n)) {
+      if (seen.has(n)) return;
+      seen.add(n);
+      const loc = n.location ?? span;
+      for (const el of n.literalForms) walkQuasi(el, depth, bound, localMacros, loc);
+      return;
+    }
     if (!(n instanceof APair)) return;
     if (seen.has(n)) return;
     seen.add(n);
@@ -435,21 +517,23 @@ export function collectReferences(form: SchemeValue, opts: CollectReferencesOpti
     const head = n.car;
     if (head instanceof ASymbol) {
       const hn = nameOf(head);
-      if (hn === "unquote" || hn === "unquote-splicing") {
-        const arg = n.cdr instanceof APair ? n.cdr.car : undefined;
-        if (depth === 1) walk(arg, bound, loc);
-        else walkQuasi(arg, depth - 1, bound, loc);
-        return;
-      }
-      if (hn === "quasiquote") {
-        const arg = n.cdr instanceof APair ? n.cdr.car : undefined;
-        walkQuasi(arg, depth + 1, bound, loc);
-        return;
+      if (hn !== null && !bound.has(hn)) {
+        if (hn === "unquote" || hn === "unquote-splicing") {
+          const arg = n.cdr instanceof APair ? n.cdr.car : undefined;
+          if (depth === 1) walk(arg, bound, localMacros, loc);
+          else walkQuasi(arg, depth - 1, bound, localMacros, loc);
+          return;
+        }
+        if (hn === "quasiquote") {
+          const arg = n.cdr instanceof APair ? n.cdr.car : undefined;
+          walkQuasi(arg, depth + 1, bound, localMacros, loc);
+          return;
+        }
       }
     }
-    for (const el of chainOf(n)) walkQuasi(el, depth, bound, loc);
+    for (const el of chainOf(n)) walkQuasi(el, depth, bound, localMacros, loc);
   };
 
-  walk(form, new Set<string>(), form instanceof APair ? form.location : undefined);
+  walk(form, new Set<string>(), new Set<string>(), form instanceof APair ? form.location : undefined);
   return out;
 }

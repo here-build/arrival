@@ -37,10 +37,17 @@
 
 import { CONSTANT_CTX, withAmbient, type RunContext } from "../run/RunContext.js";
 import { currentRun, withCurrentRun } from "../run/current-run.js";
+import { isRunContextDisposed } from "../run/run-lifecycle.js";
 import type { AValue } from "../values/primitives/AValue.js";
 import type { EgressMode, WrapperKey } from "../values/types.js";
-import { RegionEscapeError, RegionIncompleteError } from "../errors.js";
-import { claimInstanceOrdinal, emitHostSchedule, emitTrackClose, emitTrackOpen } from "../provenance/store/emit.js";
+import { RegionEscapeError, RegionIncompleteError, RunDisposedError } from "../errors.js";
+import {
+  claimInstanceOrdinal,
+  emitHostSchedule,
+  emitTrackClose,
+  emitTrackOpen,
+  trackEmission,
+} from "../provenance/store/emit.js";
 import {
   appendOrdinal,
   type OrdinalPath,
@@ -262,6 +269,7 @@ export function closeRegionScope(scope: RegionScope): void {
  */
 export async function withRegionCall<T>(scope: RegionScope, fn: () => Promise<T> | T): Promise<T> {
   if (!scope.open) throw regionEscapeDoor();
+  if (isRunContextDisposed(scope.runCtx)) throw new RunDisposedError();
   scope.pending++;
   noteTrackOpen(scope);
   try {
@@ -306,8 +314,9 @@ function noteTrackOpen(scope: RegionScope): void {
   const { trackCoordinate: coordinate, trackSink: sink } = scope;
   if (coordinate === undefined || sink === undefined) return;
   const id = mintTrackId(scope, coordinate);
-  // Detached — never awaits, never perturbs the real call.
-  void emitTrackOpen({ store: sink.store, regionId: sink.regionId, id }).catch(() => {});
+  const p = emitTrackOpen({ store: sink.store, regionId: sink.regionId, id });
+  if (scope.runCtx.emission === undefined) void p.catch(() => {});
+  else trackEmission(scope.runCtx.emission, p);
 }
 
 /** Fires at withRegionCall's pending-- (finally — settled true either way). Own fresh id. */
@@ -316,7 +325,9 @@ function noteTrackClose(scope: RegionScope): void {
   const { trackCoordinate: coordinate, trackSink: sink } = scope;
   if (coordinate === undefined || sink === undefined) return;
   const id = mintTrackId(scope, coordinate);
-  void emitTrackClose({ store: sink.store, regionId: sink.regionId, id, settled: true }).catch(() => {});
+  const p = emitTrackClose({ store: sink.store, regionId: sink.regionId, id, settled: true });
+  if (scope.runCtx.emission === undefined) void p.catch(() => {});
+  else trackEmission(scope.runCtx.emission, p);
 }
 
 /** Append one order-dependent selector comparator verdict onto scope.hostSchedule;
@@ -347,7 +358,9 @@ function flushHostSchedule(scope: RegionScope): void {
     ordinalPath: coordinate.ordinalPath,
     regionEpoch: coordinate.regionEpoch,
   };
-  void emitHostSchedule({ store: sink.store, regionId: sink.regionId, id, triples }).catch(() => {});
+  const p = emitHostSchedule({ store: sink.store, regionId: sink.regionId, id, triples });
+  if (scope.runCtx.emission === undefined) void p.catch(() => {});
+  else trackEmission(scope.runCtx.emission, p);
 }
 
 /**

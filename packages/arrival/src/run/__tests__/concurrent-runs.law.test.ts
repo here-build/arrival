@@ -28,6 +28,7 @@ import { toJS } from "../../membrane/rosetta.js";
 import { warnMembrane } from "../../membrane/membrane-warn.js";
 import { collapseProvenance } from "../../provenance/provenance-collapse.js";
 import { SENTINEL_BASE, replayProgramWithPlayback } from "../../provenance/replay.js";
+import { compareOrdinalPaths } from "../../provenance/store/ids.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import type { Payload } from "../../provenance/store/interfaces.js";
 import { EvalTrace, type Invocation } from "../../provenance/trace.js";
@@ -141,11 +142,18 @@ interface Scenario {
 }
 
 async function regionStream(store: ProvenanceStoreFake, payloads: PayloadStoreFake, regionId: string) {
-  const stream = await store.readStream(regionId);
+  const stream = [...(await store.readStream(regionId))].sort((a, b) =>
+    compareOrdinalPaths(a.id.ordinalPath, b.id.ordinalPath),
+  );
   const out: unknown[] = [];
   for (const record of stream) {
     const payload = record.kind === "mint" ? (await payloads.get(record.payloadHash)).value : undefined;
-    out.push({ kind: record.kind, payload, template: record.id.templateHash });
+    out.push({
+      kind: record.kind,
+      ordinalPath: record.id.ordinalPath,
+      payload,
+      template: record.id.templateHash,
+    });
   }
   return out;
 }

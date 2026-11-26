@@ -20,7 +20,6 @@ import { ABool } from "../values/primitives/ABool.js";
 import { ABytevector } from "../values/primitives/ABytevector.js";
 import { AVector } from "../values/primitives/AVector.js";
 import { AmbientRuntime, isAmbientRuntime } from "../env/AmbientRuntime.js";
-import { LambdaContext } from "../eval/LambdaContext.js";
 import { AString } from "../values/primitives/AString.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { Macro } from "../eval/Macro.js";
@@ -42,7 +41,7 @@ import { ACharacter } from "../values/primitives/ACharacter.js";
  * type, special-form head (Macro/Syntax/AKernelKeyword), env, promise, and bare
  * Function (env may still bind a host function into value space). SUPERSET of
  * value-intent SchemeValue — the JS→Scheme boundary admits CONTROL forms that are
- * never values (Macro/Syntax/LambdaContext/AmbientRuntime, bare Function). That is
+ * never values (Macro/Syntax/AmbientRuntime, bare Function). That is
  * why BoxedSchemeValue isn't assignable to SchemeValue, and why the membrane keeps
  * its own boundary type. Scheme lambdas are real ALambda, caught by instanceof AValue.
  */
@@ -63,7 +62,6 @@ export type BoxedSchemeValue =
   | AOpaqueHandle
   | Macro
   | Syntax
-  | LambdaContext
   | AmbientRuntime
   | AKernelKeyword
   | ACallable
@@ -76,7 +74,7 @@ export type BoxedSchemeValue =
  */
 export function isSchemeValue(value: unknown): value is BoxedSchemeValue {
   if (value instanceof AValue) return true;
-  return value instanceof Macro || value instanceof Syntax || value instanceof LambdaContext || isAmbientRuntime(value);
+  return value instanceof Macro || value instanceof Syntax || isAmbientRuntime(value);
 }
 
 /** Bytevector-like binary — pass through unwrapped; polymorphic bytevector ops accept them. */

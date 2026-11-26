@@ -1,87 +1,79 @@
-// SRFI-128 — comparators. Scheme-bootstrap capability.
+// SRFI-128 — comparators (no hash). Scheme-bootstrap capability.
 //
-// SINGLE SOURCE: `base-packs.ts` assembles this pack (via `allSrfi`) and evals it,
-// so this module is the sole definition site.
-//
-// DEPS: every body below calls `pair?`/`eq?`/`null?`/`boolean?`/`string?`/`symbol?`/
-// `symbol->string`/`equal?`/`not` (scheme/equality), `number?`/`=`/`<` (scheme/numeric),
-// `char?`/`char<?` (scheme/chars), `string<?` (scheme/strings) — JS-native packs —
-// AND `list` (scheme/lists), a BASE_PACKS member. `deps: [equality, numeric,
-// chars, strings, lists]` is the complete set, each a declared edge. `car`/`cdr`/`cadr`/
-// `caddr`/`cadddr` need NO edge — the resolver-synth `c[ad]+r` family is recognized
-// directly, unconditionally. JS-native packs are not BASE_PACKS roots; deps is enough.
-// `lists` is already positioned in the C3 tail block (see base-packs.ts's own header).
-//
-// Comparators are likewise plain tagged lists, `(list 'comparator type-test equality
-// ordering)`, so a hand-written list of that shape is accepted as a comparator (forgeable, as
-// with srfi-189's Maybe/Either). Polyglot by observation: arrival is a full R7RS sandbox that
-// behaves like what models expect Scheme to be, and models construct and inspect such shapes
-// as ordinary lists; the structural contract below catches malformed ones, not forged ones.
-//
-// Contract choices:
-//   - `comparator` is modeled precisely, not as opaque `z.schemeValue`: SRFI-128's own
-//     representation here is `(list 'comparator type-test equality ordering)` — a
-//     FIXED 4-element proper list (tag symbol + 3 procedures) — so `comparatorSchema
-//     = z.list([z.symbol, z.lambda, z.lambda, z.lambda])` is the honest structural
-//     contract, catching a malformed/foreign comparator at the call boundary instead
-//     of an opaque `cadr`-on-wrong-shape crash deep inside an accessor body.
-//   - `comparator?` is the one exception: a type PREDICATE must accept arbitrary
-//     values (that is its entire job) — `{ input: [z.schemeValue], output: [z.boolean] }`,
-//     mirroring r7rs/equality.ts's own `null?`/`boolean?` convention. Using the
-//     strict `comparatorSchema` here would make `(comparator? 5)` THROW instead of
-//     answering `#f` — the opposite of a predicate's contract.
-//   - `comparator-hashable?` is not merely `z.boolean` but the literal
-//     `z.booleanFalse`: arrival has no value-hash, so this SRFI-128 slot always
-//     answers `#f` — the tightest honest contract available.
-//   - the private `%`-prefixed helpers (`%chain-rel`, `%type-rank`, `%default-less`)
-//     get real per-define contracts too (one `symbol.define` per value/procedure
-//     define, not per public API member). `%chain-rel`'s `rest` is `z.list()` (a
-//     proper, possibly-empty list of arbitrary values — walked via `car`/`cdr`/
-//     `null?`, never indexed), not the shapeless shortcut.
-//   - `=?`/`<?`/`>?`/`<=?`/`>=?` share the `c a b . rest` shape: fixed
-//     `[comparatorSchema, z.schemeValue, z.schemeValue]` + `inputRest: z.schemeValue` (the chain can
-//     hold arbitrarily many further elements of any type — the comparator's own
-//     predicates judge them, not this contract) + `output: [z.boolean]`.
-//   - `%type-rank` returns one of the literal exact integers 0..7 — `z.exact`, not
-//     the looser `z.number`/`z.integer` union (these are always exact literal
-//     counts).
+// `default-comparator` is bound as a comparator value `(list 'comparator ...)` per SRFI-128
+// AND carries a non-enumerable own `[tf("apply")]` gated by `strictGate` so legacy 0-arg
+// `(default-comparator)` calls keep working in loose mode while strict mode enforces SRFI-128.
 import { EnvCapability } from "../../common/capability.js";
+import { ArityMismatchError, strictGate } from "../../errors.js";
+import type { CallCtx } from "../../run/CallCtx.js";
+import { tf } from "../../values/tagless-final.js";
+import type { SchemeValue } from "../../values/types.js";
 import equality from "../r7rs/equality.js";
 import numeric from "../r7rs/numeric.js";
 import chars from "../r7rs/chars.js";
+import exceptions from "../r7rs/exceptions.js";
 import strings from "../r7rs/strings.js";
+import vectors from "../r7rs/vectors.js";
 import lists from "../r7rs/lists.js";
 
 export default EnvCapability.define("scheme/srfi-128", {
-  deps: [equality, numeric, chars, strings, lists],
+  deps: [equality, numeric, chars, exceptions, strings, vectors, lists],
   symbols: (symbol, z) => {
-    // The SRFI-128 comparator's own representation: `(list 'comparator type-test
-    // equality ordering)` — see the file header's contract-choices note.
-    // The ordering slot admits #f (SRFI-128 permits `ordering = #f`), matching what
-    // make-comparator accepts — an output schema stricter than the input would leak a raw
-    // zod error on the legal call `(make-comparator t eq #f)`.
     const orderingSlot = z.union([z.lambda, z.booleanFalse]);
     const comparatorSchema = z.list([z.symbol, z.lambda, z.lambda, orderingSlot]);
     return {
+      "%wrap-default-comparator":
+        symbol.native`%wrap-default-comparator: attach loose-only 0-arg callable compatibility onto default-comparator`(
+          { input: [comparatorSchema], output: [comparatorSchema] },
+          function (comp) {
+            Object.defineProperty(comp, tf("apply"), {
+              value: (args: readonly SchemeValue[], callCtx: CallCtx) => {
+                strictGate(callCtx.runCtx, {
+                  op: "default-comparator",
+                  rule: "`default-comparator` (SRFI-128) is a comparator value, not a 0-arg thunk",
+                  alternative: "pass `default-comparator` directly (or call `(make-default-comparator)`)",
+                });
+                if (args.length > 0) {
+                  throw new ArityMismatchError("default-comparator", [], false, args.length);
+                }
+                return comp;
+              },
+              enumerable: false,
+              configurable: true,
+            });
+            return comp;
+          },
+        ),
+
       "make-comparator":
         symbol.define`make-comparator: bundle (type-test equality ordering) into a comparator — a 4th hash arg is accepted for SRFI-128 source-compat but IGNORED (arrival has no value-hash)`(
-          // `ordering` slot is `z.union([z.lambda, z.booleanFalse])`, NOT bare `z.lambda`:
-          // SRFI-128 explicitly permits `ordering = #f` ("a procedure is provided that
-          // signals an error on application"), and the body merely STORES ordering
-          // (never calls it), so a bare `z.lambda` contract would wrongly reject the
-          // legal call `(make-comparator t eq #f)`.
           {
             input: [z.lambda, z.lambda, orderingSlot],
             inputRest: z.schemeValue,
             output: [comparatorSchema],
           },
           `(lambda (type-test equality ordering . hash)
-           (list 'comparator type-test equality ordering))`,
+             (list 'comparator type-test equality ordering))`,
         ),
 
-      "comparator?": symbol.define`comparator?: #t iff obj is a comparator built by make-comparator`(
+      "comparator?": symbol.define`comparator?: #t iff obj is a well-formed comparator built by make-comparator`(
         { input: [z.schemeValue], output: [z.boolean] },
-        `(lambda (x) (and (pair? x) (eq? (car x) 'comparator)))`,
+        `(lambda (x)
+           (and (pair? x)
+                (eq? (car x) 'comparator)
+                (pair? (cdr x))
+                (procedure? (car (cdr x)))
+                (pair? (cdr (cdr x)))
+                (procedure? (car (cdr (cdr x))))
+                (pair? (cdr (cdr (cdr x))))
+                (or (not (car (cdr (cdr (cdr x)))))
+                    (procedure? (car (cdr (cdr (cdr x))))))
+                (null? (cdr (cdr (cdr (cdr x)))))))`,
+      ),
+
+      "comparator-ordered?": symbol.define`comparator-ordered?: #t iff comparator c provides an ordering predicate`(
+        { input: [comparatorSchema], output: [z.boolean] },
+        `(lambda (c) (if (cadddr c) #t #f))`,
       ),
 
       "comparator-type-test-predicate":
@@ -102,19 +94,43 @@ export default EnvCapability.define("scheme/srfi-128", {
           `(lambda (c) (cadddr c))`,
         ),
 
+      "comparator-test-type": symbol.define`comparator-test-type: invoke comparator c's type-test predicate on obj`(
+        { input: [comparatorSchema, z.schemeValue], output: [z.boolean] },
+        `(lambda (c obj) (if ((cadr c) obj) #t #f))`,
+      ),
+
+      "comparator-check-type":
+        symbol.define`comparator-check-type: return #t if obj satisfies comparator c's type test, else raise an error`(
+          { input: [comparatorSchema, z.schemeValue], output: [z.booleanTrue] },
+          `(lambda (c obj)
+             (if ((cadr c) obj)
+                 #t
+                 (error "comparator-check-type: object failed comparator type test" obj)))`,
+        ),
+
       "comparator-hashable?":
         symbol.define`comparator-hashable?: always #f — arrival has no value-hash, so the hash slot is decorative`(
           { input: [comparatorSchema], output: [z.booleanFalse] },
           `(lambda (c) #f)`,
         ),
 
+      "%require-ordering":
+        symbol.define`%require-ordering: extract ordering predicate or error when comparator has ordering = #f`(
+          { input: [comparatorSchema], output: [z.lambda] },
+          `(lambda (c)
+             (let ((lt (cadddr c)))
+               (if lt
+                   lt
+                   (error "comparator has no ordering predicate" c))))`,
+        ),
+
       "%chain-rel":
         symbol.define`%chain-rel: rel holds for every adjacent pair in (a b . rest) — the shared chain-comparison engine behind =?/<?/>?/<=?/>=?`(
           { input: [z.lambda, z.schemeValue, z.schemeValue, z.list()], output: [z.boolean] },
           `(lambda (rel a b rest)
-           (if (rel a b)
-               (if (null? rest) #t (%chain-rel rel b (car rest) (cdr rest)))
-               #f))`,
+             (if (rel a b)
+                 (if (null? rest) #t (%chain-rel rel b (car rest) (cdr rest)))
+                 #f))`,
         ),
 
       "=?": symbol.define`=?: c's equality predicate holds for every adjacent pair in (a b . rest)`(
@@ -124,58 +140,99 @@ export default EnvCapability.define("scheme/srfi-128", {
 
       "<?": symbol.define`<?: c's ordering predicate holds for every adjacent pair in (a b . rest)`(
         { input: [comparatorSchema, z.schemeValue, z.schemeValue], inputRest: z.schemeValue, output: [z.boolean] },
-        `(lambda (c a b . rest) (%chain-rel (comparator-ordering-predicate c) a b rest))`,
+        `(lambda (c a b . rest) (%chain-rel (%require-ordering c) a b rest))`,
       ),
 
       ">?": symbol.define`>?: c's ordering predicate holds, reversed, for every adjacent pair in (a b . rest)`(
         { input: [comparatorSchema, z.schemeValue, z.schemeValue], inputRest: z.schemeValue, output: [z.boolean] },
         `(lambda (c a b . rest)
-         (let ((lt (comparator-ordering-predicate c))) (%chain-rel (lambda (x y) (lt y x)) a b rest)))`,
+           (let ((lt (%require-ordering c)))
+             (%chain-rel (lambda (x y) (lt y x)) a b rest)))`,
       ),
 
-      "<=?": symbol.define`<=?: c's ordering predicate never holds in reverse for every adjacent pair in (a b . rest)`(
+      "<=?": symbol.define`<=?: c's ordering predicate or equality holds for every adjacent pair in (a b . rest)`(
         { input: [comparatorSchema, z.schemeValue, z.schemeValue], inputRest: z.schemeValue, output: [z.boolean] },
         `(lambda (c a b . rest)
-           (let ((lt (comparator-ordering-predicate c))) (%chain-rel (lambda (x y) (not (lt y x))) a b rest)))`,
+           (let ((lt (%require-ordering c))
+                 (eq (comparator-equality-predicate c)))
+             (%chain-rel (lambda (x y) (or (lt x y) (eq x y))) a b rest)))`,
       ),
 
-      ">=?": symbol.define`>=?: c's ordering predicate never holds forward for every adjacent pair in (a b . rest)`(
-        { input: [comparatorSchema, z.schemeValue, z.schemeValue], inputRest: z.schemeValue, output: [z.boolean] },
-        `(lambda (c a b . rest)
-           (let ((lt (comparator-ordering-predicate c))) (%chain-rel (lambda (x y) (not (lt x y))) a b rest)))`,
-      ),
+      ">=?":
+        symbol.define`>=?: c's reverse ordering predicate or equality holds for every adjacent pair in (a b . rest)`(
+          { input: [comparatorSchema, z.schemeValue, z.schemeValue], inputRest: z.schemeValue, output: [z.boolean] },
+          `(lambda (c a b . rest)
+           (let ((lt (%require-ordering c))
+                 (eq (comparator-equality-predicate c)))
+             (%chain-rel (lambda (x y) (or (lt y x) (eq x y))) a b rest)))`,
+        ),
 
       "%type-rank":
-        symbol.define`%type-rank: a type's position in the default total order (boolean < number < char < string < symbol < null < pair < other)`(
+        symbol.define`%type-rank: a type's position in the default total order (boolean < number < char < string < symbol < null < pair < vector < other)`(
           { input: [z.schemeValue], output: [z.exact] },
           `(lambda (x)
-           (cond ((boolean? x) 0) ((number? x) 1) ((char? x) 2) ((string? x) 3)
-                 ((symbol? x) 4) ((null? x) 5) ((pair? x) 6) (else 7)))`,
+             (cond ((boolean? x) 0) ((number? x) 1) ((char? x) 2) ((string? x) 3)
+                   ((symbol? x) 4) ((null? x) 5) ((pair? x) 6) ((vector? x) 7) (else 8)))`,
+        ),
+
+      "%default-equal":
+        symbol.define`%default-equal: default-comparator equality predicate (= for numbers so NaN != NaN, recursive over pairs/vectors)`(
+          { input: [z.schemeValue, z.schemeValue], output: [z.boolean] },
+          `(lambda (a b)
+             (cond
+               ((and (number? a) (number? b)) (= a b))
+               ((and (pair? a) (pair? b))
+                (and (%default-equal (car a) (car b))
+                     (%default-equal (cdr a) (cdr b))))
+               ((and (vector? a) (vector? b))
+                (let ((len (vector-length a)))
+                  (and (= len (vector-length b))
+                       (let loop ((i 0))
+                         (or (= i len)
+                             (and (%default-equal (vector-ref a i) (vector-ref b i))
+                                  (loop (+ i 1))))))))
+               (else (equal? a b))))`,
         ),
 
       "%default-less":
-        symbol.define`%default-less: the default-comparator's total order — by type rank, then the native within-type order`(
+        symbol.define`%default-less: the default-comparator's total order — by type rank, then within-type order including pairs and vectors`(
           { input: [z.schemeValue, z.schemeValue], output: [z.boolean] },
           `(lambda (a b)
-           (let ((ra (%type-rank a)) (rb (%type-rank b)))
-             (if (not (= ra rb)) (< ra rb)
-                 (cond ((number? a) (< a b))
-                       ((char? a) (char<? a b))
-                       ((string? a) (string<? a b))
-                       ((symbol? a) (string<? (symbol->string a) (symbol->string b)))
-                       ((boolean? a) (and (not a) b))
-                       (else #f)))))`,
+             (let ((ra (%type-rank a)) (rb (%type-rank b)))
+               (if (not (= ra rb))
+                   (< ra rb)
+                   (cond ((number? a) (< a b))
+                         ((char? a) (char<? a b))
+                         ((string? a) (string<? a b))
+                         ((symbol? a) (string<? (symbol->string a) (symbol->string b)))
+                         ((boolean? a) (and (not a) b))
+                         ((pair? a)
+                          (cond ((%default-less (car a) (car b)) #t)
+                                ((%default-less (car b) (car a)) #f)
+                                (else (%default-less (cdr a) (cdr b)))))
+                         ((vector? a)
+                          (let ((la (vector-length a)) (lb (vector-length b)))
+                            (if (not (= la lb))
+                                (< la lb)
+                                (let loop ((i 0))
+                                  (if (= i la)
+                                      #f
+                                      (let ((va (vector-ref a i)) (vb (vector-ref b i)))
+                                        (cond ((%default-less va vb) #t)
+                                              ((%default-less vb va) #f)
+                                              (else (loop (+ i 1))))))))))
+                         (else #f)))))`,
         ),
 
       "make-default-comparator":
         symbol.define`make-default-comparator: a comparator over the total order %default-less imposes across all types`(
           { input: [], output: [comparatorSchema] },
-          `(lambda () (make-comparator (lambda (x) #t) equal? %default-less))`,
+          `(lambda () (make-comparator (lambda (x) #t) %default-equal %default-less))`,
         ),
 
-      "default-comparator": symbol.define`default-comparator: the shared instance of make-default-comparator`(
-        { input: [], output: [comparatorSchema] },
-        `(lambda () (make-default-comparator))`,
+      "default-comparator": symbol.define`default-comparator: the shared default total-order comparator value`(
+        comparatorSchema,
+        `(%wrap-default-comparator (make-default-comparator))`,
       ),
     };
   },

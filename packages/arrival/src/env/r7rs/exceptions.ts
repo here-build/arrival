@@ -1,73 +1,143 @@
 // arrival's r7rs/exceptions pack — R7RS-small §6.11 exception handling:
-// *current-exception-handlers*, raise, raise-continuable, with-exception-handler,
-// error, and the guard derived syntax.
+// raise, raise-continuable, with-exception-handler, error, and the guard derived syntax.
 //
 // Opposite face of the purity doors (control for dynamics, type packs for mutators):
 // those name omissions; this pack supplies the exception forms kept. Owns the
-// %raise / %current-handlers / %set-handlers! / make-error-object machinery;
+// handler-stack machinery (%with-handler / %invoke-* / %guard-eval / make-error-object);
 // error-objects.ts is the R7RS predicate surface only. Sole definition site.
 //
-// HANDLER-STACK LAW: stack is WeakMap<RunContext, stack> — never a scheme binding
-// or module mutable. RunContext is minted once per top-level exec() and threaded
-// by reference through every nested frame (define-bake forwards the caller's real
-// runCtx across define→define boundaries). Fresh per exec(), shared within that
-// run, isolated across concurrent exec() on the same isolate.
-//
-// Bodies route through machinery natives (%handler-car/cdr, %with-restore, …)
-// rather than bare car/cdr/try. deferred: fold onto plain forms (both bakeable).
+// HANDLER-STACK LAW: the dynamic exception-handler
+// extent is a FIBER-LOCAL immutable array (`CallCtx.exceptionHandlers` /
+// `EvalContext.exceptionHandlers`), synced across JS HOF boundaries via
+// `enterCallSite` / `wrapLambdaArgs` — NEVER a mutable `WeakMap<RunContext, ...>` mutated
+// across `await`. Concurrent `map` fibers on one `RunContext` never contaminate each other.
 import { EnvCapability } from "../../common/capability.js";
-import { R7RSError } from "../../errors.js";
+import { ArrivalError, GuardEscapeSignal, isUncatchable, R7RSError, rawRaisedValues } from "../../errors.js";
+import type { CallCtx } from "../../run/CallCtx.js";
+import { applyCallback, type ACallable } from "../../values/primitives/ACallable.js";
 import { AString } from "../../values/primitives/AString.js";
-import { ANil, nil } from "../../values/primitives/ANil.js";
-import { APair } from "../../values/primitives/APair.js";
-import { applyCallback } from "../../values/primitives/ACallable.js";
-import type { RunContext } from "../../run/RunContext.js";
+import { ASymbol } from "../../values/primitives/ASymbol.js";
+import { theVoid } from "../../values/primitives/AVoid.js";
 import type { SchemeValue } from "../../values/types.js";
-import { schemeBool as bool } from "../../values/op-helpers.js";
 import { to_array } from "../pack-helpers.js";
-import invariant from "tiny-invariant";
 
-// HANDLER-STACK LAW — see preamble.
-const handlersByRun = new WeakMap<RunContext, SchemeValue>();
+interface GuardHandlerEntry {
+  readonly kind: "guard";
+  readonly testProc: ACallable;
+  readonly token: symbol;
+  readonly missSentinel: ASymbol;
+  readonly ctx: CallCtx;
+}
+
+type HandlerEntry = { readonly kind: "proc"; readonly fn: ACallable } | GuardHandlerEntry;
+
+// Records which guard entries already evaluated their clauses against a given thrown object
+// (via dispatchException falling through or throwing from testProc), without mutating shared
+// outer HandlerEntry objects across concurrent fibers.
+const guardTestedThrows = new WeakMap<GuardHandlerEntry, WeakSet<object>>();
+
+function markGuardTested(entries: readonly GuardHandlerEntry[], err: unknown): void {
+  if (typeof err !== "object" || err === null) return;
+  for (const g of entries) {
+    let set = guardTestedThrows.get(g);
+    if (set === undefined) {
+      set = new WeakSet();
+      guardTestedThrows.set(g, set);
+    }
+    set.add(err);
+  }
+}
+
+function wasGuardTested(entry: GuardHandlerEntry, err: unknown): boolean {
+  const set = guardTestedThrows.get(entry);
+  if (set === undefined || typeof err !== "object" || err === null) return false;
+  if (set.has(err)) return true;
+  if (err instanceof ArrivalError) {
+    if (err.cause !== undefined && set.has(err.cause)) return true;
+    const raw = rawRaisedValues.get(err);
+    if (typeof raw === "object" && raw !== null && set.has(raw)) return true;
+  }
+  return false;
+}
+
+function toSchemeErrorValue(error: unknown): SchemeValue {
+  if (error instanceof ArrivalError) {
+    const raw = rawRaisedValues.get(error);
+    if (raw !== undefined) return raw;
+  }
+  const base = error instanceof ArrivalError && error.cause instanceof Error ? error.cause : error;
+  const r7rs = base instanceof R7RSError ? base : new R7RSError(base instanceof Error ? base.message : String(base));
+  const errObj = r7rs as { stack?: unknown; cause?: unknown; fileName?: unknown };
+  delete errObj.stack;
+  delete errObj.cause;
+  delete errObj.fileName;
+  return r7rs;
+}
+
+async function dispatchException(
+  obj: SchemeValue,
+  continuable: boolean,
+  ctx: CallCtx,
+  testedGuards: readonly GuardHandlerEntry[] = [],
+): Promise<SchemeValue> {
+  const stack = (ctx.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
+  if (stack.length === 0) {
+    markGuardTested(testedGuards, obj);
+    throw obj;
+  }
+  const top = stack[stack.length - 1]!;
+  const rest = stack.slice(0, -1);
+  const restCtx: CallCtx = { ...ctx, exceptionHandlers: rest };
+
+  if (top.kind === "guard") {
+    // R7RS §4.2.7: evaluate guard clauses under the guard's enclosing handler stack.
+    const nextTested = [...testedGuards, top];
+    let outcome: SchemeValue;
+    try {
+      outcome = await applyCallback(top.testProc, [obj, top.missSentinel], {
+        ...top.ctx,
+        exceptionHandlers: rest,
+      });
+    } catch (clauseError) {
+      markGuardTested(nextTested, clauseError);
+      throw clauseError;
+    }
+    if (outcome !== top.missSentinel) {
+      throw new GuardEscapeSignal(top.token, outcome);
+    }
+    // All clauses returned #f without an else — forward in the original dynamic
+    // extent and continuability to outer handlers.
+    return await dispatchException(obj, continuable, restCtx, nextTested);
+  }
+
+  if (continuable) {
+    try {
+      return await applyCallback(top.fn, [obj], restCtx);
+    } catch (handlerError) {
+      markGuardTested(testedGuards, handlerError);
+      throw handlerError;
+    }
+  }
+
+  try {
+    await applyCallback(top.fn, [obj], restCtx);
+  } catch (handlerError) {
+    markGuardTested(testedGuards, handlerError);
+    throw handlerError;
+  }
+  // Handler returned for a non-continuable exception → secondary raise with `rest` active (R7RS §6.11).
+  const secondary = new R7RSError("exception handler returned for non-continuable exception");
+  return dispatchException(secondary, false, restCtx, testedGuards);
+}
 
 // raise/error carry arbitrary data (§6.11), including R7RSError. z.schemeValue is
 // instanceof AValue — R7RSError is a raw host Error (z.error exists because it is
 // not AValue), so schemeValue alone rejects condition objects. define contracts
 // enforce at the call boundary: every raised/returned slot must admit R7RSError
-// explicitly (guard else-exn round-trips through raise's obj).
+// explicitly (guard / with-exception-handler round-trip error objects).
 export default EnvCapability.define("scheme/r7rs/exceptions", {
   symbols: (symbol, z) => ({
-    // Throw obj directly (preserve type for R7RS exception handling).
-    "%raise": symbol.native`%raise: throw obj directly (machinery — the R7RS forms build on this)`(
-      // Arbitrary data (§6.11). Output undefinedResult — always throws.
-      { input: [z.schemeValue], output: [z.undefinedResult] },
-      function (obj) {
-        throw obj;
-      },
-    ),
-    // Machinery push/pop — not set! of a scheme binding.
-    "%current-handlers": symbol.native`%current-handlers: read the exception-handler stack (machinery)`(
-      // Stack is a proper list; no typed "list of procedures" schema → z.schemeValue.
-      { input: [], output: [z.schemeValue] },
-      // this.runCtx is the WeakMap key. Absent ⇒ empty stack.
-      function () {
-        return handlersByRun.get(this.runCtx) ?? nil;
-      },
-    ),
-    "%set-handlers!": symbol.native`%set-handlers!: replace the exception-handler stack (machinery)`(
-      // Same list shape as %current-handlers; output always nil.
-      { input: [z.schemeValue], output: [z.nil] },
-      function (handlers) {
-        handlersByRun.set(this.runCtx, handlers);
-        return nil;
-      },
-    ),
     "make-error-object": symbol.native`make-error-object: build an R7RS error object from a message and irritants`(
-      // `message` is display-rendered via `.valueOf()`/`String()` regardless of scheme type
-      // (see the impl) — `z.schemeValue`. `irritants` are carried through untouched (any scheme
-      // values, stored as-is on the error object) — `z.schemeValue` for the rest too. Output is a
-      // real validator (`instanceof R7RSError`): the impl always returns this ONE concrete
-      // host `Error` subclass, never an arbitrary scheme value.
       {
         input: [z.string],
         inputRest: z.schemeValue,
@@ -79,60 +149,69 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
       },
     ),
 
-    // ── Handler-stack machinery ──────────────────────────────────────────────────
-    // car/cdr/cons, specifically — never a general-purpose accessor. Existing
-    // solely so the `symbol.define` bodies below never reference bare
-    // `car`/`cdr`/`cons` directly (see the file header).
-    "%handlers-empty?": symbol.native`%handlers-empty?: is the exception-handler stack empty (machinery)`(
-      { input: [z.schemeValue], output: [z.boolean] },
-      function (stack) {
-        return bool(stack instanceof ANil);
-      },
-    ),
-    "%handler-car": symbol.native`%handler-car: the top handler of a non-empty exception-handler stack (machinery)`(
-      { input: [z.schemeValue], output: [z.schemeValue] },
-      function (stack) {
-        invariant(stack instanceof APair, "%handler-car: the exception-handler stack is empty");
-        return stack.car;
-      },
-    ),
-    "%handler-cdr": symbol.native`%handler-cdr: the exception-handler stack minus its top handler (machinery)`(
-      { input: [z.schemeValue], output: [z.schemeValue] },
-      function (stack) {
-        invariant(stack instanceof APair, "%handler-cdr: the exception-handler stack is empty");
-        return stack.cdr;
-      },
-    ),
-    "%push-handler": symbol.native`%push-handler: prepend handler onto the exception-handler stack (machinery)`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
-      function (handler, stack) {
-        return new APair(handler, stack);
-      },
-    ),
-    // The finally-discipline, kept out of scheme-level `try`/`finally` (see the
-    // file header): call `thunk` (0-arg), always call `restore` (0-arg) on the
-    // way out — whether `thunk` returned normally or threw — and return/rethrow
-    // accordingly.
-    "%with-restore":
-      symbol.native`%with-restore: call thunk, always calling restore afterward — even if thunk throws (machinery)`(
-        { input: [z.lambda, z.lambda], output: [z.schemeValue] },
-        async function (thunk, restore) {
-          // `this` IS the whole CallCtx `%with-restore` was dispatched with — thread it, not
-          // just `this.runCtx`.
+    "%invoke-noncontinuable":
+      symbol.native`%invoke-noncontinuable: invoke the current exception handler non-continuably (machinery)`(
+        { input: [z.union([z.schemeValue, z.error])], output: [z.undefinedResult] },
+        async function (obj) {
+          await dispatchException(obj, false, this);
+          return theVoid;
+        },
+      ),
+
+    "%invoke-continuable":
+      symbol.native`%invoke-continuable: invoke the current exception handler continuably and return its result (machinery)`(
+        { input: [z.union([z.schemeValue, z.error])], output: [z.union([z.schemeValue, z.error])] },
+        async function (obj) {
+          return dispatchException(obj, true, this);
+        },
+      ),
+
+    "%with-handler":
+      symbol.native`%with-handler: run thunk with handler pushed onto the exception-handler stack (machinery)`(
+        { input: [z.lambda, z.lambda], output: [z.union([z.schemeValue, z.error])] },
+        async function (handler, thunk) {
+          const prev = (this.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
+          const nextCtx: CallCtx = { ...this, exceptionHandlers: [...prev, { kind: "proc", fn: handler }] };
+          return await applyCallback(thunk, [], nextCtx);
+        },
+      ),
+
+    "%guard-eval":
+      symbol.native`%guard-eval: run body thunk under a guard handler that preserves raise-continuable on clause miss (machinery)`(
+        { input: [z.lambda, z.lambda], output: [z.union([z.schemeValue, z.error])] },
+        async function (thunk, testProc) {
+          const prev = (this.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
+          const entry: GuardHandlerEntry = {
+            kind: "guard",
+            testProc,
+            token: Symbol("guard"),
+            missSentinel: new ASymbol(Symbol("guard-miss")),
+            ctx: this,
+          };
+          const nextCtx: CallCtx = { ...this, exceptionHandlers: [...prev, entry] };
           try {
-            return await applyCallback(thunk, [], this);
-          } finally {
-            await applyCallback(restore, [], this);
+            return await applyCallback(thunk, [], nextCtx);
+          } catch (error) {
+            if (error instanceof GuardEscapeSignal && error.token === entry.token) {
+              return error.value;
+            }
+            if (error instanceof GuardEscapeSignal || wasGuardTested(entry, error)) {
+              throw error;
+            }
+            if (error instanceof Error && isUncatchable(error, this.runCtx.bound.signal)) {
+              throw error;
+            }
+            // Direct host/native JS throw from body (never went through raise): run clauses once under `prev` (`this`).
+            const schemeErr = toSchemeErrorValue(error);
+            const outcome = await applyCallback(testProc, [schemeErr, entry.missSentinel], this);
+            if (outcome !== entry.missSentinel) {
+              return outcome;
+            }
+            throw error;
           }
         },
       ),
-    // `error`'s message+irritants forwarding needs a scheme-list → variadic-args
-    // splice (i.e. `apply`) — `apply` IS a genuine `scheme/lists` export (not a
-    // resolver-synthesized name like car/cdr), but depending on `scheme/lists`
-    // just for this one splice would reintroduce a cross-capability ordering
-    // dependency this pack's header states it has none of — so the splice moves
-    // into this native instead, reusing `make-error-object`'s own construction
-    // logic.
+
     "%error-object-from-irritants":
       symbol.native`%error-object-from-irritants: build an R7RS error object from a message and a scheme list of irritants (machinery)`(
         { input: [z.string, z.schemeValue], output: [z.error] },
@@ -143,59 +222,25 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
         },
       ),
 
-    // R7RS §6.11: raise invokes the current handler in the dynamic environment of
-    // the call to raise, except that the current exception handler is the one that
-    // was in place when THIS handler was installed (i.e. the rest of the stack).
-    // So we POP the handler before invoking it — otherwise a raise inside the
-    // handler re-reads the same car and recurs forever. If a non-continuable
-    // handler returns, a secondary exception is raised in the handler's dynamic
-    // environment (the popped stack still in place).
     raise:
       symbol.define`raise: invoke the current exception handler with obj (R7RS §6.11) — pops the handler first so a raise inside it can't loop on the same entry`(
         { input: [z.union([z.schemeValue, z.error])], output: [z.undefinedResult] },
         `(lambda (obj)
-         (if (%handlers-empty? (%current-handlers))
-             (%raise obj)
-             (let ((handler (%handler-car (%current-handlers)))
-                   (rest (%handler-cdr (%current-handlers))))
-               (%set-handlers! rest)
-               (handler obj)
-               ;; handler returned for a non-continuable exception → secondary raise,
-               ;; still with the popped stack (rest) in place.
-               (raise (make-error-object
-                        "exception handler returned for non-continuable exception")))))`,
+           (%invoke-noncontinuable obj))`,
       ),
 
-    // raise-continuable: same pop discipline, but the handler's return value is
-    // returned to the call site of raise-continuable. Restore the stack on the way
-    // out so the value flows back into the original dynamic environment.
     "raise-continuable":
       symbol.define`raise-continuable: like raise, but the handler's return value flows back to raise-continuable's own call site (R7RS §6.11)`(
         { input: [z.union([z.schemeValue, z.error])], output: [z.union([z.schemeValue, z.error])] },
         `(lambda (obj)
-         (if (%handlers-empty? (%current-handlers))
-             (%raise obj)
-             (let ((handler (%handler-car (%current-handlers)))
-                   (rest (%current-handlers)))
-               (%set-handlers! (%handler-cdr rest))
-               (%with-restore (lambda () (handler obj))
-                               (lambda () (%set-handlers! rest))))))`,
+           (%invoke-continuable obj))`,
       ),
 
-    // with-exception-handler installs handler for the duration of thunk and removes
-    // it on the way out — via the %with-restore finally-discipline, which restores
-    // the stack whether thunk returns normally OR escapes via a thrown exception
-    // (e.g. a handler that exits through guard's catch). No catch+re-raise here:
-    // re-raising would re-deliver an exception the inner handler already saw to the
-    // outer handler (double delivery).
     "with-exception-handler":
       symbol.define`with-exception-handler: install handler for the dynamic extent of thunk, removed on the way out (R7RS §6.11)`(
-        { input: [z.lambda, z.lambda], output: [z.schemeValue] },
+        { input: [z.lambda, z.lambda], output: [z.union([z.schemeValue, z.error])] },
         `(lambda (handler thunk)
-         (let ((old-handlers (%current-handlers)))
-           (%set-handlers! (%push-handler handler old-handlers))
-           (%with-restore thunk
-                           (lambda () (%set-handlers! old-handlers)))))`,
+           (%with-handler handler thunk))`,
       ),
 
     error: symbol.define`error: raise a new error object built from message and irritants (R7RS §6.11)`(
@@ -211,16 +256,19 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
         // "expression" (an expression-space walk would wrongly report `var`
         // unbound in every clause referencing it).
         `(lambda (clause-and-body . rest)
-         (let* ((var (car clause-and-body))
-                (clauses (cdr clause-and-body))
-                (body rest))
-           \`(try
-              (begin ,@body)
-              (catch (,var)
-                (cond
-                  ,@clauses
-                  (else (raise ,var)))))))`,
-        { macroAttribute: "binder" },
+           (let* ((var (car clause-and-body))
+                  (clauses (cdr clause-and-body))
+                  (body rest))
+             \`(%guard-eval
+                (lambda () ,@body)
+                (lambda (,var __guard_miss)
+                  (cond
+                    ,@clauses
+                    (else __guard_miss))))))`,
+        {
+          macroAttribute: "binder",
+          hygienic: ["%guard-eval", "lambda", "cond", "else", "__guard_miss"],
+        },
       ),
   }),
 });

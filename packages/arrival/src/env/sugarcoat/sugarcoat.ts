@@ -16,14 +16,15 @@
 import { EnvCapability } from "../../common/capability.js";
 import numeric from "../r7rs/numeric.js";
 import lists from "../r7rs/lists.js";
+import equality from "../r7rs/equality.js";
 
 // Same dragon text as scheme/numeric's BITWISE_DOOR (word "dragons" is a test pin).
 const BITWISE_DOOR =
   "doored under the one-number representation (safe-integer exacts, no bigints): JS bitwise operators truncate to 32 bits — silent corruption above 2^31; here lieth the dragons. Use the SRFI-151 names (bitwise-and / bitwise-ior / bitwise-xor / bitwise-not / arithmetic-shift) when those land, not the JS spellings";
 
 export default EnvCapability.define("scheme/sugarcoat", {
-  // expt / remainder / = live on scheme/numeric; apply on scheme/lists (for == rest).
-  deps: [numeric, lists],
+  // equality before lists matches C3 precedence across BASE_PACKS (srfi-1 / polyglot).
+  deps: [equality, numeric, lists],
   symbols: (symbol, z) => ({
     "**": symbol.define`**: exponentiation — sugarcoat alias of expt (JS/Python spelling)`(
       {
@@ -43,14 +44,20 @@ export default EnvCapability.define("scheme/sugarcoat", {
       `(lambda (n d) (remainder n d))`,
     ),
 
-    "==": symbol.define`==: numeric equality — sugarcoat alias of = (JS spelling)`(
+    "==": symbol.define`==: structural equality — sugarcoat alias of equal? (JS spelling)`(
       {
-        input: [z.schemeNumber],
-        inputRest: z.schemeNumber,
+        input: [z.schemeValue],
+        inputRest: z.schemeValue,
         output: [z.boolean],
-        type: "(...args: number[]) => boolean",
+        type: "(...args: unknown[]) => boolean",
       },
-      `(lambda args (apply = args))`,
+      `(lambda (a . rest)
+         (let loop ((prev a) (more rest))
+           (if (null? more)
+               #t
+               (if (equal? prev (car more))
+                   (loop (car more) (cdr more))
+                   #f))))`,
     ),
 
     "|": symbol.notImplemented`|: bitwise-or sugarcoat spelling — ${BITWISE_DOOR}`,

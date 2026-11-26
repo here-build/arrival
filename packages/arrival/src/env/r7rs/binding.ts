@@ -9,11 +9,12 @@ const MULTI_RETURN =
 
 export default EnvCapability.define("scheme/r7rs/binding", {
   symbols: (symbol) => ({
-    "set!": symbol.notImplemented`set!: set! mutates — violates value provenance (R7RS §4.1.6 omitted) — arrival is pure dataflow; rebinding a variable severs the lineage a value carries from its binding site. Bind a fresh name (let / letrec / define in a new scope) or thread the value through your dataflow instead`,
+    "set!":
+      symbol.notImplemented`set!: set! mutates — violates value provenance (R7RS §4.1.6 omitted) — arrival is pure dataflow; rebinding a variable severs the lineage a value carries from its binding site. Bind a fresh name (let / letrec / define in a new scope) or thread the value through your dataflow instead`.asSyntax(),
     values: symbol.notImplemented`values: ${MULTI_RETURN}`,
     "call-with-values": symbol.notImplemented`call-with-values: ${MULTI_RETURN}`,
-    "let-values": symbol.notImplemented`let-values: ${MULTI_RETURN}`,
-    "let*-values": symbol.notImplemented`let*-values: ${MULTI_RETURN}`,
-    "define-values": symbol.notImplemented`define-values: ${MULTI_RETURN}`,
+    "let-values": symbol.notImplemented`let-values: ${MULTI_RETURN}`.asSyntax(),
+    "let*-values": symbol.notImplemented`let*-values: ${MULTI_RETURN}`.asSyntax(),
+    "define-values": symbol.notImplemented`define-values: ${MULTI_RETURN}`.asSyntax(),
   }),
 });

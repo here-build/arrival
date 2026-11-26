@@ -223,21 +223,7 @@ describe("SRFI-95 sort — end-to-end behavior (previously uncovered via the bui
     expect(toJS(result, {})).toEqual([1, 2, 3]);
   });
 
-  // A Scheme LAMBDA comparator cannot drive `Array.sort`: the lambda evaluates through
-  // the trampoline, so `applyCallback` returns a Promise, and `Array.sort`'s comparator
-  // contract is synchronous. `deriveSortCompare` (values/op-helpers.ts) invokes the
-  // comparator through the sanctioned `applyCallback` seam (the earlier "bare
-  // `comparator(a, b)`" call-site bug is FIXED), then DOORS the async result with a
-  // teaching TypeError instead of silently mis-ordering. Native callable comparators
-  // (`<`, `>`, a `symbol.native`/`tagless` bound op) work — their `applyCallback` result
-  // is synchronous; only an `ALambda` comparator hits this door.
-  //
-  // The door itself (lambda comparator throws) is pinned in
-  // src/__tests__/sort-lambda-comparator.test.ts with both `<` and `>` — not duplicated
-  // here. Supporting lambda comparators is real feature work (a sync lambda eval path,
-  // or an async sort). The IDEAL row below stays `it.fails` until that lands.
-  // @ledger: async sort comparator support
-  it.fails("IDEAL: a lambda less? comparator sorts descending (needs async sort)", async () => {
+  it("a lambda less? comparator sorts descending via async merge sort", async () => {
     const raw = await sortEnv();
     const [result] = await raw("(sort (list 1 3 2) (lambda (a b) (> a b)))");
     expect(toJS(result, {})).toEqual([3, 2, 1]);

@@ -70,7 +70,13 @@ import { is_false } from "../../values/value-guards.js";
 import { ANil } from "../../values/primitives/ANil.js";
 import { schemeFalse } from "../../values/primitives/ABool.js";
 import { maybeThen } from "../../utils/promises.js";
-import { applyCallback, type ACallable } from "../../values/primitives/ACallable.js";
+import { applyCallback, assertNotClojureAnonFnVector, type ACallable } from "../../values/primitives/ACallable.js";
+import { ArityMismatchError, attachOffendingValue, EvalError } from "../../errors.js";
+import { AExact } from "../../values/primitives/AExact.js";
+import { AInexact } from "../../values/primitives/AInexact.js";
+import { APair, isCircularList } from "../../values/primitives/APair.js";
+import { type } from "../../membrane/typecheck.js";
+import { AVector } from "../../values/primitives/AVector.js";
 import type { AListAlike, SchemeValue } from "../../values/types.js";
 import equality from "../r7rs/equality.js";
 import exceptions from "../r7rs/exceptions.js";
@@ -177,15 +183,44 @@ function findImpl(arg: ACallable, list: AListAlike, callCtx: CallCtx): MaybeProm
     // as the miss sentinel the way it would in a nil-as-false dialect.
     return schemeFalse;
   }
+  if (!(list instanceof APair)) {
+    throw attachOffendingValue(new TypeError(`find: expected proper list, got ${type(list)}`), list);
+  }
   return maybeThen(applyCallback(arg, [list.car], callCtx), function (value) {
     // R7RS truthiness: only #f is false — a '()-returning predicate IS a match
     // (matches some/every/if; nil is never treated as false here).
     if (!is_false(value)) {
       return list.car;
     }
-    // cdr reads as SchemeValue; a z.listAlike spine's tail is a list (not checked at runtime).
     return findImpl(arg, list.cdr as AListAlike, callCtx);
   });
+}
+
+function parseTakeDropArgs(op: "take" | "drop", args: readonly SchemeValue[]) {
+  if (args.length !== 2) {
+    throw new ArityMismatchError(op, ["xs", "n"], false, args.length);
+  }
+  const [xs, n] = args;
+  if (
+    (xs instanceof AExact || xs instanceof AInexact || typeof xs === "number") &&
+    (n instanceof APair || n instanceof ANil || n instanceof AVector || Array.isArray(n))
+  ) {
+    const countStr = typeof xs === "number" ? String(xs) : String(xs.valueOf());
+    const code = op === "take" ? "E-TAKE-ARG-ORDER" : "E-DROP-ARG-ORDER";
+    throw new EvalError(
+      `\`${op}' expects the collection FIRST and count SECOND (SRFI-1 order, opposite of Clojure) — write (${op} xs ${countStr}), not (${op} ${countStr} xs).`,
+      { code },
+    );
+  }
+  const m = requireTerm(xs, op);
+  if (!(n instanceof AExact || n instanceof AInexact)) {
+    throw attachOffendingValue(new TypeError(`${op}: count must be a non-negative integer, got ${type(n)}`), n);
+  }
+  const k = Number(n.valueOf());
+  if ((n instanceof AExact && n.denom !== 1) || !Number.isInteger(k) || k < 0) {
+    throw attachOffendingValue(new RangeError(`${op}: count must be a non-negative integer, got ${String(n)}`), n);
+  }
+  return { xs, m, k };
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -272,6 +307,7 @@ export default EnvCapability.define("scheme/srfi-1", {
         },
         (args, runCtx) => {
           const [pred, seq] = args;
+          assertNotClojureAnonFnVector(pred);
           const m = requireTerm(seq, "filter");
           return m.call(seq, pred, runCtx);
         },
@@ -323,6 +359,7 @@ export default EnvCapability.define("scheme/srfi-1", {
         // `this.runCtx` (findImpl itself recurses via a plain call, so it cannot recover
         // ctx off `this`). `arg` is `z.lambda` → ACallable.
         function (arg, list) {
+          TypeError.invariant(!(list instanceof APair && isCircularList(list)), "find: circular list");
           return findImpl(arg, list, this);
         },
       ),
@@ -404,9 +441,7 @@ export default EnvCapability.define("scheme/srfi-1", {
         `,
         },
         (args, runCtx) => {
-          const [xs, n] = args;
-          const m = requireTerm(xs, "take");
-          const k = n.valueOf();
+          const { xs, m, k } = parseTakeDropArgs("take", args);
           return m.call(xs, k, runCtx);
         },
       ),
@@ -428,9 +463,7 @@ export default EnvCapability.define("scheme/srfi-1", {
         `,
         },
         (args, runCtx) => {
-          const [xs, n] = args;
-          const m = requireTerm(xs, "drop");
-          const k = n.valueOf();
+          const { xs, m, k } = parseTakeDropArgs("drop", args);
           return m.call(xs, k, runCtx);
         },
       ),
@@ -700,8 +733,10 @@ export default EnvCapability.define("scheme/srfi-1", {
         `,
         },
         `(lambda (n f)
-         (let loop ((i (- n 1)) (acc '()))
-           (if (< i 0) acc (loop (- i 1) (cons (f i) acc)))))`,
+         (if (or (not (integer? n)) (< n 0))
+             (error "list-tabulate: count must be a non-negative integer" n)
+             (let loop ((i (- n 1)) (acc '()))
+               (if (< i 0) acc (loop (- i 1) (cons (f i) acc))))))`,
       ),
 
       "fold-right": symbol.define`fold-right: right-associative fold — (f x0 (f x1 … (f xn knil)))`(
@@ -773,19 +808,20 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       delete: symbol.define`delete: remove all elements equal? to x from xs, as a fresh list`(
         {
-          input: [z.schemeValue, listAlike],
+          input: [z.schemeValue, listAlike, z.lambda.optional()],
           output: [listAlike],
           type: dedent`
           {
-            <T>(x: T, xs: List<T>): List<T>;
+            <T>(x: T, xs: List<T>, eltEq?: (a: T, b: T) => unknown): List<T>;
           }
         `,
         },
-        `(lambda (x xs)
-         (let loop ((xs xs) (acc '()))
-           (cond ((null? xs) (reverse acc))
-                 ((equal? x (car xs)) (loop (cdr xs) acc))
-                 (else (loop (cdr xs) (cons (car xs) acc))))))`,
+        `(lambda (x xs . rest)
+         (let ((elt= (if (null? rest) equal? (car rest))))
+           (let loop ((xs xs) (acc '()))
+             (cond ((null? xs) (reverse acc))
+                   ((elt= x (car xs)) (loop (cdr xs) acc))
+                   (else (loop (cdr xs) (cons (car xs) acc)))))))`,
       ),
 
       // remove — SRFI-1: keep the elements that do NOT satisfy pred (the predicate twin of
@@ -891,11 +927,17 @@ export default EnvCapability.define("scheme/srfi-1", {
         `,
         },
         `(lambda (count . rest)
-         (let ((start (if (null? rest) 0 (car rest)))
-               (step (if (or (null? rest) (null? (cdr rest))) 1 (cadr rest))))
-           (let loop ((i 0) (acc '()))
-             (if (>= i count) (reverse acc)
-                 (loop (+ i 1) (cons (+ start (* i step)) acc))))))`,
+         (cond
+           ((or (not (integer? count)) (< count 0))
+            (error "iota: count must be a non-negative integer" count))
+           ((> (length rest) 2)
+            (error "iota: expected 1 to 3 arguments"))
+           (else
+            (let ((start (if (null? rest) 0 (car rest)))
+                  (step (if (or (null? rest) (null? (cdr rest))) 1 (cadr rest))))
+              (let loop ((i 0) (acc '()))
+                (if (>= i count) (reverse acc)
+                    (loop (+ i 1) (cons (+ start (* i step)) acc))))))))`,
       ),
 
       // range — arrival's [0, stop) integer list: exactly (iota stop). The single-arg form
@@ -914,19 +956,34 @@ export default EnvCapability.define("scheme/srfi-1", {
       ),
 
       "delete-duplicates":
-        symbol.define`delete-duplicates: order-preserving dedup by equal? (retires the hand-rolled O(n²) dedupe)`(
-          { input: [listAlike], output: [listAlike] },
-          `(lambda (xs)
-         (let loop ((xs xs) (seen '()) (acc '()))
-           (if (null? xs) (reverse acc)
-               (if (member (car xs) seen)
-                   (loop (cdr xs) seen acc)
-                   (loop (cdr xs) (cons (car xs) seen) (cons (car xs) acc))))))`,
+        symbol.define`delete-duplicates: order-preserving dedup by equal? or optional (elt= earlier later) (retires the hand-rolled O(n²) dedupe)`(
+          {
+            input: [listAlike, z.lambda.optional()],
+            output: [listAlike],
+            type: dedent`
+          {
+            <T>(xs: List<T>, eltEq?: (earlier: T, later: T) => unknown): List<T>;
+          }
+        `,
+          },
+          `(lambda (xs . rest)
+         (if (null? rest)
+             (let loop ((xs xs) (seen '()) (acc '()))
+               (if (null? xs) (reverse acc)
+                   (if (member (car xs) seen)
+                       (loop (cdr xs) seen acc)
+                       (loop (cdr xs) (cons (car xs) seen) (cons (car xs) acc)))))
+             (let ((elt= (car rest)))
+               (let loop ((xs xs) (seen '()) (acc '()))
+                 (if (null? xs) (reverse acc)
+                     (if (member (car xs) seen (lambda (later earlier) (elt= earlier later)))
+                         (loop (cdr xs) seen acc)
+                         (loop (cdr xs) (cons (car xs) seen) (cons (car xs) acc))))))))`,
         ),
 
       "filter-map": symbol.define`filter-map: map then drop the falsy results, in one pass the model can't mismatch`(
         {
-          input: [z.lambda],
+          input: [z.lambda, listAlike],
           inputRest: listAlike,
           output: [listAlike],
           type: dedent`
@@ -944,7 +1001,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       // own declared output is z.schemeNumber — match the verb we delegate to.
       count: symbol.define`count: how many element-tuples across the parallel lists satisfy pred`(
         {
-          input: [z.lambda],
+          input: [z.lambda, listAlike],
           inputRest: listAlike,
           output: [z.schemeNumber],
           type: dedent`
@@ -961,7 +1018,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       // Output z.schemeValue, as concatenate: the appended results may embed an improper tail.
       "append-map": symbol.define`append-map: map then append the result lists`(
         {
-          input: [z.lambda],
+          input: [z.lambda, listAlike],
           inputRest: listAlike,
           output: [z.schemeValue],
           type: dedent`
@@ -1007,7 +1064,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       "any?":
         symbol.define`any?: #t iff pred holds for some element-tuple across the parallel lists (HONEST boolean predicate — SRFI-1's own \`any\` returns the predicate's truthy RESULT instead; see bare \`any\`)`(
           {
-            input: [z.lambda],
+            input: [z.lambda, listAlike],
             inputRest: listAlike,
             output: [z.boolean],
             type: dedent`
@@ -1040,7 +1097,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       // element, not a collapsed #t), or #f. See any?/some for the honest boolean twin.
       any: symbol.define`any: SRFI-1's \`any\` — the first truthy predicate RESULT across the parallel lists (not the element!), or #f; R7RS truthiness means a '()-returning predicate yields '() itself (see any? / some for the honest boolean)`(
         {
-          input: [z.lambda],
+          input: [z.lambda, listAlike],
           inputRest: listAlike,
           output: [z.schemeValue],
           type: dedent`
@@ -1070,7 +1127,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       "every?":
         symbol.define`every?: #t iff pred holds for every element-tuple across the parallel lists (HONEST boolean predicate; vacuously #t on empty — SRFI-1's own \`every\` returns the LAST predicate's RESULT instead; see bare \`every\`)`(
           {
-            input: [z.lambda],
+            input: [z.lambda, listAlike],
             inputRest: listAlike,
             output: [z.boolean],
             type: dedent`
@@ -1105,7 +1162,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       every:
         symbol.define`every: SRFI-1's \`every\` — the LAST predicate RESULT if every element-tuple across the parallel lists is truthy, #t on the empty list, #f on the first falsy result (see every? for the honest boolean)`(
           {
-            input: [z.lambda],
+            input: [z.lambda, listAlike],
             inputRest: listAlike,
             output: [z.schemeValue],
             type: dedent`
@@ -1147,7 +1204,7 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "list-index": symbol.define`list-index: index of the first element-tuple satisfying pred, or #f`(
         {
-          input: [z.lambda],
+          input: [z.lambda, listAlike],
           inputRest: listAlike,
           output: [z.union([z.exact, z.booleanFalse])],
           type: dedent`

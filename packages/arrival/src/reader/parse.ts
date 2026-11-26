@@ -10,7 +10,7 @@ import type { SchemeValue } from "../values/types.js";
 // fresh one via `Parser.parse(arg)`.
 type ParseInput = string | AString | Parser;
 
-export const parse = async (arg: ParseInput, source?: string, strict = false): Promise<SchemeValue[]> => {
+export const parseSync = (arg: ParseInput, source?: string, strict = false): SchemeValue[] => {
   let parser;
   if (arg instanceof Parser) {
     parser = arg;
@@ -20,7 +20,7 @@ export const parse = async (arg: ParseInput, source?: string, strict = false): P
   }
   const result: SchemeValue[] = [];
   while (true) {
-    const expr = await parser.read_object();
+    const expr = parser.read_object_sync();
     if (expr === eof) {
       break;
     }
@@ -28,3 +28,6 @@ export const parse = async (arg: ParseInput, source?: string, strict = false): P
   }
   return result;
 };
+
+export const parse = async (arg: ParseInput, source?: string, strict = false): Promise<SchemeValue[]> =>
+  parseSync(arg, source, strict);

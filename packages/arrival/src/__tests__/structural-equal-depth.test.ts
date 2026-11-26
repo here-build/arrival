@@ -28,7 +28,7 @@ describe("equal? on deeply nested structure", () => {
   }, 60_000);
   it("cycles still terminate (car- and cdr-cyclic)", async () => {
     const r = await exec(
-      `(list (equal? '#0=(1 2 . #0#) '#1=(1 2 . #1#)) (equal? '#0=(#0# 1) '#1=(#1# 1)) (equal? '#0=#(1 #0#) '#1=#(1 #1#)) (equal? '#0=(1 . #0#) '#1=(2 . #1#)))`,
+      `(list (equal? '#0=(1 2 . #0#) '#1=(1 2 . #1#)) (equal? '#2=(#2# 1) '#3=(#3# 1)) (equal? '#4=#(1 #4#) '#5=#(1 #5#)) (equal? '#6=(1 . #6#) '#7=(2 . #7#)))`,
     );
     expect(r.at(-1)).toEqual([true, true, true, false]);
   }, 60_000);

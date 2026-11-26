@@ -15,7 +15,6 @@ import { type Ref, type Resource, ResourceCell, windDownAll } from "./resources.
 import {
   type RestSpec,
   type VectorSpec,
-  type BakeRuntimeOpts,
   type ContourContract,
   type CrossingContract,
   type DecodedArgsWithRest,
@@ -25,6 +24,7 @@ import {
   type Face,
   type MacroSymbolDef,
   type MetadataRecord,
+  type RosettaRuntimeOpts,
 } from "./symbols/_bake.js";
 import { CallCtx } from "../run/CallCtx.js";
 // Value imports for `EnvCapability.define`'s injected `(symbol, z)` factory pair.
@@ -168,7 +168,7 @@ export interface RosettaTag<Config, Resources> {
   ): <const I extends VectorSpec, const O extends VectorSpec, const Rest extends RestSpec = undefined>(
     contract: CrossingContract<I, O, Rest>,
     impl: ImplWithThis<I, O, Rest, "js", ImplThis<Config, Resources>>,
-    opts?: BakeRuntimeOpts,
+    opts?: RosettaRuntimeOpts,
   ) => ARosettaProcedure;
 }
 

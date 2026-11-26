@@ -4,7 +4,16 @@ import { AExact } from "./primitives/AExact.js";
 import { AInexact } from "./primitives/AInexact.js";
 import { ANil } from "./primitives/ANil.js";
 import { ACharacter } from "./primitives/ACharacter.js";
+import { ALambda } from "./primitives/ACallable.js";
 import { AOpaqueHandle } from "./primitives/AOpaqueHandle.js";
+import { AVoid } from "./primitives/AVoid.js";
+import { APair } from "./primitives/APair.js";
+import { AVector } from "./primitives/AVector.js";
+import { AString } from "./primitives/AString.js";
+import { ADict } from "./primitives/ADict.js";
+import { ABytevector } from "./primitives/ABytevector.js";
+import { AJSObject } from "../membrane/AJSObject.js";
+import { AJSArray } from "../membrane/AJSArray.js";
 import { tf } from "./tagless-final.js";
 
 /**
@@ -181,7 +190,9 @@ export function eq(x: unknown, y: unknown): boolean {
     x instanceof ANil ||
     x instanceof ACharacter ||
     x instanceof AExact ||
-    x instanceof AInexact
+    x instanceof AInexact ||
+    x instanceof ALambda ||
+    x instanceof AVoid
   ) {
     return x[tf("equals")](y);
   }
@@ -191,9 +202,21 @@ export function eq(x: unknown, y: unknown): boolean {
   // handles over the SAME host instance must still compare `eq?` true — routed through
   // its Setoid (`.instance` identity), never the wrapper's own `===`.
   if (x instanceof AOpaqueHandle) return x[tf("equals")](y);
-  // Everything else (Pair, vector/Array, SchemeString, plain objects) keeps
-  // strict pointer-grade — distinct heap instances answer #f (the === above is
-  // the only true case).
+  // Composite immutable values preserve `.origin` across provenance/location clones
+  // (Provenance Non-Interference Law), so `(eq? (cdr x) (cdr x))` stays #t under eager
+  // stamping while distinct allocations (`(list 1)` vs `(list 1)`) retain distinct `.origin`s (#f per R7RS §6.1).
+  if (
+    (x instanceof APair && y instanceof APair) ||
+    (x instanceof AVector && y instanceof AVector) ||
+    (x instanceof AString && y instanceof AString) ||
+    (x instanceof ADict && y instanceof ADict) ||
+    (x instanceof ABytevector && y instanceof ABytevector) ||
+    (x instanceof AJSObject && y instanceof AJSObject) ||
+    (x instanceof AJSArray && y instanceof AJSArray)
+  ) {
+    return x.origin === y.origin;
+  }
+  // Everything else keeps strict pointer-grade — distinct heap instances answer #f.
   return false;
 }
 

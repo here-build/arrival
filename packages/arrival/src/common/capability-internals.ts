@@ -50,7 +50,14 @@ export const isDeclarativeDef = (m: SymbolDeclaration): m is MacroSymbolDef | De
 export function contractOf(def: SymbolDeclaration): AEntity | undefined {
   if (def instanceof DoorProcedure) return def.door;
   if (def instanceof ANativeProcedure || def instanceof ARosettaProcedure) return def.contract as AEntity;
-  if (def instanceof AKernelKeyword) return { kind: "keyword", name: def.name };
+  if (def instanceof AKernelKeyword) {
+    return {
+      kind: "keyword",
+      name: def.name,
+      ...(def.doc === undefined ? {} : { doc: def.doc }),
+      ...(def.metadata === undefined ? {} : { metadata: def.metadata }),
+    };
+  }
   if (isDeclarativeDef(def)) return def;
   if (typeof def === "object" && def !== null && "contract" in def) {
     return (def as { contract?: AEntity }).contract;

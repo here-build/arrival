@@ -93,7 +93,7 @@ export class CorpusRunner {
     const env = await freshEnv();
     const { capability, sink } = createChibiHarnessV2();
     await applyCapability(env, [capability]);
-    return new CorpusRunner(env, sink, manifest, options.strict ?? false);
+    return new CorpusRunner(env.child("chibi-corpus"), sink, manifest, options.strict ?? false);
   }
 
   /** Advance the cursor as needed and return `step`'s outcome (cached after the first call). */

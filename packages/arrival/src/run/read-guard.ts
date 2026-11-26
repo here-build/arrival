@@ -13,6 +13,7 @@
 
 import type { EffectEntry } from "./effect-log.js";
 import { serializeResourcePath } from "./path-algebra.js";
+import { coordinatePrecedes, type OrdinalPath } from "../provenance/store/ids.js";
 
 /**
  * One observed read. `clock` is this read's 1-BASED position among all reads observed so far
@@ -32,6 +33,8 @@ export interface ReadEvent {
   /** Opaque read-target identity — host-canonicalized, compared by string equality only. */
   readonly key: string;
   readonly clock: number;
+  /** Structural coordinate of the read crossing when invoked under P18 tracking. */
+  readonly coordinate?: OrdinalPath;
 }
 
 /**
@@ -49,6 +52,7 @@ export interface ReadTracker {
   region<T>(fn: () => Promise<T>): Promise<T>;
   /** Every read observed so far this run, in observation order (`clock` order). */
   readonly log: readonly ReadEvent[];
+  readonly record?: (key: string, coordinate?: OrdinalPath) => void;
 }
 
 /**
@@ -65,8 +69,12 @@ export class MemoryReadTracker implements ReadTracker {
   }
 
   /** Record one read. `clock` is minted post-increment (1-based) — see `ReadEvent`. */
-  record(key: string): void {
-    this._log.push({ key, clock: this._log.length + 1 });
+  record(key: string, coordinate?: OrdinalPath): void {
+    this._log.push({
+      key,
+      clock: this._log.length + 1,
+      ...(coordinate === undefined ? {} : { coordinate: Object.freeze([...coordinate]) as OrdinalPath }),
+    });
   }
 
   async region<T>(fn: () => Promise<T>): Promise<T> {
@@ -153,7 +161,13 @@ export function checkReadWriteGuard(
     if (keySet.size === 0) continue;
     const enqueuedAt = entry.enqueuedAtReadClock ?? 0;
     for (const read of reads) {
-      if (read.clock > enqueuedAt && keySet.has(read.key)) {
+      if (!keySet.has(read.key)) continue;
+      if (entry.coordinate !== undefined && read.coordinate !== undefined) {
+        // Rejects both causal-after and concurrent unordered reads (`!coordinatePrecedes` covers sibling P18 branches).
+        if (!coordinatePrecedes(read.coordinate, entry.coordinate)) {
+          throw new ReadYourDeferredWriteError(entry, read.key, read.clock);
+        }
+      } else if (read.clock > enqueuedAt) {
         throw new ReadYourDeferredWriteError(entry, read.key, read.clock);
       }
     }

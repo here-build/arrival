@@ -91,7 +91,7 @@ function issueLines(
   if (issue.code === "unrecognized_keys") {
     const declaredKeys = Object.keys(shape);
     return issue.keys.map((k) => {
-      const [suggestion] = suggestFromVocabulary(k, declaredKeys);
+      const [suggestion] = suggestFromVocabulary(k, declaredKeys, { includeSynth: false });
       return suggestion ? `  :${k} — unknown key (did you mean :${suggestion}?)` : `  :${k} — unknown key`;
     });
   }
@@ -221,7 +221,7 @@ function tryDropFarUnknownKeys(
 
   const declaredKeys = Object.keys(shape);
   const unknownKeys = unrecognizedIssues.flatMap((i) => i.keys);
-  const anyNear = unknownKeys.some((k) => suggestFromVocabulary(k, declaredKeys).length > 0);
+  const anyNear = unknownKeys.some((k) => suggestFromVocabulary(k, declaredKeys, { includeSynth: false }).length > 0);
   if (anyNear) return undefined; // a typo among them — keep the hard door
 
   const filtered: Record<string, unknown> = {};

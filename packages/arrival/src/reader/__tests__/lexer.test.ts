@@ -1,27 +1,11 @@
-// Direct unit tests for the Lexer FSM (the reader's true leaf).
-//
-// Until now the lexer was only exercised transitively through end-to-end
-// `exec`/`parse` tests, so a refactor of the reader had no fast safety net.
-// These tests drive `new Lexer` directly — they're the floor the
-// `@arrival/reader` extraction (DAG P3) and the keystone's Parser surgery need.
-//
-// The lexer is a self-contained incremental FSM with zero dependency on the
-// evaluator, so these run without any environment/stdlib bootstrap.
+// Direct unit tests for the unified @here.build/arrival-syntax Lexer (and tokenize adapter).
+import { lexScheme } from "@here.build/arrival-syntax";
 import { describe, expect, it } from "vitest";
-import { eof } from "../../values/primitives/EOF.js";
-import { Lexer } from "../Lexer.js";
+import { tokenize } from "../tokenize.js";
 
-/** Collect every meaningful token (string form) from an input. */
+/** Collect every meaningful non-trivia token (string form) from an input. */
 function lex(input: string): string[] {
-  const lexer = new Lexer(input);
-  const out: string[] = [];
-  while (true) {
-    const token = lexer.peek();
-    if (token === eof) break;
-    out.push(token as string);
-    lexer.skip();
-  }
-  return out;
+  return lexScheme(input, { attachTrivia: false, tolerant: true }).tokens.map((t) => t.raw);
 }
 
 describe("Lexer — atoms & numbers", () => {
@@ -100,15 +84,11 @@ describe("Lexer — edge cases", () => {
     expect(lex(input)).toEqual(tokens);
   });
 
-  it("peek without skip is idempotent", () => {
-    const lexer = new Lexer("(a b)");
-    expect(lexer.peek()).toBe(lexer.peek());
-  });
-
-  it("eof is returned past the end", () => {
-    const lexer = new Lexer("x");
-    lexer.peek(); // skip() advances the last-peeked token, so peek first
-    lexer.skip();
-    expect(lexer.peek()).toBe(eof);
+  it(String.raw`tokenize emits exact UTF-16 offsets across CRLF without stripping \r`, () => {
+    const src = "(+ 1)\r\n(+ 2)";
+    const toks = tokenize(src, true);
+    const secondOpen = toks.find((t) => t.offset === src.indexOf("(+ 2)"));
+    expect(secondOpen?.line).toBe(1);
+    expect(secondOpen?.col).toBe(0);
   });
 });

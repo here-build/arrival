@@ -5,6 +5,8 @@
  * wired to the scheme parser.
  */
 import { describe, expect, it } from "vitest";
+import { EnvCapability } from "../common/capability.js";
+import * as symbol from "../common/symbols/index.js";
 import type { EnvWithInternals, ResolvingAmbient } from "../env/AmbientRuntime.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { execExpr, execState, execStateOverFrame, parse, type ExecOptions } from "../eval/generator-exec.js";
@@ -168,15 +170,19 @@ describe("generator-exec", () => {
     });
   });
 
-  describe("exec() - macros", () => {
-    it("should handle define-macro", async () => {
-      const [result] = await exec(`
-        (begin
-          (define-macro (when test . body)
-            \`(if ,test (begin ,@body)))
-          (when #t 1 2 3))
-      `);
+  describe("exec() - host macros & sandbox boundary", () => {
+    it("should expand host-defined symbol.defineSyntax macro and reject Scheme define-macro", async () => {
+      const cap = EnvCapability.define("test/exec-macro", {
+        symbols: () => ({
+          when2: symbol.defineSyntax`when2: test fexpr`(`(lambda (test . body) \`(if ,test (begin ,@body)))`),
+        }),
+      });
+      const [result] = await exec(`(when2 #t 1 2 3)`, { capabilities: [cap] });
       expect((result as AExact).num).toBe(3);
+
+      await expect(exec(`(define-macro (when3 test . body) \`(if ,test (begin ,@body)))`)).rejects.toThrow(
+        /define-macro/,
+      );
     });
   });
 

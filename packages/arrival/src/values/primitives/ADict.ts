@@ -16,6 +16,7 @@
  *
  * AJSObject stays for genuinely foreign objects with no prior Scheme lineage.
  */
+import { encodeSchemeString, needsBarQuoting } from "@here.build/arrival-syntax";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
 import { egressContainerProxy } from "../../membrane/egress-proxy.js";
@@ -26,6 +27,7 @@ import { AString } from "./AString.js";
 import { nil } from "./ANil.js";
 import { type MembraneExit, type SchemeValue } from "../types.js";
 import { type SeenMap, structuralEqual } from "../structural-equal.js";
+import { printValue } from "../print.js";
 import { attestDeep, freshIfSingleton, isAttested } from "../attestation.js";
 import { is_promise } from "../value-guards.js";
 import { isSettleChain, pendEntry } from "./pending-entry.js";
@@ -80,6 +82,10 @@ export class ADict extends AValue {
    *  Unquote-key forms live only here (no static entry in byKey). */
   readonly literalForms?: readonly SchemeValue[];
 
+  /** Optional hygienic constructor symbol (`#:dict`) stamped by macro transcription. */
+  lowerCtor?: ASymbol;
+  declare readonly origin: ADict;
+
   static isDictLiteral(v: unknown): v is DictLiteralNode {
     return v instanceof ADict && v.literalForms !== undefined;
   }
@@ -96,6 +102,7 @@ export class ADict extends AValue {
     provenance = EMPTY_PROVENANCE,
     location?: SourceLocation,
     literalForms?: readonly SchemeValue[],
+    origin?: ADict,
   ) {
     super(provenance, location);
     const byKey = new Map<DictKey, SchemeValue | Promise<SchemeValue>>();
@@ -112,6 +119,7 @@ export class ADict extends AValue {
     this.byKey = byKey;
     this.indexByName = Object.freeze(indexByName);
     this.literalForms = literalForms;
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   /**
@@ -166,7 +174,9 @@ export class ADict extends AValue {
 
   withProvenance(p: ReadonlySet<number>): ADict {
     // Same-identity re-stamp: a `{…}` literal node stays a `{…}` literal node.
-    return new ADict([...this.byKey.entries()], p, this.location, this.literalForms);
+    const d = new ADict([...this.byKey.entries()], p, this.location, this.literalForms, this.origin);
+    if (this.lowerCtor !== undefined) d.lowerCtor = this.lowerCtor;
+    return d;
   }
 
   override *["arrival/provenanceChildren"](): Iterable<unknown> {
@@ -174,16 +184,20 @@ export class ADict extends AValue {
     yield* this.byKey.values();
   }
 
-  // Code-position lowering: `{…}` reader-literal lowers ONCE, cached, to `(dict …)`.
+  // Code-position lowering: `{…}` reader-literal lowers ONCE, cached, to `(dict …)`
+  // (or `(#:dict …)` when hygienically stamped by a macro expander).
   // Non-literal ADict answers null (self-evaluating).
   ["arrival/tagless-final/lower"](): APair<SchemeValue, SchemeValue> | null {
     if (this.literalForms === undefined) return null;
     let lowered = LOWERED_LITERAL.get(this);
     if (lowered === undefined) {
-      lowered = APair.fromArray(CONSTANT_CTX, [new ASymbol("dict"), ...this.literalForms], false) as APair<
-        SchemeValue,
-        SchemeValue
-      >;
+      let form = APair.fromArray(
+        CONSTANT_CTX,
+        [this.lowerCtor ?? new ASymbol("dict"), ...this.literalForms],
+        false,
+      ) as APair<SchemeValue, SchemeValue>;
+      if (this.location !== undefined) form = form.withLocation(this.location);
+      lowered = form;
       LOWERED_LITERAL.set(this, lowered);
     }
     return lowered;
@@ -211,7 +225,11 @@ export class ADict extends AValue {
   }
 
   ["arrival/print"](): string {
-    const parts = this.keys().map((name) => `:${name} ${String(this.get(name))}`);
+    const parts = this.keys().map((name) => {
+      const keyTok =
+        !needsBarQuoting(name) && !name.startsWith(":") && !name.endsWith(":") ? `:${name}` : encodeSchemeString(name);
+      return `${keyTok} ${printValue(this.get(name))}`;
+    });
     return `(dict${parts.length > 0 ? ` ${parts.join(" ")}` : ""})`;
   }
 

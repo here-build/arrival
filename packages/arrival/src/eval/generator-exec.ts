@@ -4,23 +4,32 @@
  * (env/vocabulary.ts + env/base-roster.ts). Drives each top-level form through
  * `run()`.
  */
-import { AmbientRuntime, isAmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
+import { ResolvingAmbient, AmbientRuntime, isAmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
 import { buildVocabulary, type Vocabulary } from "../env/vocabulary.js";
 import { assembleRun, preludeDefinesOf, vocabularyOf } from "../env/assemble-run.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
-import run, { evaluate, expectValue, type EvalTap } from "./evaluator.js";
-import { ArrivalError, AmbientShapeError, isHostRuntimeBug, OutputContractError } from "../errors.js";
-import { Resolver } from "./Resolver.js";
+import run, { evaluate, expectValue, type EvalTap, type TurnDefineTracker } from "./evaluator.js";
+import { ArrivalError, AmbientShapeError, isHostRuntimeBug, OutputContractError, R7RSError } from "../errors.js";
+import { HYGIENE_BINDINGS_KEY, Resolver } from "./Resolver.js";
 import { Capabilities } from "./Capabilities.js";
 import { LexicalScope } from "./LexicalScope.js";
 import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { StaticValidationError } from "../static-validation/validate-program.js";
 import type { EnvCapability } from "../common/capability.js";
 import type { EvalPreludeInto, EvalSchemeInto, SchemeEnv } from "../common/scheme-env.js";
-import { parse as readerParse } from "../reader/parse.js";
+import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
+import { expandProgram, isExpandedProgram } from "./expand-program.js";
 import { parseProgram, validateAgainstResolution, type ParsedProgram } from "./exec-phases.js";
-import { applyMembraneClosure, RunContext, type MembraneClosure, type RunEmission } from "../run/RunContext.js";
+import { scopeId } from "../provenance/scope-id.js";
+import { isPair } from "../provenance/surface.js";
+import {
+  applyMembraneClosure,
+  RunContext,
+  type MembraneClosure,
+  type RunEmission,
+  type RunPlayback,
+} from "../run/RunContext.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import type { DisplaySink, NoteSink } from "../run/note-sink.js";
 import type { RunCache } from "../run/run-cache.js";
@@ -31,6 +40,9 @@ import type { ResourcePathLog } from "../run/resource-paths.js";
 import type { output as ZodOutputOf, ZodType } from "../common/scheme-zod/index.js";
 import type { AListAlike, SchemeValue } from "../values/types.js";
 import { toJS } from "../membrane/rosetta.js";
+import { openRegionScope, withRegionScope } from "../membrane/region-scope.js";
+import { AValue } from "../values/primitives/AValue.js";
+import { is_callable_value, is_promise } from "../values/value-guards.js";
 
 // ── CALL BOUND ARMING ───────────────────────────────────────────────────────
 // Bounds are per CALL (docs/execution.md §5). Each entry computes the absolute deadline ONCE,
@@ -69,11 +81,17 @@ async function runOne(
   tap: EvalTap | undefined,
   nodeFilter: ((node: AListAlike) => boolean) | undefined,
   tracked: boolean,
+  turnDefines?: TurnDefineTracker,
+  allowRedefine = false,
 ): Promise<SchemeValue> {
   const runForm = () =>
-    run(evaluate(expr, { resolver, tap, nodeFilter, signal: runCtx.bound.signal, runCtx }), runCtx.bound);
+    run(
+      evaluate(expr, { resolver, tap, nodeFilter, signal: runCtx.bound.signal, runCtx, turnDefines, allowRedefine }),
+      runCtx.bound,
+    );
   // Call-time observation: closures defined under another run's tap read THIS one (RunObservation).
-  const observation = runCtx.observation.arm(tap, nodeFilter);
+  const rootSite = runCtx.observation.rootSite ?? (isPair(expr) ? scopeId(expr) : undefined);
+  const observation = runCtx.observation.arm(tap, nodeFilter, rootSite);
   try {
     return expectValue(await (tracked && runCtx.reads ? runCtx.reads.tracker.region(runForm) : runForm()));
   } catch (error) {
@@ -85,21 +103,33 @@ async function runOne(
   }
 }
 
+interface RunFormsOutcome {
+  readonly values: SchemeValue[];
+  readonly turnDefines: TurnDefineTracker;
+}
+
 /** The per-form loop shared by {@link execState} and {@link execStateOverFrame}. */
 async function runForms(
   forms: readonly SchemeValue[],
   resolver: Resolver,
   runCtx: RunContext,
   { tap, nodeFilter }: { tap: EvalTap | undefined; nodeFilter: ((node: AListAlike) => boolean) | undefined },
-): Promise<SchemeValue[]> {
+): Promise<RunFormsOutcome> {
   const results: SchemeValue[] = [];
+  const turnDefines: TurnDefineTracker = {
+    defined: new Set<string | symbol>(),
+    hasPriorForm: false,
+    currentResolver: resolver,
+    didBind: false,
+  };
   for (const expr of forms) {
-    results.push(await runOne(expr, resolver, runCtx, tap, nodeFilter, true));
+    results.push(await runOne(expr, turnDefines.currentResolver, runCtx, tap, nodeFilter, true, turnDefines));
+    turnDefines.hasPriorForm = true;
     if (runCtx.reads !== undefined && runCtx.effects !== undefined && runCtx.cache?.mode !== "replay") {
       checkReadWriteGuard(runCtx.effects.entries, runCtx.reads.tracker.log, runCtx.reads.writeSetOf);
     }
   }
-  return results;
+  return { values: results, turnDefines };
 }
 
 /**
@@ -126,7 +156,7 @@ export async function execInFrame(source: string, frame: AmbientRuntime, runCtx?
   try {
     const results: SchemeValue[] = [];
     for (const expr of program.forms) {
-      results.push(await runOne(expr, runResolver, actualRunCtx, undefined, undefined, false));
+      results.push(await runOne(expr, runResolver, actualRunCtx, undefined, undefined, false, undefined, true));
     }
     return results.map((v) => applyMembraneClosure(actualRunCtx, () => toJS(v)));
   } catch (error) {
@@ -186,8 +216,10 @@ export interface ExecOptions {
   scope?: LexicalScope;
   /**
    * REUSE an existing RunContext (REPL continuity) instead of minting a fresh
-   * one. CALLER-owned: exec will NOT dispose it. A bare exec's self-minted
-   * RunContext is disposed at this call's end. Also honored by {@link execExpr}.
+   * one. CALLER-owned: exec/execState will NOT dispose it. For a bare `exec()`,
+   * a self-minted RunContext is disposed at call end unless the call exports a
+   * Scheme callable (in which case the RunContext stays live for the exported
+   * wrapper until GC). Also honored by {@link execExpr}.
    */
   runCtx?: RunContext;
   /**
@@ -270,6 +302,8 @@ export interface ExecOptions {
    * RunContext.emission. Unset ⇒ emission off.
    */
   emission?: RunEmission;
+  /** Optional resume playback oracle (`playback → live` on underflow). */
+  playback?: RunPlayback;
   /** Region-silent run (hermetic replay). Rides onto RunContext.silent. Default false. */
   silent?: boolean;
   /** Eager value-plane stamps (hermetic replay). Rides onto RunContext.eagerStamps. Default false. */
@@ -345,6 +379,13 @@ const sealedChainByVocabulary = new WeakMap<
   Vocabulary,
   { readonly chainFrame: AmbientRuntime; readonly chain: CompiledResolutionChain }
 >();
+export function resolverForRun(env: ResolvingAmbient, runCtx: RunContext): Resolver {
+  const vocab = vocabularyOf(runCtx);
+  if (vocab === undefined) return new Resolver(env);
+  const { chainFrame, chain } = sealedVocabularyChain(vocab);
+  return new Resolver(env, new Capabilities(chainFrame, chain));
+}
+
 function sealedVocabularyChain(vocabulary: Vocabulary): {
   readonly chainFrame: AmbientRuntime;
   readonly chain: CompiledResolutionChain;
@@ -420,6 +461,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
     display,
     membraneClosure,
     emission,
+    playback,
     silent,
     eagerStamps,
     strict,
@@ -469,27 +511,100 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
     display,
     membraneClosure,
     emission,
+    playback,
     silent,
     eagerStamps,
   });
 
-  // Fresh scope per call unless the caller opts into continuity. Fresh root is
-  // prelude-define-framed; seeds stay out of the walk.
-  const lexicalScope = scope ?? runRootedScope(runCtx);
-  const runResolver = new Resolver(lexicalScope.env, new Capabilities(chainFrame, chain));
+  // Prelude-define-framed root keeps seeds out of the walk; session/sealed scopes run each
+  // turn in an isolated child frame that stays sealed until commit.
+  const baseScope = scope ?? runRootedScope(runCtx);
+  const usesTurnChild = baseScope.isSessionHandle || baseScope.env.sealed;
+  const runEnv = usesTurnChild ? (baseScope.env.child("turn") as ResolvingAmbient) : baseScope.env;
+  const runResolver = new Resolver(runEnv, new Capabilities(chainFrame, chain));
 
   const callBound = armCall(runCtx, signal, budgetMs);
+  let committedResolver = runResolver;
+  let didBind = false;
+  let succeeded = false;
   try {
-    const results = await runForms(program.forms, runResolver, runCtx, { tap, nodeFilter });
-    return { values: results, scope: runResolver.scope, runCtx };
+    const expanded = isExpandedProgram(program) ? program : await expandProgram(program, runResolver, runCtx);
+    const activeResolver =
+      expanded.hygieneBindings.size > 0
+        ? runResolver.withMeta(HYGIENE_BINDINGS_KEY, expanded.hygieneBindings)
+        : runResolver;
+    committedResolver = activeResolver;
+    const outcome = await runForms(expanded.forms, activeResolver, runCtx, { tap, nodeFilter });
+    committedResolver = outcome.turnDefines.currentResolver;
+    didBind = outcome.turnDefines.didBind;
+    succeeded = true;
+    if (didBind && (baseScope.isSessionHandle || usesTurnChild || scope === undefined)) {
+      committedResolver.env.seal();
+      if (baseScope.isSessionHandle) {
+        baseScope._advanceSessionFrame(committedResolver.env as ResolvingAmbient);
+      }
+    }
+    return {
+      values: outcome.values,
+      scope: baseScope.isSessionHandle ? baseScope : didBind || !usesTurnChild ? committedResolver.scope : baseScope,
+      runCtx,
+    };
   } catch (error) {
     callBound.fail();
     throw error;
   } finally {
+    // Seal even on abort so escaped closures cannot write back into the aborted turn frame.
+    if (!succeeded && (baseScope.isSessionHandle || usesTurnChild || scope === undefined)) {
+      committedResolver.env.seal();
+    }
     callBound.release();
-    // Only THIS call's own (freshly-minted) RunContext is disposed here.
-    if (runCtxOwned) await disposeRunContext(runCtx);
+    // On success, execState returns `runCtx` for session reuse (or exec's own egress); only a
+    // failed self-minted RunContext is disposed here.
+    if (!succeeded && runCtxOwned) await disposeRunContext(runCtx);
   }
+}
+
+/** Cycle-safe check for any Scheme callable (or pending dict entry that may resolve to one)
+ *  reachable in `values` at the `exec` exit boundary. */
+function containsCallable(values: readonly unknown[]): boolean {
+  const seen = new Set<object>();
+  const stack: unknown[] = [...values];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) continue;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    if (is_callable_value(value)) return true;
+    if (value instanceof AValue) {
+      const isDict = value.kind === "dict";
+      for (const child of value["arrival/provenanceChildren"]()) {
+        if (isDict && is_promise(child)) return true;
+        stack.push(child);
+      }
+    } else if (value instanceof R7RSError) {
+      stack.push(...value.irritants);
+    } else if (Array.isArray(value)) {
+      stack.push(...value);
+    }
+  }
+  return false;
+}
+
+/** Unwrap `execState.values` across the membrane. When any returned value reaches a callable,
+ *  pin an open export RegionScope over `runCtx` so late JS→Scheme invocations keep this run's
+ *  configuration, resources, cache, signal, and `membraneClosure`. */
+function egressExecValues(
+  values: readonly SchemeValue[],
+  runCtx: RunContext,
+): { readonly jsValues: unknown[]; readonly hasCallable: boolean } {
+  const hasCallable = containsCallable(values);
+  const exportScope = hasCallable ? openRegionScope({ runCtx, dynSite: undefined }) : undefined;
+  const jsValues = values.map((v) =>
+    applyMembraneClosure(runCtx, () =>
+      exportScope === undefined ? toJS(v) : withRegionScope(exportScope, () => toJS(v)),
+    ),
+  );
+  return { jsValues, hasCallable };
 }
 
 /** Short, safe rendering of an arrived value for the exit-contract door's "got …"
@@ -543,25 +658,32 @@ export async function exec<T extends readonly unknown[] = unknown[]>(
   options?: ExecOptions,
 ): Promise<T>;
 export async function exec(code: string | SchemeValue, options: ExecOptions = {}): Promise<readonly unknown[]> {
+  const runCtxOwned = options.runCtx === undefined;
   const state = await execState(code, options);
-  const values = state.values.map((v) => applyMembraneClosure(state.runCtx, () => toJS(v)));
-  const contract = options.output;
-  if (contract !== undefined) {
-    // THE EXIT DOOR — outbound twin of define/overridable's validation.
-    if (values.length === 0) {
-      throw new OutputContractError(describeExitSchema(contract), "no-forms");
+  let keepRunCtx = false;
+  try {
+    const { jsValues: values, hasCallable } = egressExecValues(state.values, state.runCtx);
+    const contract = options.output;
+    if (contract !== undefined) {
+      // THE EXIT DOOR — outbound twin of define/overridable's validation.
+      if (values.length === 0) {
+        throw new OutputContractError(describeExitSchema(contract), "no-forms");
+      }
+      const last = values.length - 1;
+      const outcome = contract.safeParse(values[last]);
+      if (!outcome.success) {
+        const issues = outcome.error.issues
+          .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
+          .join("; ");
+        throw new OutputContractError(describeExitSchema(contract), describeExitValue(values[last]), issues);
+      }
+      values[last] = outcome.data; // parse result — transforms apply
     }
-    const last = values.length - 1;
-    const outcome = contract.safeParse(values[last]);
-    if (!outcome.success) {
-      const issues = outcome.error.issues
-        .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
-        .join("; ");
-      throw new OutputContractError(describeExitSchema(contract), describeExitValue(values[last]), issues);
-    }
-    values[last] = outcome.data; // parse result — transforms apply
+    keepRunCtx = hasCallable;
+    return values;
+  } finally {
+    if (runCtxOwned && !keepRunCtx) await disposeRunContext(state.runCtx);
   }
-  return values;
 }
 
 /**
@@ -570,6 +692,10 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
  * so frames built from these forms read as `file:line` — used by `(require …)`.
  * Pure reader-leaf call — no env consulted.
  */
+export function parseSync(code: string, source?: string, strict = false): SchemeValue[] {
+  return readerParseSync(code, source, strict);
+}
+
 export async function parse(code: string, source?: string): Promise<SchemeValue[]> {
   return readerParse(code, source);
 }
@@ -606,6 +732,7 @@ export async function execExpr(
     resourcePaths,
     membraneClosure,
     emission,
+    playback,
     silent,
     eagerStamps,
     runCtx: passedRunCtx,
@@ -629,6 +756,7 @@ export async function execExpr(
       resourcePaths,
       membraneClosure,
       emission,
+      playback,
       silent,
       eagerStamps,
     }));
@@ -713,6 +841,7 @@ export async function execStateOverFrame(
     display,
     membraneClosure,
     emission,
+    playback,
     silent,
     eagerStamps,
     strict,
@@ -738,20 +867,31 @@ export async function execStateOverFrame(
       display,
       membraneClosure,
       emission,
+      playback,
       silent,
       eagerStamps,
     });
 
   const callBound = armCall(runCtx, signal, budgetMs);
+  let succeeded = false;
   try {
-    const results = await runForms(program.forms, runResolver, runCtx, { tap, nodeFilter });
-    return { values: results, scope: runResolver.scope, runCtx };
+    const expanded = isExpandedProgram(program) ? program : await expandProgram(program, runResolver, runCtx);
+    const activeResolver =
+      expanded.hygieneBindings.size > 0
+        ? runResolver.withMeta(HYGIENE_BINDINGS_KEY, expanded.hygieneBindings)
+        : runResolver;
+    const { values: results, turnDefines } = await runForms(expanded.forms, activeResolver, runCtx, {
+      tap,
+      nodeFilter,
+    });
+    succeeded = true;
+    return { values: results, scope: turnDefines.currentResolver.scope, runCtx };
   } catch (error) {
     callBound.fail();
     throw error;
   } finally {
     callBound.release();
-    if (runCtxOwned) await disposeRunContext(runCtx);
+    if (!succeeded && runCtxOwned) await disposeRunContext(runCtx);
   }
 }
 
@@ -761,8 +901,16 @@ export async function execOverFrame(
   code: string | SchemeValue,
   options: ExecOptionsOverFrame,
 ): Promise<readonly unknown[]> {
+  const runCtxOwned = options.runCtx === undefined;
   const state = await execStateOverFrame(code, options);
-  return state.values.map((v) => applyMembraneClosure(state.runCtx, () => toJS(v)));
+  let keepRunCtx = false;
+  try {
+    const { jsValues, hasCallable } = egressExecValues(state.values, state.runCtx);
+    keepRunCtx = hasCallable;
+    return jsValues;
+  } finally {
+    if (runCtxOwned && !keepRunCtx) await disposeRunContext(state.runCtx);
+  }
 }
 
 /** Single-form COMPLEX tier over a caller-held live frame — mirrors execExpr,
@@ -782,6 +930,7 @@ export async function execExprOverFrame(
     resourcePaths,
     membraneClosure,
     emission,
+    playback,
     silent,
     eagerStamps,
     runCtx: passedRunCtx,
@@ -802,6 +951,7 @@ export async function execExprOverFrame(
       resourcePaths,
       membraneClosure,
       emission,
+      playback,
       silent,
       eagerStamps,
     });

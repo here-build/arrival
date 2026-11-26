@@ -1,276 +1,297 @@
 /**
- * Lexer token stream → Scheme data — the single text→datum entry point (evaluator,
- * analysis tools, and MCP all read through here).
- *
- * LOCATION CHANNEL: every node this parser mints gets its `SourceLocation` threaded at
- * CONSTRUCTION time (`location` constructor param on every value class — AValue.ts) —
- * never via a downstream mutation. A location is either passed to the constructor of a
- * freshly-minted node, or (re-stamp case: an already-built cell needing a DIFFERENT span)
- * obtained via `.withLocation(loc)`, which mints a new instance rather than writing
- * through the slot. Body sites tagged `// mirror` are re-stamp calls; every leaf/container
- * literal (string/number/char/vector/bytevector/dict) is located — not just APair spines.
- * SYMBOLS stay deliberately excluded (interning identity is load-bearing — see
- * parsing.ts's `parse_symbol`).
- *
- * LITERAL GRAMMAR: `[…]` vector / `{…}` dict inline literals (§LITERALS), their
- * position-scoped comma/colon separators (§COMMA), the suffix-keyword flip (§SUFFIX-FLIP),
- * the curly-infix ban (§INFIX), and the E-DICT-* / E-BRACKET-* / E-LITERAL-* door taxonomy
- * (§ERRORS) are the model of `docs/grammar.md`. Formal productions:
- * `grammar.ebnf` (`@here.build/arrival/grammar.ebnf`). Bodies here point there
- * rather than restate it; E-DICT-INFIX-BANNED (§INFIX) is detected in `make_dict_literal`.
- *
- * NESTING CAP: `_enterNesting` bounds native-stack descent so pathological input throws
- * `ParseError`, not a host `RangeError` (see `maxNestingDepth`). STRICT PAIRING: a close
- * delimiter must match its opener's expected char (see `_exitNesting`).
- *
- * Reader extensions (the quote family, the `specials` registry) expand at PARSE time.
+ * `@here.build/arrival-syntax` lexScheme token stream → Scheme data — the single text→datum entry point.
  */
-import { DatumReference } from "./DatumReference.js";
-import { foldcase_string } from "./foldcase.js";
-import * as specials from "./specials.js";
-import { is_bytevector_literal, is_directive, is_special, is_vector_literal } from "./token-guards.js";
-import type { TokenMeta } from "./tokenize.js";
-import { EOF, eof } from "../values/primitives/EOF.js";
-import { ParseError, type SourceLocation, Unterminated } from "../errors.js";
-import { Lexer } from "./Lexer.js";
-// These deps form an import cycle with the value/eval modules; ES6 live bindings
-// resolve it, since they're referenced only inside methods, not at module-eval time.
-import { ABytevector } from "../values/primitives/ABytevector.js";
-import { AExact } from "../values/primitives/AExact.js";
-import { AVector } from "../values/primitives/AVector.js";
-import { parse_argument } from "./parsing.js";
-import { AString } from "../values/primitives/AString.js";
-import { ASymbol } from "../values/primitives/ASymbol.js";
-import { APair, __tieKnot } from "../values/primitives/APair.js";
-import { EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
-import { isUnquoteForm, suffixKeyName } from "./dict-grammar.js";
-import { ADict, staticDictKey } from "../values/primitives/ADict.js";
-import type { AListAlike, SchemeValue } from "../values/types.js";
-import { nil } from "../values/primitives/ANil.js";
+import { lexScheme, LineIndex, type Token, TokenFlags, TokenKind } from "@here.build/arrival-syntax";
+import foldCase from "fold-case";
 import invariant from "tiny-invariant";
+import { ParseError, type SourceLocation, Unterminated } from "../errors.js";
+import { complexDoor } from "../values/numbers.js";
+import { ABytevector } from "../values/primitives/ABytevector.js";
+import { ADict, staticDictKey } from "../values/primitives/ADict.js";
+import { AExact } from "../values/primitives/AExact.js";
+import { nil } from "../values/primitives/ANil.js";
+import { APair, __tieKnot } from "../values/primitives/APair.js";
+import { AString } from "../values/primitives/AString.js";
+import { AKeywordSymbol, ASymbol } from "../values/primitives/ASymbol.js";
+import { EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
+import { AVector } from "../values/primitives/AVector.js";
+import { EOF, eof } from "../values/primitives/EOF.js";
+import type { AListAlike, SchemeValue } from "../values/types.js";
+import { DatumReference } from "./DatumReference.js";
+import { isUnquoteForm, suffixKeyName } from "./dict-grammar.js";
+import { parse_argument } from "./parsing.js";
+import * as specials from "./specials.js";
+import type { TokenMeta } from "./tokenize.js";
 
-// Nesting-depth cap: rejects deep input at PARSE time before it overflows the
-// native JS stack. `_read_object`/`read_list` recurse one frame per open delimiter,
-// so uncapped input throws a host `RangeError` (uncatchable by sandbox `guard`)
-// instead of a Scheme `ParseError`. O(1) check — `_state.parentheses` IS the live
-// descent depth. Cap sits below the most fragile consumer's overflow floor (a
-// recursive evaluator overflows ~3,500) and far above any real s-expression depth.
 const maxNestingDepth = 2000;
 
 interface ParserOptions {
   meta?: boolean;
   formatter?: (token: TokenMeta) => TokenMeta;
-  /** Source identifier (filename / module path) stamped onto every location this
-   *  parser produces — so a throw inside a required module reads as `file:line`. */
+  /** Source identifier (filename / module path) stamped onto locations. */
   source?: string;
-  /** Strict (R7RS-faithful) parse — rejects loose-mode reader tolerances like
-   *  `#void`/`#null`. Defaults false (loose), the studio default. */
+  /** Strict (R7RS-faithful) parse — rejects loose-mode reader tolerances. */
   strict?: boolean;
 }
 
-// `#!fold-case` (R7RS §2.1) folds identifiers, character NAMES and #-literals (`#T`) — never
-// string contents, `|…|` symbols, or a single-char literal (`#\A` is the char `A`, not `a`).
-function foldToken(token: string): string {
-  if (token.startsWith('"') || token.includes("|")) return token;
-  if (token.startsWith("#\\")) {
-    const name = token.slice(2);
-    return [...name].length > 1 ? token.slice(0, 2) + foldcase_string(name) : token;
-  }
-  return foldcase_string(token);
+interface LabelCell {
+  resolved: boolean;
+  value?: SchemeValue;
 }
 
-function defaultFormatter(token: { token: string; col: number; offset: number; line: number }) {
-  return token;
+function foldTokenText(raw: string, kind: TokenKind, flags: number): string {
+  if (kind === TokenKind.String) return raw;
+  if (kind === TokenKind.Char) {
+    const payload = raw.slice(2);
+    return [...payload].length > 1 ? `#\\${foldCase(payload)}` : raw;
+  }
+  if ((flags & TokenFlags.HasBarEscape) !== 0) {
+    // Only fold unquoted segments outside `|...|`; bar segments keep original casing.
+    const out: string[] = [];
+    let start = 0;
+    let i = 0;
+    while (i < raw.length) {
+      if (raw.charCodeAt(i) !== 124 /* | */) {
+        i++;
+        continue;
+      }
+      if (i > start) out.push(foldCase(raw.slice(start, i)));
+      const barStart = i;
+      i++;
+      while (i < raw.length) {
+        if (raw.charCodeAt(i) === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        if (raw.charCodeAt(i) === 124 /* | */) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out.push(raw.slice(barStart, i));
+      start = i;
+    }
+    if (start < raw.length) out.push(foldCase(raw.slice(start)));
+    return out.join("");
+  }
+  return foldCase(raw);
+}
+
+/** `#!fold-case` (R7RS §2.1) helper preserving bar segments and char literals; kept pure on decoded token text. */
+function isCloserToken(tok: Token | undefined): boolean {
+  return (
+    tok !== undefined &&
+    (tok.kind === TokenKind.RParen || tok.kind === TokenKind.RBracket || tok.kind === TokenKind.RBrace)
+  );
 }
 
 export class Parser {
-  __lexer__!: Lexer;
-  private readonly _formatter!: (token: TokenMeta) => TokenMeta;
-  private readonly _meta!: boolean;
+  private readonly _formatter?: (token: TokenMeta) => TokenMeta;
+  private readonly _meta: boolean;
   private readonly _source?: string;
-  private readonly _strict!: boolean;
-  private _refs!: (SchemeValue | Promise<SchemeValue>)[];
-  // `parentheses` is the live descent depth (nesting-cap counter); `brackets` is the
-  // open-delimiter stack holding each open's EXPECTED close char, so a close must
-  // match its opener (strict pairing) — `(` pairs `)`, `{` pairs `}`.
-  private readonly _state!: { parentheses: number; brackets: string[]; fold_case: boolean };
+  private readonly _strict: boolean;
+  private readonly _refs = new Map<number, LabelCell>();
+  private readonly _state = { parentheses: 0, brackets: [] as string[], fold_case: false };
 
-  constructor({ meta = false, formatter = defaultFormatter, source, strict = false }: ParserOptions = {}) {
-    Object.defineProperty(this, "_formatter", {
-      value: formatter,
-      configurable: true,
-      enumerable: false,
-    });
-    Object.defineProperty(this, "_source", {
-      value: source,
-      configurable: true,
-      enumerable: false,
-    });
-    Object.defineProperty(this, "_meta", {
-      value: meta,
-      configurable: true,
-      enumerable: false,
-    });
-    Object.defineProperty(this, "_strict", {
-      value: strict,
-      configurable: true,
-      enumerable: false,
-    });
-    Object.defineProperty(this, "_refs", {
-      value: [],
-      configurable: true,
-      enumerable: false,
-    });
-    Object.defineProperty(this, "_state", {
-      value: {
-        parentheses: 0,
-        brackets: [],
-        fold_case: false,
-      },
-      configurable: true,
-      enumerable: false,
-    });
+  private _src = "";
+  private _lineIndex = new LineIndex("");
+  private _tokens: readonly Token[] = [];
+  private _pos = 0;
+  private _discardDepth = 0;
+
+  constructor({ meta = false, formatter, source, strict = false }: ParserOptions = {}) {
+    this._meta = meta;
+    this._formatter = formatter;
+    this._source = source;
+    this._strict = strict;
   }
 
-  parse(arg: string | AString) {
-    if (arg instanceof AString) {
-      arg = arg.toString();
-    }
-    Object.defineProperty(this, "__lexer__", {
-      value: new Lexer(arg),
-      configurable: true,
-      enumerable: true,
-    });
+  parse(arg: string | AString): void {
+    const src = arg instanceof AString ? arg.valueOf() : arg;
+    this._src = src;
+    this._lineIndex = new LineIndex(src);
+    this._tokens = lexScheme(src, { attachTrivia: true, tolerant: true, strict: this._strict }).tokens;
+    this._pos = 0;
+    this._discardDepth = 0;
+    this._refs.clear();
+    this._state.parentheses = 0;
+    this._state.brackets.length = 0;
+    this._state.fold_case = false;
   }
 
-  async peek() {
-    let token;
-    while (true) {
-      token = this.__lexer__.peek(true);
-      if (token === eof) {
-        return eof;
-      }
-      if (this.is_comment(token!.token)) {
-        this.skip();
-        continue;
-      }
-      if (is_directive(token!.token)) {
-        this.skip();
-        if (token!.token === "#!fold-case") {
-          this._state.fold_case = true;
-        } else if (token!.token === "#!no-fold-case") {
-          this._state.fold_case = false;
-        }
-        continue;
-      }
-      if (token!.token === "#;") {
-        this.skip();
-        if (this.__lexer__.peek() === eof) throw new Unterminated("syntax error: eof found after comment");
-        // `peek()` above may stop on atmosphere (`#;;\n`, `#; #|c|#`): the commented datum is
-        // still owed, so EOF after the skipped atmosphere is the same dangling `#;`.
-        if ((await this._read_object()) === eof) throw new Unterminated("syntax error: eof found after comment");
-        continue;
-      }
-      break;
-    }
-    token = this._formatter(token);
-    if (this._state.fold_case) {
-      token.token = foldToken(token.token);
-    }
-    if (this._meta) {
-      return token;
-    }
-    return token.token;
-  }
-
-  reset() {
-    this._refs.length = 0;
-    // Each top-level datum starts balanced; clear any descent state a prior throw
-    // (e.g. a mismatched bracket) left behind, so stale depth can't leak a false
-    // pairing error into the next read.
+  reset(): void {
+    this._refs.clear();
     this._state.parentheses = 0;
     this._state.brackets.length = 0;
   }
 
-  skip() {
-    this.__lexer__.skip();
-  }
-
-  _getLocation(): SourceLocation | undefined {
-    const meta = this.__lexer__.__token__;
-    if (!meta) return undefined;
+  _getLocation(tok: Token | undefined = this._peekTokenSync(true)): SourceLocation | undefined {
+    if (!tok) return undefined;
+    const lc = this._lineIndex.offsetToLine1Col0(tok.span[0]);
     return {
-      line: meta.line + 1, // 0-indexed → 1-indexed
-      col: meta.col,
-      offset: meta.offset,
-      // Stamped filename for `file:line` frames; undefined for sourceless parses.
+      line: lc.line,
+      col: lc.col,
+      offset: tok.span[0],
       source: this._source,
     };
   }
 
-  async read() {
-    const token = await this.peek();
-    this.skip();
-    return token;
+  async peek(): Promise<TokenMeta | string | EOF> {
+    const tok = this._peekTokenSync();
+    if (!tok) return eof;
+    const tokenText = this._effectiveTokenText(tok);
+    if (this._meta) {
+      const lc = this._lineIndex.offsetToLineCol(tok.span[0]);
+      return { token: tokenText, col: lc.col, offset: tok.span[0], line: lc.line };
+    }
+    return tokenText;
   }
 
-  /**
-   * Enter one nesting level. Increments the live descent depth and throws a
-   * Scheme-level ParseError if it would exceed the cap — called at every open
-   * delimiter (list, vector literal, bytevector literal) BEFORE recursing, so
-   * we bail before the native JS stack overflows. See `maxNestingDepth`.
-   */
-  private _enterNesting(expectedClose: string) {
+  async read(): Promise<TokenMeta | string | EOF> {
+    const res = await this.peek();
+    this.skip();
+    return res;
+  }
+
+  skip(): void {
+    if (this._pos < this._tokens.length) this._pos++;
+  }
+
+  private _effectiveTokenText(tok: Token): string {
+    let raw = tok.raw;
+    if (this._formatter) {
+      const lc = this._lineIndex.offsetToLineCol(tok.span[0]);
+      raw = this._formatter({ token: raw, col: lc.col, offset: tok.span[0], line: lc.line }).token;
+    }
+    if (this._state.fold_case) {
+      raw = foldTokenText(raw, tok.kind, tok.flags);
+    }
+    return raw;
+  }
+
+  private _peekRawNonTrivia(fromIndex = this._pos): Token | undefined {
+    let idx = fromIndex;
+    while (idx < this._tokens.length) {
+      const t = this._tokens[idx]!;
+      if (t.kind === TokenKind.Whitespace || t.kind === TokenKind.LineComment) {
+        idx++;
+        continue;
+      }
+      if (t.kind === TokenKind.BlockComment) {
+        if ((t.flags & TokenFlags.Unterminated) !== 0) {
+          throw new Unterminated(t.errorMessage ?? "unterminated block comment '#|'", this._getLocation(t));
+        }
+        idx++;
+        continue;
+      }
+      return t;
+    }
+    return undefined;
+  }
+
+  private _peekTokenSync(noDiscard = false): Token | undefined {
+    while (this._pos < this._tokens.length) {
+      const tok = this._tokens[this._pos]!;
+      if (tok.kind === TokenKind.Whitespace || tok.kind === TokenKind.LineComment) {
+        this._pos++;
+        continue;
+      }
+      if (tok.kind === TokenKind.BlockComment) {
+        if ((tok.flags & TokenFlags.Unterminated) !== 0) {
+          throw new Unterminated(tok.errorMessage ?? "unterminated block comment '#|'", this._getLocation(tok));
+        }
+        this._pos++;
+        continue;
+      }
+      if (tok.kind === TokenKind.Directive) {
+        this._pos++;
+        const lower = tok.raw.toLowerCase();
+        if (lower === "#!fold-case") this._state.fold_case = true;
+        else if (lower === "#!no-fold-case") this._state.fold_case = false;
+        continue;
+      }
+      if (!noDiscard && tok.kind === TokenKind.DatumComment) {
+        const loc = this._getLocation(tok);
+        if (tok.raw === "#_" && this._strict && this._discardDepth === 0) {
+          throw new ParseError(
+            "`#_' is Clojure's datum discard comment; strict R7RS spells it `#;'.",
+            loc,
+            "E-STRICT-CLOJURE-DISCARD",
+          );
+        }
+        this._pos++;
+        const nextTok = this._peekTokenSync(true);
+        if (!nextTok) throw new Unterminated("syntax error: eof found after comment", loc);
+        if (isCloserToken(nextTok)) {
+          throw new ParseError(
+            `Parse Error: expecting datum after '${tok.raw}'`,
+            this._getLocation(nextTok),
+            "E-EXPECTING-DATUM",
+          );
+        }
+        this._discardDepth++;
+        const existingKeys = new Set(this._refs.keys());
+        try {
+          const discarded = this._read_object_sync();
+          if (discarded === eof) throw new Unterminated("syntax error: eof found after comment", loc);
+        } finally {
+          this._discardDepth--;
+          for (const k of this._refs.keys()) {
+            if (!existingKeys.has(k)) this._refs.delete(k);
+          }
+        }
+        continue;
+      }
+      return tok;
+    }
+    return undefined;
+  }
+
+  private _enterNesting(expectedClose: string, loc?: SourceLocation): void {
     this._state.brackets.push(expectedClose);
     if (++this._state.parentheses > maxNestingDepth) {
-      throw new ParseError(`input nesting depth exceeded ${maxNestingDepth}`, this._getLocation());
+      throw new ParseError(`input nesting depth exceeded ${maxNestingDepth}`, loc);
     }
   }
 
-  /**
-   * Leave one nesting level on a close delimiter, enforcing STRICT PAIRING: the
-   * close must match the char its opener pushed (`(`→`)`, `{`→`}`). A close with
-   * an empty stack is unmatched; a close of the wrong type is mismatched. Both
-   * throw a ParseError rather than silently rebalancing — the rejected alternative
-   * that would accept `(a]` and a stray `)`.
-   */
-  private _exitNesting(closeToken: string, loc?: SourceLocation) {
+  private _exitNesting(closeToken: string, loc?: SourceLocation): void {
     const expected = this._state.brackets.pop();
     if (expected === undefined) {
-      throw new ParseError(`unexpected '${closeToken}'`, loc ?? undefined, "E-BRACKET-UNEXPECTED");
+      throw new ParseError(`unexpected '${closeToken}'`, loc, "E-BRACKET-UNEXPECTED");
     }
     if (closeToken !== expected) {
       throw new ParseError(
         `mismatched bracket: expected '${expected}' but found '${closeToken}'`,
-        loc ?? undefined,
+        loc,
         "E-BRACKET-MISMATCH",
       );
     }
     --this._state.parentheses;
   }
 
-  // `[` / `]` are NOT interchangeable list delimiters: s-expressions use `(`…`)` only.
-  // `[`…`]` is a VECTOR literal, `{`…`}` a DICT literal (see _read_object). SRFI-105
-  // curly-infix n-expressions are BANNED (R6): this reader has no curly-infix mode;
-  // `{a * b}`-shaped forms door via make_dict_literal's infix-intent heuristic instead
-  // of silently misparsing.
-  is_open(token: string) {
-    return token === "(";
+  private _looksLikeBacktickTemplate(qqTok: Token): boolean {
+    const qqLine = this._lineIndex.offsetToLineCol(qqTok.span[0]).line;
+    for (let idx = this._pos + 1; idx < this._tokens.length; idx++) {
+      const t = this._tokens[idx]!;
+      const tLine = this._lineIndex.offsetToLineCol(t.span[0]).line;
+      if (tLine !== qqLine) break;
+      if (t.kind === TokenKind.Symbol && t.raw === "$") {
+        const next = this._tokens[idx + 1];
+        if (next && next.kind === TokenKind.LBrace && (next.flags & TokenFlags.AdjacentToPrev) !== 0) {
+          // Verify another backtick closes later on the same line (template string `${...}`).
+          for (let j = idx + 2; j < this._tokens.length; j++) {
+            const after = this._tokens[j]!;
+            if (this._lineIndex.offsetToLineCol(after.span[0]).line !== qqLine) break;
+            if (after.kind === TokenKind.Quasiquote) return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
-  is_close(token: string) {
-    return token === ")";
-  }
-
-  is_curly_open(token: string) {
-    return token === "{";
-  }
-
-  is_curly_close(token: string) {
-    return token === "}";
-  }
-
-  async read_list(
+  private read_list_sync(
     openLoc?: SourceLocation,
     {
       dotted = true,
@@ -278,101 +299,101 @@ export class Parser {
       open = "(",
       at = openLoc,
     }: { dotted?: boolean; what?: string; open?: string; at?: SourceLocation } = {},
-  ): Promise<AListAlike> {
-    // ACCUMULATE-THEN-CONSTRUCT (readonly-slot contract): collect the elements (+ each cell's
-    // location) left-to-right, then build the spine in ONE right fold — no in-place tail
-    // append. The improper dot-tail seeds the fold. An element may be a DatumReference
-    // placeholder (`#0#` before its label resolves) — reader-internal, patched by
-    // `_resolve_pair` via the knot door before any form leaves the reader; the per-cell cast
-    // below is that documented channel.
-    //
-    // `openLoc` (the `(` branch passes it) is the HEAD cell's location; minting the head's
-    // ctx from it directly is the MIRROR CHANNEL agreement (see preamble).
-    const items: Array<{ node: unknown; loc: ReturnType<Parser["_getLocation"]> }> = [];
+  ): AListAlike {
+    const items: Array<{ node: unknown; loc: SourceLocation | undefined }> = [];
     let tail: unknown = nil;
     let dot = false;
     while (true) {
-      const token = await this.peek();
-      if (token === eof) {
+      const tok = this._peekTokenSync();
+      if (!tok) {
         throw new Unterminated(`unterminated ${what} '${open}'`, at);
       }
-      if (typeof token === "string" && this.is_close(token)) {
-        this._exitNesting(token, this._getLocation());
+      const loc = this._getLocation(tok);
+      if (tok.kind === TokenKind.RParen) {
+        this._exitNesting(")", loc);
         this.skip();
         break;
       }
-      // Capture location BEFORE reading the object
-      const loc = this._getLocation();
-      if (token === "." && items.length > 0) {
+      if (tok.kind === TokenKind.Dot && items.length > 0) {
         if (!dotted) {
-          throw new ParseError("'.' not allowed in a vector", loc ?? undefined, "E-LITERAL-DOT");
+          throw new ParseError("'.' not allowed in a vector", loc, "E-LITERAL-DOT");
         }
-        if (dot) throw new ParseError("more than one element after dot", loc ?? undefined, "E-DOT-EXTRA-ELEMENT");
+        if (dot) throw new ParseError("more than one element after dot", loc, "E-DOT-EXTRA-ELEMENT");
         this.skip();
-        tail = await this._read_object();
+        const afterDot = this._peekTokenSync();
+        if (!afterDot) throw new Unterminated("Expecting expression, eof found", loc);
+        if (isCloserToken(afterDot)) {
+          throw new ParseError(
+            "Parse Error: expecting datum after '.'",
+            this._getLocation(afterDot),
+            "E-EXPECTING-DATUM",
+          );
+        }
+        tail = this._read_object_sync();
         if (tail === eof) {
-          throw new Unterminated("Expecting expression, eof found");
+          throw new Unterminated("Expecting expression, eof found", loc);
         }
         dot = true;
       } else {
-        if (dot) throw new ParseError("more than one element after dot", loc ?? undefined, "E-DOT-EXTRA-ELEMENT");
-        items.push({ node: await this._read_object(), loc });
+        if (dot) throw new ParseError("more than one element after dot", loc, "E-DOT-EXTRA-ELEMENT");
+        items.push({ node: this._read_object_sync(), loc });
       }
     }
     let chain: unknown = tail;
     for (let i = items.length - 1; i >= 0; i--) {
-      const loc = i === 0 ? (openLoc ?? items[i].loc) : items[i].loc;
-      const cell = new APair(items[i].node as SchemeValue, chain as SchemeValue, EMPTY_PROVENANCE, loc);
+      const loc = i === 0 ? (openLoc ?? items[i]!.loc) : items[i]!.loc;
+      const cell = new APair(items[i]!.node as SchemeValue, chain as SchemeValue, EMPTY_PROVENANCE, loc);
       chain = cell;
     }
     return chain as AListAlike;
   }
 
-  /**
-   * Gather the flat datum sequence between `[`…`]` / `{`…`}`, absorbing the position-
-   * scoped comma/colon separators (the JSON-gravity tolerance). The full rule — comma-as-
-   * separator vs R7RS unquote, the one lone JSON key `:` at an odd boundary, the tolerated
-   * trailing separator — is `docs/grammar.md §COMMA` (why a GLUED `:1` is one keyword token
-   * is §SUFFIX-FLIP).
-   *
-   * Local state: `separatorConsumed` / `colonConsumed` enforce the one-per-boundary budget.
-   */
-  private async read_literal_elements(closeToken: string, isMap: boolean, what: string): Promise<SchemeValue[]> {
+  private read_literal_elements_sync(
+    closeKind: TokenKind,
+    closeChar: string,
+    isMap: boolean,
+    what: string,
+  ): SchemeValue[] {
     const elements: SchemeValue[] = [];
     let separatorConsumed = false;
     let colonConsumed = false;
     while (true) {
-      const token = await this.peek();
-      if (token === eof) {
+      const tok = this._peekTokenSync();
+      if (!tok) {
         throw new Unterminated(`unterminated ${what} '${isMap ? "{" : "["}'`);
       }
-      if (typeof token === "string" && token === closeToken) {
-        this._exitNesting(closeToken, this._getLocation());
+      const loc = this._getLocation(tok);
+      if (tok.kind === closeKind) {
+        this._exitNesting(closeChar, loc);
         this.skip();
         break;
       }
-      if (token === ",") {
-        // Separator position: something precedes, this boundary hasn't consumed one yet,
-        // and (maps) the preceding elements form complete pairs. Otherwise it's unquote —
-        // fall through to _read_object, which reads the `,`-prefixed form.
-        const separatorPosition = elements.length > 0 && !separatorConsumed && (!isMap || elements.length % 2 === 0);
-        if (separatorPosition) {
+      if (tok.kind === TokenKind.Unquote) {
+        const nextSig = this._peekRawNonTrivia(this._pos + 1);
+        const nextAdjacent = nextSig !== undefined && (nextSig.flags & TokenFlags.AdjacentToPrev) !== 0;
+        if (isMap && elements.length % 2 === 1 && ((tok.flags & TokenFlags.AdjacentToPrev) !== 0 || !nextAdjacent)) {
+          throw new ParseError(
+            "unexpected ',' after dict key — commas separate key-value pairs, not a key from its value: write {:a 1, :b 2}",
+            loc,
+            "E-DICT-ODD-ARITY",
+          );
+        }
+        const canSeparate = elements.length > 0 && !separatorConsumed && (!isMap || elements.length % 2 === 0);
+        if (canSeparate) {
           separatorConsumed = true;
           this.skip();
           continue;
         }
       }
-      if (token === ":" && isMap && elements.length % 2 === 1 && !colonConsumed) {
-        // The verbatim-JSON key colon (`{"a": 1}`): one lone `:` token at the odd
-        // boundary is absorbed. Anywhere else `:` reads as a plain datum.
+      if (tok.kind === TokenKind.Symbol && tok.raw === ":" && isMap && elements.length % 2 === 1 && !colonConsumed) {
         colonConsumed = true;
         this.skip();
         continue;
       }
-      if (token === ".") {
-        throw new ParseError(`'.' not allowed in a ${what}`, this._getLocation(), "E-LITERAL-DOT");
+      if (tok.kind === TokenKind.Dot) {
+        throw new ParseError(`'.' not allowed in a ${what}`, loc, "E-LITERAL-DOT");
       }
-      const node = await this._read_object();
+      const node = this._read_object_sync();
       if (node === eof) {
         throw new Unterminated(`unterminated ${what} '${isMap ? "{" : "["}'`);
       }
@@ -383,25 +404,17 @@ export class Parser {
     return elements;
   }
 
-  /**
-   * Validate + mint the `{…}` dict-literal node. Key admissibility (`:keyword` /
-   * `"string"` / trailing-colon `key:` / unquote form), even arity, and duplicate-key
-   * rejection follow the E-DICT-* taxonomy in `docs/grammar.md §ERRORS`; the
-   * suffix-keyword flip is `suffixKeyName` (dict-grammar.ts). Validation lives here, not
-   * in dict-grammar, because the errors need ParseError + source location.
-   *
-   * The flip REPLACES the original key in the element sequence, so every downstream face
-   * (code-position `(dict …)` lowering, quasiquote, the quoted-data ADict face) sees one
-   * canonical spelling.
-   */
   private make_dict_literal(elements: SchemeValue[], loc: SourceLocation | undefined): SchemeValue {
-    // §INFIX (RULINGS.md R6): the curly-infix ban — a `{a * b}`-shaped datum is doored,
-    // never silently misparsed. Checked FIRST, before key validation reads the same shape
-    // into its less-specific E-DICT-BAD-KEY. The fire condition below (odd length ≥ 3,
-    // symbol at index 1, AND a non-key head — index 0 rejected by staticDictKey /
-    // suffixKeyName / isUnquoteForm) is what guards the genuine-dict false positive
-    // `{:a foo :b}` (odd arity, key-shaped head — not infix); §INFIX has the full
-    // "operand operator operand" vs "key value key" argument.
+    if (
+      elements.length % 2 !== 0 &&
+      elements.some((el) => el instanceof ASymbol && !(el instanceof AKeywordSymbol) && el.literal() === "...")
+    ) {
+      throw new ParseError(
+        "ellipsis `...` inside a `{...}` dict literal is not supported because dict literals require an even number of alternating key/value forms at read time — construct dynamic dicts in macro templates with `(apply dict ...)` or `(alist->dict (list (cons k v) ...))`",
+        loc,
+        "E-DICT-ELLIPSIS-UNSUPPORTED",
+      );
+    }
     const head = elements[0];
     const headLooksLikeKey = suffixKeyName(head) !== null || staticDictKey(head) !== null || isUnquoteForm(head);
     if (elements.length % 2 === 1 && elements.length >= 3 && elements[1] instanceof ASymbol && !headLooksLikeKey) {
@@ -417,23 +430,16 @@ export class Parser {
         "E-DICT-INFIX-BANNED",
       );
     }
-    // Key validation runs BEFORE the arity check (covers a trailing unpaired key too):
-    // a key token is judged the moment it completes, arity only after — so `{a:1}` doors
-    // as the BAD KEY it is, not as odd arity (the more specific error wins).
     const seen = new Set<string>();
     for (let i = 0; i < elements.length; i += 2) {
       const suffixKey = suffixKeyName(elements[i]);
       if (suffixKey !== null) {
-        // The flip — canonicalize to the keyword twin, keeping the ORIGINAL key token's
-        // parse ctx (its exact leaf location), not the dict's `{` location.
         elements[i] = new ASymbol(`:${suffixKey}`);
       }
       const keyDatum = elements[i];
       const key = staticDictKey(keyDatum);
       if (key === null) {
-        if (isUnquoteForm(keyDatum)) continue; // quasiquote-substituted key — validated post-substitution
-        // Teaching door. The glued JSON form `{a:1}` lexes as ONE symbol token `a:1`
-        // (only a space after the colon splits it) — call that shape out explicitly.
+        if (isUnquoteForm(keyDatum)) continue;
         const shown = String(keyDatum);
         const glued = keyDatum instanceof ASymbol && /^[^:\s]+:[^:]/.test(shown);
         throw new ParseError(
@@ -466,41 +472,6 @@ export class Parser {
     return ADict.fromLiteralForms(elements, loc);
   }
 
-  async read_value(loc?: SourceLocation) {
-    const token = await this.read();
-    invariant(token !== eof, "Parser: Expected token eof found");
-    return parse_argument(token, this._strict, loc);
-  }
-
-  is_comment(token: string) {
-    return token.match(/^;/) || (token.match(/^#\|/) && token.match(/\|#$/));
-  }
-
-  // Public entry: reads one datum and resolves any R7RS datum labels (#n=/#n#), marking cycles so a
-  // self-referential literal terminates instead of looping during later traversal.
-  async read_object(): Promise<SchemeValue | EOF> {
-    this.reset();
-    const read = await this._read_object();
-    // `_read_object` may hand back a reader-internal DatumReference (a `#n#` label);
-    // unwrap it to the value it points at. `valueOf()` is `any`, so pin the result
-    // to the public datum union here.
-    const object: SchemeValue | EOF = read instanceof DatumReference ? read.valueOf() : read;
-    if (this._refs.length > 0 && !(object instanceof EOF)) {
-      const resolved = await this._resolve_object(object);
-      if (resolved instanceof APair) {
-        resolved.mark_cycles();
-      }
-      return resolved;
-    }
-    return object;
-  }
-
-  // A `#n#` element of a vector (`#(…)`/`[…]`) or dict (`{…}`) literal is replaced by its
-  // datum HERE when the label is already complete (unlike a pair, which `_resolve_pair`
-  // patches after the fact). A referent still being read — a cycle through the literal
-  // itself — has no value yet: a vector keeps the placeholder for `_resolve_object` to
-  // patch in place (a cyclic vector literal is legal), a dict (whose entries are indexed
-  // at construction) doors.
   private settleReferences(
     elements: SchemeValue[],
     loc: SourceLocation | null | undefined,
@@ -508,7 +479,8 @@ export class Parser {
   ): SchemeValue[] {
     return elements.map((el) => {
       if (!(el instanceof DatumReference)) return el;
-      if (!(el.data instanceof Promise)) return el.data as SchemeValue;
+      const cell = el.data as LabelCell;
+      if (cell.resolved) return cell.value as SchemeValue;
       if (cycleOk) return el as unknown as SchemeValue;
       throw new ParseError(
         `datum label #${el.name}# refers to a datum still being read — a circular reference through a dict literal is not supported; build the cycle through a list or vector`,
@@ -518,213 +490,302 @@ export class Parser {
     });
   }
 
-  // Resolves nested reader-internal DatumReference placeholders inside a freshly parsed
-  // datum. APair is the only structure that can carry a LIVE nested ref (vector/dict
-  // literals settle theirs at construction — `settleReferences`), so it's the sole
-  // recursive case; but a vector/dict element may itself be a pair holding one, so those
-  // are walked too. Every other SchemeValue is a leaf and passes through (a top-level ref
-  // is already unwrapped by read_object before this runs).
-  async _resolve_object(object: SchemeValue, seen: Set<unknown> = new Set()): Promise<SchemeValue> {
+  private _resolve_object_sync(object: SchemeValue, seen: Set<unknown> = new Set()): SchemeValue {
     if (object instanceof APair) {
-      return this._resolve_pair(object, seen);
+      return this._resolve_pair_sync(object, seen);
     }
     if (seen.has(object)) return object;
     if (object instanceof AVector) {
       seen.add(object);
-      // Patch a still-pending `#n#` in place — a vector literal's only knot-tying path
-      // (the element array is a plain array behind a `readonly` type; no APair-style door).
       const slots = object.__vector__ as SchemeValue[];
       for (const [i, el] of slots.entries()) {
-        if (el instanceof DatumReference) slots[i] = (await el.valueOf()) as SchemeValue;
-        else await this._resolve_object(el, seen);
+        if (el instanceof DatumReference) slots[i] = (el.data as LabelCell).value as SchemeValue;
+        else this._resolve_object_sync(el, seen);
       }
     } else if (object instanceof ADict && object.literalForms !== undefined) {
       seen.add(object);
-      for (const el of object.literalForms) await this._resolve_object(el, seen);
+      for (const el of object.literalForms) this._resolve_object_sync(el, seen);
     }
     return object;
   }
 
-  async _resolve_pair(pair: AListAlike, seen: Set<unknown> = new Set()): Promise<AListAlike> {
-    // Datum-label resolution IS the knot-tying case: `#0=(1 #0#)` closes a cycle no
-    // construction order can express, so the placeholder patch goes through the door
-    // (one of its three named consumers). Patch-not-recurse on the resolved branch keeps
-    // the walk cycle-safe (the resolved value may BE an ancestor of this walk); `seen`
-    // bounds the walk through shared vector/dict referents.
+  private _resolve_pair_sync(pair: AListAlike, seen: Set<unknown> = new Set()): AListAlike {
     if (pair instanceof APair) {
       if (seen.has(pair)) return pair;
       seen.add(pair);
       if (pair.car instanceof DatumReference) {
-        __tieKnot(pair, "car", (await pair.car.valueOf()) as SchemeValue);
+        __tieKnot(pair, "car", (pair.car.data as LabelCell).value as SchemeValue);
       } else {
-        await this._resolve_object(pair.car, seen);
+        this._resolve_object_sync(pair.car, seen);
       }
       if (pair.cdr instanceof DatumReference) {
-        __tieKnot(pair, "cdr", (await pair.cdr.valueOf()) as SchemeValue);
+        __tieKnot(pair, "cdr", (pair.cdr.data as LabelCell).value as SchemeValue);
       } else {
-        await this._resolve_object(pair.cdr, seen);
+        this._resolve_object_sync(pair.cdr, seen);
       }
     }
     return pair;
   }
 
-  // Internal read of one datum. Broader than the public `read_object` return: this may
-  // hand back a reader-internal `DatumReference` (a `#n#` label placeholder) which
-  // `read_object` resolves away before exposing the value — so DatumReference is part of
-  // this signature but deliberately excluded from the public SchemeValue union.
-  async _read_object(): Promise<SchemeValue | EOF | DatumReference> {
-    const token = await this.peek();
-    if (token === eof) {
-      return token;
+  private _markCyclesDeep(value: SchemeValue, seen: Set<unknown> = new Set()): void {
+    if (seen.has(value)) return;
+    if (value instanceof APair) {
+      value.mark_cycles();
+      seen.add(value);
+      this._markCyclesDeep(value.car, seen);
+      this._markCyclesDeep(value.cdr, seen);
+    } else if (value instanceof AVector) {
+      seen.add(value);
+      for (const el of value.__vector__) this._markCyclesDeep(el, seen);
+    } else if (value instanceof ADict && value.literalForms !== undefined) {
+      seen.add(value);
+      for (const el of value.literalForms) this._markCyclesDeep(el, seen);
     }
-    const loc = this._getLocation();
-    if (is_special(token)) {
-      if (is_vector_literal(token)) {
-        this.skip();
-        this._enterNesting(")");
-        const list = await this.read_list(undefined, {
-          dotted: false,
-          what: "vector literal",
-          open: "#(",
-          at: loc ?? undefined,
-        });
-        // R7RS literals are immutable — AVector itself has no mutation surface
-        // (vector-set!/fill! are notImplemented stubs), so no freeze is needed. Shallow
-        // cdr-walk collects elements as the honest `SchemeValue[]` the vector holds —
-        // `APair.to_array` returns the deliberately-`unknown[]` cons payload, which
-        // `AVector` can't accept.
-        const items: SchemeValue[] = [];
-        for (let node: unknown = list; node instanceof APair; node = node.cdr) {
-          items.push(node.car);
-        }
-        return new AVector(this.settleReferences(items, loc, true), EMPTY_PROVENANCE, loc);
+  }
+
+  read_object_sync(): SchemeValue | EOF {
+    this.reset();
+    const read = this._read_object_sync();
+    if (read instanceof DatumReference) {
+      const cell = read.data as LabelCell;
+      if (!cell.resolved || cell.value instanceof DatumReference) {
+        throw new ParseError(
+          `unresolved or cyclic datum label #${read.name}#`,
+          this._getLocation(),
+          "E-DATUM-LABEL-CYCLE",
+        );
       }
-      if (is_bytevector_literal(token)) {
-        this.skip();
-        this._enterNesting(")");
-        const list = await this.read_list(undefined, {
-          dotted: false,
-          what: "bytevector literal",
-          open: "#u8(",
-          at: loc ?? undefined,
-        });
-        // Immutable, same rationale as the vector literal case above.
-        const bytes: number[] = [];
-        for (let node: unknown = list; node instanceof APair; node = node.cdr) {
-          const el = node.car;
-          // R7RS §6.9: a bytevector literal holds exact integers 0..255 — anything else is a
-          // door, never a silent Uint8Array wrap (`256` → 0, `-1` → 255, `a` → NaN → 0).
-          if (!(el instanceof AExact && el.isInteger && el.num >= 0 && el.num <= 255)) {
+      return cell.value as SchemeValue;
+    }
+    if (this._refs.size > 0 && !(read instanceof EOF)) {
+      const resolved = this._resolve_object_sync(read);
+      this._markCyclesDeep(resolved);
+      return resolved;
+    }
+    return read;
+  }
+
+  async read_object(): Promise<SchemeValue | EOF> {
+    return this.read_object_sync();
+  }
+
+  parseAllSync(): SchemeValue[] {
+    const out: SchemeValue[] = [];
+    while (true) {
+      const obj = this.read_object_sync();
+      if (obj instanceof EOF) break;
+      out.push(obj);
+    }
+    return out;
+  }
+
+  private _read_object_sync(): SchemeValue | EOF | DatumReference {
+    const tok = this._peekTokenSync();
+    if (!tok) return eof;
+    const loc = this._getLocation(tok);
+    const effective = this._effectiveTokenText(tok);
+
+    if (tok.kind === TokenKind.Invalid) {
+      if (tok.raw === "#\\") {
+        throw new ParseError(String.raw`Empty character literal '#\'`, loc, "E-CHAR-INVALID");
+      }
+      if ((tok.flags & TokenFlags.Unterminated) !== 0) {
+        throw new Unterminated(tok.errorMessage ?? `unterminated '${tok.raw}'`, loc);
+      }
+      if (tok.errorCode === "E-COMPLEX-UNSUPPORTED") complexDoor();
+      throw new ParseError(
+        tok.errorMessage ?? `Invalid Syntax: invalid token ${tok.raw}`,
+        loc,
+        tok.errorCode ?? "E-LEXER-INVALID-TOKEN",
+      );
+    }
+
+    if (tok.kind === TokenKind.String && (tok.flags & TokenFlags.Unterminated) !== 0) {
+      throw new Unterminated("unterminated string literal '\"'", loc);
+    }
+
+    if (tok.kind === TokenKind.Symbol && (tok.flags & TokenFlags.HasBarEscape) === 0) {
+      if (tok.raw.startsWith("//") || tok.raw.startsWith("/*")) {
+        throw new ParseError(
+          "Not a Scheme comment starter — use ';' for line comments, '#| ... |#' for block comments, or '#;datum' to discard one form.",
+          loc,
+          "E-COMMENT-STYLE-FOREIGN",
+        );
+      }
+      if (tok.raw.startsWith("^")) {
+        const nextSig = this._peekRawNonTrivia(this._pos + 1);
+        const adjacent = nextSig !== undefined && (nextSig.flags & TokenFlags.AdjacentToPrev) !== 0;
+        if (tok.raw.length > 1 || adjacent) {
+          throw new ParseError(
+            "Clojure '^' metadata syntax is not supported — Arrival tracks provenance automatically. Drop the '^...' prefix.",
+            loc,
+            "E-READER-METADATA-PREFIX",
+          );
+        }
+      }
+    }
+
+    if (tok.kind === TokenKind.VectorOpen) {
+      this.skip();
+      this._enterNesting(")", loc);
+      const list = this.read_list_sync(undefined, { dotted: false, what: "vector literal", open: "#(", at: loc });
+      const items: SchemeValue[] = [];
+      for (let node: unknown = list; node instanceof APair; node = node.cdr) items.push(node.car);
+      return new AVector(this.settleReferences(items, loc, true), EMPTY_PROVENANCE, loc);
+    }
+
+    if (tok.kind === TokenKind.BytevectorOpen) {
+      this.skip();
+      this._enterNesting(")", loc);
+      const list = this.read_list_sync(undefined, { dotted: false, what: "bytevector literal", open: "#u8(", at: loc });
+      const rawItems: SchemeValue[] = [];
+      for (let node: unknown = list; node instanceof APair; node = node.cdr) rawItems.push(node.car);
+      const settled = this.settleReferences(rawItems, loc, false);
+      const bytes: number[] = [];
+      for (const el of settled) {
+        if (!(el instanceof AExact && el.isInteger && el.num >= 0 && el.num <= 255)) {
+          throw new ParseError(
+            `bytevector literal elements must be exact integers 0..255, got ${String(el)} — write #u8(1 2 255)`,
+            loc,
+            "E-BYTEVECTOR-ELEMENT",
+          );
+        }
+        bytes.push(el.num);
+      }
+      return new ABytevector(new Uint8Array(bytes), EMPTY_PROVENANCE, loc);
+    }
+
+    if (
+      tok.kind === TokenKind.Quote ||
+      tok.kind === TokenKind.Quasiquote ||
+      tok.kind === TokenKind.Unquote ||
+      tok.kind === TokenKind.UnquoteSplicing ||
+      (tok.kind === TokenKind.SpecialLit && tok.raw === "#attachment")
+    ) {
+      if (tok.kind === TokenKind.Quasiquote && this._discardDepth === 0 && this._looksLikeBacktickTemplate(tok)) {
+        throw new ParseError(
+          'Backticks are quasiquote, not JS template strings. Build strings with (str "a " b) or (join ", " xs).',
+          loc,
+          "E-BACKTICK-TEMPLATE-STRING",
+        );
+      }
+      const special = specials.get(tok.raw);
+      this.skip();
+      const peeked = this._peekTokenSync();
+      if (isCloserToken(peeked)) {
+        throw new ParseError(
+          `Parse Error: expecting datum after '${tok.raw}'`,
+          this._getLocation(peeked),
+          "E-EXPECTING-DATUM",
+        );
+      }
+      const object = this._read_object_sync();
+      if (object === eof) {
+        throw new Unterminated("Expecting expression, eof found", loc);
+      }
+      if (this._discardDepth === 0) {
+        const afterTok = this._peekRawNonTrivia();
+        if (afterTok && (afterTok.flags & TokenFlags.AdjacentToPrev) !== 0) {
+          if (tok.kind === TokenKind.Quote && afterTok.kind === TokenKind.Quote) {
             throw new ParseError(
-              `bytevector literal elements must be exact integers 0..255, got ${String(el)} — write #u8(1 2 255)`,
-              node.location ?? loc ?? undefined,
-              "E-BYTEVECTOR-ELEMENT",
+              "Single quotes '...' are not string delimiters ('x is (quote x)). Write strings with double quotes \"...\".",
+              this._getLocation(afterTok),
+              "E-SINGLE-QUOTED-STRING",
             );
           }
-          bytes.push(el.num);
+          if (tok.kind === TokenKind.Quasiquote && afterTok.kind === TokenKind.Quasiquote) {
+            throw new ParseError(
+              'Backticks are quasiquote, not JS template strings. Build strings with (str "a " b) or (join ", " xs).',
+              this._getLocation(afterTok),
+              "E-BACKTICK-TEMPLATE-STRING",
+            );
+          }
         }
-        return new ABytevector(new Uint8Array(bytes), EMPTY_PROVENANCE, loc);
       }
-      // Only the fixed builtin prefixes expand here (quote family, #attachment); no
-      // parse-time user macros — see specials.ts.
-      const special = specials.get(token);
-      this.skip();
-      // A quote-family prefix dangling against a close delimiter (e.g. the trailing-
-      // unquote `{:a ,}`, or `')`) is a MISSING DATUM — door it here, BEFORE the datum
-      // read, or the stray-close machinery throws its less-teaching error first. Any
-      // close counts, not just `)` (the literals brought `]`/`}` into datum position).
-      const peeked = await this.peek();
-      const was_close = typeof peeked === "string" && [")", "]", "}"].includes(peeked);
-      if (was_close) {
-        throw new ParseError(`Parse Error: expecting datum after '${token}'`, loc ?? undefined, "E-EXPECTING-DATUM");
-      }
-      const object = await this._read_object();
-      if (object === eof) {
-        throw new Unterminated("Expecting expression, eof found");
-      }
-      // Every registered special is BUILTIN reader syntax (quote/quasiquote/unquote,
-      // #attachment) expanding into a list the interpreter evaluates later — no
-      // user-registered reader macros exist (that would require evaluating at parse time).
-      // `object` may still be a DatumReference placeholder here — the reader-internal
-      // channel `_resolve_pair` patches before the form leaves the reader.
-      // INNER cell (`(object . ())`, the quoted argument's own spine) carries `loc`
-      // too — quote-family prefix location threaded at construction on BOTH cells
-      // (see AValue.ts location channel).
       const inner = new APair(object as SchemeValue, nil, EMPTY_PROVENANCE, loc);
       return new APair(special.symbol, inner, EMPTY_PROVENANCE, loc);
     }
-    // The Lexer's datum-label state accumulates until a `#`/`=` terminator, so `#1(1#` arrives as ONE
-    // token. Only `#n#` / `#n=` are labels; any other `#<digit>…` token is invalid, never a symbol.
-    if (/^#\d/.test(token) && !/^#\d+[#=]$/.test(token)) {
-      throw new ParseError(`Invalid Syntax: invalid token ${token}`, undefined, "E-LEXER-INVALID-TOKEN");
-    }
-    const ref = /^#(\d+)#$/.exec(token)?.[1] ?? null;
-    if (ref !== null) {
+
+    if (tok.kind === TokenKind.DatumLabelRef) {
+      const id = Number(tok.raw.slice(1, -1));
       this.skip();
-      invariant((+ref) in this._refs, `Parse Error: invalid datum label #${ref}#`);
-      return new DatumReference(ref, this._refs[+ref] as SchemeValue);
+      const cell = this._refs.get(id);
+      if (!cell) {
+        throw new ParseError(`Parse Error: invalid datum label #${id}#`, loc, "E-DATUM-LABEL-UNDEFINED");
+      }
+      if (cell.resolved) return cell.value as SchemeValue;
+      return new DatumReference(String(id), cell);
     }
-    const ref_label = /^#(\d+)=$/.exec(token)?.[1] ?? null;
-    if (ref_label !== null) {
+
+    if (tok.kind === TokenKind.DatumLabelDef) {
+      const id = Number(tok.raw.slice(1, -1));
+      if (this._discardDepth === 0 && this._refs.has(id)) {
+        throw new ParseError(`duplicate datum label #${id}=`, loc, "E-DATUM-LABEL-DUPLICATE");
+      }
       this.skip();
-      const pending = this._read_object() as Promise<SchemeValue>;
-      this._refs[+ref_label] = pending;
-      // Once the labeled datum is complete, later `#n#` see it directly (not the promise) —
-      // vector/dict literals can only take a finished referent (see `settleReferences`).
-      const labeled = await pending;
-      this._refs[+ref_label] = labeled;
+      const afterDef = this._peekTokenSync();
+      if (!afterDef) {
+        throw new ParseError(`Parse Error: expecting datum after '${tok.raw}'`, loc, "E-EXPECTING-DATUM");
+      }
+      if (isCloserToken(afterDef)) {
+        throw new ParseError(
+          `Parse Error: expecting datum after '${tok.raw}'`,
+          this._getLocation(afterDef),
+          "E-EXPECTING-DATUM",
+        );
+      }
+      const cell: LabelCell = { resolved: false };
+      this._refs.set(id, cell);
+      let labeled = this._read_object_sync();
+      if (labeled instanceof DatumReference) {
+        const refCell = labeled.data as LabelCell;
+        if (!refCell.resolved) {
+          throw new ParseError(`self-referential datum label #${id}=#${labeled.name}#`, loc, "E-DATUM-LABEL-CYCLE");
+        }
+        labeled = refCell.value as SchemeValue;
+      }
+      invariant(labeled !== eof, "unexpected eof in datum label definition");
+      cell.resolved = true;
+      cell.value = labeled as SchemeValue;
       return labeled;
-    } else if (token === "[") {
-      // `[…]` VECTOR literal (Clojure/JSON array shape). The node is an immutable AVector
-      // (a parsed literal is shared AST — quote hands it out as immutable data, like
-      // `#(…)`) carrying `evalElements`: in code position the evaluator evaluates the
-      // elements (lowering to `(vector …)` — see evaluator.ts), unlike the R7RS
-      // constant `#(…)`. NOT an interchangeable list delimiter: `(a b]` stays an error.
-      this._enterNesting("]");
+    }
+
+    if (tok.kind === TokenKind.LBracket) {
+      this._enterNesting("]", loc);
       this.skip();
-      const elements = await this.read_literal_elements("]", false, "vector literal");
+      const elements = this.read_literal_elements_sync(TokenKind.RBracket, "]", false, "vector literal");
       const vec = new AVector(this.settleReferences(elements, loc, true), EMPTY_PROVENANCE, loc);
       vec.evalElements = true;
       return vec;
-    } else if (token === "]") {
-      // A stray/mismatched `]` (read_literal_elements consumes its own close). Always
-      // throws — same contract as the `}` / `)` stray-close branches below.
-      this._exitNesting(token, loc ?? undefined);
-    } else if (this.is_curly_open(token)) {
-      this._enterNesting("}");
-      this.skip();
-      // `{…}` DICT literal — the ONLY `{}` grammar (R6: no curly-infix mode, no flag reads
-      // `{}` any other way): `{:k v …}` ≡ `(dict :k v …)` in code position, data under
-      // quote. See read_literal_elements (comma rule) / make_dict_literal (key doors,
-      // including the infix-intent ban).
-      const elements = await this.read_literal_elements("}", true, "dict literal");
-      return this.make_dict_literal(this.settleReferences(elements, loc, false), loc ?? undefined);
-    } else if (this.is_curly_close(token)) {
-      // Stray/mismatched `}` (read_literal_elements consumes its own close) — e.g. a `}`
-      // inside a `(` list. _exitNesting always throws here; the post-chain throw below
-      // makes the non-return explicit for the type checker.
-      this._exitNesting(token, loc ?? undefined);
-    } else if (this.is_close(token)) {
-      // Stray/mismatched `)` — e.g. a `)` inside `{…}`, or a top-level close with
-      // nothing open. Strict pairing rejects it; _exitNesting throws here too.
-      this._exitNesting(token, loc ?? undefined);
-    } else if (this.is_open(token)) {
-      this._enterNesting(")");
-      this.skip();
-      let list = await this.read_list(loc);
-      if (loc && list instanceof APair) {
-        list = list.withLocation(loc); // mirror re-stamp (preamble MIRROR CHANNEL)
-      }
-      return list;
-    } else {
-      // Leaf literals (symbol/string/number/char): `loc` — computed above for this very
-      // token — finally has somewhere to go. These classes have no location slot; the
-      // parse ctx is their FIRST source identity (the ~18-site PARSE-CTX-CANDIDATE set).
-      return this.read_value(loc);
     }
-    // Unreachable for a well-formed token: every value-producing case above returns and
-    // the two stray-close cases throw via _exitNesting. Kept as an explicit terminal so
-    // the function is total without widening the return type to include `undefined`.
-    throw new ParseError(`unexpected token '${token}'`, loc ?? undefined);
+    if (tok.kind === TokenKind.RBracket) {
+      this._exitNesting("]", loc);
+    }
+
+    if (tok.kind === TokenKind.LBrace) {
+      this._enterNesting("}", loc);
+      this.skip();
+      const elements = this.read_literal_elements_sync(TokenKind.RBrace, "}", true, "dict literal");
+      if (this._discardDepth > 0) return nil;
+      return this.make_dict_literal(this.settleReferences(elements, loc, false), loc);
+    }
+    if (tok.kind === TokenKind.RBrace) {
+      this._exitNesting("}", loc);
+    }
+
+    if (tok.kind === TokenKind.RParen) {
+      this._exitNesting(")", loc);
+    }
+
+    if (tok.kind === TokenKind.LParen) {
+      this._enterNesting(")", loc);
+      this.skip();
+      let list = this.read_list_sync(loc);
+      if (loc && list instanceof APair) list = list.withLocation(loc);
+      return list;
+    }
+
+    this.skip();
+    return parse_argument(effective, this._strict, loc);
   }
 }

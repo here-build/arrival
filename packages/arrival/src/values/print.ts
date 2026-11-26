@@ -40,8 +40,7 @@ function printForeign(value: unknown): string {
 function functionRepr(fn: object): string {
   const f = fn as { __name__?: string | symbol; name?: string };
   if (f.__name__ != null) {
-    const name =
-      typeof f.__name__ === "symbol" ? f.__name__.toString().replace(/^Symbol\((?:#:)?([^)]+)\)$/, "$1") : f.__name__;
+    const name = typeof f.__name__ === "symbol" ? (f.__name__.description ?? "").replace(/^#:/, "") : f.__name__;
     return `#<procedure:${name}>`;
   }
   if (f.name) {

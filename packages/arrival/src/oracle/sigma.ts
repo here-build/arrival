@@ -26,6 +26,7 @@
 // DESIGN INVARIANT (inherited from S): the scope stack is a pure function of the prefix — no
 // lookahead, no backtracking.
 
+import { lexScheme, TokenKind } from "@here.build/arrival-syntax";
 import type { CursorPosition, FormKind, OracleEnv } from "./contract.js";
 
 /** The internal env surface Σ consumes: {@link OracleEnv} plus a callable predicate (operator-position
@@ -57,6 +58,7 @@ type FrameKind =
   | "lambda-list"
   | "define-sig"
   | "let-binding-list"
+  | "let-bracket-bindings"
   | "let-pair"
   | "let-form"
   | "lambda-form"
@@ -73,63 +75,56 @@ interface ScopeFrame {
   head: string | null;
   /** Completed-element count (0 ⇒ next atom is the head). */
   elems: number;
+  /** True after reading the loop symbol of `(let loop ...)`. */
+  namedLet: boolean;
+  /** True when opened inside `'...'` or `` `...` `` or `(quote ...)`. */
+  quoted: boolean;
 }
 
 export interface ScopeState {
   inScope: ReadonlySet<string>;
 }
 
+function isSigmaOpener(kind: TokenKind): boolean {
+  return (
+    kind === TokenKind.LParen ||
+    kind === TokenKind.LBracket ||
+    kind === TokenKind.LBrace ||
+    kind === TokenKind.VectorOpen ||
+    kind === TokenKind.BytevectorOpen
+  );
+}
+
+function isSigmaCloser(kind: TokenKind): boolean {
+  return kind === TokenKind.RParen || kind === TokenKind.RBracket || kind === TokenKind.RBrace;
+}
+
+function isSigmaPrefix(kind: TokenKind): boolean {
+  return (
+    kind === TokenKind.Quote ||
+    kind === TokenKind.Quasiquote ||
+    kind === TokenKind.Unquote ||
+    kind === TokenKind.UnquoteSplicing ||
+    kind === TokenKind.DatumLabelDef
+  );
+}
+
 /**
- * Walk the accepted prefix and compute the names lexically bound at its end. Pure, single pass,
- * string/comment/quote-aware (a binder keyword inside a string or a quoted datum is not a binder).
- *
- * Visibility rule per binder: a name joins its OWNING frame's `locals` the instant its atom
- * completes, staying in scope for the rest of the frame — a conservative, decoder-sound
- * over-approximation (Σ never drops a legal symbol). Closed sibling `define`s stay visible to
- * following forms at the same or shallower depth.
+ * Walk the accepted prefix via `@here.build/arrival-syntax` and compute the names lexically bound at
+ * its end. Supports standard `(let ((x 1)) ...)`, BG2a `(let [alpha 1 beta 2] ...)`, named-let
+ * `(let loop ((x 1)) ...)` / `(let loop [x 1] ...)`, and `(lambda [x y] ...)`.
  */
 function scanScope(src: string): ScopeState {
   const stack: ScopeFrame[] = [];
-  // `define`d names whose form has already CLOSED but stay visible to later siblings, keyed by the
-  // stack-depth at which the define lived (a top-level define is visible to all later top forms).
   const closedDefines: { depth: number; name: string }[] = [];
-
-  let inString = false;
-  let inComment = false;
-  let blockComment = 0;
-  let esc = false;
-  let midToken = false;
-  let cur = "";
+  let pendingSkips = 0;
+  let skipDepth = 0;
+  let pendingQuote = false;
 
   const addLocal = (frame: ScopeFrame, name: string) => {
     if (name && !QUOTE_PREFIXES.has(name) && !frame.locals.includes(name)) frame.locals.push(name);
   };
 
-  const finishToken = () => {
-    if (!midToken) return;
-    midToken = false;
-    const top = stack.at(-1);
-    if (top) {
-      // A binding frame (lambda-list / define-sig / let-pair) has NO operator head — every relevant
-      // atom binds, including the first. Only an APPLICATION-shaped frame's first atom is its head.
-      const isBindingFrame = top.kind === "lambda-list" || top.kind === "define-sig" || top.kind === "let-pair";
-      if (top.elems === 0 && !isBindingFrame) {
-        top.head = cur;
-        if (LAMBDA_HEADS.has(cur)) top.kind = "lambda-form";
-        else if (cur === "let" || cur === "let*" || cur === "letrec" || cur === "letrec*") top.kind = "let-form";
-        else if (cur === "define") top.kind = "define-form";
-      } else {
-        bindAtom(top, cur);
-      }
-      top.elems++;
-    }
-    cur = "";
-  };
-
-  /** The nearest enclosing FORM frame (let-form / lambda-form / define-form) on the stack — the one
-   *  whose body the binder is visible in. Binders detected inside transient inner lists (a let-pair,
-   *  a lambda-list, a define-sig) must attach HERE, not to the inner frame, because the inner frame
-   *  pops the instant its list closes while the form frame stays open through the whole body. */
   const owningForm = (): ScopeFrame | undefined => {
     for (let i = stack.length - 1; i >= 0; i--) {
       const k = stack[i]!.kind;
@@ -140,29 +135,34 @@ function scanScope(src: string): ScopeState {
 
   const bindAtom = (frame: ScopeFrame, atom: string) => {
     switch (frame.kind) {
-      case "lambda-list": {
-        // Every atom of a lambda's parameter list is a parameter — bound in the lambda's body.
-        const form = owningForm();
-        if (form) addLocal(form, atom);
-        break;
-      }
+      case "lambda-list":
       case "define-sig": {
-        // `(define (f a b) …)` — f and every param bind in the define's body.
         const form = owningForm();
         if (form) addLocal(form, atom);
         break;
       }
       case "let-pair": {
-        // `(x 1)` — only the FIRST atom (the name) binds, in the let-form's body.
         if (frame.elems === 0) {
           const form = owningForm();
           if (form) addLocal(form, atom);
         }
         break;
       }
+      case "let-bracket-bindings": {
+        if (frame.elems % 2 === 0) {
+          const form = owningForm();
+          if (form) addLocal(form, atom);
+        }
+        break;
+      }
+      case "let-form": {
+        if (frame.elems === 1 && frame.head === "let") {
+          frame.namedLet = true;
+          addLocal(frame, atom);
+        }
+        break;
+      }
       case "define-form":
-        // `(define name …)` — the atom right after `define` is the bound name; remember it so
-        // later siblings (after this form closes) still see it.
         if (frame.elems === 1) {
           addLocal(frame, atom);
           closedDefines.push({ depth: stack.length, name: atom });
@@ -173,93 +173,118 @@ function scanScope(src: string): ScopeState {
     }
   };
 
-  const childRole = (parent: ScopeFrame | undefined): FrameKind => {
-    if (!parent) return "plain";
-    // `(lambda (a b) …)` — first operand list = the parameter list.
-    if (parent.kind === "lambda-form" && parent.elems === 1) return "lambda-list";
-    // `(define (f a b) …)` — first operand list = the curried signature.
-    if (parent.kind === "define-form" && parent.elems === 1) return "define-sig";
-    // `(let ((x 1) (y 2)) …)` — first operand list = the binding list.
-    if (parent.kind === "let-form" && parent.elems === 1) return "let-binding-list";
-    // each child of the binding list is one `(name val)` pair.
-    if (parent.kind === "let-binding-list") return "let-pair";
+  const childRole = (parent: ScopeFrame | undefined, openKind: TokenKind): FrameKind => {
+    const isBound = (name: string): boolean =>
+      stack.some((f) => f.locals.includes(name)) || closedDefines.some((d) => d.name === name);
+    if (!parent || parent.quoted || (parent.head === "quote" && !isBound("quote"))) return "plain";
+    if (
+      parent.kind === "lambda-form" &&
+      parent.elems === 1 &&
+      (openKind === TokenKind.LParen || openKind === TokenKind.LBracket)
+    ) {
+      return "lambda-list";
+    }
+    if (
+      parent.kind === "define-form" &&
+      parent.elems === 1 &&
+      (openKind === TokenKind.LParen || openKind === TokenKind.LBracket)
+    ) {
+      return "define-sig";
+    }
+    const letBindingPos = parent.namedLet ? 2 : 1;
+    if (parent.kind === "let-form" && parent.elems === letBindingPos) {
+      if (openKind === TokenKind.LBracket) return "let-bracket-bindings";
+      if (openKind === TokenKind.LParen) return "let-binding-list";
+    }
+    if (parent.kind === "let-binding-list" && (openKind === TokenKind.LParen || openKind === TokenKind.LBracket)) {
+      return "let-pair";
+    }
     return "plain";
   };
 
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i]!;
+  const { tokens } = lexScheme(src, { attachTrivia: false, tolerant: true });
+  for (const tok of tokens) {
+    if (tok.kind === TokenKind.Directive) continue;
 
-    if (inString) {
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inString = false;
+    if (tok.kind === TokenKind.DatumComment) {
+      pendingSkips++;
       continue;
     }
-    if (blockComment > 0) {
-      if (c === "#" && src[i + 1] === "|") {
-        blockComment++;
-        i++;
-      } else if (c === "|" && src[i + 1] === "#") {
-        blockComment--;
-        i++;
+
+    if (skipDepth > 0) {
+      if (isSigmaOpener(tok.kind)) skipDepth++;
+      else if (isSigmaCloser(tok.kind)) skipDepth--;
+      continue;
+    }
+
+    if (pendingSkips > 0) {
+      if (isSigmaPrefix(tok.kind)) continue;
+      if (isSigmaOpener(tok.kind)) {
+        pendingSkips--;
+        skipDepth = 1;
+        continue;
       }
-      continue;
-    }
-    if (inComment) {
-      if (c === "\n") inComment = false;
-      continue;
-    }
-
-    if (c === '"') {
-      finishToken();
-      inString = true;
-      continue;
-    }
-    if (c === ";") {
-      finishToken();
-      inComment = true;
-      continue;
-    }
-    if (c === "#" && src[i + 1] === "|") {
-      finishToken();
-      blockComment = 1;
-      i++;
-      continue;
+      if (!isSigmaCloser(tok.kind)) {
+        if (tok.span[1] < src.length) pendingSkips--;
+        continue;
+      }
+      pendingSkips = 0;
     }
 
-    if (c === "(" || c === "[" || c === "{") {
-      finishToken();
+    if (tok.kind === TokenKind.Quote || tok.kind === TokenKind.Quasiquote) {
+      pendingQuote = true;
+      continue;
+    }
+    if (isSigmaPrefix(tok.kind)) continue;
+
+    if (isSigmaOpener(tok.kind)) {
       const parent = stack.at(-1);
-      const kind = childRole(parent);
-      stack.push({ locals: [], kind, head: null, elems: 0 });
+      const quoteBound = stack.some((f) => f.locals.includes("quote")) || closedDefines.some((d) => d.name === "quote");
+      const quoted = pendingQuote || (parent ? parent.quoted || (parent.head === "quote" && !quoteBound) : false);
+      pendingQuote = false;
+      const kind = quoted ? "plain" : childRole(parent, tok.kind);
+      stack.push({ locals: [], kind, head: null, elems: 0, namedLet: false, quoted });
       continue;
     }
-    if (c === ")" || c === "]" || c === "}") {
-      finishToken();
+
+    if (isSigmaCloser(tok.kind)) {
+      pendingQuote = false;
       stack.pop();
       const parent = stack.at(-1);
       if (parent) parent.elems++;
       continue;
     }
-    if (/\s/.test(c)) {
-      finishToken();
+
+    const wasQuoted = pendingQuote;
+    pendingQuote = false;
+    if (tok.span[1] === src.length) continue;
+
+    const top = stack.at(-1);
+    if (!top) continue;
+    if (top.quoted || wasQuoted) {
+      top.elems++;
       continue;
     }
 
-    // A character literal `#\x` is ONE atom: its payload char (`(`, `)`, `"`, `;`, whitespace…) is
-    // data, never structure — exactly as the reader takes it. A name run (`#\space`) is plain atom content.
-    if (c === "#" && src[i + 1] === "\\") {
-      midToken = true;
-      cur += src.slice(i, i + 3);
-      i = Math.min(i + 2, src.length - 1);
-      continue;
+    if (tok.kind === TokenKind.Symbol) {
+      const isAppFrame =
+        top.kind === "plain" || top.kind === "let-form" || top.kind === "lambda-form" || top.kind === "define-form";
+      if (top.elems === 0 && isAppFrame) {
+        top.head = tok.raw;
+        const shadowed = stack.some((f) => f.locals.includes(tok.raw)) || closedDefines.some((d) => d.name === tok.raw);
+        if (!shadowed) {
+          if (LAMBDA_HEADS.has(tok.raw)) top.kind = "lambda-form";
+          else if (tok.raw === "let" || tok.raw === "let*" || tok.raw === "letrec" || tok.raw === "letrec*") {
+            top.kind = "let-form";
+          } else if (tok.raw === "define") top.kind = "define-form";
+        }
+      } else {
+        bindAtom(top, tok.raw);
+      }
     }
-
-    midToken = true;
-    cur += c;
+    top.elems++;
   }
 
-  // Union every open frame's locals, plus closed same-/shallower-depth defines still visible.
   const inScope = new Set<string>();
   for (const frame of stack) for (const n of frame.locals) inScope.add(n);
   for (const { depth, name } of closedDefines) {

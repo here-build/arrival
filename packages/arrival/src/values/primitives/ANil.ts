@@ -1,15 +1,9 @@
 /**
  * Nil — the empty list singleton (extracted from values/types.ts).
- * `Nil.append` builds a Pair via a plain `import { APair }`. ANil extends AValue
- * (not APair) and touches APair ONLY inside the `append` method body, so the
- * resulting ANil↔APair cycle is call-only on both sides — no module-eval edge,
- * no TDZ — and ESM live-bindings resolve APair at call-time regardless of which
- * file loads first, so no late-bound constructor injection is needed.
  */
 import { type SchemeValue } from "../types.js";
 import { type RunContext } from "../../run/RunContext.js";
 import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
-import { APair } from "./APair.js";
 import { AExact } from "./AExact.js";
 
 export class ANil extends AValue {
@@ -17,10 +11,6 @@ export class ANil extends AValue {
 
   constructor(provenance: ReadonlySet<number> = EMPTY_PROVENANCE) {
     super(provenance);
-  }
-
-  static ["arrival/tagless-final/empty"](): ANil {
-    return nil;
   }
 
   toString(): string {
@@ -33,23 +23,6 @@ export class ANil extends AValue {
 
   valueOf(): undefined {
     return undefined;
-  }
-
-  serialize(): 0 {
-    return 0;
-  }
-
-  to_object(): Record<string, never> {
-    return {};
-  }
-
-  // No caller today — scheme `append`/`cons` route through `concatPair`/`APair`'s own ctor.
-  append<T extends SchemeValue>(x: T): APair<T, ANil> {
-    return new APair<T, ANil>(x, nil);
-  }
-
-  to_array(): never[] {
-    return [];
   }
 
   ["arrival/toJS"](): never[] {

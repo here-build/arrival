@@ -44,6 +44,10 @@ export class Capabilities {
    *   consult it and `globalRoot` is the stable `env` sentinel. Absent (GLASS,
    *   default): the structural `chainRoot` probe over the live walk.
    */
+  get isAssembled(): boolean {
+    return this.chain !== undefined;
+  }
+
   constructor(
     readonly env: AmbientRuntime,
     chain?: CompiledResolutionChain,

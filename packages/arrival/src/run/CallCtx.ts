@@ -9,6 +9,7 @@ import { type InvocationLike } from "../membrane/rosetta.js";
 // TYPE-ONLY: Resolver lives in eval/, above this leaf. Runtime stays run → (nothing in eval).
 import type { Resolver } from "../eval/Resolver.js";
 import type { ClosureCallWindow } from "../eval/provenance-hooks.js";
+import type { OrdinalPath } from "../provenance/store/ids.js";
 
 /**
  * The ONE `this` every callable body sees (docs/execution.md §CALLCTX) — dispatch-level
@@ -46,6 +47,12 @@ export interface CallCtx {
    *  generator) instead of running it — set ONLY by the apply term when `canBounce` is true,
    *  and read only by `apply` (tail-call forwarding). Absent ⇒ run the callee to completion. */
   readonly canBounce?: boolean;
+  /** Immutable fiber-local R7RS §6.11 exception handler stack active at this call site. */
+  readonly exceptionHandlers?: readonly unknown[];
+  /** Lazy cancellation provider so sibling P18 branches inherit updates dynamically; preserved across closures, overwritten only on nested fan-out. */
+  readonly branchSignal?: () => AbortSignal;
+  /** Structural crossing coordinate allocated synchronously before host dispatch (`P18`). */
+  readonly crossingCoordinate?: OrdinalPath;
 }
 
 /** Value → owning-capability association. Bind loop calls {@link associateCapability} once
@@ -119,6 +126,8 @@ export function makeCallCtx(
   resolvedValue?: unknown,
   resolver?: Resolver,
   closureCall: ClosureCallWindow | undefined = runCtx.ambient.closureCall,
+  exceptionHandlers: readonly unknown[] | undefined = runCtx.ambient.exceptionHandlers,
+  branchSignal?: () => AbortSignal,
 ): CallCtx {
   const owner =
     typeof resolvedValue === "object" && resolvedValue !== null ? capabilityByValue.get(resolvedValue) : undefined;
@@ -128,6 +137,8 @@ export function makeCallCtx(
     argProvenance,
     ...(resolver === undefined ? {} : { resolver }),
     ...(closureCall === undefined ? {} : { closureCall }),
+    ...(exceptionHandlers === undefined ? {} : { exceptionHandlers }),
+    ...(branchSignal === undefined ? {} : { branchSignal }),
     // eslint-disable-next-line unicorn/no-negated-condition -- include configuration/resources only when the value has an owner
     ...(owner !== undefined
       ? {
@@ -146,11 +157,13 @@ export function withResolvedCallee(callCtx: CallCtx, callee: unknown): CallCtx {
   const currentInvocation =
     callCtx.invocation.currentInvocation ?? (callCtx.runCtx.ambient.dynSite as InvocationLike | undefined);
   const closureCall = callCtx.closureCall ?? callCtx.runCtx.ambient.closureCall;
+  const exceptionHandlers = callCtx.exceptionHandlers ?? callCtx.runCtx.ambient.exceptionHandlers;
   const { canBounce: _canBounce, configuration: _configuration, resources: _resources, ...rest } = callCtx;
   return {
     ...rest,
     invocation: { currentInvocation },
     ...(closureCall === undefined ? {} : { closureCall }),
+    ...(exceptionHandlers === undefined ? {} : { exceptionHandlers }),
     // eslint-disable-next-line unicorn/no-negated-condition -- include configuration/resources only when the value has an owner
     ...(owner !== undefined
       ? {

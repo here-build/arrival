@@ -18,18 +18,31 @@ import { parse as readerParse } from "../../reader/parse.js";
 import { freeVars } from "../../provenance/wireframe/free-vars.js";
 import type { Classifier, DeclaredRole } from "../../provenance/lineage.js";
 import { classifyProgramPrelude } from "../../provenance/prelude.js";
+import { writeForm } from "../../provenance/slice.js";
 import { DefineForwardReferenceError, DefineLocalityError, ProvenanceRoleShapeError } from "../../errors.js";
 import { APair } from "../../values/primitives/APair.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { nil } from "../../values/primitives/ANil.js";
+import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
+import { ANil, nil } from "../../values/primitives/ANil.js";
+import { AVector } from "../../values/primitives/AVector.js";
+import { ADict } from "../../values/primitives/ADict.js";
 import { type ACallable } from "../../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { call_function } from "../../eval/call-function.js";
 import { Macro, type TransformerArgs } from "../../eval/Macro.js";
+import { Syntax } from "../../eval/Syntax.js";
+import { gensym } from "../../values/values-repr.js";
+import { ResolvingAmbient, type AmbientValue, type EnvWithInternals } from "../../env/AmbientRuntime.js";
 import type { SchemeValue } from "../../values/types.js";
 import type { EvalSchemeInto, SchemeEnv } from "../scheme-env.js";
 import type { PreludeBindTarget } from "../kernel.js";
-import type { AEntity, DefineSymbolDef, DefineSyntaxSymbolDef, ProvenanceRole } from "./_bake.js";
+import {
+  assertCacheClassShape,
+  extractCallbackRoles,
+  type AEntity,
+  type DefineSymbolDef,
+  type DefineSyntaxSymbolDef,
+  type ProvenanceRole,
+} from "./_bake.js";
 
 // ── Local structural types (no import of capability.js) ──────────────────────
 
@@ -63,7 +76,6 @@ const CXR_RE = /^c[ad]+r$/;
 export const KEYWORD_SYNTAX_BASELINE: ReadonlySet<string> = new Set([
   "lambda",
   "define",
-  "define-macro",
   "let",
   "let*",
   "letrec",
@@ -158,7 +170,7 @@ function transitiveDeps(roots: readonly CapabilityLike[]): CapabilityLike[] {
 
 // ── EnvCapability.exports() — symbols keys ∪ prelude define names ────────────
 
-const DEFINE_HEADS = new Set(["define", "define-macro", "define-syntax"]);
+const DEFINE_HEADS = new Set(["define", "define-syntax"]);
 
 /** Top-level define/define-macro/define-syntax names in source. */
 export async function macroAwareDefineNames(source: string): Promise<ReadonlySet<string>> {
@@ -240,6 +252,32 @@ async function evaluateBodies(
   return tempNames.map((tempName) => scope.get(tempName));
 }
 
+function stampSyntaxContract(target: Macro | Syntax, def: DefineSyntaxSymbolDef): void {
+  if ("contract" in target) return;
+  Object.defineProperty(target, "contract", {
+    value: def,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+}
+
+function decodeDefineOutput(def: DefineSymbolDef, resultVector: readonly unknown[]): void {
+  try {
+    z.decode(def.out, resultVector);
+  } catch (error) {
+    if (error instanceof ZodError) {
+      throw new Error(
+        formatPositionalRejection(def.name, error, resultVector, def.out).replace(
+          "arguments rejected",
+          "return value rejected",
+        ),
+      );
+    }
+    throw error;
+  }
+}
+
 /** Scheme-face validating wrapper: z.decode for throw-on-mismatch only — decoded value
  *  discarded; original scheme args/return flow through (nothing crosses the membrane). */
 function buildDefineProcedure(
@@ -249,12 +287,21 @@ function buildDefineProcedure(
   provenanceRole: ProvenanceRole,
 ): ANativeProcedure {
   const closure = closureValue as ACallable;
+  assertCacheClassShape(verb, def.cacheClass, def.in, def.out);
+  const callbackRoles = extractCallbackRoles(verb, provenanceRole, def.in, def.out, def.declaredCallbackRoles);
+  const derivedContract: DefineSymbolDef = Object.freeze({
+    ...def,
+    provenance: provenanceRole,
+    ...(callbackRoles === undefined ? {} : { callbackRoles }),
+  });
   return new ANativeProcedure({
     name: verb,
     // Arity introspection-only (same as other kinds) — tighten from def.in when surface needs it.
     arity: { min: 0, max: null },
-    contract: def,
+    contract: derivedContract,
     provenanceRole,
+    cacheClass: def.cacheClass,
+    callbackRoles,
     // impl(args, callCtx) — thread callCtx.runCtx to call_function. Necessary but not
     // sufficient alone: evalLambda uses definition-time runCtx (see evaluateBodies).
     impl: (rawArgs, callCtx) => {
@@ -280,7 +327,7 @@ function buildDefineProcedure(
         const result: unknown = await Promise.resolve(call_function(closure, args as SchemeValue[], { runCtx }));
         if (def.validate) {
           const resultVector: readonly unknown[] = def.singleOut ? [result] : (result as readonly unknown[]);
-          z.decode(def.out, resultVector);
+          decodeDefineOutput(def, resultVector);
         }
         return result as SchemeValue;
       })();
@@ -293,15 +340,15 @@ function buildDefineProcedure(
  *  (closure's definition-time scope, not use site's env). */
 function buildMacro(verb: string, def: DefineSyntaxSymbolDef, closureValue: unknown): Macro {
   const closure = closureValue as ACallable;
-  const macro = new Macro(
-    verb,
-    function (this: unknown, code: unknown, evalArgs: TransformerArgs): Promise<SchemeValue> {
-      const argForms = unevaluatedMacroArgForms(code);
-      // evalArgs.runCtx is required — is_macro dispatch always threads live EvalContext.runCtx.
-      return Promise.resolve(call_function(closure, argForms, { runCtx: evalArgs.runCtx })) as Promise<SchemeValue>;
-    },
-    def.doc,
-  );
+  const macro = new Macro(verb, function (
+    this: unknown,
+    code: unknown,
+    evalArgs: TransformerArgs,
+  ): Promise<SchemeValue> {
+    const argForms = unevaluatedMacroArgForms(code);
+    // evalArgs.runCtx is required — is_macro dispatch always threads live EvalContext.runCtx.
+    return Promise.resolve(call_function(closure, argForms, { runCtx: evalArgs.runCtx })) as Promise<SchemeValue>;
+  });
   // Declared ternary walk attribute for assembled-mode vocabulary.
   macro.macroAttribute = def.macroAttribute;
   return macro;
@@ -382,34 +429,169 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
     }
   }
 
+  function rewriteHygienicTemplate(
+    node: SchemeValue,
+    qqDepth: number,
+    hygMap: ReadonlyMap<string, ASymbol>,
+    tempCounter: TempCounter,
+    tempBinds: Map<string, ASymbol>,
+  ): SchemeValue {
+    if (qqDepth === 0) {
+      if (node instanceof APair) {
+        if (node.car instanceof ASymbol && !(node.car instanceof AKeywordSymbol) && node.car.literal() === "quote") {
+          return node;
+        }
+        if (
+          node.car instanceof ASymbol &&
+          !(node.car instanceof AKeywordSymbol) &&
+          node.car.literal() === "quasiquote" &&
+          node.cdr instanceof APair &&
+          node.cdr.cdr instanceof ANil
+        ) {
+          return new APair(
+            node.car,
+            new APair(rewriteHygienicTemplate(node.cdr.car, 1, hygMap, tempCounter, tempBinds), nil),
+          );
+        }
+        const nextCar = rewriteHygienicTemplate(node.car, 0, hygMap, tempCounter, tempBinds);
+        const nextCdr = rewriteHygienicTemplate(node.cdr, 0, hygMap, tempCounter, tempBinds);
+        return nextCar === node.car && nextCdr === node.cdr ? node : new APair(nextCar, nextCdr);
+      }
+      return node;
+    }
+
+    // qqDepth >= 1: inside quasiquote template
+    if (node instanceof ASymbol && !(node instanceof AKeywordSymbol) && !node.is_gensym()) {
+      const g = hygMap.get(node.literal());
+      if (g !== undefined) {
+        const tmp = `%%arrival-hyg%%${tempCounter.next++}`;
+        tempBinds.set(tmp, g);
+        return new APair(new ASymbol("unquote"), new APair(new ASymbol(tmp), nil));
+      }
+      return node;
+    }
+    if (node instanceof AVector) {
+      let changed = false;
+      const items = node.__vector__.map((el) => {
+        const next = rewriteHygienicTemplate(el, qqDepth, hygMap, tempCounter, tempBinds);
+        if (next !== el) changed = true;
+        return next;
+      });
+      if (!changed) return node;
+      const vec = new AVector(items, node.provenance, node.location);
+      vec.evalElements = node.evalElements;
+      return vec;
+    }
+    if (ADict.isDictLiteral(node)) {
+      let changed = false;
+      const forms = node.literalForms.map((el) => {
+        const next = rewriteHygienicTemplate(el, qqDepth, hygMap, tempCounter, tempBinds);
+        if (next !== el) changed = true;
+        return next;
+      });
+      return changed ? ADict.fromLiteralForms(forms, node.location) : node;
+    }
+    if (node instanceof APair) {
+      if (node.car instanceof ASymbol && !(node.car instanceof AKeywordSymbol)) {
+        const headLit = node.car.literal();
+        if (
+          (headLit === "unquote" || headLit === "unquote-splicing") &&
+          node.cdr instanceof APair &&
+          node.cdr.cdr instanceof ANil
+        ) {
+          const nextInner = rewriteHygienicTemplate(node.cdr.car, qqDepth - 1, hygMap, tempCounter, tempBinds);
+          return nextInner === node.cdr.car ? node : new APair(node.car, new APair(nextInner, nil));
+        }
+        if (headLit === "quasiquote" && node.cdr instanceof APair && node.cdr.cdr instanceof ANil) {
+          const nextCar = rewriteHygienicTemplate(node.car, qqDepth, hygMap, tempCounter, tempBinds);
+          const nextInner = rewriteHygienicTemplate(node.cdr.car, qqDepth + 1, hygMap, tempCounter, tempBinds);
+          return nextCar === node.car && nextInner === node.cdr.car
+            ? node
+            : new APair(nextCar, new APair(nextInner, nil));
+        }
+      }
+      const nextCar = rewriteHygienicTemplate(node.car, qqDepth, hygMap, tempCounter, tempBinds);
+      const nextCdr = rewriteHygienicTemplate(node.cdr, qqDepth, hygMap, tempCounter, tempBinds);
+      return nextCar === node.car && nextCdr === node.cdr ? node : new APair(nextCar, nextCdr);
+    }
+    return node;
+  }
+
   // Evaluate + bind sequentially. Lambda forms pre-evaluated as one batch (shared RunContext);
   // eager entries interleaved evaluate-then-bindTarget.
+  const hygByDef = new Map<DefineSyntaxSymbolDef, { hygMap: Map<string, ASymbol>; source: string }>();
+  const hygCounter: TempCounter = { next: 0 };
+  const hygTempBinds = new Map<string, ASymbol>();
+  for (const [, def] of entries) {
+    if (def.kind === "define-syntax" && def.hygienic !== undefined && def.hygienic.length > 0) {
+      const hygMap = new Map<string, ASymbol>();
+      for (const name of def.hygienic) hygMap.set(name, gensym(name));
+      const rewritten = rewriteHygienicTemplate(parsedByDef.get(def)!, 0, hygMap, hygCounter, hygTempBinds);
+      hygByDef.set(def, { hygMap, source: writeForm(rewritten) });
+    }
+  }
+  let evalScope: SchemeEnv = scope;
+  if (hygTempBinds.size > 0 && scope instanceof ResolvingAmbient) {
+    const child = scope.child("define-bake-hyg") as EnvWithInternals<ResolvingAmbient>;
+    for (const [tmpName, g] of hygTempBinds) {
+      child.bind(tmpName, g);
+    }
+    evalScope = child;
+  }
+
+  const bodySourceFor = (def: DefineSymbolDef | DefineSyntaxSymbolDef): string =>
+    def.kind === "define-syntax" ? (hygByDef.get(def)?.source ?? def.body) : def.body;
+
   const lambdaValueByDef = new Map<DefineSymbolDef | DefineSyntaxSymbolDef, unknown>();
   const counter: TempCounter = { next: 0 };
   {
     const lambdaEntries = entries.filter(([, def]) => isLambdaForm(parsedByDef.get(def)!));
     const lambdaValues = await evaluateBodies(
-      scope,
+      evalScope,
       evalScheme,
       counter,
-      lambdaEntries.map(([, def]) => def.body),
+      lambdaEntries.map(([, def]) => bodySourceFor(def)),
     );
     for (let i = 0; i < lambdaEntries.length; i++) lambdaValueByDef.set(lambdaEntries[i][1], lambdaValues[i]);
   }
+  const deferredHygiene: { verb: string; macro: Macro; hygMap: Map<string, ASymbol> }[] = [];
   for (const [verb, def] of entries) {
     const value = lambdaValueByDef.has(def)
       ? lambdaValueByDef.get(def)
-      : await evaluateBody(scope, evalScheme, counter, def.body);
+      : await evaluateBody(evalScope, evalScheme, counter, bodySourceFor(def));
     if (def.kind === "define-syntax") {
-      bindTarget(def).set(verb, buildMacro(verb, def, value));
+      if (value instanceof Syntax) {
+        value.macroAttribute = def.macroAttribute;
+        value.__name__ = verb;
+        stampSyntaxContract(value, def);
+        bindTarget(def).set(verb, value);
+        continue;
+      }
+      const macro = buildMacro(verb, def, value);
+      stampSyntaxContract(macro, def);
+      const hygInfo = hygByDef.get(def);
+      if (hygInfo !== undefined) {
+        deferredHygiene.push({ verb, macro, hygMap: hygInfo.hygMap });
+      }
+      bindTarget(def).set(verb, macro);
       continue;
     }
     if (!def.callable) {
-      if (def.validate) z.decode(def.out, [value]);
+      if (def.validate) decodeDefineOutput(def, [value]);
       bindTarget(def).set(verb, value);
       continue;
     }
     const proc = buildDefineProcedure(verb, def, value, derivedRoleByVerb.get(verb) ?? "pipe");
     bindTarget(def).set(verb, proc);
+  }
+  for (const { verb, macro, hygMap } of deferredHygiene) {
+    const hygieneBindings: Record<symbol, AmbientValue> = Object.create(null);
+    for (const [name, g] of hygMap) {
+      const resolved = name === verb ? macro : scope.get(name, { throwError: false });
+      if (resolved !== undefined) {
+        hygieneBindings[g.__name__ as symbol] = resolved as AmbientValue;
+      }
+    }
+    macro.__hygiene__ = hygieneBindings;
   }
 }

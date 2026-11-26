@@ -18,6 +18,7 @@ import { EnvCapability } from "../../common/capability.js";
 import dedent from "dedent";
 import { is_callable_value } from "../../values/value-guards.js";
 import { AExact } from "../../values/primitives/AExact.js";
+import { AKeywordSymbol } from "../../values/primitives/ASymbol.js";
 import polyglot from "../polyglot/polyglot.js";
 import equality from "../r7rs/equality.js";
 import lists from "../r7rs/lists.js";
@@ -134,7 +135,12 @@ export default EnvCapability.define("scheme/srfi-235", {
         },
         function (fn) {
           // Natives aren't validated at runtime, so a bare host fn can still land here.
-          const min = is_callable_value(fn) ? fn.arity.min : (fn as (...args: unknown[]) => unknown).length;
+          const raw: unknown = fn;
+          const min = is_callable_value(raw)
+            ? raw.arity.min
+            : raw instanceof AKeywordSymbol
+              ? 0
+              : (raw as (...args: unknown[]) => unknown).length;
           return new AExact(min);
         },
       ),

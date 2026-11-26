@@ -14,7 +14,8 @@ import { CONSTANT_CTX, type RunContext } from "../../run/RunContext.js";
 import { makeCallCtx } from "../../run/CallCtx.js";
 import { applyCallback, type ACallable } from "./ACallable.js";
 import { is_false, is_promise } from "../../values/value-guards.js";
-import { promise_all } from "../../utils/promises.js";
+import { maybeThen, promise_all } from "../../utils/promises.js";
+import type { MaybePromise } from "../../types/utility.js";
 import { AValue, EMPTY_PROVENANCE, mergeProvenance } from "./AValue.js";
 import { egressContainerProxy } from "../../membrane/egress-proxy.js";
 import { ANil, nil } from "./ANil.js";
@@ -24,7 +25,7 @@ import { type SeenMap, structuralEqual } from "../structural-equal.js";
 import type { MembraneExit, SchemeValue } from "../types.js";
 // op-helpers imports AVector back — both directions are function-body only, so the cycle
 // never bites at module-eval.
-import { deriveSortCompare, withInputProvenance } from "../op-helpers.js";
+import { sortValues, withInputProvenance } from "../op-helpers.js";
 import { reStampChild } from "./deep-restamp.js";
 import { APair } from "./APair.js";
 import { ASymbol } from "./ASymbol.js";
@@ -40,29 +41,23 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
    *  R7RS constants and constructed vectors. Reader-minted only. */
   evalElements = false;
 
+  /** Optional hygienic constructor symbol (`#:vector`) stamped by macro transcription. */
+  lowerCtor?: ASymbol;
+  declare readonly origin: AVector<T>;
+
   constructor(
     /** Element payload — public but dunder-named: read-only; mutation constructs a fresh vector. */
     public readonly __vector__: readonly T[],
     provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
     location?: SourceLocation,
+    origin?: AVector<T>,
   ) {
     super(provenance, location);
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   get length(): number {
     return this.__vector__.length;
-  }
-
-  static isVector(x: unknown): x is AVector {
-    return x instanceof AVector;
-  }
-
-  ref(i: number): SchemeValue {
-    return this.__vector__[i];
-  }
-
-  copy(start = 0, end = this.__vector__.length): AVector {
-    return new AVector(this.__vector__.slice(start, end));
   }
 
   // R9 lazy egress — ONE method, keyed on `exit`. Bare: per-box identity.
@@ -85,9 +80,10 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   }
 
   withProvenance(p: ReadonlySet<number>): AVector {
-    const v = new AVector(this.__vector__, p, this.location);
+    const v = new AVector(this.__vector__, p, this.location, this.origin);
     // Same-identity re-stamp: a `[…]` literal node stays a `[…]` literal node.
     v.evalElements = this.evalElements;
+    if (this.lowerCtor !== undefined) v.lowerCtor = this.lowerCtor;
     return v;
   }
 
@@ -103,19 +99,25 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
       this.__vector__.map((el) => reStampChild(el, ctx, p, seen)),
       // UNION, not replace — crossing ADDS its origin.
       mergeProvenance(this.provenance, p),
+      undefined,
+      this.origin,
     );
   }
 
-  // Code-position lowering: `[…]` reader-literal lowers ONCE, cached, to `(vector …)`.
+  // Code-position lowering: `[…]` reader-literal lowers ONCE, cached, to `(vector …)`
+  // (or `(#:vector …)` when hygienically stamped by a macro expander).
   // `#(…)` and constructed vectors answer null.
   ["arrival/tagless-final/lower"](): APair<SchemeValue, SchemeValue> | null {
     if (!this.evalElements) return null;
     let lowered = LOWERED_LITERAL.get(this);
     if (lowered === undefined) {
-      lowered = APair.fromArray(CONSTANT_CTX, [new ASymbol("vector"), ...this.__vector__], false) as APair<
-        SchemeValue,
-        SchemeValue
-      >;
+      let form = APair.fromArray(
+        CONSTANT_CTX,
+        [this.lowerCtor ?? new ASymbol("vector"), ...this.__vector__],
+        false,
+      ) as APair<SchemeValue, SchemeValue>;
+      if (this.location !== undefined) form = form.withLocation(this.location);
+      lowered = form;
       LOWERED_LITERAL.set(this, lowered);
     }
     return lowered;
@@ -237,10 +239,10 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
 
   // Structure-preserving sort — LENGTH-PRESERVING, PROXIED stamp (must agree with APair).
   // Comparator is ACallable when supplied.
-  ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): AVector {
-    const out = [...this.__vector__];
-    out.sort(deriveSortCompare(comparator, runCtx));
-    return withInputProvenance(runCtx, [this], new AVector(out));
+  ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AVector> {
+    return maybeThen(sortValues(this.__vector__, comparator, runCtx), (sorted) =>
+      withInputProvenance(runCtx, [this], new AVector(sorted)),
+    );
   }
 
   // Prefix — SAME-KIND, LENGTH-CHANGING (PROVENANCED fresh). `n` clamped into [0, length].

@@ -267,7 +267,7 @@ export function referencedNames(grammar: Grammar): ReadonlySet<string> {
 }
 
 export function matchGrammar(grammar: Grammar, input: string): MatchResult {
-  const src = input.replaceAll("\r", "");
+  const src = input;
   const n = src.length;
   const memo = new Map<string, number | null>();
 

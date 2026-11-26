@@ -4,36 +4,39 @@
 // runtime-enforced mutation guard.
 // Lineage: R7RS-small §6.7 strings; Setoid + Functor/Semigroup/Monoid/Applicative are Fantasy Land.
 import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
-import type { ANumeric } from "../numbers.js";
 import { ACharacter } from "./ACharacter.js";
-import { withInputProvenance } from "../op-helpers.js";
-import type { RunContext } from "../../run/RunContext.js";
-import type { SourceLocation } from "../../errors.js";
+import { applyCallback, type ACallable } from "./ACallable.js";
+import { charValue, withInputProvenance } from "../op-helpers.js";
+import { is_promise } from "../value-guards.js";
+import { makeCallCtx } from "../../run/CallCtx.js";
+import { CONSTANT_CTX, type RunContext } from "../../run/RunContext.js";
+import { strictGate, type SourceLocation } from "../../errors.js";
+import { promise_all } from "../../utils/promises.js";
+import type { MaybePromise } from "../../types/utility.js";
+import type { SchemeValue } from "../types.js";
 
 type StringLike = string | AString | { valueOf(): string };
-type NumberLike = number | ANumeric | { valueOf(): number };
 
 export class AString extends AValue {
   readonly kind = "string" as const;
 
   __string__: string;
+  declare readonly origin: AString;
 
   constructor(
     string: ACharacter[] | StringLike,
     provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
     location?: SourceLocation,
+    origin?: AString,
   ) {
     super(provenance, location);
     this.__string__ = Array.isArray(string) ? string.map((x) => x.toString()).join("") : string.valueOf();
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   get length(): number {
     // R7RS strings are sequences of Unicode code points, not UTF-16 code units.
     return [...this.__string__].length;
-  }
-
-  static isString(x: unknown): x is AString | string {
-    return x instanceof AString || typeof x === "string";
   }
 
   // Monoid — empty string is identity for append. No-arg static has no crossing to derive a live ctx from.
@@ -53,36 +56,14 @@ export class AString extends AValue {
     }
   }
 
-  serialize(): string {
-    return this.valueOf();
-  }
-
   freeze(): void {
-    const string = this.__string__;
-    delete (this as Partial<AString>).__string__;
     Object.defineProperty(this, "__string__", {
-      value: string,
+      value: this.__string__,
       // Non-configurable + non-writable — frozen string literals are immutable per R7RS §6.7.
       configurable: false,
       writable: false,
       enumerable: true,
     });
-  }
-
-  get(n: NumberLike): string {
-    return [...this.__string__][typeof n === "number" ? n : n.valueOf()];
-  }
-
-  cmp(string: StringLike): number {
-    const a = this.valueOf();
-    const b = string.valueOf();
-    if (a < b) {
-      return -1;
-    } else if (a === b) {
-      return 0;
-    } else {
-      return 1;
-    }
   }
 
   // Setoid — REPRESENTATION-BLIND: boxed AString equals both another AString of the same
@@ -99,10 +80,29 @@ export class AString extends AValue {
     return other instanceof AString && this.__string__ <= other.__string__;
   }
 
-  // Functor — map over characters by code point. SYNC; no reduce/filter (keeps fl-interop
-  // from routing strings through async sequence dispatch).
-  ["arrival/tagless-final/map"](f: (char: string) => string): AString {
-    return new AString([...this.__string__].map(f).join(""));
+  // Functor — map over characters by code point. Supports both bare JS unary mappers
+  // (for algebra laws) and Scheme ACallable with loose/strict gating + provenance.
+  ["arrival/tagless-final/map"](
+    fn: ACallable | ((char: string) => string),
+    runCtx: RunContext = CONSTANT_CTX,
+  ): MaybePromise<AString> {
+    if (typeof fn === "function") {
+      return withInputProvenance(runCtx, [this], new AString([...this.__string__].map(fn).join("")));
+    }
+    strictGate(runCtx, {
+      op: "map",
+      rule: "R7RS `map` operates on lists; a string is not a list",
+      alternative: "use `string-map` for strings",
+    });
+    const coerceChar = (v: SchemeValue): string =>
+      v instanceof ACharacter ? v.__char__ : v instanceof AString ? v.__string__ : charValue(v);
+    const results = [...this.__string__].map((ch) => applyCallback(fn, [new ACharacter(ch)], makeCallCtx(runCtx)));
+    if (results.some(is_promise)) {
+      return (promise_all(results) as Promise<SchemeValue[]>).then((resolved) =>
+        withInputProvenance(runCtx, [this], new AString(resolved.map(coerceChar).join(""))),
+      );
+    }
+    return withInputProvenance(runCtx, [this], new AString((results as SchemeValue[]).map(coerceChar).join("")));
   }
 
   // Element-count — code-point length. Characters carry no element ids, so this carries
@@ -114,18 +114,6 @@ export class AString extends AValue {
 
   ["arrival/tagless-final/concat"](other: AString): AString {
     return new AString(this.__string__ + other.valueOf());
-  }
-
-  lower(): AString {
-    return new AString(this.__string__.toLowerCase());
-  }
-
-  upper(): AString {
-    return new AString(this.__string__.toUpperCase());
-  }
-
-  clone(): AString {
-    return new AString(this.valueOf());
   }
 
   valueOf(): string {
@@ -145,30 +133,6 @@ export class AString extends AValue {
   }
 
   withProvenance(p: ReadonlySet<number>): AString {
-    return new AString(this.__string__, p, this.location);
+    return new AString(this.__string__, p, this.location, this.origin);
   }
 }
-{
-  const ignore = new Set(["length", "constructor"]);
-  const _keys = Object.getOwnPropertyNames(String.prototype).filter((name) => {
-    return !ignore.has(name);
-  });
-  const wrap = (fn: (...args: unknown[]) => unknown) =>
-    function (this: AString, ...args: unknown[]) {
-      return fn.apply(this.__string__, args);
-    };
-  // Irreducible reflection bridges: indexes String.prototype by a runtime key and writes
-  // onto AString.prototype. `typeof` keeps the graft to callables.
-  const proto = AString.prototype as unknown as Record<string, unknown>;
-  const strProto = String.prototype as unknown as Record<string, unknown>;
-  for (const key of _keys) {
-    const fn = strProto[key];
-    if (typeof fn === "function") proto[key] = wrap(fn as (...args: unknown[]) => unknown);
-  }
-}
-
-// INTEROP BOUNDARY: the loop grafts String.prototype methods as OWN enumerable properties.
-// accessMember's fast path returns own props without boundary checks; symbol-to-field
-// resolution would otherwise expose the whole surface. The nominal FAMILY RULE in
-// interop-access.ts (`instanceof AValue`) blocks inherited surface on the prototype walk.
-// Own properties remain accessible (grafted methods are own — intended API).

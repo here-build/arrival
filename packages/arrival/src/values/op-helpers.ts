@@ -11,7 +11,16 @@ import invariant from "tiny-invariant";
 import { CONSTANT_CTX, type RunContext } from "../run/RunContext.js";
 import { makeCallCtx, type CallCtx } from "../run/CallCtx.js";
 import { ACallable, applyCallback } from "./primitives/ACallable.js";
-import { currentRegionScope, recordHostScheduleVerdict } from "../membrane/region-scope.js";
+import {
+  closeRegionScope,
+  currentRegionScope,
+  openRegionScope,
+  recordHostScheduleVerdict,
+  type RegionScope,
+} from "../membrane/region-scope.js";
+import type { InvocationLike } from "../membrane/rosetta.js";
+import type { MaybePromise } from "../types/utility.js";
+import { maybeThen } from "../utils/promises.js";
 
 import { AValue, EMPTY_PROVENANCE, unionProvenance } from "./primitives/AValue.js";
 import { type ABool, schemeFalse, schemeTrue } from "./primitives/ABool.js";
@@ -178,58 +187,140 @@ export function deriveOrd(sym: "<" | ">" | "<=" | ">="): (this: CallCtx, ...args
 const describeOrdElement = (v: unknown): string =>
   v instanceof AValue ? v.kind : v === null || v === undefined ? String(v) : Array.isArray(v) ? "array" : typeof v;
 
-/** Derive JS Array.sort comparator for every primitive's `arrival/tagless-final/sort`.
- *  • No comparator → operand's OWN total order via `lte`; element lacking lte throws.
- *  • Comparator present → number comparator used DIRECTLY, else SRFI-95 `less?`.
- *    Number branch REQUIRED: reading number through `!is_false` mis-orders. */
-export function deriveSortCompare(
+function defaultSortCompare(a: SchemeValue, b: SchemeValue): number {
+  const nilCmp = nilOrderCompare(a, b);
+  if (nilCmp !== undefined) return nilCmp;
+  if (!isOrd(a)) throw new ComparatorRequiredError(describeOrdElement(a));
+  if (!isOrd(b)) throw new ComparatorRequiredError(describeOrdElement(b));
+  const aLE = lte(a, b);
+  const bLE = lte(b, a);
+  return aLE ? (bLE ? 0 : -1) : bLE ? 1 : 0;
+}
+
+function toSortVerdict(
+  v: SchemeValue,
+  a: SchemeValue,
+  b: SchemeValue,
+  call: (x: SchemeValue, y: SchemeValue) => MaybePromise<SchemeValue>,
+): MaybePromise<number> {
+  if (typeof v === "number") return v;
+  if (v instanceof AExact || v instanceof AInexact) return Number(v.valueOf());
+  if (!is_false(v)) return -1;
+  return maybeThen(call(b, a), (rv) => (is_false(rv) ? 0 : 1));
+}
+
+function mergeSorted(
+  left: readonly SchemeValue[],
+  right: readonly SchemeValue[],
+  comparePair: (a: SchemeValue, b: SchemeValue) => MaybePromise<number>,
+): MaybePromise<SchemeValue[]> {
+  const out: SchemeValue[] = [];
+  let i = 0;
+  let j = 0;
+  const step = (): MaybePromise<SchemeValue[]> => {
+    while (i < left.length && j < right.length) {
+      const l = left[i]!;
+      const r = right[j]!;
+      const verdict = comparePair(l, r);
+      if (is_promise(verdict)) {
+        return verdict.then((v) => {
+          if (v <= 0) {
+            out.push(l);
+            i++;
+          } else {
+            out.push(r);
+            j++;
+          }
+          return step();
+        });
+      }
+      if (verdict <= 0) {
+        out.push(l);
+        i++;
+      } else {
+        out.push(r);
+        j++;
+      }
+    }
+    while (i < left.length) out.push(left[i++]!);
+    while (j < right.length) out.push(right[j++]!);
+    return out;
+  };
+  return step();
+}
+
+function mergeSortRange(
+  items: readonly SchemeValue[],
+  start: number,
+  end: number,
+  comparePair: (a: SchemeValue, b: SchemeValue) => MaybePromise<number>,
+): MaybePromise<SchemeValue[]> {
+  const len = end - start;
+  if (len <= 1) return len === 1 ? [items[start]!] : [];
+  const mid = start + (len >> 1);
+  return maybeThen(mergeSortRange(items, start, mid, comparePair), (left) =>
+    maybeThen(mergeSortRange(items, mid, end, comparePair), (right) => mergeSorted(left, right, comparePair)),
+  );
+}
+
+/**
+ * Stable sort for every primitive's `arrival/tagless-final/sort`:
+ * • No comparator → operand's OWN total order via `lte` (synchronous fast path).
+ * • Comparator present → async-aware stable merge sort (supports sync native
+ *   comparators AND async Scheme lambda / Rosetta comparators) while recording
+ *   host-schedule comparator verdicts under the active or owned `RegionScope`.
+ */
+export function sortValues(
+  items: readonly SchemeValue[],
   comparator: ACallable | undefined,
   runCtx: RunContext,
-): (a: SchemeValue, b: SchemeValue) => number {
-  if (comparator !== undefined && comparator !== null) {
-    // Comparator is a callable VALUE — invoke through the seam, not bare fn.
-    // runCtx threaded for ctx-honesty. Region-scope host-schedule wiring is separate
-    // (order-attribution); this only closes the metering gap.
-    const call = (a: SchemeValue, b: SchemeValue) => applyCallback(comparator, [a, b], makeCallCtx(runCtx));
-    // Host-schedule: sort's comparator verdict SEQUENCE is the record.
-    // Element ordinals fall back to comparator CALL ORDER (Array.sort carries no index).
-    let callOrdinal = 0;
-    return (a, b) => {
-      const v = call(a, b);
-      // Lambda comparator settles as a Promise — none of the verdict branches recognize it,
-      // so the is_false fallthrough would mint constant -1 (silent reverse-sort). Door instead.
-      if (is_promise(v)) {
-        throw attachOffendingValue(
-          new TypeError(
-            "sort: a lambda comparator is not supported yet (its result resolves " +
-              "asynchronously) — use a native comparator directly, e.g. `(sort xs <)`, " +
-              "or sort by a derived key instead of comparing with a lambda.",
-          ),
-          v,
-        );
-      }
-      let verdict: number;
-      if (typeof v === "number") verdict = v;
-      else if (v instanceof AExact || v instanceof AInexact) verdict = Number(v.valueOf());
-      else verdict = is_false(v) ? (is_false(call(b, a)) ? 0 : 1) : -1;
-
-      const scope = currentRegionScope();
-      if (scope !== undefined) {
-        recordHostScheduleVerdict(scope, [callOrdinal], [callOrdinal + 1], verdict);
-        callOrdinal++;
-      }
-      return verdict;
-    };
+): MaybePromise<SchemeValue[]> {
+  if (items.length <= 1) return [...items];
+  if (comparator === undefined || comparator === null) {
+    return [...items].sort(defaultSortCompare);
   }
-  return (a, b) => {
-    const nilCmp = nilOrderCompare(a, b);
-    if (nilCmp !== undefined) return nilCmp;
-    if (!isOrd(a)) throw new ComparatorRequiredError(describeOrdElement(a));
-    if (!isOrd(b)) throw new ComparatorRequiredError(describeOrdElement(b));
-    const aLE = lte(a, b);
-    const bLE = lte(b, a);
-    return aLE ? (bLE ? 0 : -1) : bLE ? 1 : 0;
+  const existingScope = currentRegionScope();
+  const ownedScope: RegionScope | undefined =
+    existingScope === undefined ? openRegionScope({ runCtx, dynSite: undefined }) : undefined;
+  const scope = existingScope ?? ownedScope;
+  const callCtx = makeCallCtx(runCtx, scope?.dynSite as InvocationLike | undefined);
+  const call = (x: SchemeValue, y: SchemeValue): MaybePromise<SchemeValue> =>
+    applyCallback(comparator, [x, y], callCtx);
+  let callOrdinal = 0;
+
+  const comparePair = (a: SchemeValue, b: SchemeValue): MaybePromise<number> => {
+    const ord = callOrdinal;
+    callOrdinal += 2;
+    return maybeThen(
+      maybeThen(call(a, b), (v) => toSortVerdict(v, a, b, call)),
+      (verdict) => {
+        if (scope !== undefined) {
+          recordHostScheduleVerdict(scope, [ord], [ord + 1], verdict);
+        }
+        return verdict;
+      },
+    );
   };
+
+  try {
+    const sorted = mergeSortRange(items, 0, items.length, comparePair);
+    if (is_promise(sorted)) {
+      return sorted.finally(() => {
+        if (ownedScope !== undefined) closeRegionScope(ownedScope);
+      });
+    }
+    if (ownedScope !== undefined) closeRegionScope(ownedScope);
+    return sorted;
+  } catch (error) {
+    if (ownedScope !== undefined) {
+      try {
+        closeRegionScope(ownedScope);
+      } catch {
+        // Preserve the comparator error that aborted sorting.
+      }
+    }
+    throw error;
+  }
 }
 
 // Numeric coercion into AExact/AInexact tower

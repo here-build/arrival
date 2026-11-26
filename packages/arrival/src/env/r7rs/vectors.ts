@@ -21,7 +21,6 @@
 
 import dedent from "dedent";
 import { applyCallback } from "../../values/primitives/ACallable.js";
-import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { withContractFields } from "../../common/symbols/_bake.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { theVoid } from "../../values/primitives/AVoid.js";
@@ -44,6 +43,7 @@ import {
 } from "../../values/op-helpers.js";
 import { sliceRange, to_array } from "../pack-helpers.js";
 
+import { type } from "../../membrane/typecheck.js";
 import { EnvCapability } from "../../common/capability.js";
 import { attachOffendingValue } from "../../errors.js";
 import { tf } from "../../values/tagless-final.js";
@@ -79,7 +79,7 @@ export default EnvCapability.define("scheme/vectors", {
         const arr = Array.from({ length: len }, () => slot);
         // Boxed into SchemeVector so the container carries provenance and hosts
         // algebra instances. Elements (if AValues) still carry their own provenance.
-        return withInputProvenance(this.runCtx, [fill], new AVector(arr));
+        return withInputProvenance(this.runCtx, fill === undefined ? [k] : [k, fill], new AVector(arr));
       },
     ),
 
@@ -150,7 +150,7 @@ export default EnvCapability.define("scheme/vectors", {
         `,
       },
       function (vec) {
-        return new AExact(asVector(vec, "vector-length").length);
+        return withInputProvenance(this.runCtx, [vec], new AExact(asVector(vec, "vector-length").length));
       },
     ),
 
@@ -207,8 +207,8 @@ export default EnvCapability.define("scheme/vectors", {
       function (vec, start, end) {
         const arr = asVector(vec, "vector->list");
         const { start: s, end: e } = sliceRange("vector->list", arr.length, start, end, "vector");
-        // vec is unknown (asVector accepts raw arrays); CONSTANT_CTX — AValue carries no per-value ctx.
-        return APair.fromArray(CONSTANT_CTX, arr.slice(s, e));
+        const inputs = [vec, ...(start === undefined ? [] : [start]), ...(end === undefined ? [] : [end])];
+        return withInputProvenance(this.runCtx, inputs, APair.fromArray(this.runCtx, arr.slice(s, e)));
       },
     ),
 
@@ -244,11 +244,19 @@ export default EnvCapability.define("scheme/vectors", {
         const arr = asVector(vec, "vector->string");
         const { start: s, end: e } = sliceRange("vector->string", arr.length, start, end, "vector");
         let result = "";
+        const used: SchemeValue[] = [vec];
         for (let i = s; i < e; i++) {
           const ch = arr[i];
-          result += ch instanceof ACharacter ? charValue(ch) : String(ch);
+          if (!(ch instanceof ACharacter)) {
+            throw attachOffendingValue(
+              new TypeError(`vector->string: expected character element at index ${i}, got ${type(ch)}`),
+              ch,
+            );
+          }
+          result += charValue(ch);
+          used.push(ch);
         }
-        return withInputProvenance(this.runCtx, [vec], new AString(result));
+        return withInputProvenance(this.runCtx, used, new AString(result));
       },
     ),
 
@@ -266,11 +274,12 @@ export default EnvCapability.define("scheme/vectors", {
         // Code points, not UTF-16 units — the same indexing string-length/string-ref use.
         const chars = [...stringValue(str)];
         const { start: s, end: e } = sliceRange("string->vector", chars.length, start, end, "string");
+        const inputs = [str, ...(start === undefined ? [] : [start]), ...(end === undefined ? [] : [end])];
         const result: SchemeValue[] = [];
         for (let i = s; i < e; i++) {
-          result.push(new ACharacter(chars[i]));
+          result.push(withInputProvenance(this.runCtx, inputs, new ACharacter(chars[i])));
         }
-        return withInputProvenance(this.runCtx, [str], new AVector(result));
+        return withInputProvenance(this.runCtx, inputs, new AVector(result));
       },
     ),
 

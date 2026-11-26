@@ -275,6 +275,7 @@ export default EnvCapability.define("scheme/polyglot", {
       // so this binds exactly that. A CONSTANT define: the contract is the single
       // value schema `z.nil`, validated once at bake.
       nil: symbol.define`nil: the polyglot alias for the empty list '() (the ANil singleton)`(z.nil, `'()`),
+      null: symbol.define`null: the JSON/polyglot alias for the empty list '() (the ANil singleton)`(z.nil, `'()`),
 
       // ═══════════════════════════════════════════════════════════════════════════
       // STRING FOLDS — display concat + sep-first join (shared, not dialect-only)

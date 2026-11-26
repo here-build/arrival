@@ -42,26 +42,21 @@ export class ABytevector extends AValue {
   readonly kind = "bytevector" as const;
 
   readonly __bytevector__: Uint8Array;
+  declare readonly origin: ABytevector;
 
-  constructor(source: BytevectorSource, provenance: ReadonlySet<number> = EMPTY_PROVENANCE, location?: SourceLocation) {
+  constructor(
+    source: BytevectorSource,
+    provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
+    location?: SourceLocation,
+    origin?: ABytevector,
+  ) {
     super(provenance, location);
     this.__bytevector__ = toUint8(source);
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   get length(): number {
     return this.__bytevector__.byteLength;
-  }
-
-  static isBytevector(x: unknown): x is ABytevector {
-    return x instanceof ABytevector;
-  }
-
-  ref(i: number): number {
-    return this.__bytevector__[i];
-  }
-
-  copy(start = 0, end = this.__bytevector__.byteLength): ABytevector {
-    return new ABytevector(this.__bytevector__.slice(start, end));
   }
 
   // Membrane unwrap (membrane.ts toJS, TO_JS protocol): a boxed bytevector
@@ -75,7 +70,7 @@ export class ABytevector extends AValue {
   }
 
   withProvenance(p: ReadonlySet<number>): ABytevector {
-    return new ABytevector(this.__bytevector__, p, this.location);
+    return new ABytevector(this.__bytevector__, p, this.location, this.origin);
   }
 
   // Print protocol — R7RS external repr `#u8(byte …)` (bytes are raw numbers, no

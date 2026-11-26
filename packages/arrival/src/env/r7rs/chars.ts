@@ -15,8 +15,7 @@ import invariant from "tiny-invariant";
 
 import { type Impl, withContractFields } from "../../common/symbols/_bake.js";
 import type * as Z from "../../common/scheme-zod/index.js";
-import { charValue, coerceNumeric, deriveOrd, schemeBool as bool } from "../../values/op-helpers.js";
-import { schemeFalse, schemeTrue } from "../../values/primitives/ABool.js";
+import { charValue, coerceNumeric, deriveOrd, mintVerdict, withInputProvenance } from "../../values/op-helpers.js";
 import { AInexact } from "../../values/primitives/AInexact.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
@@ -35,10 +34,14 @@ function foldChar(c: string): string {
  *  adjacent pair of folded characters. Typed by their shared contract. */
 function ciOrder(holds: (a: string, b: string) => boolean): Impl<[], [typeof Z.boolean], typeof Z.char, "scheme"> {
   return function (...chars) {
+    let verdict = true;
     for (let i = 0; i < chars.length - 1; i++) {
-      if (!holds(foldChar(charValue(chars[i])), foldChar(charValue(chars[i + 1])))) return schemeFalse;
+      if (!holds(foldChar(charValue(chars[i])), foldChar(charValue(chars[i + 1])))) {
+        verdict = false;
+        break;
+      }
     }
-    return schemeTrue;
+    return mintVerdict(this.runCtx, chars, verdict);
   };
 }
 
@@ -57,9 +60,13 @@ export default EnvCapability.define("scheme/chars", {
     "char=?": symbol.native`char=?: typed equivalence over characters`(
       { input: [], inputRest: z.char, output: [z.boolean] },
       function (...chars) {
-        if (chars.length < 2) return schemeTrue;
+        if (chars.length < 2) return mintVerdict(this.runCtx, chars, true);
         const first = charValue(chars[0]);
-        return bool(chars.slice(1).every((c) => charValue(c) === first));
+        return mintVerdict(
+          this.runCtx,
+          chars,
+          chars.slice(1).every((c) => charValue(c) === first),
+        );
       },
     ),
 
@@ -85,9 +92,13 @@ export default EnvCapability.define("scheme/chars", {
     "char-ci=?": symbol.native`char-ci=?: case-insensitive character equivalence`(
       { input: [], inputRest: z.char, output: [z.boolean] },
       function (...chars) {
-        if (chars.length < 2) return schemeTrue;
+        if (chars.length < 2) return mintVerdict(this.runCtx, chars, true);
         const first = foldChar(charValue(chars[0]));
-        return bool(chars.slice(1).every((c) => foldChar(charValue(c)) === first));
+        return mintVerdict(
+          this.runCtx,
+          chars,
+          chars.slice(1).every((c) => foldChar(charValue(c)) === first),
+        );
       },
     ),
 
@@ -121,16 +132,12 @@ export default EnvCapability.define("scheme/chars", {
       { input: [z.char], output: [z.boolean] },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
-        switch (unicodeProperties.getCategory(cp)) {
-          case "Lu":
-          case "Ll":
-          case "Lt":
-          case "Lm":
-          case "Lo":
-            return schemeTrue;
-          default:
-            return schemeFalse;
-        }
+        const cat = unicodeProperties.getCategory(cp);
+        return mintVerdict(
+          this.runCtx,
+          [char],
+          cat === "Lu" || cat === "Ll" || cat === "Lt" || cat === "Lm" || cat === "Lo",
+        );
       },
     ),
 
@@ -139,26 +146,15 @@ export default EnvCapability.define("scheme/chars", {
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
         // Number categories: Nd (decimal digit), Nl (letter number), No (other).
-        // A bare `isDigit` matches only Nd, misclassifying CJK and Roman
-        // numerals (Nl).
-        switch (unicodeProperties.getCategory(cp)) {
-          case "Nd":
-          case "Nl":
-          case "No":
-            return schemeTrue;
-          default:
-            return schemeFalse;
-        }
+        const cat = unicodeProperties.getCategory(cp);
+        return mintVerdict(this.runCtx, [char], cat === "Nd" || cat === "Nl" || cat === "No");
       },
     ),
 
     "char-whitespace?": symbol.native`char-whitespace?: #t iff the character is whitespace`(
       { input: [z.char], output: [z.boolean] },
       function (char) {
-        // JS \s ≈ Unicode White_Space property — covers ASCII tab/LF/CR/space
-        // plus the Z* categories (Zs/Zl/Zp) plus a few format chars. Closer to
-        // R7RS than getCategory alone (which would miss tab/LF as Cc).
-        return bool(/^\s$/.test(charValue(char)));
+        return mintVerdict(this.runCtx, [char], /^\s$/.test(charValue(char)));
       },
     ),
 
@@ -166,7 +162,7 @@ export default EnvCapability.define("scheme/chars", {
       { input: [z.char], output: [z.boolean] },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
-        return bool(unicodeProperties.getCategory(cp) === "Lu");
+        return mintVerdict(this.runCtx, [char], unicodeProperties.getCategory(cp) === "Lu");
       },
     ),
 
@@ -174,7 +170,7 @@ export default EnvCapability.define("scheme/chars", {
       { input: [z.char], output: [z.boolean] },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
-        return bool(unicodeProperties.getCategory(cp) === "Ll");
+        return mintVerdict(this.runCtx, [char], unicodeProperties.getCategory(cp) === "Ll");
       },
     ),
 
@@ -183,26 +179,38 @@ export default EnvCapability.define("scheme/chars", {
       function (char) {
         const c = charValue(char);
         const codePoint = c.codePointAt(0)!;
-        if (!unicodeProperties.isDigit(codePoint)) return schemeFalse;
+        if (!unicodeProperties.isDigit(codePoint)) return mintVerdict(this.runCtx, [char], false);
         const numericValue = unicodeProperties.getNumericValue(codePoint);
-        if (numericValue === null) return schemeFalse;
+        if (numericValue === null) return mintVerdict(this.runCtx, [char], false);
         // The scheme face of the numeric arm: exact for integers (digits), inexact for the
         // rare fractional numeric values (vulgar-fraction No characters).
-        return Number.isInteger(numericValue) ? new AExact(numericValue) : new AInexact(numericValue);
+        return withInputProvenance(
+          this.runCtx,
+          [char],
+          Number.isInteger(numericValue) ? new AExact(numericValue) : new AInexact(numericValue),
+        );
       },
     ),
 
     "char-upcase": symbol.native`char-upcase: uppercase form of the character`(
       { input: [z.char], output: [z.char] },
       function (char) {
-        return new ACharacter(charValue(char).toUpperCase());
+        const c = charValue(char);
+        const up = c.toUpperCase();
+        // Unicode 1:many uppercase (e.g. #\ß -> "SS") has no single-char result per R7RS §6.6.
+        const out = [...up].length === 1 ? new ACharacter(up) : new ACharacter(c);
+        return withInputProvenance(this.runCtx, [char], out);
       },
     ),
 
     "char-downcase": symbol.native`char-downcase: lowercase form of the character`(
       { input: [z.char], output: [z.char] },
       function (char) {
-        return new ACharacter(charValue(char).toLowerCase());
+        const c = charValue(char);
+        const low = c.toLowerCase();
+        // Unicode 1:many lowercase (e.g. #\İ -> "i\u0307") has no single-char result per R7RS §6.6.
+        const out = [...low].length === 1 ? new ACharacter(low) : new ACharacter(c);
+        return withInputProvenance(this.runCtx, [char], out);
       },
     ),
 
@@ -210,47 +218,33 @@ export default EnvCapability.define("scheme/chars", {
       { input: [z.char], output: [z.char] },
       function (char) {
         // R7RS § 6.6: char-foldcase returns a character (single Unicode scalar).
-        // When fold would expand to MULTIPLE chars (Eszett ß → "ss"), there is no
-        // single-char result, so foldChar returns the input unchanged. Truncating to
-        // `folded[0]` produces a different character (ß → s) which violates the
-        // round-trip identity.
         const c = charValue(char);
         const folded = foldChar(c);
-        return folded === c ? char : new ACharacter(folded);
+        return withInputProvenance(this.runCtx, [char], folded === c ? char : new ACharacter(folded));
       },
     ),
 
     // Character/integer conversion
-    // R7RS § 6.6: return the Unicode SCALAR (code point), not the UTF-16 code unit.
-    // `charCodeAt(0)` is wrong for non-BMP chars (e.g. emoji): it returns the high
-    // surrogate (e.g. 0xD83D for 😀) instead of the full code point (0x1F600).
-    // `codePointAt(0)` reads a full surrogate pair when present.
     "char->integer": symbol.native`char->integer: Unicode scalar value of the character`(
       { input: [z.char], output: [z.exact] },
       function (char) {
-        return new AExact(charValue(char).codePointAt(0)!);
+        return withInputProvenance(this.runCtx, [char], new AExact(charValue(char).codePointAt(0)!));
       },
     ),
 
     // R7RS § 6.6: inverse of char->integer over Unicode scalar range.
-    // `fromCharCode` silently truncates above 0xFFFF (modulo 0x10000), corrupting
-    // any non-BMP code point. `fromCodePoint` accepts up to U+10FFFF and emits
-    // the correct surrogate pair. Surrogate code points themselves (D800..DFFF)
-    // are NOT Unicode scalars per the standard; reject explicitly.
     "integer->char": symbol.native`integer->char: character for a Unicode scalar value`(
       { input: [z.schemeNumber], output: [z.char] },
       function (n) {
-        // ctx-neutral by design (see strings.ts's parallel note): `num` is unwrapped
-        // to a raw code point below and never escapes as a boxed value — the mint
-        // that DOES escape (the returned ACharacter) already threads `this.runCtx`.
-        const num = coerceNumeric(n);
-        const code = num instanceof AExact ? Number(num.num) : Math.floor(num.real);
+        const num = coerceNumeric(n, this.runCtx);
+        const code = num instanceof AExact ? (num.denom === 1 ? Number(num.num) : Number.NaN) : num.real;
+        invariant(Number.isInteger(code), () => `integer->char: expected integer code point, got ${String(n)}`);
         invariant(code >= 0 && code <= 0x10_ff_ff, `integer->char: code point ${code} out of Unicode range`);
         invariant(
           code < 0xd8_00 || code > 0xdf_ff,
           `integer->char: surrogate code point ${code.toString(16)} is not a Unicode scalar`,
         );
-        return new ACharacter(String.fromCodePoint(code));
+        return withInputProvenance(this.runCtx, [n], new ACharacter(String.fromCodePoint(code)));
       },
     ),
   }),

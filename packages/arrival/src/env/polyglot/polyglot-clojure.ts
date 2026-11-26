@@ -126,7 +126,7 @@ export default EnvCapability.define("scheme/polyglot-clojure", {
                           (%with-span-of form (cons (car form) (cons x (cdr form))))
                           (%with-span-of form (list form x)))
                     ,@(cdr forms)))))`,
-        { macroAttribute: "expression" },
+        { macroAttribute: "expression", hygienic: ["->"] },
       ),
       "->>":
         symbol.defineSyntax`->>: thread x as the LAST argument through each form (Clojure thread-last) — (->> x (f a) g) => (g (f a x))`(
@@ -138,7 +138,7 @@ export default EnvCapability.define("scheme/polyglot-clojure", {
                            (%with-span-of form (append form (list x)))
                            (%with-span-of form (list form x)))
                      ,@(cdr forms)))))`,
-          { macroAttribute: "expression" },
+          { macroAttribute: "expression", hygienic: ["->>"] },
         ),
       // comp — CONSTANT alias of compose (eq? identity). No Contract.type channel on constants.
       comp: symbol.define`comp: Clojure's name for compose — a back-compat alias binding the same procedure`(

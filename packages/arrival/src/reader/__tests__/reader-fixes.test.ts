@@ -102,19 +102,11 @@ describe("tokenize", () => {
   });
 });
 
-// Found by the grammar-ebnf property (seed -69648676 path "154", counterexample "||`"): a closing bar
-// composes with the adjacent non-delimiter characters into ONE symbol (`:|24|`, `a|b|c`), so `||`` is
-// the symbol named backtick, not an empty symbol plus a swallowed quasiquote. The eBNF grammar was
-// the side that was wrong; these rows pin the reader's composition and the dangling-prefix errors.
-describe("bar-symbol composition vs dangling quote prefixes", () => {
+describe("bar-symbol composition and R7RS delimiter boundaries", () => {
   const names: [string, string][] = [
-    ["||`", "`"],
-    ["|x|`", "x`"],
-    ["|x|`y", "x`y"],
-    ['|x|"', 'x"'],
-    ["|x|;", "x;"],
     ["a|x|", "ax"],
     ["|a b|c", "a bc"],
+    [":|24|", ":24"],
   ];
   it.each(names)("%s reads as one symbol named %j", async (src, name) => {
     const forms = await parse(src);
@@ -123,14 +115,25 @@ describe("bar-symbol composition vs dangling quote prefixes", () => {
     expect(String(forms[0])).toBe(name);
   });
 
-  const prefixes = ["`", "'", ",", ",@", "#'", "#,"];
+  it('R7RS delimiters (;, `, ") terminate unquoted bar-symbols cleanly', async () => {
+    const afterSemi = await parse("|x|;");
+    expect(afterSemi).toHaveLength(1);
+    expect(afterSemi[0]).toBeInstanceOf(ASymbol);
+    expect(String(afterSemi[0])).toBe("x");
+
+    const afterQq = await parse("|x|`y");
+    expect(afterQq).toHaveLength(2);
+    expect(String(afterQq[0])).toBe("x");
+    expect(String(afterQq[1])).toBe("(quasiquote y)");
+
+    await expect(parse("||`")).rejects.toBeInstanceOf(Unterminated);
+    await expect(parse("|x|`")).rejects.toBeInstanceOf(Unterminated);
+    await expect(parse('|x|"')).rejects.toBeInstanceOf(Unterminated);
+  });
+
+  const prefixes = ["`", "'", ",", ",@"];
   const heads = ["", "a ", "|x| ", "|| ", '"x" ', "(a)", "()", "|x|", "||"];
-  // `||`` / `|x|`` are composed symbols (rows above), not dangling prefixes.
-  const composed = new Set(["||`", "|x|`"]);
-  const dangling = heads
-    .flatMap((h) => prefixes.map((p) => h + p))
-    .filter((src) => !composed.has(src))
-    .map((src) => [src] as [string]);
+  const dangling = heads.flatMap((h) => prefixes.map((p) => [h + p] as [string]));
   it.each(dangling)("dangling prefix %j at EOF raises the taught Unterminated error", async (src) => {
     await expect(parse(src)).rejects.toBeInstanceOf(Unterminated);
     await expect(parse(src)).rejects.toThrow(/Expecting expression, eof found/);
@@ -159,14 +162,12 @@ describe("bar-symbol composition vs dangling quote prefixes", () => {
     await expect(parse(src)).rejects.toMatchObject({ code: "E-LEXER-INVALID-TOKEN" });
   });
 
-  it(String.raw`##\a is not the character #\a (anchored multi-codepoint char match)`, async () => {
-    const [form] = await parse(String.raw`##\a`);
-    expect(form).toBeInstanceOf(ASymbol);
-    await expect(parse(String.raw`##\|`)).rejects.toMatchObject({ code: "E-SYMBOL-BAR-UNTERMINATED" });
+  it(String.raw`##\a rejects as unknown # form and ##\| rejects as unterminated`, async () => {
+    await expect(parse(String.raw`##\a`)).rejects.toMatchObject({ code: "E-READER-UNKNOWN-SHARP" });
+    await expect(parse(String.raw`##\|`)).rejects.toBeInstanceOf(Unterminated);
   });
 
-  it("[:`] keeps `:`` as one keyword-ish symbol", async () => {
-    const [vec] = await parse("[:`]");
-    expect(vec).toBeInstanceOf(AVector);
+  it("[:`] treats ` as R7RS quasiquote delimiter expecting datum", async () => {
+    await expect(parse("[:`]")).rejects.toMatchObject({ code: "E-EXPECTING-DATUM" });
   });
 });

@@ -23,7 +23,7 @@
 // diagnostic's TS offset to the errored statement's scheme span; nothing reads
 // sub-expression offsets. `{ ts }` is stable — callers that destructure `.ts` only keep working.
 
-import { parseSexprs, type Node } from "@here.build/arrival-syntax";
+import { parseSexprs, type ListOpen, type Node } from "@here.build/arrival-syntax";
 
 import { escapeName, isTsIdentifier } from "./name-escape.js";
 
@@ -37,7 +37,7 @@ const RATIONAL = /^([+-]?\d+)\/(\d+)$/;
 // The package keeps `isAtom`/`isKeyword` out of the public surface, so we re-declare the
 // few guards we need — anchored on the same structural shape, never a cast.
 type AtomNode = { atom: string; str?: boolean };
-type ListNode = { list: Node[] };
+type ListNode = { list: Node[]; open?: ListOpen };
 
 const isAtom = (n: Node | undefined): n is AtomNode => n != null && "atom" in n;
 const isList = (n: Node | undefined): n is ListNode => n != null && "list" in n;
@@ -244,6 +244,8 @@ function emitAtom(node: AtomNode): string {
   const t = node.atom;
   if (t === "#t" || t === "#true") return "true";
   if (t === "#f" || t === "#false") return "false";
+  if (t === "#null") return "[]";
+  if (t === "#void") return "undefined";
   if (NUMBER.test(t)) return t;
   const rat = RATIONAL.exec(t);
   if (rat !== null) return `${rat[1]} / ${rat[2]}`;
@@ -252,6 +254,9 @@ function emitAtom(node: AtomNode): string {
 }
 
 function emitList(node: ListNode): string {
+  if (node.open === "#(" || node.open === "#u8(" || node.open === "[") {
+    return emitVector(node);
+  }
   const items = node.list;
   if (items.length === 0) return "list()"; // bare () as a value = the empty list
   const head = items[0];
@@ -320,7 +325,9 @@ function emitQuote(datum: Node | undefined): string {
 }
 
 function emitQuotedDatum(datum: Node): string {
-  return isList(datum) ? emitQuoteLikeList(datum.list, emitQuotedDatum) : emitNode(datum);
+  if (!isList(datum)) return emitNode(datum);
+  if (datum.open === "#(" || datum.open === "#u8(" || datum.open === "[") return emitVector(datum);
+  return emitQuoteLikeList(datum.list, emitQuotedDatum);
 }
 
 /** `(quasiquote X)` from `` `X ``. Degrades to QUOTED DATA exactly like `emitQuote` — a

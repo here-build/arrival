@@ -39,7 +39,7 @@ import type { RunCache } from "../run/run-cache.js";
 import type { EffectLog } from "../run/effect-log.js";
 import type { ReadGuard } from "../run/read-guard.js";
 import type { ResourcePathLog } from "../run/resource-paths.js";
-import { RunContext, type MembraneClosure, type RunEmission } from "../run/RunContext.js";
+import { RunContext, type MembraneClosure, type RunEmission, type RunPlayback } from "../run/RunContext.js";
 import { buildVocabulary, type Vocabulary } from "./vocabulary.js";
 import { type EnvWithInternals, ResolvingAmbient } from "./AmbientRuntime.js";
 import invariant from "tiny-invariant";
@@ -69,6 +69,8 @@ export interface AssembleRunOptions {
   readonly membraneClosure?: MembraneClosure;
   /** See RunContext.emission (channel 7). Unset ⇒ emission off. */
   readonly emission?: RunEmission;
+  /** See RunContext.playback (playback → live resume). */
+  readonly playback?: RunPlayback;
   /** See RunContext.silent. Default false. */
   readonly silent?: boolean;
   /** See RunContext.eagerStamps. Default false. */
@@ -133,6 +135,7 @@ export async function assembleRun(opts: AssembleRunOptions): Promise<RunContext>
     display: opts.display,
     membraneClosure: opts.membraneClosure,
     emission: opts.emission,
+    playback: opts.playback,
     silent: opts.silent,
     eagerStamps: opts.eagerStamps,
     capabilityConfigurations: vocabulary.configsByCapability,

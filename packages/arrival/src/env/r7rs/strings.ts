@@ -24,6 +24,7 @@ import {
   // Mint sites (make-string, string-ref, …) stamp the escaping result instead.
   coerceNumeric,
   deriveOrd,
+  isEagerAccumulationActive,
   schemeBool as bool,
   stringValue,
   withInputProvenance,
@@ -230,9 +231,12 @@ export default EnvCapability.define("scheme/strings", {
       function (str, start, end) {
         const chars = [...stringValue(str)];
         const { start: startIdx, end: endIdx } = sliceRange("string->list", chars.length, start, end, "string");
+        const inputs = [str, ...(start === undefined ? [] : [start]), ...(end === undefined ? [] : [end])];
         let result: AListAlike = nil;
-        for (let i = endIdx - 1; i >= startIdx; i--) result = new APair(new ACharacter(chars[i]), result);
-        return result;
+        for (let i = endIdx - 1; i >= startIdx; i--) {
+          result = new APair(withInputProvenance(this.runCtx, inputs, new ACharacter(chars[i])), result);
+        }
+        return withInputProvenance(this.runCtx, inputs, result);
       },
     ),
 
@@ -240,7 +244,8 @@ export default EnvCapability.define("scheme/strings", {
       { input: [z.listAlike], output: [z.string] },
       function (list) {
         const chars = to_array("list->string")(list).map(charValue);
-        return new AString(chars.join(""));
+        const text = chars.join("");
+        return isEagerAccumulationActive(this.runCtx) ? taintString(text, collapseProvenance(list)) : new AString(text);
       },
     ),
 
@@ -325,7 +330,9 @@ export default EnvCapability.define("scheme/strings", {
         );
         // proc may be an async membrane callback → await before joining, so the result
         // is a real string, not "[object Promise][object Promise]…" (see vector-map).
-        return maybeThen(settleAll(results), (chars) => new AString(chars.map(mappedChar).join("")));
+        return maybeThen(settleAll(results), (chars) =>
+          withInputProvenance(this.runCtx, [...strings, ...chars], new AString(chars.map(mappedChar).join(""))),
+        );
       },
     ),
 
@@ -381,7 +388,8 @@ export default EnvCapability.define("scheme/strings", {
         // reversed bounds and clamp/zero out-of-range ones.
         const chars = [...stringValue(string)];
         const range = sliceRange("substring", chars.length, start, end, "string");
-        return new AString(chars.slice(range.start, range.end).join(""));
+        const inputs = [string, start, ...(end === undefined ? [] : [end])];
+        return withInputProvenance(this.runCtx, inputs, new AString(chars.slice(range.start, range.end).join("")));
       },
     ),
 
@@ -389,41 +397,36 @@ export default EnvCapability.define("scheme/strings", {
       symbol.native`string->number: parse the string as a number, or #f; surrounding whitespace is shed`(
         { input: [z.string, z.number.optional()], output: [z.union([z.number, z.boolean])] },
         function (arg, radix) {
-          // TRIM (not R7RS §6.2.6): ends shed before the numeral match. Spec-faithful
-          // `#f` on `" 42 "` is the worse teaching — padded digits are the common
-          // paste. Internal whitespace (`"1 2"`) still `#f`. Not gated on strict: this
-          // is procedure QoL, not a reader-literal portability control. Numerals
-          // dispatch over the reader's leaf parsers (reader/parsing.ts); the
-          // `+inf.0` / `-inf.0` / `+nan.0` constants are matched first because the
-          // reader resolves them as self-evaluating constants, not numeral shapes.
           const str = stringValue(arg).trim();
+          const inputs = radix === undefined ? [arg] : [arg, radix];
+          const stamp = <T>(v: T): T => withInputProvenance(this.runCtx, inputs, v);
           const special = SPECIAL_REALS[str.toLowerCase()];
-          if (special !== undefined) return new AInexact(special);
+          if (special !== undefined) return stamp(new AInexact(special));
           const base = radix === undefined ? 10 : Number(coerceNumeric(radix).valueOf());
           try {
             if (str.match(rational_bare_re) || str.match(rational_re)) {
-              return parse_rational(str, base);
+              return stamp(parse_rational(str, base));
             } else if (str.match(complex_bare_re) || str.match(complex_re)) {
               // R7RS: pure imaginary must have explicit sign (+3i or -3i, not 3i)
               // Reject patterns like "3i", "33i", "3.3i" without leading sign
               if (/^#?[iexobd]*[0-9.]+i$/i.test(str)) {
-                return bool(false);
+                return stamp(bool(false));
               }
-              return parse_complex(str, base);
+              return stamp(parse_complex(str, base));
             } else {
               const valid_bare = (base === 10 && !/e/i.test(str)) || base === 16;
               if ((str.match(int_bare_re) && valid_bare) || str.match(int_re)) {
-                return parse_integer(str, base);
+                return stamp(parse_integer(str, base));
               }
-              if (float_re.test(str)) {
-                return parse_float(str);
+              if ((base === 10 || /^#d/i.test(str)) && float_re.test(str)) {
+                return stamp(parse_float(str));
               }
             }
           } catch {
             // Invalid number format - return #f per R7RS
-            return bool(false);
+            return stamp(bool(false));
           }
-          return bool(false);
+          return stamp(bool(false));
         },
       ),
   }),

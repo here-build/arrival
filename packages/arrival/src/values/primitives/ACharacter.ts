@@ -50,6 +50,11 @@ const characters: Record<string, string> = {
   si: "\u000F",
   esc: "\u001B",
   del: "\u007F",
+  // Common Lisp / Racket character-name aliases
+  linefeed: "\n",
+  page: "\f",
+  rubout: "\u007F",
+  vtab: "\u000B",
 };
 
 export { characters };
@@ -101,14 +106,6 @@ export class ACharacter extends AValue {
     }
   }
 
-  toUpperCase(): ACharacter {
-    return new ACharacter(this.__char__.toUpperCase());
-  }
-
-  toLowerCase(): ACharacter {
-    return new ACharacter(this.__char__.toLowerCase());
-  }
-
   toString(): string {
     return `#\\${this.__name__ || this.__char__}`;
   }
@@ -121,10 +118,6 @@ export class ACharacter extends AValue {
   // (which is the `#\x` write form).
   ["arrival/print"](): string {
     return this.valueOf();
-  }
-
-  serialize(): string {
-    return this.__char__;
   }
 
   ["arrival/toJS"](): string {

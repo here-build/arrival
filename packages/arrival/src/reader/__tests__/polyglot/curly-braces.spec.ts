@@ -34,7 +34,7 @@ describe("curly-braces / {…} dict literals", () => {
     },
     { name: "y_quote_dict_suffix_key_flips_too", input: "'{a: 1}", ast: "(quote {:a 1})" },
     { name: "y_dict_string_key_json_colon", input: '{"a": 1}', ast: '{"a" 1}' },
-    { name: "i_dict_glued_string_colon_reads_keyword_value", input: '{"a":1}', ast: '{"a" :1}' },
+    { name: "y_dict_glued_string_colon", input: '{"a":1}', ast: '{"a" 1}' },
   ])("read · $name", async ({ input, ast }) => {
     expect(await readAst(input)).toBe(ast);
   });

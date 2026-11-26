@@ -37,7 +37,7 @@
 // render identically under `~a` and `~s`.
 
 import { EnvCapability } from "../../common/capability.js";
-import { stringValue, isSchemeNumber } from "../../values/op-helpers.js";
+import { assertAllocatable, stringValue, isSchemeNumber } from "../../values/op-helpers.js";
 import { collapseProvenance, taintString } from "../../provenance/provenance-collapse.js";
 import { printValue } from "../../values/print.js";
 import { AString } from "../../values/primitives/AString.js";
@@ -171,6 +171,19 @@ export default EnvCapability.define("scheme/srfi-28", {
               const [directiveText, widthStr, decimalsStr] = fixedPoint;
               const width = widthStr ? Number.parseInt(widthStr, 10) : undefined;
               const decimals = decimalsStr ? Number.parseInt(decimalsStr, 10) : undefined;
+              if (width !== undefined) {
+                try {
+                  assertAllocatable(width, "format");
+                } catch (error) {
+                  throw new FormatError(error instanceof Error ? error.message : String(error), []);
+                }
+              }
+              if (decimals !== undefined && (!Number.isInteger(decimals) || decimals < 0 || decimals > 100)) {
+                throw new FormatError(
+                  `format: ~${directiveText} decimals must be between 0 and 100, got ${decimals}`,
+                  [],
+                );
+              }
               const n = nextArg(`~${directiveText}`);
               if (!isSchemeNumber(n)) {
                 throw new FormatError(

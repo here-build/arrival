@@ -19,9 +19,9 @@
 import invariant from "tiny-invariant";
 import dedent from "dedent";
 import { type } from "../../membrane/typecheck.js";
-import { type RunContext } from "../../run/RunContext.js";
 import { ACallable, applyCallback } from "../../values/primitives/ACallable.js";
-import { makeCallCtx } from "../../run/CallCtx.js";
+import type { CallCtx } from "../../run/CallCtx.js";
+import type { MaybePromise } from "../../types/utility.js";
 import type { Impl } from "../../common/symbols/_bake.js";
 import type * as Z from "../../common/scheme-zod/index.js";
 import type { ZodOptional } from "zod";
@@ -40,7 +40,8 @@ import { AExact } from "../../values/primitives/AExact.js";
 import { APair } from "../../values/primitives/APair.js";
 import { nil } from "../../values/primitives/ANil.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
-import { is_callable_value, is_false } from "../../values/value-guards.js";
+import { is_callable_value, is_false, is_promise } from "../../values/value-guards.js";
+import type { ABool } from "../../values/primitives/ABool.js";
 import { maybeThen, settleAll } from "../../utils/promises.js";
 import { attachOffendingValue } from "../../errors.js";
 import { to_array } from "../pack-helpers.js";
@@ -150,21 +151,23 @@ const DOORS = {
 
 const isWhitespace = (c: string): boolean => /\s/u.test(c);
 
-/** Per-character match flags for a criterion; a promise when the predicate is async.
- * `runCtx` is REQUIRED (never defaulted to CONSTANT_CTX): a user-supplied criterion
- * predicate is arbitrary scheme code, invoked through `applyCallback`'s runCtx slot —
- * a defaulted CONSTANT_CTX would run every trim/index/count/tokenize predicate
- * unmetered, off cache/effects/abort, regardless of what the invoking run actually
- * configured. Every caller below threads its own `this.runCtx`. */
-function criterionFlags(criterion: ACallable, chars: readonly string[], runCtx: RunContext) {
+function validateCriterion(name: string, criterion: unknown): asserts criterion is ACallable {
+  if (!(criterion instanceof ACharacter) && !is_callable_value(criterion)) {
+    throw attachOffendingValue(
+      new TypeError(`${name}: criterion must be a character or a one-argument procedure, got ${type(criterion)}`),
+      criterion,
+    );
+  }
+}
+
+/** Per-character match flags for a criterion; a promise when the predicate is async. */
+function criterionFlags(criterion: ACallable, chars: readonly string[], callCtx: CallCtx) {
   if (criterion instanceof ACharacter) {
     const ch = charValue(criterion);
     return chars.map((c) => c === ch);
   }
   // Seam-routed: the criterion predicate is a callable VALUE (membrane-boxed), not a bare fn.
-  // No live invocation reaches this leaf (only a bare `runCtx` one hop away) — a real CallCtx
-  // with invocation undefined, degraded exactly as the pre-CallCtx-threading path.
-  const results = chars.map((c) => applyCallback(criterion, [new ACharacter(c)], makeCallCtx(runCtx)));
+  const results = chars.map((c) => applyCallback(criterion, [new ACharacter(c)], callCtx));
   // pred may be an async membrane callback → await before deciding (see string-map).
   // R7RS: only #f is false.
   return maybeThen(settleAll(results), (rs) => rs.map((v) => !is_false(v)));
@@ -189,18 +192,12 @@ function trimImpl(
   side: "both" | "left" | "right",
 ): Impl<[typeof Z.string, ZodOptional<typeof Z.lambda>], [typeof Z.string], undefined, "scheme"> {
   return function (str, criterion) {
-    // Native contracts are type-only: a number/string criterion would reach the predicate
-    // call as an opaque "not applicable", so name the op and the two honest shapes here.
-    if (criterion !== undefined && !(criterion instanceof ACharacter) && !is_callable_value(criterion)) {
-      throw attachOffendingValue(
-        new TypeError(`${name}: criterion must be a character or a one-argument procedure, got ${type(criterion)}`),
-        criterion,
-      );
+    if (criterion !== undefined) {
+      validateCriterion(name, criterion);
     }
     const chars = [...stringValue(str)];
-    const runCtx = this.runCtx;
     // Default criterion: whitespace (SRFI-13's char-set:whitespace, sans charsets).
-    const flags = criterion === undefined ? chars.map(isWhitespace) : criterionFlags(criterion, chars, runCtx);
+    const flags = criterion === undefined ? chars.map(isWhitespace) : criterionFlags(criterion, chars, this);
     return maybeThen(flags, (f) => {
       let start = 0;
       let end = chars.length;
@@ -288,7 +285,7 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-index":
       symbol.native`string-index: index of the first char matching a char or one-arg predicate, or #f (SRFI-13; no charsets)`(
         {
-          input: [z.string, z.lambda],
+          input: [z.string, z.union([z.char, z.lambda])],
           output: [z.union([z.exact, z.boolean])],
           type: dedent`
           {
@@ -297,18 +294,36 @@ export default EnvCapability.define("scheme/srfi-13", {
         `,
         },
         function (str, criterion) {
+          validateCriterion("string-index", criterion);
           const chars = [...stringValue(str)];
-          return maybeThen(criterionFlags(criterion, chars, this.runCtx), (f) => {
-            const i = f.indexOf(true);
+          if (criterion instanceof ACharacter) {
+            const i = chars.indexOf(charValue(criterion));
             return withInputProvenance(this.runCtx, [str, criterion], i === -1 ? schemeBool(false) : new AExact(i));
-          });
+          }
+          const step = (idx: number): MaybePromise<ABool | AExact> => {
+            while (idx < chars.length) {
+              const i = idx;
+              const res = applyCallback(criterion, [new ACharacter(chars[i])], this);
+              if (is_promise(res)) {
+                return res.then((v) =>
+                  is_false(v) ? step(i + 1) : withInputProvenance(this.runCtx, [str, criterion], new AExact(i)),
+                );
+              }
+              if (!is_false(res)) {
+                return withInputProvenance(this.runCtx, [str, criterion], new AExact(i));
+              }
+              idx++;
+            }
+            return withInputProvenance(this.runCtx, [str, criterion], schemeBool(false));
+          };
+          return step(0);
         },
       ),
 
     "string-count":
       symbol.native`string-count: how many chars match a char or one-arg predicate (SRFI-13; no charsets)`(
         {
-          input: [z.string, z.lambda],
+          input: [z.string, z.union([z.char, z.lambda])],
           output: [z.exact],
           type: dedent`
           {
@@ -317,9 +332,9 @@ export default EnvCapability.define("scheme/srfi-13", {
         `,
         },
         function (str, criterion) {
+          validateCriterion("string-count", criterion);
           const chars = [...stringValue(str)];
-          const runCtx = this.runCtx;
-          return maybeThen(criterionFlags(criterion, chars, runCtx), (f) => {
+          return maybeThen(criterionFlags(criterion, chars, this), (f) => {
             const n = f.reduce((acc, hit) => acc + (hit ? 1 : 0), 0);
             return withInputProvenance(this.runCtx, [str, criterion], new AExact(n));
           });
@@ -505,10 +520,13 @@ export default EnvCapability.define("scheme/srfi-13", {
           type: "(str: string, criterion?: unknown) => List<string>",
         },
         function (str, criterion) {
+          if (criterion !== undefined) {
+            validateCriterion("string-tokenize", criterion);
+          }
           const chars = [...stringValue(str)];
           const runCtx = this.runCtx;
           const flags =
-            criterion === undefined ? chars.map((c) => !isWhitespace(c)) : criterionFlags(criterion, chars, runCtx);
+            criterion === undefined ? chars.map((c) => !isWhitespace(c)) : criterionFlags(criterion, chars, this);
           return maybeThen(flags, (f) => {
             // Splitting op: each token is a fresh derived string — taint each with the
             // source's lineage so list elements stay grounded (cf. string-split below).
@@ -553,17 +571,13 @@ export default EnvCapability.define("scheme/srfi-13", {
           type: "(str: string, delimiter: string) => List<string>",
         },
         function (str, delimiter) {
-          const s = stringValue(str);
-          // SRFI-152 refinement over plain JS `.split`: an empty subject is NO fields.
-          if (s === "") return nil;
-          // `symbol.native` contracts are TYPE-ONLY — never validated at runtime (native
-          // doctrine: no codec, no validation). `stringValue`'s fallback (`String(x)`) would
-          // silently coerce a non-string/char delimiter to SOME string instead of erroring, so
-          // the type-mismatch door needs an explicit guard here.
           invariant(
             delimiter instanceof AString || delimiter instanceof ACharacter,
             () => `string-split: delimiter must be a string or character, got ${type(delimiter)}`,
           );
+          const s = stringValue(str);
+          // SRFI-152 refinement over plain JS `.split`: an empty subject is NO fields.
+          if (s === "") return nil;
           const delimiterStr = delimiter instanceof ACharacter ? charValue(delimiter) : stringValue(delimiter);
           const prov = collapseProvenance(str, delimiter);
           return APair.fromArray(
@@ -577,7 +591,10 @@ export default EnvCapability.define("scheme/srfi-13", {
     // Official SRFI-13 names not live above — purity / subset doors (see DOORS).
     // string-filter lives here so the pack owns the full index.
     ...Object.fromEntries(
-      Object.entries(DOORS).map(([name, reason]) => [name, symbol.notImplemented`${name}: ${reason}`]),
+      Object.entries(DOORS).map(([name, reason]) => {
+        const door = symbol.notImplemented`${name}: ${reason}`;
+        return [name, name === "let-string-start+end" ? door.asSyntax() : door];
+      }),
     ),
   }),
 });

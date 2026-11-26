@@ -342,19 +342,19 @@ export const EXCLUDED: readonly Exclusion[] = [
   // -----------------------------------------------------------------------
   {
     match: { kind: "form", exact: normalizeText(`(test #t (pare? (kons 1 2)))`) },
-    feature: "define-record-type — not implemented (unbound, R7RS §5.5)",
+    feature: "define-record-type — not implemented (doored, R7RS §5.5)",
   },
   {
     match: { kind: "form", exact: normalizeText(`(test #f (pare? (cons 1 2)))`) },
-    feature: "define-record-type — not implemented (unbound, R7RS §5.5)",
+    feature: "define-record-type — not implemented (doored, R7RS §5.5)",
   },
   {
     match: { kind: "form", exact: normalizeText(`(test 1 (kar (kons 1 2)))`) },
-    feature: "define-record-type — not implemented (unbound, R7RS §5.5)",
+    feature: "define-record-type — not implemented (doored, R7RS §5.5)",
   },
   {
     match: { kind: "form", exact: normalizeText(`(test 2 (kdr (kons 1 2)))`) },
-    feature: "define-record-type — not implemented (unbound, R7RS §5.5)",
+    feature: "define-record-type — not implemented (doored, R7RS §5.5)",
   },
   {
     match: {
@@ -363,7 +363,7 @@ export const EXCLUDED: readonly Exclusion[] = [
           (set-kar! k 3)
           (kar k)))`),
     },
-    feature: "define-record-type — not implemented (unbound, R7RS §5.5)",
+    feature: "define-record-type — not implemented (doored, R7RS §5.5)",
   },
 ];
 
@@ -517,46 +517,6 @@ export const EXPECTED_FAILURES: readonly ExpectedFailure[] = [
     match: { kind: "symbols", anyOf: ["swap!"] },
     reason: "Local define-syntax + set! inside the rewrite — pre-L1 hygiene gap",
     gate: "pre-L1 macro engine (hygiene)",
-  },
-  {
-    match: { kind: "symbols", anyOf: ["my-or"] },
-    reason: "Hygienic shadowing of let/if at the use site — pre-L1 hygiene gap",
-    gate: "pre-L1 hygiene",
-  },
-  {
-    match: { kind: "form", exact: "(test 'ok (let ((=> #f)) (cond (#t => 'ok))))" },
-    reason: "Hygienic shadowing of cond's => auxiliary keyword — pre-L1 hygiene gap",
-    gate: "pre-L1 hygiene",
-  },
-  {
-    match: { kind: "form", exact: "(test 'bound-identifier=? (m k))" },
-    reason: "let-syntax + bound-identifier=? hygiene comparison — pre-L1 hygiene gap",
-    gate: "pre-L1 hygiene (bound-identifier=?)",
-  },
-  // -----------------------------------------------------------------------
-  // Function/lambda identity — evaluating twice through the lookup/eval path yields
-  // distinct closures, so `(eq? p p)` sees two objects.
-  // -----------------------------------------------------------------------
-  {
-    match: { kind: "form", exact: "(test #t (let ((p (lambda (x) x))) (eq? p p)))" },
-    reason: "Lambda identity — lookup/eval yields distinct closures, eq? sees two objects — pre-L1",
-    gate: "pre-L1 (evaluator identity)",
-  },
-  // NOTE: narrowed from the original symbols:["gen-counter"] (2 matches) — that broad rule
-  // ALSO caught `(test #f (eqv? (gen-counter) (gen-counter)))` @713, which now passes:
-  // two SEPARATE gen-counter calls legitimately produce non-eqv? closures regardless of the
-  // identity bug, so the expected #f actually holds (verified directly via exec). Only the
-  // self-comparison form below (the same lexical binding looked up twice, the actual identity
-  // bug's shape) remains genuinely broken.
-  {
-    match: { kind: "form", exact: normalizeText(`(test #t (let ((g (gen-counter))) (eqv? g g)))`) },
-    reason: "Lambda identity — same root cause as the (eq? p p) case above",
-    gate: "pre-L1 (evaluator identity)",
-  },
-  {
-    match: { kind: "symbols", anyOf: ["gen-loser"] },
-    reason: "Lambda identity — same root cause as the (eq? p p) case above",
-    gate: "pre-L1 (evaluator identity)",
   },
   // -----------------------------------------------------------------------
   // 6.5 Symbols — symbol->string/string->symbol REMOVED (v1/early-v2 rule). Verified fixed:

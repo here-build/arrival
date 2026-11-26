@@ -31,6 +31,7 @@ import { accessHas, accessKeys, accessMember, freezeBorrowedSource, NOT_FOUND } 
 import { InteropAccessError, strictGate } from "../errors.js";
 import { foldMemberName } from "../values/key-name.js";
 import type { ACallable } from "../values/primitives/ACallable.js";
+import type { MaybePromise } from "../types/utility.js";
 
 /**
  * Pending-cell cache for Promise-valued reads off the borrowed source
@@ -70,6 +71,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // target). Plain field, NOT #-private (importHelpers emits tslib helper for ES
   // #-private; AJSObject's entry cache is a module-level WeakMap for the same reason).
   private boxedVec?: AVector;
+  declare readonly origin: AJSArray;
 
   /**
    * source is typed JSWorldArray<S> — THE HYGIENE LAW at the type level
@@ -81,8 +83,10 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   constructor(
     readonly source: JSWorldArray<S>,
     provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
+    origin?: AJSArray,
   ) {
     super(provenance);
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   // Cheap read stays lazy — .length never boxes the array.
@@ -109,7 +113,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // parameter POLICES THE INBOUND CALL, not tracked through the value's whole life.
   // Re-stamping does not re-open the crossing — store was vetted at construction.
   withProvenance(p: ReadonlySet<number>): AJSArray {
-    return new AJSArray(this.source as readonly unknown[], p);
+    return new AJSArray(this.source as readonly unknown[], p, this.origin);
   }
 
   // ── Vector algebra — DELEGATED to the materialized vector ──
@@ -141,7 +145,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   ["arrival/tagless-final/sort"](
     comparator: Parameters<AVector["arrival/tagless-final/sort"]>[0],
     runCtx: RunContext,
-  ): AVector {
+  ): MaybePromise<AVector> {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("sort")](comparator, runCtx));
   }
 
@@ -272,6 +276,9 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   ["arrival/tagless-final/vector-ref"](k: number, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
+      if (!Number.isInteger(k) || k < 0 || k >= this.source.length) {
+        throw new RangeError(`vector-ref: index ${k} out of range for a vector of length ${this.source.length}`);
+      }
       const raw = this.source[k];
       // Promise-valued element is a lazy pending cell; settled box takes the SAME boxing
       // as the sync path (container provenance + attestation inheritance).

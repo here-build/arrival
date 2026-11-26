@@ -41,7 +41,9 @@ import {
   mergeDegraded,
 } from "../common/capability-internals.js";
 import { buildDegradationInfo, collectDegraded, type DegradedCapability } from "../common/degradation.js";
-import { bindCapabilityDefines } from "../common/symbols/define-bake.js";
+import { bindCapabilityDefines, KEYWORD_SYNTAX_BASELINE } from "../common/symbols/define-bake.js";
+import core from "./core/core.js";
+import macros from "./macros/macros.js";
 import type { AEntity, DefineSymbolDef, DefineSyntaxSymbolDef, RosettaSymbolDef } from "../common/symbols/_bake.js";
 import type { PreludeBindTarget } from "../common/kernel.js";
 import { linearizeDag } from "../common/dag-linearize.js";
@@ -192,7 +194,22 @@ async function processCapability(
     }
 
     if (isDeclarativeDef(def)) {
-      if (def.kind === "define" || def.kind === "define-syntax") {
+      if (!viaAlias && def.name !== name) throw new SymbolKeyMismatchError(capabilityName, name, def.name);
+      if (def.kind === "define") {
+        const missingDefine = missingRequiresConfig(def.requiresConfig, configuration);
+        if (missingDefine !== undefined) {
+          bind(def).set(
+            name,
+            new DoorProcedure(
+              degradation.door(name, requiresConfigNeeds(missingDefine), requiresConfigReason(missingDefine, def.doc)),
+            ),
+          );
+          continue;
+        }
+        defineEntries.push([name, def]);
+        continue;
+      }
+      if (def.kind === "define-syntax") {
         defineEntries.push([name, def]);
         continue;
       }
@@ -205,7 +222,7 @@ async function processCapability(
       const contract = def.contract;
       if (contract === undefined) throw new Error(`${capabilityName}: ${name} bound ANativeProcedure has no contract`);
       if (!viaAlias && contract.name !== name) throw new SymbolKeyMismatchError(capabilityName, name, contract.name);
-      if (contract.kind === "native") {
+      if (contract.kind === "native" || contract.kind === "sequence") {
         const missingNative = missingRequiresConfig(contract.requiresConfig, configuration);
         if (missingNative !== undefined) {
           bind(contract).set(
@@ -220,11 +237,13 @@ async function processCapability(
           );
           continue;
         }
-        associateCapability(def, cap, cap.nativeReadsRunResources());
-        bind(contract).set(name, def);
-        continue;
+        if (contract.kind === "native") {
+          associateCapability(def, cap, cap.nativeReadsRunResources());
+          bind(contract).set(name, def);
+          continue;
+        }
       }
-      associateCapability(def, cap, cap.producesRunResources());
+      associateCapability(def, cap, false);
       bind(contract).set(name, def);
       continue;
     }
@@ -344,6 +363,15 @@ async function buildFresh(
   const preludes: { capability: EnvCapability; text: string }[] = [];
   // Null-rooted scratch — resolves against THIS build's static core only (header).
   const bakeEnv = ResolvingAmbient.root("vocabulary-bake") as EnvWithInternals<ResolvingAmbient>;
+  // Pre-seed kernel baseline keywords, gensym, and syntax-rules before reversed-C3 bake so
+  // dependent packs (and standalone packs without `core` in their transitive closure) bake cleanly.
+  for (const kw of KEYWORD_SYNTAX_BASELINE) bakeEnv.bind(kw, new AKernelKeyword(kw));
+  const coreGensym = (core.spec.symbols as Record<string, AmbientValue> | undefined)?.gensym;
+  if (coreGensym !== undefined) bakeEnv.bind("gensym", coreGensym);
+  const syntaxRulesEntry = (macros.spec.symbols as Record<string, { macro?: AmbientValue } | undefined> | undefined)?.[
+    "syntax-rules"
+  ]?.macro;
+  if (syntaxRulesEntry !== undefined) bakeEnv.bind("syntax-rules", syntaxRulesEntry);
 
   // Deps-first (self overwrites dep); each capability fully (Pass 1 + 2) before next.
   for (const name of [...order].toReversed()) {

@@ -41,6 +41,7 @@ import {
   nilOrderCompare,
   mintVerdict,
   isEagerAccumulationActive,
+  withInputProvenance,
   type AOrd,
 } from "../../values/op-helpers.js";
 import { checkedMul, mintExact } from "../../values/mint-numeric.js";
@@ -1012,18 +1013,19 @@ const inexactFn: Impl<typeof INEXACT_CONTRACT.input, typeof INEXACT_CONTRACT.out
   z,
 ) {
   const n = coerceNumeric(z, this.runCtx);
-  if (n instanceof AInexact) return n;
-  return new AInexact(n.num / n.denom);
+  if (n instanceof AInexact) return withInputProvenance(this.runCtx, [z], n);
+  return withInputProvenance(this.runCtx, [z, n], new AInexact(n.num / n.denom));
 };
 
 const exactFn: Impl<typeof EXACT_CONTRACT.input, typeof EXACT_CONTRACT.output, undefined, "scheme"> = function (z) {
   const n = coerceNumeric(z, this.runCtx);
-  if (n instanceof AExact) return n;
+  if (n instanceof AExact) return withInputProvenance(this.runCtx, [z], n);
   const real = n.real;
   TypeError.invariant(Number.isFinite(real), "Cannot convert infinity or NaN to exact");
-  if (Number.isInteger(real)) return mintExact(real, 1, undefined, "inexact->exact");
+  if (Number.isInteger(real))
+    return withInputProvenance(this.runCtx, [z, n], mintExact(real, 1, undefined, "inexact->exact"));
   const { num, denom } = floatToRational(real);
-  return mintExact(num, denom, undefined, "inexact->exact");
+  return withInputProvenance(this.runCtx, [z, n], mintExact(num, denom, undefined, "inexact->exact"));
 };
 
 /** `number->string` — returns a boxed AString carrying the union of its operands'
@@ -1229,7 +1231,9 @@ export default EnvCapability.define("scheme/numeric", {
         invariant(a.num >= 0, "exact-integer-sqrt: non-negative integer required");
         const s = exactISqrt(a.num);
         const r = a.num - s * s;
-        return new APair(new AExact(s), new AExact(r));
+        const sVal = withInputProvenance(this.runCtx, [n], new AExact(s));
+        const rVal = withInputProvenance(this.runCtx, [n], new AExact(r));
+        return withInputProvenance(this.runCtx, [n], new APair(sVal, rVal));
       },
     ),
     rationalize: symbol.native`rationalize: simplest rational within e of x`(
@@ -1242,9 +1246,9 @@ export default EnvCapability.define("scheme/numeric", {
         invariant(Number.isFinite(xr) && Number.isFinite(er), "rationalize: finite reals required");
         const { num, denom } = simplestInRange(xr - er, xr + er);
         if (xv instanceof AExact && ev instanceof AExact) {
-          return new AExact(num, denom);
+          return withInputProvenance(this.runCtx, [x, e], new AExact(num, denom));
         }
-        return new AInexact(num / denom);
+        return withInputProvenance(this.runCtx, [x, e], new AInexact(num / denom));
       },
     ),
     "make-rectangular": symbol.native`make-rectangular: DOORED (complex unsupported)`(
@@ -1419,7 +1423,9 @@ export default EnvCapability.define("scheme/numeric", {
       function (n1, n2) {
         const a = coerceNumeric(n1, this.runCtx);
         const b = coerceNumeric(n2, this.runCtx);
-        return new APair(floorQuotientFn(a, b), floorRemainderFn(a, b));
+        const q = withInputProvenance(this.runCtx, [n1, n2], floorQuotientFn(a, b));
+        const r = withInputProvenance(this.runCtx, [n1, n2], floorRemainderFn(a, b));
+        return withInputProvenance(this.runCtx, [n1, n2], new APair(q, r));
       },
     ),
     "truncate/": symbol.native`truncate/: truncate quotient and remainder as pair (q . r)`(
@@ -1427,7 +1433,9 @@ export default EnvCapability.define("scheme/numeric", {
       function (n1, n2) {
         const a = coerceNumeric(n1, this.runCtx);
         const b = coerceNumeric(n2, this.runCtx);
-        return new APair(truncateQuotientFn(a, b), truncateRemainderFn(a, b));
+        const q = withInputProvenance(this.runCtx, [n1, n2], truncateQuotientFn(a, b));
+        const r = withInputProvenance(this.runCtx, [n1, n2], truncateRemainderFn(a, b));
+        return withInputProvenance(this.runCtx, [n1, n2], new APair(q, r));
       },
     ),
     // R8 mint: boxes + forwards the operand's provenance (see nativeTypePredicate's doc
@@ -1436,10 +1444,10 @@ export default EnvCapability.define("scheme/numeric", {
       return mintVerdict(this.runCtx, [value], isSchemeNumber(value));
     }),
     "1+": symbol.native`1+: increment by one`(ONE_ARG_NUM_OUTPUT_CONTRACT, function (n) {
-      return addFn(coerceNumeric(n, this.runCtx), new AExact(1));
+      return withInputProvenance(this.runCtx, [n], addFn(coerceNumeric(n, this.runCtx), new AExact(1)));
     }),
     "1-": symbol.native`1-: decrement by one`(ONE_ARG_NUM_OUTPUT_CONTRACT, function (n) {
-      return subFn(coerceNumeric(n, this.runCtx), new AExact(1));
+      return withInputProvenance(this.runCtx, [n], subFn(coerceNumeric(n, this.runCtx), new AExact(1)));
     }),
     inexact: symbol.native`inexact: exact→inexact conversion`(INEXACT_CONTRACT, inexactFn),
     exact: symbol.native`exact: inexact→exact conversion`(EXACT_CONTRACT, exactFn),

@@ -33,14 +33,8 @@ export const CARRIERS: readonly CarrierRow[] = [
     // AVector, which implements car/cdr with a loose-tolerant/strict-throws gate) — every one
     // of these doors UNCONDITIONALLY, in both loose and strict mode (verified empirically: a
     // default-mode `(car str)` throws the same "does not support" invariant strict mode would).
-    // `map` is the one subtlety: AString DOES implement the term
-    // (`f: (char: string) => string`, AString.ts), but that signature is a private JS
-    // char-mapper for internal/native use, not shaped for the scheme lambda the generic `map`
-    // verb dispatches — calling `(map fn str)` still throws (a TypeError surfaces as
-    // "object is not a function" from `Array.prototype.map`), just via a different, uglier
-    // path than the clean "does not support" doors below. R7RS's own `string-map` is the real,
-    // separate, correctly-shaped verb for this carrier — not exercised by this grid's
-    // verbs[0]-only methodology.
+    // `arrival/tagless-final/map` mirrors AVector: accepts an ACallable in loose mode with
+    // provenance conservation and strictGates in strict mode (use `string-map`).
     unsupported: [
       {
         term: "arrival/tagless-final/car",
@@ -49,11 +43,6 @@ export const CARRIERS: readonly CarrierRow[] = [
       {
         term: "arrival/tagless-final/cdr",
         reason: "no arrival/tagless-final/cdr on AString (unconditional door, not a loose/strict gate like AVector's)",
-      },
-      {
-        term: "arrival/tagless-final/map",
-        reason:
-          "AString's own map is a private char-mapper (f: (char: string) => string) incompatible with a scheme lambda arg — the generic `map` verb still throws, via a different (uglier) path; R7RS's `string-map` is the real dedicated verb",
       },
       {
         term: "arrival/tagless-final/filter",

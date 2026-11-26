@@ -38,6 +38,12 @@ import { pendEntry } from "../values/primitives/pending-entry.js";
 const entryCaches = new WeakMap<AJSObject, Map<string, SchemeValue | Promise<SchemeValue>>>();
 
 /**
+ * Raw host property reads keyed by wrapper `.origin` so JS getters / Promise fields on a
+ * borrowed object execute at most once even after `withProvenance` mints a new wrapper.
+ */
+const rawReadCaches = new WeakMap<AJSObject, Map<string, unknown>>();
+
+/**
  * Thin wrapper for JS objects. Property access is lazy — entries box on demand through
  * jsToScheme, stamped with the wrapper's own provenance, so e.g. an entry read off an
  * (infer …) result carries infer's id at the access point, not just at the container.
@@ -48,12 +54,16 @@ const entryCaches = new WeakMap<AJSObject, Map<string, SchemeValue | Promise<Sch
  */
 export class AJSObject extends AValue {
   readonly kind = "object" as const;
+  declare readonly origin: AJSObject;
 
   constructor(
     readonly source: object,
     provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
+    origin?: AJSObject,
   ) {
     super(provenance);
+    // Non-enumerable so `eq?` keeps origin across provenance clones without leaking into Object.keys/util.inspect.
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   ["arrival/toJS"](): Record<string, unknown> {
@@ -61,9 +71,8 @@ export class AJSObject extends AValue {
   }
 
   withProvenance(p: ReadonlySet<number>): AJSObject {
-    // New wrapper = new identity = empty cache. Provenance-variant entries would
-    // otherwise leak between wrappers.
-    return new AJSObject(this.source, p);
+    // New wrapper = own provenanced entryCache, SAME `.origin` = shared rawReadCache + `eq?` identity.
+    return new AJSObject(this.source, p, this.origin);
   }
 
   /**
@@ -99,12 +108,28 @@ export class AJSObject extends AValue {
     };
 
     let raw: unknown;
-    try {
-      raw = accessMember(this.source, key);
-    } catch (error) {
-      // Boundary violations → nil — same shape as "absent" (no error detail leaks).
-      if (error instanceof InteropAccessError) return nil;
-      throw error;
+    const rawCache = cacheKey === undefined ? undefined : rawReadCaches.get(this.origin);
+    if (cacheKey !== undefined && rawCache?.has(cacheKey)) {
+      raw = rawCache.get(cacheKey);
+    } else {
+      try {
+        raw = accessMember(this.source, key);
+      } catch (error) {
+        // Boundary violations → nil — same shape as "absent" (no error detail leaks).
+        if (error instanceof InteropAccessError) {
+          raw = NOT_FOUND;
+        } else {
+          throw error;
+        }
+      }
+      if (cacheKey !== undefined) {
+        let nextCache = rawReadCaches.get(this.origin);
+        if (nextCache === undefined) {
+          nextCache = new Map();
+          rawReadCaches.set(this.origin, nextCache);
+        }
+        nextCache.set(cacheKey, raw);
+      }
     }
     if (raw === NOT_FOUND) return nil;
 

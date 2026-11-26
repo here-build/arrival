@@ -29,6 +29,12 @@ interface RunLifecycle {
 }
 
 const lifecycles = new WeakMap<RunContext, RunLifecycle>();
+const disposedRuns = new WeakSet<RunContext>();
+
+/** True once {@link disposeRunContext} has been called on `runCtx` (even if it held no resources). */
+export function isRunContextDisposed(runCtx: RunContext): boolean {
+  return disposedRuns.has(runCtx);
+}
 
 /** GC backstop. Held value is the RunLifecycle (not the RunContext — FinalizationRegistry
  *  contract: target may already be gone). `unregister` uses RunContext as token (caller of
@@ -56,6 +62,7 @@ function lifecycleOf(runCtx: RunContext): RunLifecycle {
  *  a resource's FIRST touch under a given RunContext. Already-disposed run accepts no
  *  further teardowns (silent) — nothing should still spawn resources against a ended session. */
 export function onRunContextDispose(runCtx: RunContext, teardown: Teardown): void {
+  if (disposedRuns.has(runCtx)) return;
   const lifecycle = lifecycleOf(runCtx);
   if (lifecycle.disposed) return;
   lifecycle.teardowns.push(teardown);
@@ -66,6 +73,8 @@ export function onRunContextDispose(runCtx: RunContext, teardown: Teardown): voi
  *  ONE function every teardown path funnels through: exec's owned-runCtx finally,
  *  REPL session close, and `[Symbol.asyncDispose]`. */
 export async function disposeRunContext(runCtx: RunContext): Promise<void> {
+  if (Object.isFrozen(runCtx.ambient)) return;
+  disposedRuns.add(runCtx);
   const lifecycle = lifecycles.get(runCtx);
   if (lifecycle === undefined || lifecycle.disposed) return;
   lifecycle.disposed = true;

@@ -1,13 +1,20 @@
 import { TF_EXPAND } from "../values/tagless-final.js";
-import { INTEROP_BOUNDARY } from "../well-known/symbols.js";
+import { INTEROP_BOUNDARY, MERGE } from "../well-known/symbols.js";
 import type { RunContext } from "../run/RunContext.js";
 import type { SchemeValue } from "../values/types.js";
 import type { APair } from "../values/primitives/APair.js";
-import type { AmbientRuntime } from "../env/AmbientRuntime.js";
+import {
+  type AmbientRuntime,
+  type AmbientValue,
+  getHygienePlaceholders,
+  markHygienePlaceholders,
+} from "../env/AmbientRuntime.js";
+import type { LexicalScopeWithInternals } from "./LexicalScope.js";
 import type { Resolver } from "./Resolver.js";
 // Type-only: `Syntax` is a sibling transformer class; importing its type here
 // (it imports types from this file) does not create a runtime cycle.
 import type { Syntax } from "./Syntax.js";
+import type { ExpandLexicalBinding } from "./syntax-rules/transcribe.js";
 
 /**
  * Uniform result of the `TF_EXPAND` term — a transcribed FORM plus, for a
@@ -36,6 +43,8 @@ export interface MacroInvokeContext {
   /** Use-site resolver (synced to `env`). The expander uses the def-time
    *  Resolver a Syntax captures instead. Optional — define-macro fexprs ignore it. */
   resolver?: Resolver;
+  /** Optional collector for outer lexical bindings captured during pre-execution expansion. */
+  capturedLexicals?: Set<ExpandLexicalBinding>;
   [key: string]: unknown;
 }
 
@@ -47,6 +56,7 @@ export interface MacroInvokeContext {
 export interface TransformerArgs {
   runCtx: RunContext;
   resolver?: Resolver;
+  capturedLexicals?: Set<ExpandLexicalBinding>;
   [key: string]: unknown;
 }
 
@@ -82,8 +92,7 @@ export type MacroTransformer = (
 
 /**
  * A define-macro fexpr: receives UNEVALUATED code and returns a replacement
- * form. `Syntax` (syntax-rules) is a sibling, not a subclass. `__defmacro__`
- * marks instances that `macroexpand` may expand.
+ * form. `Syntax` (syntax-rules) is a sibling, not a subclass.
  *
  * Lineage: fexpr — first-class operative with UNEVALUATED operands (Pitman
  * 1980; Shutt 2010).
@@ -98,24 +107,16 @@ export class Macro {
 
   __name__: string;
   __fn__: MacroTransformer;
-  __doc__?: string;
-  __defmacro__?: boolean;
   /** Ternary static-walk attribute, stamped by `symbol.defineSyntax`'s bind arm
    *  (common/symbols/define-bake.ts) from `DefineSyntaxSymbolDef.macroAttribute`.
    *  `undefined` (prelude-era / JS-authored transformers) reads as `"opaque"` —
    *  the safe under-report default the validator's firewall assumes
    *  (static-validation/vocabulary.ts). */
   macroAttribute?: "opaque" | "expression" | "binder";
+  /** Def-time gensym bindings merged into an ephemeral MERGE scope on expansion (when hygienic). */
+  __hygiene__?: Record<symbol, AmbientValue>;
 
-  constructor(name: string, fn: MacroTransformer, doc?: string, dump?: boolean) {
-    if (doc) {
-      this.__doc__ = dump
-        ? doc
-        : doc
-            .split("\n")
-            .map((line) => line.trim())
-            .join("\n");
-    }
+  constructor(name: string, fn: MacroTransformer) {
     this.__name__ = name;
     this.__fn__ = fn;
   }
@@ -136,7 +137,23 @@ export class Macro {
   // operands (`code.cdr`); produces a scope-less Expansion (use-site resolver).
   // Thin sync wrapper: possibly-async invoke result rides `expr`; trampoline awaits.
   [TF_EXPAND](code: APair<SchemeValue, SchemeValue>, ctx: MacroInvokeContext): Expansion {
-    return { expr: this.invoke(code.cdr, ctx, false) };
+    const expr = this.invoke(code.cdr, ctx, false);
+    if (this.__hygiene__ !== undefined && ctx.resolver !== undefined) {
+      let useScope = ctx.resolver.scope;
+      if (useScope.kind === "merge") {
+        const parent = useScope.parent as LexicalScopeWithInternals;
+        const ph = getHygienePlaceholders(useScope.env);
+        if (ph) markHygienePlaceholders(parent.env, ph);
+        for (const [sym, value] of useScope.ownSymbolEntries()) {
+          parent.env.bind(sym, value);
+        }
+        useScope = useScope.parent!;
+      }
+      const merged = useScope.env.child(MERGE, this.__hygiene__);
+      markHygienePlaceholders(merged, Object.getOwnPropertySymbols(this.__hygiene__));
+      return { expr, scope: merged };
+    }
+    return { expr };
   }
 
   toString(): string {

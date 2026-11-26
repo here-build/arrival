@@ -58,10 +58,32 @@ export class LexicalScope<E extends AmbientRuntime = AmbientRuntime> {
    * drop that contract.
    */
   static fresh(name: string | symbol = "session"): SessionScope {
-    return LexicalScope.for(ResolvingAmbient.root(name));
+    return new LexicalScope(ResolvingAmbient.root(name), true);
   }
 
-  constructor(readonly env: E) {}
+  private _env: E;
+  readonly isSessionHandle: boolean;
+
+  constructor(env: E, isSessionHandle = false) {
+    this._env = env;
+    this.isSessionHandle = isSessionHandle;
+  }
+
+  get env(): E {
+    return this._env;
+  }
+
+  /** Seal the finished turn frame and advance this session handle onto it, preserving
+   *  handle object identity (`first.scope === scope`) across turns while preventing Turn N+1
+   *  from mutating Turn N closures. */
+  _advanceSessionFrame(next: E): void {
+    if (!this.isSessionHandle) {
+      throw new Error("_advanceSessionFrame: only a session handle (LexicalScope.fresh()) may advance turn frames");
+    }
+    this._env.seal();
+    next.seal();
+    this._env = next;
+  }
 
   /**
    * Semantic role of this frame. Only "merge" is consulted today (syntax-rules

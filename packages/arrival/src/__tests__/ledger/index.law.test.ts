@@ -61,35 +61,10 @@ const GAPS: readonly LedgerRow[] = [
   // ── Q9 W1 agreement corpus findings (docs/PROVENANCE.md §7 W1 agreement; provenance/
   // wireframe-agreement.law.test.ts's "FINDINGS" section) — surfaced running the
   // extended generator corpus against BOTH the eager oracle and the wireframe
-  // builder. Territory this wave is test files only (builder.ts/uneval.ts are
-  // Q8c's); each row below is a REAL divergence, root-caused, awaiting a builder-
-  // side fix in a later wave. Three are Q8a's OWN documented first-landing limits
-  // (builder.ts's header comment, named there verbatim); two are newly surfaced by
-  // this corpus and are NOT conflated with the three documented ones.
-  {
-    id: "letrec local-closure mux under-designation",
-    gate: 'Q8c/Q9-follow-up builder fix (Q8a documented LIMIT, builder.ts header: "A local closure (letrec-bound lambda) wrapping a port under-designates a mux whose selector calls it")',
-    replacedBy:
-      "provenance/wireframe-agreement.law.test.ts's letrec-closure-mux row, once selectorReachesPort can see through a letrec-bound closure",
-  },
-  {
-    id: "non-tail begin sink sequencing over-includes source",
-    gate: 'Q8c/Q9-follow-up builder fix (Q8a documented LIMIT, builder.ts header: "A sink cut in non-tail begin position leaves the wire a sequencing reference to the sink node (D6 territory) — tolerated, not modeled")',
-    replacedBy:
-      "provenance/wireframe-agreement.law.test.ts's non-tail-begin row, once reachableNodes (or the builder) stops treating a dropped sink's ingress as reachable from the tail value",
-  },
-  {
-    id: "field-shaped pure ops not projection-aware (car/cons sibling leak)",
-    gate: "V ruling pending (Q21 audit 2026-07-10: survived the whole Q-track — Q8c built fact wires and Q17 flipped demand-monotonicity WITHOUT a `field` WireframeNode; whether one is added, and where it cuts, is a design ruling. Q9 finding — no `field` WireframeNode is built yet for car/cdr/:field/@ accessors, so a projection's sibling side is NOT pruned from the prospective cone the way the real accessor prunes it from the eager value; distinct from R2 demand-monotonicity, Q8c/Q17's SEPARATE deferred field-DEMAND-lattice concern — this is the ordinary full/flat cone over-including a sibling the runtime provably never touches)",
-    replacedBy:
-      "provenance/wireframe-agreement.law.test.ts's car/cons row, once a `field` node routes the projection the way §1/§2 describe",
-  },
-  // ── surfaced by the walker widening to every src test file ────────────
-  {
-    id: "async sort comparator support",
-    gate: "async sort comparator support (a sync lambda eval path or an async sort); today an ALambda comparator hits the AsyncSortComparatorError door",
-    replacedBy: "env/srfi srfi-palette lambda-comparator row, once sort accepts lambda comparators",
-  },
+  // builder. (`letrec local-closure mux under-designation` closed in Wave 2.1;
+  // `non-tail begin sink sequencing over-includes source` closed in Wave 2.2;
+  // `field-shaped pure ops not projection-aware (car/cons sibling leak)` closed in
+  // Platonic Unification Wave 1 via the `field` projection node.)
 ] as const;
 
 // Empty: both historical rows ("forbidden bare-fn authoring form" — now rejected at the type
@@ -258,8 +233,10 @@ describe("ledger — every gap names its gate", () => {
     expect(violations, violations.join("\n")).toEqual([]);
   });
 
-  it("meta: the walker is not vacuous (finds tagged it.fails across src)", () => {
-    expect(scanSrc().fails.length).toBeGreaterThan(5);
+  it("meta: the walker is not vacuous (finds every ledgered it.fails across src)", () => {
+    const expected = GAPS.length + INVERSIONS.length;
+    expect(scanSrc().fails.length).toBeGreaterThanOrEqual(expected);
+    if (expected > 0) expect(scanSrc().fails.length).toBeGreaterThan(0);
   });
 
   it.each(KNOWN_LAYERING_LEAKS.map((l) => [l.id, l] as const))(

@@ -30,6 +30,7 @@ import type { ClosureCallWindow, ClosureSite, RecordCoordinate } from "../eval/p
 import type { RegionScope } from "../membrane/region-scope.js";
 import type { RegionId } from "../provenance/store/ids.js";
 import type { PayloadStore, ProvenanceStore } from "../provenance/store/interfaces.js";
+import type { CrossingLifecycleEvent } from "../provenance/store/records.js";
 
 /** Per-run, per-capability resource store — lazily-produced Resources bag keyed by
  *  EnvCapability object (opaque so this leaf never imports the capability layer).
@@ -166,10 +167,11 @@ export class RunBound {
 export interface RunObservationToken {
   readonly tap: EvalTap | undefined;
   readonly nodeFilter: ((node: AListAlike) => boolean) | undefined;
+  readonly rootSite: string | undefined;
 }
 
 /**
- * The CALL-scoped observation arm (tap + node filter) of a run handle — the sibling of
+ * The CALL-scoped observation arm (tap + node filter + top-level form site) of a run handle — the sibling of
  * {@link RunBound}. A closure captures its DEFINITION-time EvalContext, so a fn defined in run 1
  * and called in run 2 must read the CALLING run's tap here, never the one it was born under
  * (else its body logs into run 1's trace under a cross-trace parent). Armed per top-level form,
@@ -178,17 +180,24 @@ export interface RunObservationToken {
 export class RunObservation {
   tap: EvalTap | undefined = undefined;
   nodeFilter: ((node: AListAlike) => boolean) | undefined = undefined;
+  rootSite: string | undefined = undefined;
 
-  arm(tap: EvalTap | undefined, nodeFilter: ((node: AListAlike) => boolean) | undefined): RunObservationToken {
-    const token: RunObservationToken = { tap: this.tap, nodeFilter: this.nodeFilter };
+  arm(
+    tap: EvalTap | undefined,
+    nodeFilter: ((node: AListAlike) => boolean) | undefined,
+    rootSite?: string,
+  ): RunObservationToken {
+    const token: RunObservationToken = { tap: this.tap, nodeFilter: this.nodeFilter, rootSite: this.rootSite };
     this.tap = tap;
     this.nodeFilter = nodeFilter;
+    if (rootSite !== undefined) this.rootSite = rootSite;
     return token;
   }
 
   disarm(token: RunObservationToken): void {
     this.tap = token.tap;
     this.nodeFilter = token.nodeFilter;
+    this.rootSite = token.rootSite;
   }
 }
 
@@ -204,6 +213,30 @@ export interface RunEmission {
    *  (`WireframeProgram.closureSites`): a CALL of one is a track, and its ports emit under
    *  `[...coordinate, rootOrdinal, k, n]`. Absent ⇒ closure calls are not windowed. */
   readonly closureSites?: ReadonlyMap<object, ClosureSite>;
+  /** Optional live crossing lifecycle listener (start/resolve/reject) replacing `EvalTrace` for UI progress. */
+  readonly onCrossing?: (event: CrossingLifecycleEvent) => void;
+}
+
+/** Recorded crossing payload returned during `playback → live` resume. */
+export interface PlaybackPayload {
+  readonly value: unknown;
+  readonly stampIds: readonly number[];
+  readonly raised?: true;
+}
+
+/** Outcome of querying recorded crossing history for resume. */
+export type PlaybackLookup = { readonly hit: false } | { readonly hit: true; readonly payload: PlaybackPayload };
+
+/** Resume playback oracle attached to `RunContext` (`playback → live` transition on underflow). */
+export interface RunPlayback {
+  readonly root: readonly number[];
+  consume(query: {
+    readonly op: string;
+    readonly track: readonly number[];
+    readonly site?: string;
+    readonly siteId?: string;
+    readonly argsHash?: string;
+  }): PlaybackLookup;
 }
 
 /** Key → value shape of the call-depth ambient holder. */
@@ -216,6 +249,8 @@ export interface RunAmbientSlots {
   /** The call expression of that same apply site — a crossing's static site (`scopeId`), tap or no tap. */
   callNode?: object;
   track?: { readonly coordinate: RecordCoordinate; readonly sink: unknown };
+  /** Active apply site's fiber exception-handler stack during synchronous prologue (so HOFs minting fresh CallCtx inherit it). */
+  exceptionHandlers?: readonly unknown[];
 }
 export type RunAmbient = RunAmbientSlots;
 
@@ -328,6 +363,8 @@ export class RunContext {
   readonly membraneClosure: MembraneClosure | undefined;
   /** Channel 7 — provenance emission target; `undefined` ⇒ facility off (docs/execution.md §3). */
   readonly emission: RunEmission | undefined;
+  /** Optional resume playback oracle (`playback → live` on underflow). */
+  readonly playback: RunPlayback | undefined;
   /** Region-silent run (hermetic γ replay): emits nothing, mints no live stamps. Default false. */
   readonly silent: boolean;
   /** Stamp eagerly on the value plane (hermetic replay). Default false. */
@@ -364,6 +401,8 @@ export class RunContext {
       membraneClosure?: MembraneClosure;
       /** See {@link RunContext.emission}. */
       emission?: RunEmission;
+      /** See {@link RunContext.playback}. */
+      playback?: RunPlayback;
       /** See {@link RunContext.silent}. Default false. */
       silent?: boolean;
       /** See {@link RunContext.eagerStamps}. Default false. */
@@ -387,6 +426,7 @@ export class RunContext {
     this.degraded = opts.degraded;
     this.membraneClosure = opts.membraneClosure;
     this.emission = opts.emission;
+    this.playback = opts.playback;
     this.silent = opts.silent ?? false;
     this.eagerStamps = opts.eagerStamps ?? false;
     this.ambient = _noResourceStore ? Object.freeze({}) : {};

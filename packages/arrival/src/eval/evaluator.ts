@@ -82,10 +82,9 @@
  * resolver onto `CallCtx.resolver` so a native verb (`require`) reads it off
  * `this` — it does not ride a process-global holder.
  *
- * Purity omissions: `set!`, `delay`/`force`, `parameterize` are NOT special forms
- * — removed from the table so env lookup reaches their educational door in the
- * r7rs packs. Lexical rebinding is incompatible with per-value lineage: a rebind
- * severs the binding-site lineage every value carries.
+ * Purity omissions: `set!`, `delay`/`force`, `parameterize`, `define-macro` are NOT
+ * special forms — removed from the table so env lookup reaches their educational door
+ * in the r7rs packs (unhygienic macros are strictly host-only, never inside Scheme).
  *
  * Bracket-grammar superset (`(let [a 1] …)` etc.): see the labeled section at
  * `normalizeBindings` / `normalizeClause`; executable spec in
@@ -94,9 +93,16 @@
 import invariant from "tiny-invariant";
 import { AVoid, theVoid } from "../values/primitives/AVoid.js";
 import { CONSTANT_CTX, type RunContext, type TrampolineNesting } from "../run/RunContext.js";
-import { AValue, unionProvenance } from "../values/primitives/AValue.js";
-import { AmbientRuntime, type AmbientValue, isAmbientRuntime } from "../env/AmbientRuntime.js";
+import { AValue, EMPTY_PROVENANCE, unionProvenance } from "../values/primitives/AValue.js";
+import {
+  AmbientRuntime,
+  type AmbientValue,
+  isAmbientRuntime,
+  type LexicalScopeInternals,
+} from "../env/AmbientRuntime.js";
 import type { LexicalScopeWithInternals } from "./LexicalScope.js";
+import { siteIdOf } from "../provenance/scope-id.js";
+import { freeVars } from "../provenance/wireframe/free-vars.js";
 import { unboundVariableError } from "../unbound-variable.js";
 import {
   ArityMismatchError,
@@ -104,34 +110,51 @@ import {
   BudgetExceededError,
   type ErrorClass,
   EvalError,
+  GuardEscapeSignal,
   isHostRuntimeBug,
+  isUncatchable,
   NotCallableError,
+  rawRaisedValues,
   R7RSError,
+  RedefinitionError,
   LetrecUnassignedError,
   ResolvedNonValueError,
   SpecialFormShapeError,
+  strictGate,
   type SourceLocation,
 } from "../errors.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
+import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
 import { is_applyable, is_false, is_lambda, is_promise } from "../values/value-guards.js";
-import { is_callable, is_expandable, is_macro } from "./guards.js";
-import { ALambda, wrapLambdaArgs, type CallResult } from "../values/primitives/ACallable.js";
+import { is_expandable, is_macro } from "./guards.js";
+import { ALambda, DoorProcedure, wrapLambdaArgs, type CallResult } from "../values/primitives/ACallable.js";
 import { makeCallCtx, type CallCtx } from "../run/CallCtx.js";
 import type { InvocationLike } from "../membrane/rosetta.js";
-import { currentDynamicCallSite, enterCallSite, enterDynamicCallSite, type Invocation } from "./dynamic-call-site.js";
+import {
+  currentDynamicCallSite,
+  enterCallSite,
+  enterDynamicCallSite,
+  type Invocation,
+  withExceptionHandlers,
+} from "./dynamic-call-site.js";
 // Retrospective-stream emission hook (off unless the run carries `emission`) —
 // see provenance-hooks.ts for the port-site rationale.
-import { notePotentialRosettaExit, openClosureCall, type ClosureCallWindow } from "./provenance-hooks.js";
+import {
+  notePotentialRosettaExit,
+  openClosureCall,
+  openParallelBranches,
+  type ClosureCallWindow,
+} from "./provenance-hooks.js";
 // Shared scheme-visible type-namer (same helper syntax-rules uses for doors) —
 // not-callable doors name the ACTUAL type instead of typeof → "object".
 import { type } from "../membrane/typecheck.js";
 import { schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
-import { ASymbol } from "../values/primitives/ASymbol.js";
+import { AKeywordSymbol, ASymbol } from "../values/primitives/ASymbol.js";
 import { Resolver } from "./Resolver.js";
 import { AVector } from "../values/primitives/AVector.js";
 import { ABytevector } from "../values/primitives/ABytevector.js";
 import { eqv } from "../values/structural-equal.js";
-import { Macro, type TransformerArgs } from "./Macro.js";
+import { Macro } from "./Macro.js";
 import { Syntax } from "./Syntax.js";
 import { APair } from "../values/primitives/APair.js";
 import { DATA } from "../well-known/symbols.js";
@@ -189,6 +212,14 @@ export interface EvalTap {
   onSymbolResolved?(invocation: Invocation | null, symbol: ASymbol, value: SchemeValue): void;
 }
 
+/** Coordinates top-level single-assignment `define` visibility and shadow-splitting within one turn; cleared on `lambda`/named-`let` entry so inner scopes stay local. */
+export interface TurnDefineTracker {
+  readonly defined: Set<string | symbol>;
+  hasPriorForm: boolean;
+  currentResolver: Resolver;
+  didBind: boolean;
+}
+
 export interface EvalContext {
   /**
    * Name-resolution + scope-construction facade — the SINGLE binding/resolution
@@ -235,6 +266,18 @@ export interface EvalContext {
    * instance that defined it. Set by a registered lambda's runner; absent when emission is off.
    */
   closureCall?: ClosureCallWindow;
+  /** Consecutive compile-time macro expansion depth on the current form chain (reset per closure call). */
+  macroDepth?: number;
+  /** Present only at top level of a turn; cleared on closure/named-`let` entry so inner `define`s bind locally. */
+  turnDefines?: TurnDefineTracker;
+  /** Internal bake seam (`execInFrame` only): permits `define-bake`'s `%%arrival-define-tmp%%` reuse. */
+  allowRedefine?: boolean;
+  /** Fiber-local exception handler stack (immutable array threaded per fiber across awaits). */
+  exceptionHandlers?: readonly unknown[];
+  /** Structural pre-expanded `[SITE_ID]` of the special form currently dispatching into its handler. */
+  formSiteId?: string;
+  /** Lazy cancellation provider: factory (not concrete AbortSignal) so sibling branches inherit dynamically; preserved across closures, overwritten only on nested fan-out. */
+  readonly branchSignal?: () => AbortSignal;
 }
 
 interface RunOptions {
@@ -276,7 +319,7 @@ interface DataMarked {
   [DATA]?: boolean;
 }
 
-function is_data_marked(o: unknown): o is DataMarked {
+export function is_data_marked(o: unknown): o is DataMarked {
   if (o === null || typeof o !== "object") return false;
   // Data mark is the DATA registry symbol (`arrival/data`), set by quote() —
   // check by symbol, not a string key. A hygiene-gensym'd `#:quote` resolves to the
@@ -388,10 +431,39 @@ function observationOf(
  * data and is stamped at its head without entering it. Pairs are immutable, so a stamp mints
  * fresh cells; a cyclic spine is left untouched rather than walked.
  */
-function stampUseSiteSpan(node: SchemeValue, loc: SourceLocation): SchemeValue {
+export function stampUseSiteSpan(node: SchemeValue, loc: SourceLocation): SchemeValue {
+  if (node instanceof AVector && node.evalElements) {
+    let changed = node.location === undefined;
+    const next = node.__vector__.map((el) => {
+      const s = stampUseSiteSpan(el, loc);
+      if (s !== el) changed = true;
+      return s;
+    });
+    if (!changed) return node;
+    const vec = new AVector(next, node.provenance, node.location ?? loc);
+    vec.evalElements = true;
+    if (node.lowerCtor !== undefined) vec.lowerCtor = node.lowerCtor;
+    return vec;
+  }
+  if (ADict.isDictLiteral(node)) {
+    let changed = node.location === undefined;
+    const next = node.literalForms.map((el) => {
+      const s = stampUseSiteSpan(el, loc);
+      if (s !== el) changed = true;
+      return s;
+    });
+    if (!changed) return node;
+    const d = ADict.fromLiteralForms(next, node.location ?? loc);
+    if (node.lowerCtor !== undefined) d.lowerCtor = node.lowerCtor;
+    return d;
+  }
   if (!(node instanceof APair) || node.location !== undefined) return node;
   const head = node.car;
-  if (head instanceof ASymbol && (symbol_name(head) === "quote" || symbol_name(head) === "quasiquote")) {
+  if (
+    head instanceof ASymbol &&
+    !(head instanceof AKeywordSymbol) &&
+    (head.literal() === "quote" || head.literal() === "quasiquote")
+  ) {
     return node.withLocation(loc);
   }
   const cars: SchemeValue[] = [];
@@ -537,13 +609,6 @@ export function raceAbort<T>(value: PromiseLike<T>, signal: AbortSignal): Promis
   });
 }
 
-// Non-Error scheme value thrown (raw raise/%raise, R7RS §6.11 — ANY object is
-// valid) gets stringified into ArrivalError by failAndWrap (cause is typed Error).
-// This side channel preserves the ORIGINAL raised value, keyed by the wrapper,
-// so evalTry's catch/guard can recover the real object. WeakMap so a never-caught
-// wrapper's value doesn't outlive it.
-const rawRaisedValues = new WeakMap<ArrivalError, SchemeValue>();
-
 /** Generic wrap failAndWrap mints for any throw that wasn't already an
  *  ArrivalError — raw non-Error raised value, foreign host Error, or
  *  tiny-invariant throw. error-category forwards from cause when self-classifying
@@ -583,261 +648,306 @@ function cooperative<T>(promise: Promise<T>): Promise<T> {
  *  can neither run unbounded nor outlive the call's own deadline. */
 const FINALLY_GRACE_MS = 250;
 
-async function run<T>(generator: Generator<unknown, T, unknown>, options: RunOptions = {}): Promise<T> {
+interface TrampolineState {
+  readonly stack: Generator<unknown, unknown, unknown>[];
+  readonly frameStack: (StackFrame | undefined)[];
+  readonly callStack: (Call | undefined)[];
+  readonly nesting: TrampolineNesting;
+  readonly deadline: number | undefined;
+  readonly budgetMs: number | undefined;
+  signal: AbortSignal | undefined;
+  iterations: number;
+  valueToSend: unknown;
+}
+
+type SyncOutcome =
+  | { readonly kind: "done"; readonly value: unknown }
+  | { readonly kind: "promise"; readonly promise: PromiseLike<unknown> }
+  | { readonly kind: "tick-yield" };
+
+type SyncMaybeResult<T> =
+  | { readonly sync: true; readonly value: T }
+  | { readonly sync: false; readonly promise: Promise<T> };
+
+function drainOnRejectState(state: TrampolineState, error: unknown): void {
+  while (state.callStack.length > 0) {
+    const c = state.callStack.pop();
+    state.stack.pop();
+    state.frameStack.pop();
+    try {
+      c?.onReject?.(error);
+    } catch {
+      // Swallow tap exceptions — must not mask the real error.
+    }
+  }
+}
+
+function failAndWrapState(state: TrampolineState, error: unknown): never {
+  if (error instanceof GuardEscapeSignal) {
+    drainOnRejectState(state, error);
+    throw error;
+  }
+  const frames = state.frameStack.filter((f): f is StackFrame => f !== undefined);
+  drainOnRejectState(state, error);
+  if (error instanceof ArrivalError) {
+    mergeSchemeFrames(error, frames);
+    throw error;
+  }
+  if (!(error instanceof Error)) {
+    const wrapped = new ForeignThrowError(String(error), frames, undefined);
+    rawRaisedValues.set(wrapped, error as SchemeValue);
+    throw wrapped;
+  }
+  const message = isHostRuntimeBug(error)
+    ? `internal error in \`${frames.at(-1)?.procedure ?? "?"}\`: ${error.message}`
+    : error.message;
+  throw new ForeignThrowError(message, frames, error);
+}
+
+function finishCallSlot(state: TrampolineState, rawValue: unknown): void {
+  const finishedCall = state.callStack.at(-1);
+  let finalValue = rawValue;
+  if (finishedCall?.onResolve) {
+    try {
+      const subst = finishedCall.onResolve(rawValue);
+      if (subst !== undefined) finalValue = subst;
+    } catch {
+      // Tap exceptions must not break evaluation.
+    }
+  }
+  state.stack.pop();
+  state.frameStack.pop();
+  state.callStack.pop();
+  state.valueToSend = finalValue;
+}
+
+function collapseTailCall(
+  state: TrampolineState,
+  target: { generator: Generator<unknown, unknown, unknown>; frame?: StackFrame },
+): void {
+  const resolvers: Array<(value: unknown) => unknown | undefined> = [];
+  const rejecters: Array<(error: unknown) => unknown | undefined> = [];
+  {
+    const c = state.callStack.pop();
+    state.stack.pop();
+    state.frameStack.pop();
+    if (c?.onResolve) resolvers.push(c.onResolve);
+    if (c?.onReject) rejecters.push(c.onReject);
+  }
+  while (state.callStack.length > 0 && state.callStack.at(-1)?.tail === true) {
+    const c = state.callStack.pop();
+    state.stack.pop();
+    state.frameStack.pop();
+    if (c?.onResolve) resolvers.push(c.onResolve);
+    if (c?.onReject) rejecters.push(c.onReject);
+  }
+  const composedResolve =
+    resolvers.length === 0
+      ? undefined
+      : (v: unknown): unknown | undefined => {
+          let acc = v;
+          for (const r of resolvers) {
+            const subst = r(acc);
+            if (subst !== undefined) acc = subst;
+          }
+          return acc === v ? undefined : acc;
+        };
+  const composedReject =
+    rejecters.length === 0
+      ? undefined
+      : (e: unknown): unknown | undefined => {
+          for (const r of rejecters) r(e);
+          return undefined;
+        };
+  const replacement: Call = {
+    call: target.generator,
+    frame: target.frame,
+    onResolve: composedResolve,
+    onReject: composedReject,
+    tail: true,
+  };
+  state.stack.push(replacement.call);
+  state.frameStack.push(replacement.frame);
+  state.callStack.push(replacement);
+}
+
+function stepSyncUntilYield(state: TrampolineState): SyncOutcome {
+  while (state.stack.length > 0) {
+    const current = state.stack.at(-1)!;
+    let result: IteratorResult<unknown, unknown>;
+    try {
+      result = current.next(state.valueToSend);
+    } catch (error) {
+      failAndWrapState(state, error);
+      return undefined as never;
+    }
+
+    state.valueToSend = undefined;
+
+    if (result.done) {
+      finishCallSlot(state, result.value);
+      continue;
+    }
+
+    const value = result.value;
+
+    if (is_call(value)) {
+      state.stack.push(value.call);
+      state.frameStack.push(value.frame);
+      state.callStack.push(value);
+      continue;
+    }
+
+    if (is_tailCall(value)) {
+      collapseTailCall(state, value.tailCall);
+      continue;
+    }
+
+    if (is_promise(value)) {
+      return { kind: "promise", promise: value };
+    }
+
+    if (value === TICK) {
+      state.iterations += 1;
+      if (state.iterations > 1000 || performance.now() - state.nesting.lastYield > 5) {
+        try {
+          if (state.signal?.aborted) {
+            throw state.signal.reason ?? new DOMException("aborted", "AbortError");
+          }
+          const now = performance.now();
+          if (state.deadline !== undefined && now > state.deadline) {
+            throw new BudgetExceededError(
+              `execution budget exceeded (${state.budgetMs}ms)`,
+              state.frameStack.filter((f): f is StackFrame => f !== undefined),
+            );
+          }
+          return { kind: "tick-yield" };
+        } catch (error) {
+          failAndWrapState(state, error);
+          return undefined as never;
+        }
+      }
+      continue;
+    }
+
+    state.valueToSend = value;
+  }
+
+  return { kind: "done", value: state.valueToSend };
+}
+
+type AsyncSuspension = Exclude<SyncOutcome, { kind: "done" }> | { readonly kind: "stack-yield" };
+
+async function awaitSuspension(state: TrampolineState, suspension: AsyncSuspension): Promise<void> {
+  if (suspension.kind === "stack-yield") {
+    await Promise.resolve();
+    return;
+  }
+  if (suspension.kind === "tick-yield") {
+    state.nesting.lastYield = performance.now();
+    state.iterations = 0;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    return;
+  }
+  state.valueToSend =
+    state.signal === undefined || COOPERATIVE_PROMISES.has(suspension.promise as object)
+      ? await suspension.promise
+      : await raceAbort(suspension.promise, state.signal);
+  state.nesting.lastYield = performance.now();
+  state.iterations = 0;
+}
+
+async function resumeTrampoline<T>(state: TrampolineState, initial: AsyncSuspension): Promise<T> {
+  let suspension: AsyncSuspension = initial;
+  for (;;) {
+    try {
+      await awaitSuspension(state, suspension);
+    } catch (error) {
+      state.nesting.depth++;
+      try {
+        failAndWrapState(state, error);
+      } finally {
+        state.nesting.depth--;
+      }
+    }
+    state.nesting.depth++;
+    let next: SyncOutcome;
+    try {
+      next = stepSyncUntilYield(state);
+    } finally {
+      state.nesting.depth--;
+    }
+    if (next.kind === "done") return next.value as T;
+    suspension = next;
+  }
+}
+
+function runMaybeSync<T>(
+  generator: Generator<unknown, T, unknown>,
+  options: RunOptions = {},
+  getAsyncSignal?: () => AbortSignal,
+): SyncMaybeResult<T> {
   const { signal, deadline, budgetMs } = options;
 
-  // Fast-fail already-aborted signal before allocating trampoline state.
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException("aborted", "AbortError");
   }
-
-  // Deadline is absolute (set once per call); already past ⇒ expired before any work.
   if (deadline !== undefined && performance.now() >= deadline) {
     throw new BudgetExceededError(`execution budget exceeded (${budgetMs}ms)`, []);
   }
 
-  const stack: Generator<unknown, unknown, unknown>[] = [generator];
-  // Parallel stack frames for error reporting
-  const frameStack: (StackFrame | undefined)[] = [undefined];
-  // Calls that pushed each generator (root has none). Carries onResolve/onReject.
-  const callStack: (Call | undefined)[] = [undefined];
-  let iterations = 0;
-  let valueToSend: unknown = undefined;
   const nesting = options.nesting ?? { depth: 0, lastYield: 0 };
-  // Outermost trampoline of the call on the host stack: (re)start the shared clock.
   if (nesting.depth === 0) nesting.lastYield = performance.now();
 
-  // Settle every open call as rejected (innermost first) so taps close their
-  // invocations. Idempotent: an emptied callStack makes a second drain a no-op,
-  // which is what lets the outer catch drain TICK-detected abort / budget throws
-  // that never went through failAndWrap.
-  const drainOnReject = (error: unknown): void => {
-    while (callStack.length > 0) {
-      const c = callStack.pop();
-      stack.pop();
-      frameStack.pop();
-      try {
-        c?.onReject?.(error);
-      } catch {
-        // Swallow tap exceptions — must not mask the real error.
-      }
-    }
+  const state: TrampolineState = {
+    stack: [generator],
+    frameStack: [undefined],
+    callStack: [undefined],
+    nesting,
+    deadline,
+    budgetMs,
+    signal,
+    iterations: 0,
+    valueToSend: undefined,
   };
 
-  const failAndWrap = (error: unknown): never => {
-    // Snapshot frames BEFORE popping so ArrivalError carries the trace.
-    const frames = frameStack.filter((f): f is StackFrame => f !== undefined);
-    drainOnReject(error);
-    // ArrivalError is rethrown (not re-wrapped) so doors keep `.enriched` / subclass
-    // fields — but a sync throw inside a generator often has an EMPTY schemeStack
-    // (the throw site never yielded `{ call, frame }`). Stamp the live trampoline
-    // frames so hosts can print WHERE the form was.
-    if (error instanceof ArrivalError) {
-      mergeSchemeFrames(error, frames);
-      throw error;
-    }
-    if (!(error instanceof Error)) {
-      // R7RS raise accepts ANY scheme object (§6.11). ArrivalError.cause is
-      // typed Error — stash the original in the side channel so guard/catch
-      // (evalTry) recovers the real raised value, not a stringified re-presentation.
-      const wrapped = new ForeignThrowError(String(error), frames, undefined);
-      rawRaisedValues.set(wrapped, error as SchemeValue);
-      throw wrapped;
-    }
-    // Raw host-runtime throw is an INTERNAL defect, not a user error. Name the
-    // innermost scheme frame's procedure so it reads as an arrival bug to fix.
-    const message = isHostRuntimeBug(error)
-      ? `internal error in \`${frames.at(-1)?.procedure ?? "?"}\`: ${error.message}`
-      : error.message;
-    throw new ForeignThrowError(message, frames, error);
-  };
-
-  // Every await below brackets `nesting.depth` (a parked frame is off the host stack).
   nesting.depth++;
+  let outcome: SyncOutcome;
   try {
     if (nesting.depth > NESTED_RUN_STACK_LIMIT) {
+      if (getAsyncSignal !== undefined) state.signal = getAsyncSignal();
       nesting.depth--;
-      try {
-        await Promise.resolve();
-      } finally {
-        nesting.depth++;
-      }
+      return { sync: false, promise: cooperative(resumeTrampoline<T>(state, { kind: "stack-yield" })) };
     }
-    while (stack.length > 0) {
-      const current = stack.at(-1)!;
-      let result: IteratorResult<unknown, unknown>;
-
-      try {
-        result = current.next(valueToSend);
-      } catch (error) {
-        failAndWrap(error);
-        return undefined as never;
-      }
-
-      valueToSend = undefined; // Reset after use
-
-      if (result.done) {
-        // Generator finished — fire onResolve (may substitute a provenance-
-        // stamped clone), pop, pass result to parent. undefined = no substitution.
-        const finishedCall = callStack.at(-1);
-        let finalValue = result.value;
-        if (finishedCall?.onResolve) {
-          try {
-            const subst = finishedCall.onResolve(result.value);
-            if (subst !== undefined) finalValue = subst;
-          } catch {
-            // Tap exceptions must not break evaluation.
-          }
-        }
-        stack.pop();
-        frameStack.pop();
-        callStack.pop();
-        valueToSend = finalValue;
-        continue;
-      }
-
-      const value = result.value;
-
-      if (is_call(value)) {
-        stack.push(value.call);
-        frameStack.push(value.frame);
-        callStack.push(value);
-        continue;
-      }
-
-      // Tail-call dispatch (R7RS §3.5) — COLLAPSE the entire tail tower, not
-      // just the yielding slot. Pass-through `{ call }`s are tagged tail:true
-      // (begin/if/evaluate wrappers). Replacing only the innermost leaves the
-      // tower standing → stack[] grows O(depth). Pop current + consecutive
-      // tail:true slots; stop at the first NON-tail consumer; push callee on top.
-      // Compose popped onResolve/onReject (innermost first) onto the replacement
-      // so taps stay balanced and provenance transforms still fire. No-tap case:
-      // every hook undefined → composition empty → O(1) per iteration.
-      if (is_tailCall(value)) {
-        const resolvers: Array<(value: unknown) => unknown | undefined> = [];
-        const rejecters: Array<(error: unknown) => unknown | undefined> = [];
-        // Pop the yielding slot first (pass-through by construction).
-        {
-          const c = callStack.pop();
-          stack.pop();
-          frameStack.pop();
-          if (c?.onResolve) resolvers.push(c.onResolve);
-          if (c?.onReject) rejecters.push(c.onReject);
-        }
-        while (callStack.length > 0 && callStack.at(-1)?.tail === true) {
-          const c = callStack.pop();
-          stack.pop();
-          frameStack.pop();
-          if (c?.onResolve) resolvers.push(c.onResolve);
-          if (c?.onReject) rejecters.push(c.onReject);
-        }
-        const composedResolve =
-          resolvers.length === 0
-            ? undefined
-            : (v: unknown): unknown | undefined => {
-                let acc = v;
-                for (const r of resolvers) {
-                  const subst = r(acc);
-                  if (subst !== undefined) acc = subst;
-                }
-                return acc === v ? undefined : acc;
-              };
-        const composedReject =
-          rejecters.length === 0
-            ? undefined
-            : (e: unknown): unknown | undefined => {
-                for (const r of rejecters) r(e);
-                return undefined;
-              };
-        const replacement: Call = {
-          call: value.tailCall.generator,
-          frame: value.tailCall.frame,
-          onResolve: composedResolve,
-          onReject: composedReject,
-          // Replacement is itself pass-through — a tail call from INSIDE the
-          // new body continues to collapse correctly.
-          tail: true,
-        };
-        stack.push(replacement.call);
-        frameStack.push(replacement.frame);
-        callStack.push(replacement);
-        continue;
-      }
-
-      // JS-interop promise: await it. With a signal, race via raceAbort — a
-      // parked host promise cannot reach the TICK abort check (nothing ticks
-      // while parked). Raced abort flows through the same failAndWrap path.
-      if (is_promise(value)) {
-        nesting.depth--;
-        try {
-          valueToSend =
-            signal === undefined || COOPERATIVE_PROMISES.has(value) ? await value : await raceAbort(value, signal);
-        } catch (error) {
-          failAndWrap(error);
-          return undefined as never;
-        } finally {
-          nesting.depth++;
-        }
-        nesting.lastYield = performance.now();
-        iterations = 0;
-        continue;
-      }
-
-      if (value === TICK) {
-        iterations++;
-        // Yield every 1000 iters or 5ms. Check abort/budget at THIS cadence
-        // (not per-step): TICK fires at every loop/tail boundary — the
-        // granularity an infinite-loop body hits. Per-next() checks would burn
-        // ~1-2% CPU on false reads; at TICK they cost nothing and still bound
-        // `(let loop () (loop))` within one budget unit.
-        if (iterations > 1000 || performance.now() - nesting.lastYield > 5) {
-          if (signal?.aborted) {
-            throw signal.reason ?? new DOMException("aborted", "AbortError");
-          }
-          // ArrivalError (not DOMException): budget overrun is OUR policy; the
-          // /budget/ message is what exec(code, { budgetMs }) callers match on.
-          const now = performance.now();
-          if (deadline !== undefined && now > deadline) {
-            throw new BudgetExceededError(
-              `execution budget exceeded (${budgetMs}ms)`,
-              frameStack.filter((f): f is StackFrame => f !== undefined),
-            );
-          }
-          // setTimeout (macrotask): only a macrotask yields the event loop far
-          // enough for host interceptors / I/O between steps.
-          // Stamp the shared clock BEFORE parking: siblings still stepping in this macrotask (a
-          // HOF fan's remaining callbacks) must not each park on the same stale window.
-          nesting.lastYield = now;
-          iterations = 0;
-          nesting.depth--;
-          try {
-            await new Promise((resolve) => {
-              setTimeout(resolve, 0);
-            });
-          } finally {
-            nesting.depth++;
-          }
-        }
-        continue;
-      }
-
-      valueToSend = value;
-    }
-
-    return valueToSend as T;
+    outcome = stepSyncUntilYield(state);
   } catch (error) {
-    const frames = frameStack.filter((f): f is StackFrame => f !== undefined);
-    drainOnReject(error);
-    if (error instanceof ArrivalError) {
-      mergeSchemeFrames(error, frames);
-      throw error;
-    }
-    throw error instanceof Error
-      ? new ForeignThrowError(error.message, frames, error)
-      : new ForeignThrowError(String(error), frames, undefined);
-  } finally {
     nesting.depth--;
+    throw error;
   }
+  if (outcome.kind === "done") {
+    nesting.depth--;
+    return { sync: true, value: outcome.value as T };
+  }
+  if (getAsyncSignal !== undefined) {
+    state.signal = getAsyncSignal();
+    if (state.signal.aborted) {
+      try {
+        failAndWrapState(state, state.signal.reason ?? new DOMException("aborted", "AbortError"));
+      } catch (error) {
+        nesting.depth--;
+        throw error;
+      }
+    }
+  }
+  nesting.depth--;
+  return { sync: false, promise: cooperative(resumeTrampoline<T>(state, outcome)) };
+}
+
+async function run<T>(generator: Generator<unknown, T, unknown>, options: RunOptions = {}): Promise<T> {
+  const outcome = runMaybeSync(generator, options);
+  return outcome.sync ? outcome.value : outcome.promise;
 }
 
 /**
@@ -954,15 +1064,21 @@ function* evalBegin(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
   let result: SchemeValue = theVoid;
   let node = rest;
 
-  const nonTailCtx: EvalContext = ctx.tail ? { ...ctx, tail: false } : ctx;
+  const td = ctx.turnDefines;
+  const isTurnRoot = td !== undefined && ctx.resolver === td.currentResolver;
 
   while (node instanceof APair) {
     const isLast = node.cdr instanceof ANil || !(node.cdr instanceof APair);
     const inTail = isLast && ctx.tail === true;
-    const exprCtx = isLast ? ctx : nonTailCtx;
+    const activeCtx =
+      isTurnRoot && td.currentResolver !== ctx.resolver ? { ...ctx, resolver: td.currentResolver } : ctx;
+    const exprCtx = isLast ? activeCtx : activeCtx.tail ? { ...activeCtx, tail: false } : activeCtx;
     result = yield { call: evaluate(node.car, exprCtx), tail: inTail };
     if (is_promise(result)) {
       result = yield result;
+    }
+    if (isTurnRoot) {
+      td.hasPriorForm = true;
     }
     node = node.cdr;
   }
@@ -984,22 +1100,24 @@ function* evalQuasiquote(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
   return yield { call: processQuasiquote(rest.car, ctx.tail ? { ...ctx, tail: false } : ctx, 1) };
 }
 
+function isUnshadowedQuasiSym(
+  sym: unknown,
+  kw: "quasiquote" | "unquote" | "unquote-splicing",
+  ctx: EvalContext,
+): boolean {
+  if (!(sym instanceof ASymbol) || sym instanceof AKeywordSymbol || sym.literal() !== kw) return false;
+  const resolved = ctxResolver(ctx).lookup(sym.__name__, ctx.runCtx);
+  if (kw === "quasiquote") {
+    return resolved === undefined || (resolved instanceof AKernelKeyword && resolved.name === "quasiquote");
+  }
+  return resolved === undefined;
+}
+
 /**
  * `level` tracks quasiquote nesting (R7RS §4.2.8): unquote fires only at level 1,
  * nested `` ` ``/`,` raise/lower it so inner unquotes stay quoted until their depth.
  */
 function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number): EvalGenerator {
-  // Vectors are processed element-wise: `#(1 ,x ,@xs) builds a fresh vector with
-  // unquote evaluated and unquote-splicing flattened (R7RS §4.2.8). A vector
-  // can't be improper or carry a dotted-unquote tail, so this mirrors the
-  // list-element loop below without the tail-threading.
-  // `{…}` dict-literal template (reader-minted node): process the key/value forms
-  // element-wise, exactly like the vector template below — unquote fires at level 1
-  // (this is what makes `` `{:a ,x} `` work; the reader's position-scoped comma rule
-  // deliberately leaves odd-boundary commas as unquote). At level 1 the processed
-  // template is FINAL data — fold it to a plain dict (post-substitution key
-  // validation + Clojure-faithful loud duplicates); deeper levels rebuild a literal
-  // node carrying the processed forms so nested quasiquotes keep their shape.
   if (ADict.isDictLiteral(expr)) {
     const processed: SchemeValue[] = [];
     for (const form of expr.literalForms) {
@@ -1010,10 +1128,11 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
       processed.push(p);
     }
     if (level > 1) {
-      return ADict.fromLiteralForms(processed);
+      return ADict.fromLiteralForms(processed, expr.location);
     }
     const seen = new Set<string>();
     const pairs: [DictKey, SchemeValue][] = [];
+    const flatForms: SchemeValue[] = [];
     for (let i = 0; i + 1 < processed.length; i += 2) {
       const keyForm = processed[i];
       const name = foldSubstitutedDictKey(keyForm);
@@ -1026,27 +1145,21 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
         );
       }
       seen.add(name);
-      // foldSubstitutedDictKey only accepts AString/ASymbol/plain-string (else throws
-      // E-DICT-BAD-KEY above) — a bare string form is wrapped so the stored key is
-      // always a real DictKey object, keeping whatever provenance it already has.
       const key: DictKey = keyForm instanceof ASymbol || keyForm instanceof AString ? keyForm : new AString(name);
       pairs.push([key, processed[i + 1]]);
+      // Canonicalize bare symbol dict keys to AString in flatForms so re-reading cannot re-quote or re-resolve them as identifiers.
+      const literalKey =
+        key instanceof AKeywordSymbol || key instanceof AString ? key : new AString(name, key.provenance);
+      flatForms.push(literalKey, processed[i + 1]);
     }
-    return new ADict(pairs);
+    return new ADict(pairs, expr.provenance, expr.location, flatForms);
   }
 
-  // Vector template: a boxed SchemeVector (a `#(...) literal) or, defensively, a
-  // raw array. Build a fresh boxed vector so the result is a proper vector value.
   if (expr instanceof AVector || Array.isArray(expr)) {
     const items = expr instanceof AVector ? expr.__vector__ : expr;
     const out: SchemeValue[] = [];
     for (const item of items) {
-      if (
-        level === 1 &&
-        item instanceof APair &&
-        item.car instanceof ASymbol &&
-        symbol_name(item.car) === "unquote-splicing"
-      ) {
+      if (level === 1 && item instanceof APair && isUnshadowedQuasiSym(item.car, "unquote-splicing", ctx)) {
         SpecialFormShapeError.invariant(item.cdr instanceof APair, "unquote-splicing", "missing argument");
         let spliced = yield { call: evaluate(item.cdr.car, ctx) };
         if (is_promise(spliced)) {
@@ -1058,14 +1171,21 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
             out.push(n.car);
             n = n.cdr;
           }
+          SpecialFormShapeError.invariant(n instanceof ANil, "unquote-splicing", "expected proper list");
         } else {
           SpecialFormShapeError.invariant(spliced instanceof ANil, "unquote-splicing", "expected list");
         }
         continue;
       }
-      out.push(yield { call: processQuasiquote(item, ctx, level) });
+      let elem = yield { call: processQuasiquote(item, ctx, level) };
+      if (is_promise(elem)) {
+        elem = yield elem;
+      }
+      out.push(elem);
     }
-    return new AVector(out);
+    const vec = new AVector(out);
+    vec.evalElements = expr instanceof AVector && expr.evalElements;
+    return vec;
   }
 
   if (!(expr instanceof APair)) {
@@ -1074,7 +1194,7 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
 
   const first = expr.car;
 
-  if (first instanceof ASymbol && symbol_name(first) === "unquote") {
+  if (isUnshadowedQuasiSym(first, "unquote", ctx)) {
     if (level === 1) {
       SpecialFormShapeError.invariant(expr.cdr instanceof APair, "unquote", "missing argument");
       return yield { call: evaluate(expr.cdr.car, ctx) };
@@ -1082,44 +1202,44 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
       // Nested quasiquote: decrease level and keep the unquote wrapper (stays
       // quoted data until its own depth is reached).
       SpecialFormShapeError.invariant(expr.cdr instanceof APair, "unquote", "missing argument");
-      const processed = yield { call: processQuasiquote(expr.cdr.car, ctx, level - 1) };
+      let processed = yield { call: processQuasiquote(expr.cdr.car, ctx, level - 1) };
+      if (is_promise(processed)) {
+        processed = yield processed;
+      }
       return new APair(new ASymbol("unquote"), new APair(processed, nil));
     }
   }
 
-  if (first instanceof ASymbol && symbol_name(first) === "unquote-splicing") {
+  if (isUnshadowedQuasiSym(first, "unquote-splicing", ctx)) {
     // Splicing needs list context — a bare top-level `,@x` (level 1) is invalid.
     SpecialFormShapeError.invariant(level > 1, "unquote-splicing", "invalid context");
     SpecialFormShapeError.invariant(expr.cdr instanceof APair, "unquote-splicing", "missing argument");
-    const processed = yield { call: processQuasiquote(expr.cdr.car, ctx, level - 1) };
+    let processed = yield { call: processQuasiquote(expr.cdr.car, ctx, level - 1) };
+    if (is_promise(processed)) {
+      processed = yield processed;
+    }
     return new APair(new ASymbol("unquote-splicing"), new APair(processed, nil));
   }
 
-  if (first instanceof ASymbol && symbol_name(first) === "quasiquote") {
+  if (isUnshadowedQuasiSym(first, "quasiquote", ctx)) {
     SpecialFormShapeError.invariant(expr.cdr instanceof APair, "quasiquote", "missing argument");
-    const processed = yield { call: processQuasiquote(expr.cdr.car, ctx, level + 1) };
+    let processed = yield { call: processQuasiquote(expr.cdr.car, ctx, level + 1) };
+    if (is_promise(processed)) {
+      processed = yield processed;
+    }
     return new APair(new ASymbol("quasiquote"), new APair(processed, nil));
   }
 
   const results: SchemeValue[] = [];
   let node: SchemeValue = expr;
-  // Improper-tail unquote: the reader represents `(a . ,x)` as the proper list
-  // `(a . (unquote x))`. R7RS quasiquote treats that trailing `(unquote x)` as
-  // the dotted tail — `(cons a x-value)` — NOT as two more list elements
-  // `unquote` and `x`. Capture it here so the fold below threads it as `tail`.
   let tail: SchemeValue = nil;
 
   while (node instanceof APair) {
     const item = node.car;
 
-    // Detect the trailing dotted-unquote `(unquote <expr>)` at level 1 (only
-    // when it is the WHOLE remaining node — i.e. `,x` sat in the cdr position).
-    // `quasiquote`/`unquote` at the same level outside the tail keep recursing
-    // as normal elements via the regular-element branch below.
     if (
       level === 1 &&
-      node.car instanceof ASymbol &&
-      symbol_name(node.car) === "unquote" &&
+      isUnshadowedQuasiSym(node.car, "unquote", ctx) &&
       node.cdr instanceof APair &&
       node.cdr.cdr instanceof ANil
     ) {
@@ -1131,12 +1251,7 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
       break;
     }
 
-    if (
-      item instanceof APair &&
-      item.car instanceof ASymbol &&
-      symbol_name(item.car) === "unquote-splicing" &&
-      level === 1
-    ) {
+    if (level === 1 && item instanceof APair && isUnshadowedQuasiSym(item.car, "unquote-splicing", ctx)) {
       SpecialFormShapeError.invariant(item.cdr instanceof APair, "unquote-splicing", "missing argument");
       let spliced = yield { call: evaluate(item.cdr.car, ctx) };
       if (is_promise(spliced)) {
@@ -1148,6 +1263,7 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
           results.push(splicedNode.car);
           splicedNode = splicedNode.cdr;
         }
+        SpecialFormShapeError.invariant(splicedNode instanceof ANil, "unquote-splicing", "expected proper list");
       } else {
         SpecialFormShapeError.invariant(spliced instanceof ANil, "unquote-splicing", "expected list");
       }
@@ -1155,21 +1271,21 @@ function* processQuasiquote(expr: SchemeValue, ctx: EvalContext, level: number):
       continue;
     }
 
-    const processed = yield { call: processQuasiquote(item, ctx, level) };
+    let processed = yield { call: processQuasiquote(item, ctx, level) };
+    if (is_promise(processed)) {
+      processed = yield processed;
+    }
     results.push(processed);
     node = node.cdr;
   }
 
-  // Handle improper list tail (a non-pair atom, e.g. `(1 2 . 3)`). The
-  // dotted-unquote tail `(a . ,x)` was already captured inside the loop, which
-  // sets `node = nil` on capture — so this branch only fires for atom tails.
   if (!(node instanceof ANil)) {
     tail = yield { call: processQuasiquote(node, ctx, level) };
+    if (is_promise(tail)) {
+      tail = yield tail;
+    }
   }
 
-  // Build result list, threading the (possibly improper) tail through so
-  // `(a . ,x)` keeps x as the final cdr rather than nil-terminating.
-  // Pair.fromArray always nil-terminates, so fold manually onto `tail`.
   let result: SchemeValue = tail;
   for (let i = results.length; i--; ) {
     result = new APair(results[i], result);
@@ -1190,21 +1306,55 @@ function* evalDefine(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
 
     SpecialFormShapeError.invariant(name instanceof ASymbol, "define", "expected symbol for function name");
 
-    const value = yield { call: evalLambda(new APair(args, valueRest), ctx) };
+    let target: LexicalScopeInternals = defineTarget(ctxResolver(ctx), name);
+    let evalCtx = ctx;
+    const td = ctx.turnDefines;
+    const isTurnTopLevel = td !== undefined && target.env === td.currentResolver.env;
+    if (isTurnTopLevel) {
+      if (td.defined.has(name.__name__)) {
+        throw new RedefinitionError(symbol_name(name), name.location);
+      }
+      if (td.hasPriorForm && target.env.hasInAncestor(name)) {
+        target.env.seal();
+        const nextResolver = td.currentResolver.child("define-shadow", "define") as LexicalScopeWithInternals<Resolver>;
+        td.currentResolver = nextResolver;
+        target = nextResolver;
+        evalCtx = { ...ctx, resolver: nextResolver };
+      }
+    }
+
+    const value = yield { call: evalLambda(new APair(args, valueRest), evalCtx, symbol_name(name)) };
 
     if (is_lambda(value)) {
       value.__name__ = symbol_name(name);
     }
 
-    defineTarget(ctxResolver(ctx), name).env.bind(name, value);
+    if (isTurnTopLevel) {
+      if (td.defined.has(name.__name__)) {
+        throw new RedefinitionError(symbol_name(name), name.location);
+      }
+      td.defined.add(name.__name__);
+      td.didBind = true;
+    }
+    if (ctx.allowRedefine) target.env.bind(name, value);
+    else target.env.bindOnce(name, value, name.location);
     return theVoid;
   }
 
   SpecialFormShapeError.invariant(first instanceof ASymbol, "define", "expected symbol");
   SpecialFormShapeError.invariant(valueRest instanceof APair, "define", "missing value");
 
+  let target: LexicalScopeInternals = defineTarget(ctxResolver(ctx), first);
+  const td = ctx.turnDefines;
+  const isTurnTopLevel = td !== undefined && target.env === td.currentResolver.env;
+  if (isTurnTopLevel && td.defined.has(first.__name__)) {
+    throw new RedefinitionError(symbol_name(first), first.location);
+  }
+  const needsSplit = isTurnTopLevel && td.hasPriorForm && target.env.hasInAncestor(first);
+
   // Strip tail: the value must return HERE to be bound. A `tail:true` would let
   // `(define x (some-lambda))` tail-replace this slot and skip the bind below.
+  // Evaluate RHS under pre-split ctx so `(define x (+ x 1))` reads the ancestor `x`.
   let value = yield { call: evaluate(valueRest.car, ctx.tail ? { ...ctx, tail: false } : ctx) };
   if (is_promise(value)) {
     value = yield value;
@@ -1214,7 +1364,23 @@ function* evalDefine(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     value.__name__ = symbol_name(first);
   }
 
-  defineTarget(ctxResolver(ctx), first).env.bind(first, value);
+  if (isTurnTopLevel) {
+    if (td.defined.has(first.__name__)) {
+      throw new RedefinitionError(symbol_name(first), first.location);
+    }
+    if (needsSplit) {
+      td.currentResolver.env.seal();
+      const nextResolver = td.currentResolver.child("define-shadow", "define") as LexicalScopeWithInternals<Resolver>;
+      td.currentResolver = nextResolver;
+      target = nextResolver;
+    } else if (td.currentResolver.env !== target.env) {
+      target = td.currentResolver as LexicalScopeWithInternals<Resolver>;
+    }
+    td.defined.add(first.__name__);
+    td.didBind = true;
+  }
+  if (ctx.allowRedefine) target.env.bind(first, value);
+  else target.env.bindOnce(first, value, first.location);
   return theVoid;
 }
 
@@ -1252,12 +1418,131 @@ function arityDoor(proc: ALambda, got: number): void {
   );
 }
 
+function rejectBadParam(p: SchemeValue, formLabel: string, definedName?: string): never {
+  if (p instanceof AVector) {
+    const els = p.__vector__;
+    if (
+      els.length === 2 &&
+      els[0] instanceof ASymbol &&
+      !(els[0] instanceof AKeywordSymbol) &&
+      !(els[1] instanceof ASymbol)
+    ) {
+      const paramName = symbol_name(els[0]);
+      const fix = definedName
+        ? `write \`(define (${definedName} . args) ...)\` and check \`(null? args)\` for default values`
+        : "write `(lambda (. args) ...)` and check `(null? args)` for default values";
+      throw new EvalError(`Default parameter \`[${paramName} ${String(els[1])}]\` is not supported — ${fix}.`, {
+        code: "E-DEFINE-DEFAULT-PARAM",
+      });
+    }
+    throw new EvalError(
+      "Vector destructuring in parameters is not supported — bind a single symbol (e.g. (lambda (xs) ...)) and extract elements with car / cadr or vector-ref.",
+      { code: "E-DESTRUCTURING-UNSUPPORTED" },
+    );
+  }
+  if (p instanceof ADict) {
+    throw new EvalError(
+      "Dict destructuring in parameters is not supported — bind a single symbol (e.g. (lambda (d) ...)) and read fields with (:key d) or (@ d :key).",
+      { code: "E-DESTRUCTURING-UNSUPPORTED" },
+    );
+  }
+  throw new EvalError(`${formLabel}: parameter must be a symbol, got ${type(p)} (${String(p)})`, {
+    code: "E-LAMBDA-BRACKET-FORMALS",
+  });
+}
+
+function normalizeLambdaParams(args: SchemeValue, ctx: EvalContext, definedName?: string): SchemeValue {
+  const formLabel = definedName ? "define" : "lambda";
+  if (args instanceof AVector) {
+    if (!args.evalElements) {
+      throw new EvalError(
+        "Constant vector `#(...)' is not a valid parameter list — use parentheses: `(lambda (x y) ...)`.",
+        { code: "E-LAMBDA-BRACKET-FORMALS" },
+      );
+    }
+    const els = args.__vector__;
+    for (const el of els) {
+      if (el instanceof AVector || el instanceof ADict) {
+        rejectBadParam(el, formLabel, definedName);
+      }
+    }
+    if (
+      els.length === 2 &&
+      els[0] instanceof ASymbol &&
+      !(els[0] instanceof AKeywordSymbol) &&
+      !(els[1] instanceof ASymbol)
+    ) {
+      rejectBadParam(args, formLabel, definedName);
+    }
+    for (const el of els) {
+      if (!(el instanceof ASymbol) || el instanceof AKeywordSymbol) {
+        rejectBadParam(el, formLabel, definedName);
+      }
+    }
+    strictGate(ctx.runCtx, {
+      op: "lambda",
+      rule: "bracket parameter list `[x y]` is a loose-mode Clojure tolerance",
+      alternative: "use parentheses: `(lambda (x y) ...)`",
+    });
+    return APair.fromArray(CONSTANT_CTX, els, false);
+  }
+  if (args instanceof APair) {
+    let w: SchemeValue = args;
+    while (w instanceof APair) {
+      if (!(w.car instanceof ASymbol) || w.car instanceof AKeywordSymbol) {
+        rejectBadParam(w.car, formLabel, definedName);
+      }
+      w = w.cdr;
+    }
+    if (!(w instanceof ANil) && (!(w instanceof ASymbol) || w instanceof AKeywordSymbol)) {
+      rejectBadParam(w, formLabel, definedName);
+    }
+    return args;
+  }
+  if (!(args instanceof ANil) && (!(args instanceof ASymbol) || args instanceof AKeywordSymbol)) {
+    rejectBadParam(args, formLabel, definedName);
+  }
+  return args;
+}
+
+function pairToFormsArray(body: SchemeValue): SchemeValue[] {
+  const forms: SchemeValue[] = [];
+  let cur: SchemeValue = body;
+  while (cur instanceof APair) {
+    forms.push(cur.car);
+    cur = cur.cdr;
+  }
+  return forms;
+}
+
+function extractLexicalCaptures(
+  resolver: Resolver,
+  formalsAst: SchemeValue,
+  body: SchemeValue,
+  selfName?: string,
+): Readonly<Record<string, SchemeValue>> {
+  const lambdaForm = new APair(new ASymbol("lambda"), new APair(formalsAst, body));
+  const fvs = freeVars(lambdaForm);
+  const out: Record<string, SchemeValue> = {};
+  const assembled = resolver.capabilities.isAssembled;
+  for (const fv of fvs) {
+    if (fv === selfName) continue;
+    for (let e: AmbientRuntime | null = resolver.scope.env; e && (assembled || e.__parent__); e = e.__parent__) {
+      if (e.has(fv)) {
+        out[fv] = e.get(fv, { throwError: false }) as SchemeValue;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 /** `(lambda args body)` — closes over the definition-time env; body starts in tail position (R7RS §3.5). */
 // eslint-disable-next-line require-yield, sonarjs/generator-without-yield -- trampoline protocol: this form constructs the closure; the injected runner yields, this handler does not
-function* evalLambda(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
+function* evalLambda(rest: SchemeValue, ctx: EvalContext, definedName?: string): EvalGenerator {
   SpecialFormShapeError.invariant(rest instanceof APair, "lambda", "missing arguments");
 
-  const args = rest.car;
+  const args = normalizeLambdaParams(rest.car, ctx, definedName);
   const body = rest.cdr;
 
   // Capture the resolver (lexical scope) at definition time
@@ -1288,10 +1573,14 @@ function* evalLambda(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     // Dynamic call site: set by evaluatePair / wrapLambdaValue just before invoke;
     // else fall back to lexical ctx. Read in the synchronous prologue so a later
     // finally-restore is harmless (bodyCtx already captured it).
-    const dynamicInv = currentDynamicCallSite(callCtx.runCtx) ?? ctx.currentInvocation;
+    const dynamicInv =
+      currentDynamicCallSite(callCtx.runCtx) ?? callCtx.invocation.currentInvocation ?? ctx.currentInvocation;
     // The CALLER's window, published by the apply site for its synchronous prologue; outside one
     // (a host verb calling back after an await) the definer's.
-    const callerWindow = "closureCall" in callCtx.runCtx.ambient ? callCtx.runCtx.ambient.closureCall : ctx.closureCall;
+    const callerWindow =
+      "closureCall" in callCtx.runCtx.ambient
+        ? callCtx.runCtx.ambient.closureCall
+        : (callCtx.closureCall ?? ctx.closureCall);
     // Closure-node emission window (P17): a registered lambda's CALL is a track, numbered among its
     // caller's calls (provenance-hooks.ts `ClosureCallWindow`). Gated on the run carrying
     // `emission.closureSites` — one field read when off.
@@ -1299,21 +1588,33 @@ function* evalLambda(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     // A lambda that is NOT a track (a define'd function: its template instantiates inline in the
     // caller's graph) runs its body in the caller's window too; crossings inside it belong to
     // whichever track called it.
-    // Body starts in tail position (preamble TAIL PROPAGATION).
+    // Body starts in tail position (preamble TAIL PROPAGATION). Exception extent is ALWAYS call-time fiber state.
+    const activeHandlers =
+      callCtx.exceptionHandlers ??
+      ("exceptionHandlers" in callCtx.runCtx.ambient ? callCtx.runCtx.ambient.exceptionHandlers : undefined);
     const bodyCtx: EvalContext = {
       ...ctx,
       closureCall: opened === undefined ? callerWindow : opened.window,
       resolver: callResolver,
       currentInvocation: dynamicInv,
       tail: true,
+      macroDepth: 0,
+      turnDefines: undefined,
+      exceptionHandlers: activeHandlers,
+      branchSignal: callCtx.branchSignal,
       // Run axis (call-time). Everything else on ctx stays def-time.
       runCtx: callCtx.runCtx,
       signal: callCtx.runCtx.bound.signal,
       ...observationOf(ctx, callCtx.runCtx),
     };
+    const callSignal = callCtx.branchSignal?.() ?? callCtx.runCtx.bound.signal;
+    const callBound: RunOptions =
+      callSignal === callCtx.runCtx.bound.signal
+        ? callCtx.runCtx.bound
+        : { ...callCtx.runCtx.bound, signal: callSignal };
     if (opened === undefined) {
       if (canBounce) return makeBounce(evalBegin(body, bodyCtx));
-      return cooperative(run(evalBegin(body, bodyCtx), callCtx.runCtx.bound));
+      return cooperative(run(evalBegin(body, bodyCtx), callBound));
     }
     // The call is a track: close it when the body settles (a tail call out of it settles it too).
     const tracked = (function* (): EvalGenerator {
@@ -1324,7 +1625,7 @@ function* evalLambda(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
       }
     })();
     if (canBounce) return makeBounce(tracked);
-    return cooperative(run(tracked, callCtx.runCtx.bound));
+    return cooperative(run(tracked, callBound));
   };
 
   // Positional parameter names + arity (introspection + tracer↔param-slot correlation).
@@ -1336,72 +1637,24 @@ function* evalLambda(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     walk = walk.cdr;
   }
   const hasRest = walk instanceof ASymbol;
+  const restName = walk instanceof ASymbol ? symbol_name(walk) : undefined;
+  const formSiteId = ctx.formSiteId;
 
   const lambda = new ALambda({
     name: "lambda",
     arity: { min: params.length, max: hasRest ? null : params.length },
     scope: closureResolver,
+    descriptor: {
+      ...(formSiteId === undefined ? {} : { siteId: formSiteId }),
+      formals: params,
+      ...(restName === undefined ? {} : { rest: restName }),
+      bodyAst: pairToFormsArray(body),
+      extractCaptures: () => extractLexicalCaptures(closureResolver, args, body),
+    },
     runner,
   });
   lambda.__params__ = params;
   return lambda;
-}
-
-/** `(define-macro (name . args) body)` — fexpr-style macro; params bind to UNEVALUATED argument forms. */
-// eslint-disable-next-line require-yield, sonarjs/generator-without-yield -- trampoline protocol: this form binds the Macro; expansion yields later via is_promise
-function* evalDefineMacro(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
-  SpecialFormShapeError.invariant(rest instanceof APair, "define-macro", "missing definition");
-
-  const first = rest.car;
-  SpecialFormShapeError.invariant(first instanceof APair, "define-macro", "expected (name . args)");
-
-  const name = first.car;
-  const args = first.cdr;
-  SpecialFormShapeError.invariant(name instanceof ASymbol, "define-macro", "expected symbol for name");
-
-  const body = rest.cdr;
-
-  // Capture the resolver (lexical scope) at definition time.
-  const defResolver = ctxResolver(ctx);
-
-  // The macro body returns `run(...)` — a `Promise<SchemeValue>` of the expansion
-  // FORM; the consumer (`fn.invoke` site) `yield`s it via `is_promise`.
-  const macro = new Macro(symbol_name(name), function (
-    this: AmbientRuntime,
-    code: SchemeValue,
-    evalArgs: TransformerArgs,
-  ): Promise<SchemeValue> {
-    const macroResolver = defResolver.child("macro", "macro") as LexicalScopeWithInternals<Resolver>;
-
-    // Fexpr semantics: parameters bind to unevaluated argument forms, not values.
-    let argNode: SchemeValue = args;
-    let codeNode: SchemeValue = code;
-
-    while (argNode instanceof APair) {
-      const argName = argNode.car;
-      if (argName instanceof ASymbol) {
-        const value = codeNode instanceof APair ? codeNode.car : nil;
-        macroResolver.env.bind(argName, value);
-      }
-      argNode = argNode.cdr;
-      if (codeNode instanceof APair) {
-        codeNode = codeNode.cdr;
-      }
-    }
-
-    if (argNode instanceof ASymbol) {
-      macroResolver.env.bind(argNode, codeNode);
-    }
-
-    // Macro expansion is bounded by the CALL's bound (signal + deadline), read off the run.
-    return cooperative(
-      run(evalBegin(body, { ...evalArgs, resolver: macroResolver }), (evalArgs.runCtx as RunContext).bound),
-    );
-  });
-  const resolver = ctxResolver(ctx) as LexicalScopeWithInternals<Resolver>;
-  resolver.env.bind(name, macro);
-
-  return theVoid;
 }
 
 // ── let-family bracket-binding consumption ──────────────────────────────────
@@ -1486,7 +1739,13 @@ function bindingArityError(
 function bindingNameError(name: SchemeValue, form: string, location?: SourceLocation): Error {
   if (name instanceof AVector) {
     return new EvalError(
-      `${form}: destructuring is not supported — bind the whole value to one name, then read parts with accessors.`,
+      `${form}: destructuring is not supported — bind the whole value to one name, then read parts with accessors (e.g. car / cadr or vector-ref).`,
+      { location, code: "E-LET-BRACKET-BINDING" },
+    );
+  }
+  if (name instanceof ADict) {
+    return new EvalError(
+      `${form}: dict destructuring is not supported — bind the whole dict to one name, then read keys with (:key d) or (@ d :key).`,
       { location, code: "E-LET-BRACKET-BINDING" },
     );
   }
@@ -1512,13 +1771,13 @@ function buildBindingPair<Car extends SchemeValue, Cdr extends SchemeValue[]>(
   }
   let cdr: APair<any, any> | ANil = nil;
   for (let i = parts.length - 1; i >= 1; i--) {
-    cdr = new APair(parts[i], cdr);
+    cdr = new APair(parts[i], cdr, EMPTY_PROVENANCE, location);
   }
   // Built element-by-element from `parts[1..]` in reverse (the loop above) — exactly the
   // tuple-shaped spine `AListAlike<Cdr>` describes. TS's structural checker can't see that
   // the loop's generic `APair<any,any> | ANil` accumulator matches the specific `Cdr` tuple
   // shape it was just built from, so this narrows what the construction already proves.
-  return new APair<Car, AListAlike<Cdr>>(name, cdr as AListAlike<Cdr>);
+  return new APair<Car, AListAlike<Cdr>>(name, cdr as AListAlike<Cdr>, EMPTY_PROVENANCE, location);
 }
 
 /**
@@ -1556,7 +1815,7 @@ function normalizeBindings(
     if (els.length % 2 !== 0) throw wholeListOddCountError(bindings, form);
     const items: SchemeValue[] = [];
     for (let i = 0; i < els.length; i += 2) {
-      items.push(buildBindingPair(form, [els[i], els[i + 1]], undefined));
+      items.push(buildBindingPair(form, [els[i], els[i + 1]], bindings.location));
     }
     return APair.fromArray(CONSTANT_CTX, items, false);
   }
@@ -1573,6 +1832,8 @@ function normalizeBindings(
       }
       // Nonempty by the arity guard just above (every caller passes minLen ≥ 2).
       items.push(buildBindingPair(form, els as readonly [SchemeValue, ...SchemeValue[]], node.location));
+    } else if (binding instanceof APair && !(binding.car instanceof ASymbol)) {
+      throw bindingNameError(binding.car, form, node.location);
     } else {
       items.push(binding);
     }
@@ -1636,14 +1897,22 @@ function* evalLet(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
         loopResolver.env.bind(param, values[i]);
       }
 
-      const dynamicInv = currentDynamicCallSite(callCtx.runCtx) ?? ctx.currentInvocation;
+      const dynamicInv =
+        currentDynamicCallSite(callCtx.runCtx) ?? callCtx.invocation.currentInvocation ?? ctx.currentInvocation;
+      const activeHandlers =
+        callCtx.exceptionHandlers ??
+        ("exceptionHandlers" in callCtx.runCtx.ambient ? callCtx.runCtx.ambient.exceptionHandlers : undefined);
       const bodyCtx: EvalContext = {
         ...ctx,
+        closureCall: callCtx.closureCall ?? ctx.closureCall,
         resolver: loopResolver,
         currentInvocation: dynamicInv,
         // Named-let body is tail w.r.t. the `(loop ...)` call site (preamble TAIL
         // PROPAGATION) — this is what makes `(loop (+ i 1))` tail-dispatch.
         tail: true,
+        turnDefines: undefined,
+        exceptionHandlers: activeHandlers,
+        branchSignal: callCtx.branchSignal ?? ctx.branchSignal,
         // Run axis (call-time): the loop lambda is a real ALambda, so a cross-run
         // `(loop …)` swaps the run and its flat mirrors like evalLambda above; the
         // lexical `letResolver` stays def-time.
@@ -1654,7 +1923,12 @@ function* evalLet(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
       if (canBounce) {
         return makeBounce(evalBegin(body, bodyCtx));
       }
-      return cooperative(run(evalBegin(body, bodyCtx), callCtx.runCtx.bound));
+      const callSignal = callCtx.branchSignal?.() ?? callCtx.runCtx.bound.signal;
+      const callBound: RunOptions =
+        callSignal === callCtx.runCtx.bound.signal
+          ? callCtx.runCtx.bound
+          : { ...callCtx.runCtx.bound, signal: callSignal };
+      return cooperative(run(evalBegin(body, bodyCtx), callBound));
     };
 
     // letrec shape (R7RS's own definition of named let: `(letrec ((name (lambda
@@ -1664,22 +1938,33 @@ function* evalLet(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     // right after construction (below) is that letrec tie; the ALambda's
     // `scope: letResolver` is what makes the runner's `letResolver.child(...)`
     // read the binding a call later.
+    const selfName = symbol_name(name);
+    const paramNames = params.map((p) => symbol_name(p));
+    const formSiteId = ctx.formSiteId;
     const loop = new ALambda({
-      name: symbol_name(name),
+      name: selfName,
       arity: { min: params.length, max: params.length },
       scope: letResolver,
+      descriptor: {
+        ...(formSiteId === undefined ? {} : { siteId: formSiteId }),
+        formals: paramNames,
+        bodyAst: pairToFormsArray(body),
+        selfName,
+        extractCaptures: () =>
+          extractLexicalCaptures(letResolver, APair.fromArray(ctx.runCtx, params, false), body, selfName),
+      },
       runner,
     });
-    loop.__name__ = symbol_name(name);
-    loop.__params__ = params.map((p) => symbol_name(p));
+    loop.__name__ = selfName;
+    loop.__params__ = paramNames;
 
     letResolver.env.bind(name, loop);
     loopLambda = loop;
   }
 
   // Binding RHS: non-tail (values feed the let frame; only the body is tail).
-  const values: SchemeValue[] = [];
   const names: ASymbol[] = [];
+  const valExprs: SchemeValue[] = [];
   const bindingCtx: EvalContext = ctx.tail ? { ...ctx, tail: false } : ctx;
 
   let bindNode: SchemeValue = normalizedBindings;
@@ -1694,17 +1979,14 @@ function* evalLet(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
 
     const bindingCdr = binding.cdr;
     SpecialFormShapeError.invariant(bindingCdr instanceof APair, "let", "missing value in binding");
-    const valExpr = bindingCdr.car;
-
-    // Parallel semantics: evaluated in the original (pre-let) environment.
-    let value = yield { call: evaluate(valExpr, bindingCtx) };
-    if (is_promise(value)) {
-      value = yield value;
-    }
-    values.push(value);
+    valExprs.push(bindingCdr.car);
 
     bindNode = bindNode.cdr;
   }
+
+  const valuesResult = yield { call: evaluateParallel(valExprs, bindingCtx) };
+  invariant(Array.isArray(valuesResult), "evaluateParallel must return array");
+  const values = valuesResult;
 
   for (const [i, varName] of names.entries()) {
     letResolver.env.bind(varName, values[i]);
@@ -1716,11 +1998,20 @@ function* evalLet(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     // so the first iteration is not evaluated inline under the let's own ctx.tail (which made
     // the first body's recur call log tailPosition=false at top level). The runner's bounce is
     // routed like evaluatePair's: a tailCall in tail position, a pass-through sub-call otherwise.
-    const callCtx = makeCallCtx(ctx.runCtx, ctx.currentInvocation as InvocationLike | undefined);
+    const callCtx = makeCallCtx(
+      ctx.runCtx,
+      ctx.currentInvocation as InvocationLike | undefined,
+      undefined,
+      undefined,
+      undefined,
+      ctx.closureCall,
+      ctx.exceptionHandlers,
+      ctx.branchSignal,
+    );
     // The runner parents its body on the dynamic call site; the loop is entered FROM this let,
     // so install the let's own invocation for the synchronous prologue (evaluatePair's pattern).
     const bounce: unknown = enterDynamicCallSite(ctx.runCtx, ctx.currentInvocation, () =>
-      loopLambda[tf("apply")](values, callCtx, true),
+      withExceptionHandlers(ctx.runCtx, ctx.exceptionHandlers, () => loopLambda[tf("apply")](values, callCtx, true)),
     );
     invariant(is_bounce(bounce), "named let: the loop runner must bounce when canBounce is set");
     if (ctx.tail) return yield { tailCall: { generator: bounce.generator } } as unknown as SchemeValue;
@@ -1728,7 +2019,10 @@ function* evalLet(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
   }
 
   // Body inherits the let's tail flag; pass-through (tail-collapsible).
-  return yield { call: evalBegin(body, { ...ctx, resolver: letResolver }), tail: ctx.tail === true };
+  return yield {
+    call: evalBegin(body, { ...ctx, resolver: letResolver, turnDefines: undefined }),
+    tail: ctx.tail === true,
+  };
 }
 
 /** `(let* ((var val) …) body…)` — sequential binding; each RHS sees the previous. */
@@ -1765,34 +2059,34 @@ function* evalLetStar(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     bindNode = bindNode.cdr;
   }
 
-  return yield { call: evalBegin(body, { ...ctx, resolver: letStarResolver }), tail: ctx.tail === true };
+  return yield {
+    call: evalBegin(body, { ...ctx, resolver: letStarResolver, turnDefines: undefined }),
+    tail: ctx.tail === true,
+  };
 }
 
 /** `(letrec ((var val) …) body…)` — recursive binding; all bindings see each other. */
-function* evalLetrec(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
-  SpecialFormShapeError.invariant(rest instanceof APair, "letrec", "missing bindings");
+function* evalLetrec(rest: SchemeValue, ctx: EvalContext, formName: "letrec" | "letrec*" = "letrec"): EvalGenerator {
+  SpecialFormShapeError.invariant(rest instanceof APair, formName, "missing bindings");
 
   const bindings = rest.car;
   const body = rest.cdr;
 
-  // BG2/BG3: consume both bracket surfaces (see normalizeBindings). Also covers
-  // letrec* — the SPECIAL_FORMS table aliases "letrec*" straight to this
-  // function (R7RS: letrec* evaluates left-to-right, same as our letrec).
-  const normalizedBindings = normalizeBindings(bindings, "letrec", true, 2, 2);
+  const normalizedBindings = normalizeBindings(bindings, formName, true, 2, 2);
 
-  const letrecResolver = ctxResolver(ctx).child("letrec", "letrec") as LexicalScopeWithInternals<Resolver>;
+  const letrecResolver = ctxResolver(ctx).child(formName, "letrec") as LexicalScopeWithInternals<Resolver>;
 
   const bindingList: Array<{ name: ASymbol; expr: SchemeValue }> = [];
   let bindNode: SchemeValue = normalizedBindings;
   while (bindNode instanceof APair) {
     const binding = bindNode.car;
-    SpecialFormShapeError.invariant(binding instanceof APair, "letrec", "invalid binding");
+    SpecialFormShapeError.invariant(binding instanceof APair, formName, "invalid binding");
 
     const varName = binding.car;
-    SpecialFormShapeError.invariant(varName instanceof ASymbol, "letrec", "expected symbol in binding");
+    SpecialFormShapeError.invariant(varName instanceof ASymbol, formName, "expected symbol in binding");
 
     const bindingCdr = binding.cdr;
-    SpecialFormShapeError.invariant(bindingCdr instanceof APair, "letrec", "missing value in binding");
+    SpecialFormShapeError.invariant(bindingCdr instanceof APair, formName, "missing value in binding");
     const valExpr = bindingCdr.car;
 
     // letrec first pass: the name exists but is unassigned until the second pass
@@ -1813,7 +2107,10 @@ function* evalLetrec(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     letrecResolver.env.bind(name, value);
   }
 
-  return yield { call: evalBegin(body, { ...ctx, resolver: letrecResolver }), tail: ctx.tail === true };
+  return yield {
+    call: evalBegin(body, { ...ctx, resolver: letrecResolver, turnDefines: undefined }),
+    tail: ctx.tail === true,
+  };
 }
 
 /**
@@ -1898,8 +2195,6 @@ function* evalOr(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
  * lineage rides both the collapsed and resumed paths — exactly like the non-`=>` arms.
  */
 function* applyArrowProc(proc: SchemeValue, arg: SchemeValue, ctx: EvalContext): EvalGenerator {
-  SpecialFormShapeError.invariant(is_callable(proc), "=>", "requires a procedure");
-
   // Built ONCE here — the invocation this dispatch site actually holds — and threaded WHOLE
   // through the apply term (callable branch) or as `this` (builtin branch) below, rather than
   // reconstructed downstream from ambient state. `proc` is passed as the resolved value (Stage
@@ -1915,23 +2210,33 @@ function* applyArrowProc(proc: SchemeValue, arg: SchemeValue, ctx: EvalContext):
     proc,
     ctx.resolver,
     ctx.closureCall,
+    ctx.exceptionHandlers,
   );
 
   // A callable VALUE dispatches through its apply term. An ALambda in tail position
   // hands back a Bounce so a self-recursive `=>` collapses (TCO); an ANativeProcedure/
   // ARosettaProcedure returns a value/promise (canBounce ignored). Every
   // scheme-authored lambda (including named-let's loop binding) is a callable VALUE.
-  // is_applyable subsumes is_callable_value here (every ACallable declares the
-  // apply term). Bare host fns are doored by the is_callable gate above.
-  SpecialFormShapeError.invariant(is_applyable(proc), "=>", "requires a procedure");
+  // is_applyable admits both ACallable procedures and self-applying `:keyword` accessors.
+  if (!is_applyable(proc)) {
+    throw notCallableError(proc);
+  }
   const r: CallResult = enterDynamicCallSite(ctx.runCtx, dynSite, () =>
-    proc[tf("apply")](wrapLambdaArgs([arg], dynSite), callCtx, is_lambda(proc)),
+    withExceptionHandlers(ctx.runCtx, ctx.exceptionHandlers, () =>
+      proc[tf("apply")](
+        wrapLambdaArgs([arg], dynSite, ctx.exceptionHandlers, ctx.closureCall),
+        callCtx,
+        is_lambda(proc),
+      ),
+    ),
   );
   if (is_bounce(r)) {
     if (ctx.tail) return yield { tailCall: { generator: r.generator } } as unknown as SchemeValue;
     return yield { call: r.generator, tail: true };
   }
-  notePotentialRosettaExit(ctx.runCtx, dynSite, r as SchemeValue | Promise<SchemeValue>, ctx.closureCall);
+  if (proc instanceof ARosettaProcedure && proc.membrane === undefined) {
+    notePotentialRosettaExit(ctx.runCtx, dynSite, r as SchemeValue | Promise<SchemeValue>, ctx.closureCall);
+  }
   return is_promise(r) ? yield r : (r as SchemeValue);
 }
 
@@ -1974,27 +2279,6 @@ function emptyClauseError(form: string): Error {
   );
 }
 
-/**
- * Containment errors a user `catch`/`guard` must NOT intercept: budget overrun, abort
- * (the call's signal fired: its reason, or an AbortError while it is aborted), and host-runtime faults (V8
- * "Maximum call stack size exceeded" and kin). The trampoline may wrap a raw throw in a
- * ForeignThrowError, so the `cause` is judged too. The clause is skipped, `finally`
- * still runs, the error rethrows.
- */
-function isUncatchable(error: Error, signal: AbortSignal | undefined): boolean {
-  for (
-    let e: unknown = error, depth = 0;
-    e instanceof Error && depth < 4;
-    e = (e as { cause?: unknown }).cause, depth++
-  ) {
-    if (e instanceof BudgetExceededError || isHostRuntimeBug(e)) return true;
-    // Only THIS call's signal makes an abort uncatchable: a host-raised AbortError from an
-    // unrelated controller is an ordinary, catchable failure.
-    if (signal?.aborted && (e === signal.reason || e.name === "AbortError")) return true;
-  }
-  return false;
-}
-
 /** BG9: a `case` clause's datum-list HEAD is itself a bracket vector — the
  *  datum list is DATA and is never bracket-converted (BG9), even inside a
  *  bracketed clause. `[[1 2] "low"]` therefore does NOT lower to
@@ -2013,7 +2297,51 @@ function caseDatumListVectorError(datums: AVector): Error {
   );
 }
 
+/**
+ * R7RS §4.2.1 / §4.3.2 auxiliary keyword match (`else`, `=>`, `catch`, `finally`):
+ * matches by `.literal()` (so macro hygiene-renamed gensyms survive) AND verifies
+ * that `sym.__name__` has NOT been lexically shadowed in `ctx` (`lookup === undefined`).
+ */
+function isUnshadowedAuxKeyword(sym: unknown, kw: string, ctx: EvalContext): sym is ASymbol {
+  return (
+    sym instanceof ASymbol &&
+    !(sym instanceof AKeywordSymbol) &&
+    sym.literal() === kw &&
+    ctxResolver(ctx).lookup(sym.__name__, ctx.runCtx) === undefined
+  );
+}
+
+function acceptColonElse(sym: unknown, op: "cond" | "case", ctx: EvalContext): boolean {
+  if (!(sym instanceof AKeywordSymbol) || sym.literal() !== ":else") return false;
+  strictGate(ctx.runCtx, {
+    op,
+    rule: `\`:else\` in \`${op}\` is a loose-mode Clojure tolerance`,
+    alternative: "use `(else ...)`",
+  });
+  return true;
+}
+
 function* evalCond(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
+  // Reject flat Clojure-style `(cond test1 expr1 test2 expr2 ...)` upfront before
+  // evaluating any clause test (otherwise e.g. `(> x 0)` parses as `(> x 0)` test+expr).
+  for (let check: SchemeValue = rest; check instanceof APair; check = check.cdr) {
+    const raw = check.car;
+    if (raw instanceof APair || raw instanceof AVector) continue;
+    // Let a trailing bare `else` fall through to the clause loop's `cond: invalid clause` door instead of misreporting it as flat Clojure clauses.
+    if (isUnshadowedAuxKeyword(raw, "else", ctx) && check.cdr instanceof ANil) {
+      continue;
+    }
+    throw new EvalError(
+      "cond clauses must each be wrapped in parentheses or brackets `((test expr) ...)` — " +
+        "flat Clojure-style `(cond test expr ...)` is not valid in Scheme; wrap each test/result pair: " +
+        '`(cond ((> x 0) "pos") (else "zero"))`',
+      {
+        code: "E-COND-FLAT-CLAUSES",
+        hint: "wrap each test and expression in parens/brackets: (cond ((test1) expr1) (else expr2))",
+      },
+    );
+  }
+
   let node: SchemeValue = rest;
   const nonTailCtx: EvalContext = ctx.tail ? { ...ctx, tail: false } : ctx;
 
@@ -2026,8 +2354,7 @@ function* evalCond(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     const test = clause.car;
     const exprs = clause.cdr;
 
-    // `else` matched by `.literal()` (preamble HYGIENE / AUXILIARY KEYWORDS).
-    if (test instanceof ASymbol && test.literal() === "else") {
+    if (isUnshadowedAuxKeyword(test, "else", ctx) || (exprs instanceof APair && acceptColonElse(test, "cond", ctx))) {
       return yield { call: evalBegin(exprs, ctx), tail: ctx.tail === true };
     }
 
@@ -2039,23 +2366,26 @@ function* evalCond(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     if (!is_false(testResult)) {
       // `(test => proc)`: the application is tail per R7RS §3.5, so route through
       // applyArrowProc (see its doc). Provenance rides as `onResolve`.
-      if (exprs instanceof APair) {
-        const firstExpr = exprs.car;
-        if (firstExpr instanceof ASymbol && firstExpr.literal() === "=>") {
-          const exprsCdr = exprs.cdr;
-          SpecialFormShapeError.invariant(exprsCdr instanceof APair, "cond", "missing procedure after =>");
-          const procExpr = exprsCdr.car;
-          let proc = yield { call: evaluate(procExpr, nonTailCtx) };
-          if (is_promise(proc)) {
-            proc = yield proc;
-          }
-          SpecialFormShapeError.invariant(is_callable(proc), "cond", "=> requires a procedure");
-          return yield {
-            call: applyArrowProc(proc, testResult, ctx),
-            tail: ctx.tail === true,
-            onResolve: controlFlowResolve(testResult),
-          };
+      if (exprs instanceof APair && isUnshadowedAuxKeyword(exprs.car, "=>", ctx)) {
+        const exprsCdr = exprs.cdr;
+        SpecialFormShapeError.invariant(
+          exprsCdr instanceof APair && exprsCdr.cdr instanceof ANil,
+          "cond",
+          "=> clause must be (test => proc)",
+        );
+        const procExpr = exprsCdr.car;
+        let proc = yield { call: evaluate(procExpr, nonTailCtx) };
+        if (is_promise(proc)) {
+          proc = yield proc;
         }
+        if (!is_applyable(proc)) {
+          throw notCallableError(proc);
+        }
+        return yield {
+          call: applyArrowProc(proc, testResult, ctx),
+          tail: ctx.tail === true,
+          onResolve: controlFlowResolve(testResult),
+        };
       }
 
       // A clause with no body returns the test result (R7RS; carries its own provenance).
@@ -2093,8 +2423,7 @@ function* evalCase(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     const datums = clause.car;
     const exprs = clause.cdr;
 
-    // `else` matched by `.literal()` (preamble HYGIENE / AUXILIARY KEYWORDS).
-    if (datums instanceof ASymbol && datums.literal() === "else") {
+    if (isUnshadowedAuxKeyword(datums, "else", ctx) || acceptColonElse(datums, "case", ctx)) {
       // R7RS §6.3 also allows `(else => proc)`: apply proc to the key in tail position.
       const arrowProc = yield* evalCaseArrowProc(exprs, nonTailCtx);
       if (arrowProc !== undefined) {
@@ -2104,7 +2433,7 @@ function* evalCase(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
           onResolve: controlFlowResolve(key),
         };
       }
-      return yield { call: evalBegin(exprs, ctx), tail: ctx.tail === true };
+      return yield { call: evalBegin(exprs, ctx), tail: ctx.tail === true, onResolve: controlFlowResolve(key) };
     }
 
     // BG9: the datum-list head is data and is NEVER bracket-converted — a vector here
@@ -2120,18 +2449,22 @@ function* evalCase(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     while (datumNode instanceof APair) {
       const datum = datumNode.car;
       // R7RS §4.2.1: `case` compares with eqv?, which is identity for heap values — a
-      // string/list/vector/bytevector datum can never match anything, so it is a door,
+      // string/list/vector/bytevector/dict datum can never match anything, so it is a door,
       // not a silent dead clause.
       if (
         datum instanceof AString ||
         datum instanceof APair ||
         datum instanceof AVector ||
-        datum instanceof ABytevector
+        datum instanceof ABytevector ||
+        datum instanceof ADict
       ) {
         throw new SpecialFormShapeError(
           "case",
-          "`case` compares with eqv?, which never matches a string/list literal — " +
-            'use `(cond ((string=? s "foo") …))` or `(member s \'(…))`',
+          datum instanceof ADict
+            ? "`case` compares with eqv?, which never matches a dict literal — " +
+                "use `(cond ((equal? x …) …))` or destructure with `:key`"
+            : "`case` compares with eqv?, which never matches a string/list literal — " +
+                'use `(cond ((string=? s "foo") …))` or `(member s \'(…))`',
         );
       }
       if (eqv(key, datum)) {
@@ -2172,20 +2505,22 @@ function* evalCaseArrowProc(
   exprs: SchemeValue,
   nonTailCtx: EvalContext,
 ): Generator<unknown, SchemeValue | undefined, SchemeValue> {
-  // `undefined` is the "not a `=> proc` form" control sentinel (the caller tests
-  // `!== undefined`), genuinely outside the value domain — NOT a Scheme value.
-  // So this generator's return type widens to `SchemeValue | undefined`; using
-  // theVoid here would be indistinguishable from a real void-returning proc.
   if (!(exprs instanceof APair)) return undefined;
   const first = exprs.car;
-  if (!(first instanceof ASymbol) || first.literal() !== "=>") return undefined;
+  if (!isUnshadowedAuxKeyword(first, "=>", nonTailCtx)) return undefined;
   const exprsCdr = exprs.cdr;
-  SpecialFormShapeError.invariant(exprsCdr instanceof APair, "case", "missing procedure after =>");
+  SpecialFormShapeError.invariant(
+    exprsCdr instanceof APair && exprsCdr.cdr instanceof ANil,
+    "case",
+    "=> clause must be ((datum ...) => proc)",
+  );
   let proc = yield { call: evaluate(exprsCdr.car, nonTailCtx) };
   if (is_promise(proc)) {
     proc = yield proc;
   }
-  SpecialFormShapeError.invariant(is_callable(proc), "case", "=> requires a procedure");
+  if (!is_applyable(proc)) {
+    throw notCallableError(proc);
+  }
   return proc;
 }
 
@@ -2263,8 +2598,8 @@ function* evalDo(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     const frame = ctxResolver(ctx).child("do", "do") as LexicalScopeWithInternals<Resolver>;
     for (const [i, { name }] of vars.entries()) frame.env.bind(name, values[i]);
     return {
-      doNonTail: { ...ctx, resolver: frame, tail: false } as EvalContext,
-      doTail: { ...ctx, resolver: frame } as EvalContext,
+      doNonTail: { ...ctx, resolver: frame, tail: false, turnDefines: undefined } as EvalContext,
+      doTail: { ...ctx, resolver: frame, turnDefines: undefined } as EvalContext,
     };
   };
 
@@ -2377,32 +2712,31 @@ function* evalWhile(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
 function* evalTry(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
   SpecialFormShapeError.invariant(rest instanceof APair, "try", "missing body");
 
-  const body = rest.car;
-  let catchClause: SchemeValue | null = null;
-  let finallyClause: SchemeValue | null = null;
+  const bodyForms: SchemeValue[] = [];
+  let catchClause: APair<SchemeValue, SchemeValue> | null = null;
+  const finallyClauses: APair<SchemeValue, SchemeValue>[] = [];
 
-  let clauseNode = rest.cdr;
+  let clauseNode: SchemeValue = rest;
   while (clauseNode instanceof APair) {
     const clause = clauseNode.car;
-    if (clause instanceof APair) {
-      const clauseHead = clause.car;
-      // `catch`/`finally` matched by `.literal()` (preamble HYGIENE / AUXILIARY
-      // KEYWORDS) — a `(try … (catch (e) …))` from a syntax-rules template
-      // hygiene-renames these free identifiers to gensyms whose description is "#:catch".
-      if (clauseHead instanceof ASymbol) {
-        const name = clauseHead.literal();
-        if (name === "catch") {
-          catchClause = clause;
-        } else if (name === "finally") {
-          finallyClause = clause;
-        }
-      }
+    if (clause instanceof APair && isUnshadowedAuxKeyword(clause.car, "catch", ctx)) {
+      if (catchClause === null) catchClause = clause;
+    } else if (clause instanceof APair && isUnshadowedAuxKeyword(clause.car, "finally", ctx)) {
+      finallyClauses.push(clause);
+    } else {
+      SpecialFormShapeError.invariant(
+        catchClause === null && finallyClauses.length === 0,
+        "try",
+        "body expressions must precede catch/finally clauses",
+      );
+      bodyForms.push(clause);
     }
     clauseNode = clauseNode.cdr;
   }
 
+  SpecialFormShapeError.invariant(bodyForms.length > 0, "try", "missing body");
   SpecialFormShapeError.invariant(
-    catchClause !== null || finallyClause !== null,
+    catchClause !== null || finallyClauses.length > 0,
     "try",
     "requires catch or finally clause",
   );
@@ -2415,16 +2749,29 @@ function* evalTry(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
   const resultPromise = (async () => {
     let result: SchemeValue;
     let caughtError: Error | null = null;
+    let caughtEscape: GuardEscapeSignal | null = null;
 
     // Execute body under the call's bound (signal + deadline) — read off the run.
     // Call signal/deadline captured at entry: the decisions below must not depend on the live
     // holder, which the call's `finally` resets.
     const bound = ctx.runCtx.bound;
-    const { signal, deadline, budgetMs } = bound;
+    const { deadline, budgetMs } = bound;
+    const signal = ctx.branchSignal?.() ?? bound.signal;
+    const tryBound: RunOptions =
+      signal === bound.signal ? bound : { signal, deadline, budgetMs, nesting: bound.nesting };
     try {
-      result = expectValue(await run(evaluate(body, bodyCtx), bound));
+      if (bodyForms.length === 1) {
+        result = expectValue(await run(evaluate(bodyForms[0], bodyCtx), tryBound));
+      } else {
+        const bodyList = APair.fromArray(ctx.runCtx, bodyForms, false);
+        result = expectValue(await run(evalBegin(bodyList, bodyCtx), tryBound));
+      }
     } catch (error) {
-      caughtError = error instanceof Error ? error : new Error(String(error));
+      if (error instanceof GuardEscapeSignal) {
+        caughtEscape = error;
+      } else {
+        caughtError = error instanceof Error ? error : new Error(String(error));
+      }
     }
 
     // Containment is not a condition: budget, abort and host-runtime faults skip the catch
@@ -2480,7 +2827,7 @@ function* evalTry(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
       try {
         // A catch handler running an unbounded computation (e.g. a recovery loop)
         // respects the same call bound.
-        result = await run(evalBegin(handlers, { ...ctx, resolver: catchResolver, tail: false }), bound);
+        result = await run(evalBegin(handlers, { ...ctx, resolver: catchResolver, tail: false }), tryBound);
         caughtError = null;
       } catch (error) {
         caughtError = error instanceof Error ? error : new Error(String(error));
@@ -2488,14 +2835,13 @@ function* evalTry(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
     }
 
     // finally is bounded by the same call bound; errors in it are swallowed (JS semantics).
-    if (finallyClause) {
-      SpecialFormShapeError.invariant(finallyClause instanceof APair, "try", "invalid finally clause");
+    for (const finallyClause of finallyClauses) {
       const finallyCdr = finallyClause.cdr;
       try {
         // After an abort the signal is spent — finally runs on the deadline alone, capped at
         // FINALLY_GRACE_MS so cleanup still happens but can never run unbounded. (A spent
         // deadline leaves no time to clean up.)
-        let finallyBound: RunOptions = bound;
+        let finallyBound: RunOptions = tryBound;
         if (signal?.aborted === true) {
           const graceDeadline = performance.now() + FINALLY_GRACE_MS;
           finallyBound =
@@ -2507,6 +2853,10 @@ function* evalTry(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
       } catch {
         // Errors in finally are ignored (per JS semantics)
       }
+    }
+
+    if (caughtEscape !== null) {
+      throw caughtEscape;
     }
 
     if (caughtError) {
@@ -2571,12 +2921,11 @@ const SPECIAL_FORMS = new Map<string, (rest: SchemeValue, ctx: EvalContext) => E
     quote: evalQuote,
     quasiquote: evalQuasiquote,
     define: evalDefine,
-    "define-macro": evalDefineMacro,
     lambda: evalLambda,
     let: evalLet,
     "let*": evalLetStar,
     letrec: evalLetrec,
-    "letrec*": evalLetrec, // R7RS: letrec* evaluates bindings left-to-right (same as our letrec impl)
+    "letrec*": (rest, ctx) => evalLetrec(rest, ctx, "letrec*"), // R7RS: letrec* evaluates bindings left-to-right (same as our letrec impl)
     and: evalAnd,
     or: evalOr,
     cond: evalCond,
@@ -2640,28 +2989,22 @@ export function* evaluate(
 
   // `[…]` / `{…}` collection literals lower to `(vector …)` / `(dict …)` in code
   // position — see the collection-literal section header above. `lower()` answers
-  // the cached application only when `code` IS a reader literal in lowering position;
-  // every other value (plain vector/dict, `#(…)` constant, quoted node) answers null.
+  // the cached application (preserving source location for EvalTap) when `code` IS
+  // a reader literal in lowering position; every other value answers null.
   const lowered = code[tf("lower")]?.();
-  // `instanceof APair` both discriminates null/undefined (no lowering) AND narrows the
-  // wide `SchemeValue | null` term-return to what `evaluatePair` requires — a lowering
-  // is always a non-empty `(head …)` application, never anything else.
-  if (lowered instanceof APair) {
-    return yield* evaluatePair(lowered, ctx);
-  }
-
-  if (!(code instanceof APair)) {
-    return code;
+  const target = lowered instanceof APair ? lowered : code;
+  if (!(target instanceof APair)) {
+    return target;
   }
 
   // Tap: fire enter/exit for parsed Pairs (those carrying a `.location`); atoms and
   // macro-expansion-constructed Pairs (no location) are skipped.
   const tap = ctx.tap;
-  if (tap && code.location !== undefined && (!ctx.nodeFilter || ctx.nodeFilter(code))) {
-    const inv = tap.enter(code, ctx.currentInvocation ?? null, ctx.tail === true);
+  if (tap && target.location !== undefined && (!ctx.nodeFilter || ctx.nodeFilter(target))) {
+    const inv = tap.enter(target, ctx.currentInvocation ?? null, ctx.tail === true);
     const childCtx: EvalContext = { ...ctx, currentInvocation: inv };
     return yield {
-      call: evaluatePair(code, childCtx),
+      call: evaluatePair(target, childCtx),
       // Pass-through, tail-collapsible: on a tail call this slot's tap.exit composes
       // onto the replacement so it still fires when the tail chain returns.
       tail: true,
@@ -2680,7 +3023,7 @@ export function* evaluate(
     };
   }
 
-  return yield* evaluatePair(code, ctx);
+  return yield* evaluatePair(target, ctx);
 }
 
 // ── Not-callable doors ───────────────────────────────────────────────────────
@@ -2704,9 +3047,14 @@ export function* evaluate(
  * position.
  */
 function notCallableError(value: unknown): Error {
+  if (value instanceof AVector && !value.evalElements) {
+    return new NotCallableError("clojure-anon-fn", "vector");
+  }
   const looksDictShaped = value instanceof AJSObject && isDictShaped(value.source);
-  const typeName = value instanceof ADict || looksDictShaped ? "dict" : type(value);
-  return new NotCallableError("type", typeName);
+  if (value instanceof ADict || looksDictShaped) {
+    return new NotCallableError("dict", "dict");
+  }
+  return new NotCallableError("type", type(value));
 }
 
 /**
@@ -2747,36 +3095,40 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
   // it to its own terminal sub-expression.
   const nonTailCtx: EvalContext = ctx.tail ? { ...ctx, tail: false } : ctx;
 
-  // Special-form dispatch, VALUE-FIRST: a head resolving to an AKernelKeyword marker dispatches
-  // the handler by the marker's NAME, so special-ness travels with the VALUE (aliasable
-  // via `(define => lambda)`). The string-keyed fallback (`symbol_name`) exists for
-  // LEXICAL SHADOWING — `(let ((if 5)) (if))` resolves `if` to the shadowing value,
-  // and the fallback still dispatches `evalIf` BY NAME: a documented gap
-  // (kernel-keyword-dispatch.test.ts), not a migration path (every form IS keyword-bound
-  // in core.ts). Removing it would flip to R7RS-faithful un-specialing.
-  // Resolve via the RAW binding key (`first.__name__`), the SAME key env_get uses, so a
-  // hygiene-renamed gensym head resolves identically: a gensym's `__name__` JS-symbol key
-  // differs from its string description, so a description lookup would miss and try to CALL
-  // the resolved AKernelKeyword. `symbol_name` stays only the fallback key (shadowing).
-  if (first instanceof ASymbol) {
+  // Special-form dispatch, PURE VALUE-FIRST: a head resolving to an AKernelKeyword marker
+  // dispatches the handler by the marker's NAME, so special-ness travels with the VALUE
+  // (aliasable via `(define => lambda)`). Unbound names still dispatch kernel syntax if no
+  // binding shadows them (`resolved === undefined`), while ANY lexical or top-level binding
+  // (`(let ((if 5)) (if))`, `(define (cond x) ...)` ) shadows the special form cleanly.
+  if (first instanceof ASymbol && !(first instanceof AKeywordSymbol)) {
     const resolved = ctxResolver(ctx).lookup(first.__name__, ctx.runCtx);
     const handler =
-      resolved instanceof AKernelKeyword ? SPECIAL_FORMS.get(resolved.name) : SPECIAL_FORMS.get(symbol_name(first));
+      resolved instanceof AKernelKeyword
+        ? SPECIAL_FORMS.get(resolved.name)
+        : resolved === undefined
+          ? SPECIAL_FORMS.get(symbol_name(first))
+          : undefined;
     if (handler) {
+      const formSiteId = siteIdOf(code);
+      const formCtx = formSiteId === ctx.formSiteId ? ctx : { ...ctx, formSiteId };
       // Pass-through dispatch — the special form's result IS this Pair's result; tail so a
       // tail call from its terminal expression collapses this frame too.
-      return yield { call: handler(rest, ctx), frame, tail: true };
+      return yield { call: handler(rest, formCtx), frame, tail: true };
     }
   }
 
   // Operator position admits a value (procedure) OR — when the head is a symbol resolving
   // to one — a `Macro`/`Syntax` expander (split below by `is_expandable`/`is_applyable`). A
   // computed head (pair) or a literal head can only be a value: macros are not first-class.
+  const computedHead = first instanceof APair;
   let fn: SchemeValue | Macro | Syntax;
-  if (first instanceof APair) {
+  if (computedHead) {
     fn = yield { call: evaluate(first, nonTailCtx), frame };
     if (is_promise(fn)) {
       fn = yield fn;
+    }
+    if (is_expandable(fn)) {
+      throw notCallableError(fn);
     }
   } else if (first instanceof ASymbol) {
     try {
@@ -2848,14 +3200,38 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
     // (`when` → `(if test body)`) must keep its tail position — form-returning
     // gives a tail-position macro the same O(1) TCO as a special form
     // (transformer is Exp→Exp; it must never evaluate inside itself).
+    const nextMacroDepth = (ctx.macroDepth ?? 0) + 1;
+    if (nextMacroDepth > 1000) {
+      throw new EvalError("macro expansion exceeded maximum recursion depth", {
+        code: "E-MACRO-RECURSION-LIMIT",
+        hint: "ensure recursive syntax-rules patterns reach a base case before expanding infinitely",
+      });
+    }
     const expansionCtx: EvalContext = expansion.scope
-      ? { ...ctx, resolver: new Resolver(expansion.scope, evalArgs.resolver.capabilities) }
-      : ctx;
+      ? {
+          ...ctx,
+          resolver: new Resolver(expansion.scope, evalArgs.resolver.capabilities, undefined, evalArgs.resolver.meta),
+          macroDepth: nextMacroDepth,
+        }
+      : { ...ctx, macroDepth: nextMacroDepth };
     let result = yield { call: evaluate(expr, expansionCtx), tail: true };
     if (is_promise(result)) {
       result = yield result;
     }
     return result;
+  }
+
+  // Syntax-shaped macro doors (define-macro, defmacro, syntax-case, …) fire before
+  // evaluating their syntactic operands so invalid/unbound arg forms don't mask the door.
+  if (fn instanceof DoorProcedure && fn.door.syntax) {
+    return enterCallSite(
+      ctx.runCtx,
+      ctx.currentInvocation,
+      ctx.closureCall,
+      code,
+      () => fn[tf("apply")](),
+      ctx.exceptionHandlers,
+    );
   }
 
   // EVAL-ARG discipline: a head carrying tf("apply") is a procedure — operands
@@ -2886,11 +3262,13 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
       fn,
       ctx.resolver,
       ctx.closureCall,
+      ctx.exceptionHandlers,
+      ctx.branchSignal,
     );
     // A lambda bounces its body; the `apply` primitive forwards the permission to the callee
     // it spreads onto (R7RS §3.5: apply in tail position is a tail call).
     const canBounce = is_lambda(fn) || isApplyPrimitive(fn);
-    const wrappedArgs = wrapLambdaArgs(args, dynSite);
+    const wrappedArgs = wrapLambdaArgs(args, dynSite, ctx.exceptionHandlers, ctx.closureCall, code);
     // A callable VALUE dispatches through its apply term with the computed `canBounce`
     // (the whole `callCtx` threaded explicitly, no `this`-smuggling); an ALambda bounces in
     // tail position, an ANativeProcedure ignores canBounce. NOT `applyCallback`, which forces
@@ -2901,6 +3279,7 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
       ctx.closureCall,
       code,
       () => fn[tf("apply")](wrappedArgs, callCtx, canBounce) as SchemeValue,
+      ctx.exceptionHandlers,
     );
 
     // Bounce result — the callee handed back its body generator (preamble BOUNCE
@@ -2916,10 +3295,11 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
       return yield { call: result.generator, frame, tail: true };
     }
 
-    // Retrospective-stream emission hook, OFF unless the run carries `emission` (see
-    // provenance-hooks.ts for why this is the port site). Detached from `result` — never
-    // wraps/replaces/awaits it — so it is a single field read, provably inert when off.
-    notePotentialRosettaExit(ctx.runCtx, ctx.currentInvocation, result, ctx.closureCall);
+    // Retrospective-stream emission hook for non-baked Rosetta procedures (e.g. hostFnToCallable);
+    // baked symbol.rosetta emits directly in common/symbols/rosetta.ts without needing EvalTrace.
+    if (fn instanceof ARosettaProcedure && fn.membrane === undefined) {
+      notePotentialRosettaExit(ctx.runCtx, ctx.currentInvocation, result, ctx.closureCall);
+    }
 
     if (is_promise(result)) {
       return yield result;
@@ -2932,22 +3312,145 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
   throw notCallableError(fn);
 }
 
-/** Evaluate an argument list, flat-trampolined (no `yield*`). */
-function* evaluateArgs(rest: SchemeValue, ctx: EvalContext): Generator<unknown, SchemeValue[], SchemeValue> {
-  const args: SchemeValue[] = [];
-  let node: SchemeValue = rest;
+function isCompoundExpr(expr: SchemeValue): boolean {
+  return expr instanceof APair || expr instanceof AVector || expr instanceof ADict;
+}
 
-  while (node instanceof APair) {
-    let arg = yield { call: evaluate(node.car, ctx) };
-    if (is_promise(arg)) {
-      arg = yield arg;
+function silencePending(pending: readonly { readonly promise: Promise<unknown> }[]): void {
+  for (const p of pending) {
+    void p.promise.catch(() => {});
+  }
+}
+
+function* evaluateSequential(
+  exprs: readonly SchemeValue[],
+  ctx: EvalContext,
+): Generator<unknown, SchemeValue[], SchemeValue> {
+  const out: SchemeValue[] = [];
+  for (const expr of exprs) {
+    let value = yield { call: evaluate(expr, ctx) };
+    if (is_promise(value)) value = yield value;
+    out.push(value);
+  }
+  return out;
+}
+
+/**
+ * Evaluate independent expressions (arguments or `let` RHS bindings) concurrently.
+ * Skips Task/Promise allocation unless at least two items are compound expressions (calls/literals); runs cooperatively on the evaluator trampoline.
+ */
+function* evaluateParallel(
+  exprs: readonly SchemeValue[],
+  ctx: EvalContext,
+): Generator<unknown, SchemeValue[], SchemeValue> {
+  if (exprs.length <= 1) {
+    return yield* evaluateSequential(exprs, ctx);
+  }
+  let compoundCount = 0;
+  for (const expr of exprs) {
+    if (isCompoundExpr(expr)) {
+      compoundCount += 1;
+      if (compoundCount >= 2) break;
     }
-
-    args.push(arg);
-    node = node.cdr;
+  }
+  if (compoundCount < 2) {
+    return yield* evaluateSequential(exprs, ctx);
   }
 
-  SpecialFormShapeError.invariant(node instanceof ANil || node === null, "apply", "improper list in function call");
+  const needCoords =
+    ctx.runCtx.emission !== undefined ||
+    ctx.runCtx.effects !== undefined ||
+    ctx.runCtx.reads !== undefined ||
+    ctx.runCtx.resourcePaths !== undefined;
+  const branchWindows = needCoords ? openParallelBranches(ctx.runCtx, ctx.closureCall, exprs.length) : undefined;
 
-  return args;
+  const parentSignal = ctx.branchSignal?.() ?? ctx.runCtx.bound.signal;
+  let groupController: AbortController | undefined;
+  let groupSignal: AbortSignal | undefined;
+  const ensureGroupSignal = (): AbortSignal => {
+    if (groupSignal === undefined) {
+      groupController = new AbortController();
+      groupSignal =
+        parentSignal === undefined ? groupController.signal : AbortSignal.any([parentSignal, groupController.signal]);
+    }
+    return groupSignal;
+  };
+  const baseBound = ctx.runCtx.bound;
+  const branchRunOpts: RunOptions = {
+    signal: parentSignal,
+    ...(baseBound.deadline === undefined ? {} : { deadline: baseBound.deadline }),
+    ...(baseBound.budgetMs === undefined ? {} : { budgetMs: baseBound.budgetMs }),
+    nesting: baseBound.nesting,
+  };
+
+  const results: SchemeValue[] = Array.from({ length: exprs.length });
+  const pending: { readonly index: number; readonly promise: Promise<SchemeValue | Macro | Syntax> }[] = [];
+
+  for (let i = 0; i < exprs.length; i++) {
+    const branchWindow = branchWindows?.[i];
+    const branchCtx: EvalContext = {
+      ...ctx,
+      tail: false,
+      branchSignal: ensureGroupSignal,
+      ...(branchWindow === undefined ? {} : { closureCall: branchWindow }),
+    };
+    let outcome: SyncMaybeResult<SchemeValue | Macro | Syntax>;
+    try {
+      outcome = runMaybeSync(evaluate(exprs[i]!, branchCtx), branchRunOpts, ensureGroupSignal);
+    } catch (error) {
+      if (pending.length > 0) {
+        ensureGroupSignal();
+        groupController?.abort(new DOMException("parallel sibling failed; cancelling", "AbortError"));
+        silencePending(pending);
+      }
+      throw error;
+    }
+    if (outcome.sync) {
+      results[i] = outcome.value as SchemeValue;
+    } else {
+      pending.push({ index: i, promise: outcome.promise });
+    }
+  }
+
+  if (pending.length === 0) return results;
+
+  yield cooperative(
+    new Promise<void>((resolve, reject) => {
+      let remaining = pending.length;
+      let settled = false;
+      for (const { index, promise } of pending) {
+        promise.then(
+          (value) => {
+            if (settled) return;
+            results[index] = value as SchemeValue;
+            remaining -= 1;
+            if (remaining === 0) {
+              settled = true;
+              resolve();
+            }
+          },
+          (error: unknown) => {
+            if (settled) return;
+            settled = true;
+            ensureGroupSignal();
+            groupController?.abort(new DOMException("parallel sibling failed; cancelling", "AbortError"));
+            silencePending(pending);
+            reject(error);
+          },
+        );
+      }
+    }),
+  );
+  return results;
+}
+
+function* evaluateArgs(rest: SchemeValue, ctx: EvalContext): Generator<unknown, SchemeValue[], SchemeValue> {
+  const exprs: SchemeValue[] = [];
+  let node: SchemeValue = rest;
+  while (node instanceof APair) {
+    exprs.push(node.car);
+    node = node.cdr;
+  }
+  SpecialFormShapeError.invariant(node instanceof ANil || node === null, "apply", "improper list in function call");
+  return yield* evaluateParallel(exprs, ctx);
 }

@@ -13,7 +13,7 @@ import type { DegradedCapability } from "../common/degradation.js";
 import { validateProgram, type Diagnostic } from "../static-validation/validate-program.js";
 import { vocabularyFromChain } from "../static-validation/vocabulary.js";
 import type { SchemeValue } from "../values/types.js";
-import { parse as readerParse } from "../reader/parse.js";
+import { parseSync as readerParseSync } from "../reader/parse.js";
 import type { LexicalScope } from "./LexicalScope.js";
 
 // ── Phase 1 — ParsedProgram ─────────────────────────────────────────────────
@@ -42,7 +42,7 @@ export async function parseProgram(
 ): Promise<ParsedProgram> {
   const strict = opts.strict ?? false;
   if (typeof code !== "string") return { forms: [code], strict };
-  const forms = await readerParse(code, opts.source, strict);
+  const forms = readerParseSync(code, opts.source, strict);
   return { forms, source: code, strict };
 }
 

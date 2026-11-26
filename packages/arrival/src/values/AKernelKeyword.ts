@@ -23,11 +23,16 @@
 // from `AKeywordSymbol` (the `:foo` SRFI-88 keyword datum). The `kind: "keyword"` def-tag
 // string is unchanged.
 import { AValue } from "./primitives/AValue.js";
+import type { MetadataRecord } from "../common/symbols/_bake.js";
 
 export class AKernelKeyword extends AValue {
   readonly kind = "keyword" as const;
 
-  constructor(readonly name: string) {
+  constructor(
+    readonly name: string,
+    readonly doc?: string,
+    readonly metadata?: MetadataRecord,
+  ) {
     super();
   }
 

@@ -12,6 +12,10 @@
 // a Scheme member-read (`(@ x :internal)` → nil).
 export { arrival, markInteropPrivate, markInteropBoundary } from "../membrane/interop-access.js";
 
+// R9 egress proxy provenance lookup — lets sibling `@here.build/arrival-provenance/reflect`
+// detect and detach R9 egress proxies at the wire-safe / ResultHandle boundary.
+export { originalBoxOf } from "../membrane/egress-proxy.js";
+
 // Callable-crossing seam: the ONE invocation site for any JS caller resolving a scheme
 // callable value, plus its guard. `is_applyable` is the structural twin (any value
 // answering `arrival/tagless-final/apply`, including self-applying keywords).
@@ -92,6 +96,8 @@ export {
   type LexicalScopeInternals,
   type ResolvingAmbient,
 } from "../env/AmbientRuntime.js";
+export { HYGIENE_BINDINGS_KEY } from "../eval/Resolver.js";
+export { expandProgram, type ExpandedProgram, type ExpandProgramOptions } from "../eval/expand-program.js";
 export { type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 // Per-run prelude-define frame + capability resource bag — `require/extension`
 // copies pack prelude defines here; `require/register-extension` reads the

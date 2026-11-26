@@ -43,21 +43,34 @@ describe("unboundVariableError — idiom routing (B8: Racket #:kwargs retired)",
 });
 
 describe("unboundVariableError — idiom routing (Tier C: require / file IO dead-ends)", () => {
-  it("(require ...) routes to the bound parsers instead of a bare wall", () => {
-    const err = unboundVariableError("require");
-    expect(err.message).toMatch(/parse-json/);
-    expect(err.message).toMatch(/detect-parse/);
-    expect(err.enriched).toBe(true);
+  it("(require ...) gates manifold parser hints on vocabulary membership", () => {
+    const standaloneErr = unboundVariableError("require");
+    expect(standaloneErr.message).not.toMatch(/parse-json|detect-parse/);
+    expect(standaloneErr.enriched).toBe(true);
+
+    const manifoldErr = unboundVariableError("require", ["parse-json", "detect-parse"]);
+    expect(manifoldErr.message).toMatch(/parse-json/);
+    expect(manifoldErr.message).toMatch(/detect-parse/);
+    expect(manifoldErr.enriched).toBe(true);
   });
 
-  it("read-all routes to the same no-file-IO explanation", () => {
-    const err = unboundVariableError("read-all");
-    expect(err.message).toMatch(/detect-parse/);
-    expect(err.enriched).toBe(true);
+  it("read-all gates detect-parse on vocabulary membership", () => {
+    const standaloneErr = unboundVariableError("read-all");
+    expect(standaloneErr.message).not.toMatch(/detect-parse/);
+    expect(standaloneErr.enriched).toBe(true);
+
+    const manifoldErr = unboundVariableError("read-all", ["detect-parse"]);
+    expect(manifoldErr.message).toMatch(/detect-parse/);
+    expect(manifoldErr.enriched).toBe(true);
   });
 
-  it("LIVE: (require 'scheme/parse-json) throws the routing hint through real exec", async () => {
-    await expect(exec("(require 'scheme/parse-json)")).rejects.toThrow(/parse-json/);
+  it("LIVE: (require 'scheme/parse-json) teaches honestly in standalone mode", async () => {
+    const msg = await exec("(require 'scheme/parse-json)").then(
+      () => "",
+      (error: Error) => error.message,
+    );
+    expect(msg).not.toMatch(/parse-json|detect-parse/);
+    expect(msg).toMatch(/require/i);
   });
 
   // Dual-path honesty: with-input-from-file is a LIVE host door (env/r7rs/host.ts),

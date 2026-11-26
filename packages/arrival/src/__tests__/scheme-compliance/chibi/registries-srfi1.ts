@@ -29,7 +29,6 @@
 //   4. Class B protocol forks (unfold rename, etc.) are NOT mode-split — keep them out of this
 //      table; they need disposition, not dual run.
 import { makeRegistry, type Exclusion, type ExpectedFailure, type Staged } from "./registries.js";
-import { normalizeText } from "./manifest.js";
 
 /**
  * Misalignment inventory seed — loose product vs strict/chibi (Class A tolerances only).
@@ -150,24 +149,6 @@ export const EXPECTED_FAILURES: readonly ExpectedFailure[] = [
   // `(car '())` / `(cdr '())` — MIGRATED to dual pass (M5). Pass A runs this corpus with
   // `strict: true` so chibi's `(test-error …)` forms are real green rows; Pass B pins loose
   // nil via golden-loose-car-cdr-empty.test.ts. Do not re-register as EXPECTED_FAILURE.
-  // delete-duplicates with a custom-equality 2nd arg (SRFI-1's optional comparator) — verified
-  // via direct exec: arrival's `delete-duplicates` contract (src/env/srfi/srfi-1.ts) is
-  // single-arg only (`input: [listAlike]`); calling it with a 2nd (predicate) argument throws
-  // a zod contract error at the boundary ("Too big: expected array to have <=1 items"), not a
-  // silent default-equal? fallback. A genuine arrival gap (SRFI-1's optional comparator isn't
-  // implemented), not a design omission — the unary form (used elsewhere in this same file)
-  // works fine.
-  {
-    match: {
-      kind: "form",
-      exact: normalizeText(
-        `(test '((a . 3) (b . 7) (c . 1)) (delete-duplicates '((a . 3) (b . 7) (a . 9) (c . 1)) (lambda (x y) (eq? (car x) (car y)))))`,
-      ),
-    },
-    reason:
-      "arrival's delete-duplicates is single-arg only (src/env/srfi/srfi-1.ts contract: input: [listAlike]) — SRFI-1's optional custom-equality 2nd argument isn't implemented; calling with one throws a zod contract error (\"Too big: expected array to have <=1 items\") rather than falling back to a default compare",
-    gate: "arrival gap — src/env/srfi/srfi-1.ts delete-duplicates lacks the optional comparator SRFI-1 specifies",
-  },
 ];
 
 // ── STAGED — none yet. ───────────────────────────────────────────────────────────────────────

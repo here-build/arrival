@@ -18,7 +18,7 @@ import { jsToScheme, type InvocationLike } from "../../membrane/rosetta.js";
 
 import { APair } from "../../values/primitives/APair.js";
 import { ANil } from "../../values/primitives/ANil.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
+import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { ABytevector } from "../../values/primitives/ABytevector.js";
 import { AString } from "../../values/primitives/AString.js";
@@ -500,9 +500,9 @@ export const bytevector = named(
 );
 
 /** Callable VALUE predicate — `ALambda` / `ANativeProcedure` / `ARosettaProcedure`
- *  / `DoorProcedure` only. Bare host functions refused (mint via
- *  hostFnToCallable / ANativeProcedure). `DoorProcedure` type-checks under
- *  `z.lambda` and still throws its teaching `PurityError` when invoked. */
+ *  / `DoorProcedure` / `AKeywordSymbol` (`:key` accessors). Bare host functions
+ *  and arbitrary non-procedure objects (even with ad-hoc `[tf("apply")]`) are refused.
+ *  `DoorProcedure` type-checks under `z.lambda` and still throws `PurityError` when invoked. */
 export const lambda = named(
   "lambda",
   z.custom<ACallable>(
@@ -510,7 +510,8 @@ export const lambda = named(
       v instanceof ALambda ||
       v instanceof ANativeProcedure ||
       v instanceof ARosettaProcedure ||
-      v instanceof DoorProcedure,
+      v instanceof DoorProcedure ||
+      v instanceof AKeywordSymbol,
   ),
 );
 

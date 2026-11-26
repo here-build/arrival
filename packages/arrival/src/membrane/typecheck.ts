@@ -88,8 +88,8 @@ export function typeErrorMessage(fn: unknown, got: string, expected: unknown, po
   }
   if (Array.isArray(expected)) {
     if (expected.length === 1) {
-      const first = expected[0].toLowerCase();
-      expected = `a${"aeiou".includes(first) ? "n " : " "}${expected[0]}`;
+      const first = expected[0]?.charAt(0).toLowerCase() ?? "";
+      expected = `a${first !== "" && "aeiou".includes(first) ? "n " : " "}${expected[0]}`;
     } else {
       expected = new Intl.ListFormat("en", {
         style: "long",

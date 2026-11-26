@@ -13,6 +13,8 @@
  * sub-evaluations receive their parent as the second arg to enter().
  */
 import { beforeAll, describe, expect, it } from "vitest";
+import { EnvCapability } from "../common/capability.js";
+import * as symbol from "../common/symbols/index.js";
 import type { EnvWithInternals, ResolvingAmbient } from "../env/AmbientRuntime.js";
 import { exec, execStateOverFrame } from "../eval/generator-exec.js";
 import { freshEnv } from "./_fresh-env.js";
@@ -174,26 +176,18 @@ describe("evaluation tap", () => {
     expect(exits(events)).toHaveLength(1);
   });
 
-  // [impl-pinning] pins today's define-macro mechanism (expansion Pairs carry no
-  // __location__, so they never fire) — a macro-expansion redesign could change this.
-  it("macro call site is traced; the expansion body is opaque", async () => {
+  // [impl-pinning] pins today's host Macro mechanism (runtime expansion Pairs carry no
+  // __location__ unless stamped by stampUseSiteSpan) — syntax-rules preserves template spans.
+  it("macro call site is traced; host-macro runtime Pairs without spans do not enter", async () => {
+    const macroCap = EnvCapability.define("test/tap-host-macro", {
+      symbols: () => ({
+        twice: symbol.defineSyntax`twice: runtime list-pair builder`("(lambda (x) (list 'begin x x))"),
+      }),
+    });
     const { events, tap } = recorder();
-    await exec(
-      `
-        (define-macro (twice x) (list 'begin x x))
-        (twice 1)
-      `,
-      { tap },
-    );
-    // Forms that should fire: (define-macro ...), (twice 1).
-    // The expansion (begin 1 1) is constructed at runtime and has no __location__,
-    // so it does NOT fire. (Per v1: macro expansions are opaque.)
-    // We don't pin exact count to avoid coupling to define-macro internals;
-    // assert the upper bound and that no expansion-time Pair sneaks in.
+    await exec(`(twice 1)`, { tap, capabilities: [macroCap] });
     const enterNodes = enters(events).map((e) => e.inv.node);
-    // No enter event's node should be a Pair lacking __location__.
     for (const node of enterNodes) {
-      // Pair carries the location symbol when parsed.
       const hasLoc =
         node &&
         typeof node === "object" &&

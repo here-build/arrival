@@ -23,6 +23,7 @@
  */
 import { AValue } from "../values/primitives/AValue.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
+import { APair } from "../values/primitives/APair.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { AString } from "../values/primitives/AString.js";
 import { type BindingName, AmbientRuntime, type AmbientValue } from "../env/AmbientRuntime.js";
@@ -34,6 +35,10 @@ import type { CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { unboundVariableError } from "../unbound-variable.js";
 import { attachOffendingValue } from "../errors.js";
 import { tf } from "../values/tagless-final.js";
+import { quote } from "../values/values-repr.js";
+
+/** Resolver.meta key carrying pre-execution macro hygiene bindings (`symbol -> value`). */
+export const HYGIENE_BINDINGS_KEY = Symbol.for("arrival/hygiene-bindings");
 
 // c[ad]+r is car/cdr COMPOSITION — the kernel unfolds it by composing each
 // receiver's OWN tagless-final car/cdr algebra (innermost letter first),
@@ -138,6 +143,7 @@ export type ScopeKind =
   | "lambda"
   | "macro"
   | "syntax"
+  | "define"
   | "let"
   | "let*"
   | "letrec"
@@ -164,9 +170,17 @@ export class Resolver {
     scopeEnv: AmbientRuntime,
     capabilities?: Capabilities,
     readonly kind?: ScopeKind,
+    readonly meta?: ReadonlyMap<symbol, unknown>,
   ) {
     this.scope = LexicalScope.for(scopeEnv);
     this.capabilities = capabilities ?? new Capabilities(scopeEnv);
+  }
+
+  /** Return a shallow-copied Resolver sharing this scope/capabilities with one added meta entry. */
+  withMeta(key: symbol, value: unknown): Resolver {
+    const next = new Map(this.meta);
+    next.set(key, value);
+    return new Resolver(this.env, this.capabilities, this.kind, next);
   }
 
   /** Lexical frame env — kept for consumers that still expect `resolver.env`. */
@@ -209,7 +223,12 @@ export class Resolver {
    * miss (fall through to string-keyed SPECIAL_FORMS) from a found value.
    */
   lookup(name: string | symbol, ctx?: RunContext): AmbientValue | undefined {
-    return this.scope.lookup(name, ctx) ?? this.capabilities.lookup(name, ctx);
+    const found = this.scope.lookup(name, ctx) ?? this.capabilities.lookup(name, ctx);
+    if (found !== undefined) return found;
+    if (typeof name === "symbol") {
+      return (this.meta?.get(HYGIENE_BINDINGS_KEY) as ReadonlyMap<symbol, AmbientValue> | undefined)?.get(name);
+    }
+    return undefined;
   }
 
   /**
@@ -238,7 +257,19 @@ export class Resolver {
     if (name instanceof ASymbol) key = name.__name__;
     else if (name instanceof AString) key = name.valueOf();
     else key = name;
-    return this.env.get(name, { throwError: false }) ?? this.capabilities.lookup(key, ctx);
+    const direct = this.env.get(name, { throwError: false }) ?? this.capabilities.lookup(key, ctx);
+    if (direct !== undefined) return direct;
+    if (typeof key === "symbol") {
+      const hyg = (this.meta?.get(HYGIENE_BINDINGS_KEY) as ReadonlyMap<symbol, AmbientValue> | undefined)?.get(key);
+      if (hyg !== undefined) {
+        if (hyg instanceof APair) {
+          hyg.mark_cycles();
+          return quote(hyg);
+        }
+        return hyg;
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -259,7 +290,7 @@ export class Resolver {
    * evaluator frame-binds go straight through `env.bind`.
    */
   child(name?: string | symbol, kind?: ScopeKind): Resolver {
-    return new Resolver(this.env.child(name), this.capabilities, kind);
+    return new Resolver(this.env.child(name), this.capabilities, kind, this.meta);
   }
 
   /** Whether `name` is bound in THIS frame (not the chain). ≡ `env.has`. */

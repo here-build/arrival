@@ -1,3 +1,4 @@
+import { formatBarSymbol } from "@here.build/arrival-syntax";
 import { CONSTANT_CTX, type RunContext } from "../../run/RunContext.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
@@ -43,7 +44,8 @@ function internTableFor(ctx: RunContext): Map<string, ASymbol> {
 function isKeywordName(name: string): boolean {
   return (
     typeof name === "string" &&
-    ((name.length > 1 && name.startsWith(":") && !name.startsWith("::")) || (name.length > 2 && name.startsWith("#:")))
+    ((name.length > 1 && name.startsWith(":") && !name.startsWith("::")) ||
+      (name.length > 2 && name.startsWith("#:") && !name.startsWith("#::")))
   );
 }
 
@@ -74,6 +76,7 @@ export class ASymbol extends AValue {
     name: string | symbol | SchemeStringLike,
     provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
     intern: symbol | true = true,
+    plain = false,
   ) {
     super(provenance);
     const unwrapped: string | symbol = isSchemeString(name) ? name.valueOf() : name;
@@ -81,11 +84,9 @@ export class ASymbol extends AValue {
     // A keyword redirects to AKeywordSymbol — a real subclass with a statically-declared
     // `apply` method, not a per-instance patch. `new.target` distinguishes "someone called
     // `new ASymbol(':a')` directly" (redirect) from "AKeywordSymbol's own super() call"
-    // (already the right class — proceed as normal below). The redirect happens before
-    // interning so the CACHED instance (whichever branch mints or hits it) is always the
-    // correctly-typed one. Racket `#:limit` canonicalizes to `:limit` so both spellings
-    // intern as the same keyword identity.
-    if (new.target === ASymbol && typeof unwrapped === "string" && isKeywordName(unwrapped)) {
+    // (already the right class — proceed as normal below). `plain = true` preserves
+    // bar-quoted plain symbols such as `|#:g0|` without keyword canonicalization.
+    if (new.target === ASymbol && !plain && typeof unwrapped === "string" && isKeywordName(unwrapped)) {
       return new AKeywordSymbol(canonicalizeKeywordName(unwrapped), provenance, intern);
     }
 
@@ -124,9 +125,8 @@ export class ASymbol extends AValue {
     // contains a character that breaks unquoted symbol syntax (whitespace, a bracket/quote
     // delimiter, or a leading `;` comment starter). Only `|` and `\` need escaping inside the
     // bars — every other character (including literal whitespace) is legal there verbatim.
-    if (quote && typeof str === "string" && (str === "" || /[|\\\s()[\]']|^;/.test(str))) {
-      const escaped = str.replaceAll(/[|\\]/g, (char) => `\\${char}`);
-      return `|${escaped}|`;
+    if (quote && typeof str === "string") {
+      return formatBarSymbol(str);
     }
     return String(str);
   }
@@ -189,8 +189,13 @@ export class ASymbol extends AValue {
     return isString(this.__name__) ? this.__name__ : symbol_to_string(this.__name__ as symbol);
   }
 
+  /** Construct an interned plain ASymbol without keyword redirect (used for bar-escaped `|#:...|`). */
+  static plain(name: string, provenance: ReadonlySet<number> = EMPTY_PROVENANCE): ASymbol {
+    return new ASymbol(name, provenance, true, true);
+  }
+
   withProvenance(p: ReadonlySet<number>): ASymbol {
-    return new ASymbol(this.__name__, p, UNINTERNED);
+    return new ASymbol(this.__name__, p, UNINTERNED, true);
   }
 }
 
@@ -228,13 +233,24 @@ export class AKeywordSymbol extends ASymbol {
     // OFFENDING_VALUE (errors.ts): names the receiver a downstream door can read off
     // `.provenance` — same discipline as op-helpers.ts's `stringValue` door (B1) and
     // the manifold's bind-time ARGS_REJECTION.
+    const hasDetectParse = callCtx.runCtx.vocabulary?.has("detect-parse") === true;
+    const textHint =
+      kind === "string"
+        ? hasDetectParse
+          ? " If this is text that should be parsed first, try (detect-parse s)."
+          : " If this is serialized text, parse it into a dict or list before accessing members."
+        : "";
     throw attachOffendingValue(
       new TypeError(
         `${String(this.__name__)} on a ${kind} — a ${kind} has no members to read (it declares no ` +
-          `arrival/tagless-final/get). If this is text that should be parsed first, try (detect-parse s).`,
+          `arrival/tagless-final/get).${textHint}`,
       ),
       target,
     );
+  }
+
+  override withProvenance(p: ReadonlySet<number>): AKeywordSymbol {
+    return new AKeywordSymbol(this.__name__, p, UNINTERNED);
   }
 }
 
@@ -244,14 +260,11 @@ function isSymbol(x: unknown): x is symbol {
 }
 
 function symbol_to_string(obj: symbol): string {
-  return obj.toString().replace(/^Symbol\(([^)]+)\)/, "$1");
+  return obj.description ?? "";
 }
 
 function is_gensym(symbol: unknown): boolean {
-  if (typeof symbol === "symbol") {
-    return /^Symbol\(#:/.test(symbol.toString());
-  }
-  return false;
+  return typeof symbol === "symbol" && (symbol.description?.startsWith("#:") ?? false);
 }
 
 // INTEROP: gensym metadata rides well-known symbols (`literal` live; `object` write-only,

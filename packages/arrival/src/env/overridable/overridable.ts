@@ -105,7 +105,7 @@ export const overridableCapability = EnvCapability.define("arrival/overridable",
       symbol.defineSyntax`define/overridable: like plain \`define\`, but the environment MAY override the value — a host-supplied param (via configuration.params) wins over the in-form default, and BOTH validate against the declared type — (define/overridable name type default)`(
         `(lambda (name type default)
            \`(define ,name (overridable/resolve ',name ,type ,default)))`,
-        { macroAttribute: "binder" },
+        { macroAttribute: "binder", hygienic: ["define", "quote", "overridable/resolve"] },
       ),
   }),
 });

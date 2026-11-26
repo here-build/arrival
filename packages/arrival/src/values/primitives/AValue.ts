@@ -175,7 +175,7 @@ export abstract class AValue {
     runCtx: RunContext,
   ): Acc | Promise<Acc>;
   /** Ordering — sorted sequence (container-preserving); default is elements' own `lte`. */
-  ["arrival/tagless-final/sort"]?(comparator: unknown, runCtx: RunContext): SchemeValue;
+  ["arrival/tagless-final/sort"]?(comparator: unknown, runCtx: RunContext): MaybePromise<SchemeValue>;
   /** Prefix — first n elements, in the receiver's OWN representation. */
   ["arrival/tagless-final/take"]?(n: number, runCtx: RunContext): MaybePromise<SchemeValue>;
   /** Suffix — receiver after first n elements. */

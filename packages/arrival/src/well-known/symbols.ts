@@ -74,11 +74,9 @@ export const LexerState = {
   symbol: Symbol.for("symbol"),
   comment: Symbol.for("comment"),
   character: Symbol.for("character"),
-  bracket: Symbol.for("bracket"),
   b_symbol: Symbol.for("b_symbol"),
   b_symbol_ex: Symbol.for("b_symbol_ex"),
   b_comment: Symbol.for("b_comment"),
   i_comment: Symbol.for("i_comment"),
   l_datum: Symbol.for("l_datum"),
-  dot: Symbol.for("dot"),
 } as const;

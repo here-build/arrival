@@ -24,6 +24,7 @@ import { AString } from "../../values/primitives/AString.js";
 import { APair } from "../../values/primitives/APair.js";
 import { nil } from "../../values/primitives/ANil.js";
 import { ALambda, hostFnToCallable } from "../../values/primitives/ACallable.js";
+import { Macro } from "../../eval/Macro.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { EMPTY_PROVENANCE } from "../../values/primitives/AValue.js";
 import { type SchemeValue } from "../../values/types.js";
@@ -792,43 +793,15 @@ describe("Generator Evaluator with Real Scheme Types", () => {
       });
     });
 
-    describe("define-macro", () => {
-      it("should define a simple macro", async () => {
-        // (define-macro (my-when test . body) `(if ,test (begin ,@body)))
-        // Then: (my-when #t 1 2 3)
-        const defineMacro = APair.fromArray(
-          CONSTANT_CTX,
-          [
-            new ASymbol("define-macro"),
-            new APair(new ASymbol("my-when"), new APair(new ASymbol("test"), new ASymbol("body"))),
-            APair.fromArray(
-              CONSTANT_CTX,
-              [
-                new ASymbol("quasiquote"),
-                APair.fromArray(
-                  CONSTANT_CTX,
-                  [
-                    new ASymbol("if"),
-                    APair.fromArray(CONSTANT_CTX, [new ASymbol("unquote"), new ASymbol("test")], false),
-                    // (begin ,@body) = (begin (unquote-splicing body))
-                    APair.fromArray(
-                      CONSTANT_CTX,
-                      [
-                        new ASymbol("begin"),
-                        APair.fromArray(CONSTANT_CTX, [new ASymbol("unquote-splicing"), new ASymbol("body")], false),
-                      ],
-                      false,
-                    ),
-                  ],
-                  false,
-                ),
-              ],
-              false,
-            ),
-          ],
-          false,
-        );
-        await execExprOverFrame(defineMacro, { env });
+    describe("host Macro vs omitted Scheme define-macro", () => {
+      it("should expand a host-bound Macro fexpr while rejecting Scheme define-macro", async () => {
+        const hostMacro = new Macro("my-when", (code) => {
+          const pair = code as APair<SchemeValue, SchemeValue>;
+          const test = pair.car;
+          const body = pair.cdr;
+          return APair.fromArray(CONSTANT_CTX, [new ASymbol("if"), test, new APair(new ASymbol("begin"), body)], false);
+        });
+        (env as EnvWithInternals<ResolvingAmbient>).bind("my-when", hostMacro);
 
         const code = APair.fromArray(
           CONSTANT_CTX,
@@ -836,6 +809,17 @@ describe("Generator Evaluator with Real Scheme Types", () => {
           false,
         );
         expect(await execExprOverFrame(code, { env })).toEqual(new AExact(3));
+
+        const defineMacroForm = APair.fromArray(
+          CONSTANT_CTX,
+          [
+            new ASymbol("define-macro"),
+            APair.fromArray(CONSTANT_CTX, [new ASymbol("m"), new ASymbol("x")], false),
+            new ASymbol("x"),
+          ],
+          false,
+        );
+        await expect(execExprOverFrame(defineMacroForm, { env })).rejects.toThrow();
       });
     });
 

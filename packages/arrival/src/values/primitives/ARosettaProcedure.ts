@@ -9,6 +9,7 @@
 import { AValue } from "./AValue.js";
 import type { MembraneExit, SchemeBounceMarker, SchemeValue } from "../types.js";
 import type { CallCtx } from "../../run/CallCtx.js";
+import type { RunContext } from "../../run/RunContext.js";
 import type { CacheClass, CallbackRoles, ProvenanceRole } from "../../common/symbols/_bake.js";
 import type { ResourcePathFn } from "../../run/resource-paths.js";
 import type { ZodTypeAny } from "zod";
@@ -49,7 +50,7 @@ export interface RosettaMembrane {
 const callableEquals = (self: object, other: unknown): boolean => other === self;
 
 function displayName(name: string | symbol): string {
-  return typeof name === "symbol" ? name.toString().replace(/^Symbol\((?:#:)?([^)]+)\)$/, "$1") : name;
+  return typeof name === "symbol" ? (name.description ?? "").replace(/^#:/, "") : name;
 }
 
 // Linked from ACallable.ts after hostProjectionOf is defined.
@@ -72,6 +73,24 @@ let membraneApply: RosettaMembraneApply | undefined;
 /** symbols/rosetta.ts module-init only. */
 export function _installRosettaMembraneApply(fn: RosettaMembraneApply): void {
   membraneApply = fn;
+}
+
+/** Evaluator provenance exit hook — linked from eval/provenance-hooks.ts at module init. */
+export type RosettaExitHook = (
+  runCtx: RunContext,
+  inv: unknown,
+  result: SchemeValue | Promise<SchemeValue>,
+  window?: unknown,
+) => void;
+
+let rosettaExitHook: RosettaExitHook | undefined;
+/** eval/provenance-hooks.ts module-init only. */
+export function _linkRosettaExitHook(hook: RosettaExitHook): void {
+  rosettaExitHook = hook;
+}
+/** Read the linked Rosetta exit hook from ARosettaProcedure's module-init wiring seam. */
+export function _getRosettaExitHook(): RosettaExitHook | undefined {
+  return rosettaExitHook;
 }
 
 /**

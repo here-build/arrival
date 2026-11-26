@@ -15,7 +15,8 @@
  * `resourcePaths` carries the contract `effects` path tuples when the path-E arm enqueued.
  */
 
-import type { ResourcePath } from "./path-algebra.js";
+import { anyPathOverlap, type ResourcePath } from "./path-algebra.js";
+import { compareOrdinalPaths, coordinatePrecedes, type OrdinalPath } from "../provenance/store/ids.js";
 
 /** One effect penetration. `index` is minted by `enqueue` — program order, never
  *  re-derived from a statement position (a burst replays in THIS order, not a recomputed one). */
@@ -41,6 +42,8 @@ export interface EffectEntry {
   readonly rawArgs?: readonly unknown[];
   /** Resource paths from the contract `effects` producer (Phase 3b I6/I8). Copied at enqueue. */
   readonly resourcePaths?: readonly ResourcePath[];
+  /** Structural crossing coordinate assigned before await (`P18`). */
+  readonly coordinate?: OrdinalPath;
 }
 
 /** An ordered, append-only manifest of the run's effect penetrations. Never
@@ -58,6 +61,7 @@ export interface EffectLog {
     enqueuedAtReadClock?: number;
     rawArgs?: readonly unknown[];
     resourcePaths?: readonly ResourcePath[];
+    coordinate?: OrdinalPath;
   }): void;
 }
 
@@ -77,6 +81,7 @@ export class MemoryEffectLog implements EffectLog {
     enqueuedAtReadClock?: number;
     rawArgs?: readonly unknown[];
     resourcePaths?: readonly ResourcePath[];
+    coordinate?: OrdinalPath;
   }): void {
     this._entries.push({
       index: this._entries.length,
@@ -88,6 +93,7 @@ export class MemoryEffectLog implements EffectLog {
       ...(entry.resourcePaths === undefined || entry.resourcePaths.length === 0
         ? {}
         : { resourcePaths: entry.resourcePaths.map((p) => Object.freeze([...p]) as ResourcePath) }),
+      ...(entry.coordinate === undefined ? {} : { coordinate: Object.freeze([...entry.coordinate]) as OrdinalPath }),
     });
   }
 }
@@ -115,29 +121,102 @@ export class BurstDrainError extends Error {
   }
 }
 
+/** True when two effects may touch overlapping resources (omitted paths conservatively conflict so Concurrent burst never races undeclared host state). */
+function effectEntriesConflict(a: EffectEntry, b: EffectEntry): boolean {
+  if (
+    a.resourcePaths === undefined ||
+    a.resourcePaths.length === 0 ||
+    b.resourcePaths === undefined ||
+    b.resourcePaths.length === 0
+  ) {
+    return true;
+  }
+  return anyPathOverlap(a.resourcePaths, b.resourcePaths);
+}
+
 /**
- * Drain `log` in strict index order, firing each entry through the caller-supplied
- * `executor` (the host decides how a `{verbName, decodedArgs}` descriptor maps onto a real
- * effect). One pass, no reordering, no retry: a mid-entry throw stops the drain immediately
- * and rethrows `BurstDrainError` carrying the failing entry's position and the entries that
- * never ran. The caller owns rollback; this function has no side effects beyond `executor`.
+ * Deterministically order effect entries by structural coordinate first, then enqueue index.
+ * Coordinated entries MUST sort strictly before uncoordinated ones so mixed pairs keep strict weak order.
+ */
+function orderEffectEntries(entries: readonly EffectEntry[]): readonly EffectEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.coordinate !== undefined && b.coordinate !== undefined) {
+      const cmp = compareOrdinalPaths(a.coordinate, b.coordinate);
+      return cmp === 0 ? a.index - b.index : cmp;
+    }
+    if (a.coordinate !== undefined) return -1;
+    if (b.coordinate !== undefined) return 1;
+    return a.index - b.index;
+  });
+}
+
+/** Partition entries into conflict-free, causally-ordered waves (uncoordinated entries serialize via `effectEntriesConflict`). */
+function partitionEffectWaves(entries: readonly EffectEntry[]): readonly (readonly EffectEntry[])[] {
+  const ordered = orderEffectEntries(entries);
+  if (ordered.length === 0) return [];
+  const assignedWave: number[] = Array.from({ length: ordered.length }, () => 0);
+  let maxWave = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const entry = ordered[i]!;
+    let waveIndex = 0;
+    for (let j = 0; j < i; j++) {
+      const prev = ordered[j]!;
+      const precedes =
+        prev.coordinate !== undefined &&
+        entry.coordinate !== undefined &&
+        coordinatePrecedes(prev.coordinate, entry.coordinate);
+      if (precedes || effectEntriesConflict(prev, entry)) {
+        const candidate = assignedWave[j]! + 1;
+        if (candidate > waveIndex) waveIndex = candidate;
+      }
+    }
+    assignedWave[i] = waveIndex;
+    if (waveIndex > maxWave) maxWave = waveIndex;
+  }
+  const waves: EffectEntry[][] = Array.from({ length: maxWave + 1 }, () => []);
+  for (const [i, entry] of ordered.entries()) {
+    waves[assignedWave[i]!]!.push(entry);
+  }
+  return waves;
+}
+
+/**
+ * Drain `log` in strict coordinate/index order (or conflict-free waves when `{ concurrent: true }`),
+ * firing each entry through the caller-supplied `executor`. A mid-drain throw stops immediately and
+ * rethrows `BurstDrainError` carrying the failing entry and unstarted entries that never fired.
  *
- * A drain is what the log still OWES: `fired` entries (file header) are skipped — their impls
- * already ran inside the run, and re-executing them here would be a second effect, not a
- * replay. They stay in `entries` for the manifest, and out of `remaining` for the same reason
- * (an entry that was never owed did not "never fire").
+ * `fired` entries are skipped — their impls already ran inside the run.
  */
 export async function burst(
   log: EffectLog,
   executor: (entry: EffectEntry) => unknown | Promise<unknown>,
+  options?: { readonly concurrent?: boolean },
 ): Promise<void> {
-  const entries = log.entries.filter((entry) => entry.fired !== true);
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    try {
-      await executor(entry);
-    } catch (error) {
-      throw new BurstDrainError({ entry, error, remaining: entries.slice(i + 1) });
+  const pending = orderEffectEntries(log.entries.filter((entry) => entry.fired !== true));
+  if (options?.concurrent !== true) {
+    for (let i = 0; i < pending.length; i++) {
+      const entry = pending[i]!;
+      try {
+        await executor(entry);
+      } catch (error) {
+        throw new BurstDrainError({ entry, error, remaining: pending.slice(i + 1) });
+      }
+    }
+    return;
+  }
+
+  const waves = partitionEffectWaves(pending);
+  for (let w = 0; w < waves.length; w++) {
+    const wave = waves[w]!;
+    const settled = await Promise.allSettled(wave.map((entry) => Promise.resolve().then(() => executor(entry))));
+    for (const [k, outcome] of settled.entries()) {
+      if (outcome.status === "rejected") {
+        throw new BurstDrainError({
+          entry: wave[k]!,
+          error: outcome.reason,
+          remaining: waves.slice(w + 1).flat(),
+        });
+      }
     }
   }
 }

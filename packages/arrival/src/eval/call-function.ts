@@ -11,7 +11,7 @@
 // `resolve_promises` collapses a tree of promises into a single promise, or
 // returns the argument untouched when there are none.
 //
-// Both are self-contained (AmbientRuntime frame + LambdaContext + value
+// Both are self-contained (AmbientRuntime frame + value
 // kernel), so a stdlib pack can import the applier without the evaluator.
 // ----------------------------------------------------------------------
 import { is_promise, is_applyable } from "../values/value-guards.js";

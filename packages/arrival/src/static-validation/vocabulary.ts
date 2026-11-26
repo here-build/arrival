@@ -26,6 +26,7 @@ import type { CompiledResolutionChain } from "../eval/CompiledResolutionChain.js
 import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { Macro } from "../eval/Macro.js";
+import { Syntax } from "../eval/Syntax.js";
 import { is_macro_value } from "../values/value-guards.js";
 import { KEYWORD_SYNTAX_BASELINE } from "../common/symbols/define-bake.js";
 import type { DoorSymbolDef } from "../common/symbols/_bake.js";
@@ -59,9 +60,10 @@ const CXR_RE = /^c[ad]+r$/;
 function classifyBoundValue(value: unknown): VocabularyEntry {
   if (value instanceof DoorProcedure) return { kind: "door", door: value.door };
   if (value instanceof AKernelKeyword) return { kind: "keyword" };
-  if (value instanceof Macro) return { kind: "macro", macroAttribute: value.macroAttribute ?? "opaque" };
-  // Brand-recognized macro shapes that don't extend Macro (Syntax / syntax-parameter):
-  // no declared attribute channel — "opaque", the safe under-report default.
+  if (value instanceof Macro || value instanceof Syntax) {
+    return { kind: "macro", macroAttribute: value.macroAttribute ?? "opaque" };
+  }
+  // Brand-recognized macro shapes without declared attribute channel — safe under-report.
   if (is_macro_value(value)) return { kind: "macro", macroAttribute: "opaque" };
   return { kind: "value" };
 }

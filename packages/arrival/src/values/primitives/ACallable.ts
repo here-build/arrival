@@ -25,15 +25,15 @@ import { applyMembraneClosure, type RunContext } from "../../run/RunContext.js";
 // CallCtx lives here-ward specifically so this file never transitively imports
 // common/scheme-zod/index.ts (would close a cycle that could leave z.instanceof codecs undefined).
 import { makeCallCtx, withResolvedCallee, type CallCtx } from "../../run/CallCtx.js";
-import { PurityError } from "../../errors.js";
-// TYPE-ONLY: erased at compile — a real value import would close the scheme-zod cycle.
+import { PurityError, NotCallableError } from "../../errors.js";
+import type { ClosureCallWindow } from "../../eval/provenance-hooks.js";
 import type { DoorSymbolDef } from "../../common/symbols/_bake.js";
 import { jsToScheme, toJS, type InvocationLike } from "../../membrane/rosetta.js";
 // Region discipline sits BELOW this file — safe runtime edge, no cycle.
 import { currentRegionScope, detachedScope, withRegionCall, withRegionScopeCall } from "../../membrane/region-scope.js";
-import { withDynamicCallSite } from "../../eval/dynamic-call-site.js";
+import { withDynamicCallSite, withFiberContext } from "../../eval/dynamic-call-site.js";
 import invariant from "tiny-invariant";
-import { ARosettaProcedure, _linkRosettaHostProjection } from "./ARosettaProcedure.js";
+import { ARosettaProcedure, _getRosettaExitHook, _linkRosettaHostProjection } from "./ARosettaProcedure.js";
 import { ANativeProcedure, _linkNativeHostProjection } from "./ANativeProcedure.js";
 import type { MaybePromise } from "../../types/utility.js";
 
@@ -43,6 +43,26 @@ export type CallResult = SchemeBounceMarker | MaybePromise<SchemeValue>;
 export interface Arity {
   readonly min: number;
   readonly max: number | null;
+}
+
+/** AST-level defunctionalized representation of an `ALambda` for wireframes and snapshots. */
+export interface DefunctionalizedLambda {
+  readonly siteId?: string;
+  readonly formals: readonly string[];
+  readonly rest?: string;
+  readonly bodyAst: readonly SchemeValue[];
+  readonly selfName?: string;
+  readonly captures: Readonly<Record<string, SchemeValue>>;
+}
+
+/** Construction-time closure descriptor supplied by the evaluator (keeps `values` free of `eval`). */
+export interface LambdaDescriptor {
+  readonly siteId?: string;
+  readonly formals: readonly string[];
+  readonly rest?: string;
+  readonly bodyAst: readonly SchemeValue[];
+  readonly selfName?: string;
+  readonly extractCaptures: () => Readonly<Record<string, SchemeValue>>;
 }
 
 // Shared leaf behavior as free functions. Procedure identity is load-bearing
@@ -147,18 +167,19 @@ export function trimToArity(jsArgs: unknown[], callable: { readonly arity: Arity
 }
 
 function hostProjectionOf(self: ACallable, exit?: MembraneExit): (...args: unknown[]) => unknown {
+  const target = self instanceof ALambda ? self.origin : self;
   const scope = exit?.scope ?? currentRegionScope() ?? detachedScope();
-  let byKey = scope.cache.get(self);
+  let byKey = scope.cache.get(target);
   if (byKey === undefined) {
     byKey = new Map();
-    scope.cache.set(self, byKey);
+    scope.cache.set(target, byKey);
   }
   const cached = byKey.get(WRAPPER_KEY);
   if (cached) return cached;
   const wrapper = (...rawJsArgs: unknown[]): Promise<unknown> =>
     applyMembraneClosure(scope.runCtx, () =>
       withRegionCall(scope, async () => {
-        const jsArgs = trimToArity(rawJsArgs, self);
+        const jsArgs = trimToArity(rawJsArgs, target);
         // Args mint under the ENCLOSING invocation's runCtx (scope.runCtx), never CONSTANT_CTX.
         const schemeArgs = (await Promise.all(
           jsArgs.map(async (a) => jsToScheme(scope.runCtx, await a)),
@@ -166,7 +187,7 @@ function hostProjectionOf(self: ACallable, exit?: MembraneExit): (...args: unkno
         const callCtx = makeCallCtx(scope.runCtx, scope.dynSite as InvocationLike | undefined);
         // Re-entry trace nests under the exporting invocation.
         const raw = await withDynamicCallSite(scope.runCtx, scope.dynSite, () =>
-          applyCallback(self, schemeArgs, callCtx),
+          applyCallback(target, schemeArgs, callCtx),
         );
         invariant(!isBounceMarker(raw), "arrival/toJS: a reverse-membrane call resolved to a bounce token");
         return withRegionScopeCall(scope, () => (exit === undefined ? toJS(raw) : exit.element(raw)));
@@ -174,13 +195,13 @@ function hostProjectionOf(self: ACallable, exit?: MembraneExit): (...args: unkno
     );
   byKey.set(WRAPPER_KEY, wrapper);
   // Register reverse-admission mapping at mint time (before returning).
-  WRAPPER_ORIGIN.set(wrapper, self);
+  WRAPPER_ORIGIN.set(wrapper, target);
   return wrapper;
 }
 
 // arrival/print display name — gensym'd names print their readable description.
 function displayName(name: string | symbol): string {
-  return typeof name === "symbol" ? name.toString().replace(/^Symbol\((?:#:)?([^)]+)\)$/, "$1") : name;
+  return typeof name === "symbol" ? (name.description ?? "").replace(/^#:/, "") : name;
 }
 
 /** Scheme lambda: body + lexical scope captured at definition. Evaluator injects the
@@ -191,16 +212,21 @@ export class ALambda extends AValue {
   readonly arity: Arity;
   /** Captured lexical scope (a Resolver). */
   readonly scope: unknown;
+  /** Canonical closure identity preserved across dynSite wrapper projections. */
+  readonly origin: ALambda;
   /** Mutable display name — `(define foo (lambda …))` stamps it post-construction. */
   __name__?: string | symbol;
   /** Positional parameter names, for tracer↔param-slot correlation. */
   __params__?: string[];
+  readonly descriptor?: LambdaDescriptor;
   readonly #runner: (args: readonly SchemeValue[], callCtx: CallCtx, canBounce: boolean) => CallResult;
 
   constructor(opts: {
     name: string | symbol;
     arity: Arity;
     scope: unknown;
+    origin?: ALambda;
+    descriptor?: LambdaDescriptor;
     runner: (args: readonly SchemeValue[], callCtx: CallCtx, canBounce: boolean) => CallResult;
   }) {
     // Identity minted at bake/define time; live work threads callCtx per-call.
@@ -208,7 +234,39 @@ export class ALambda extends AValue {
     this.name = opts.name;
     this.arity = opts.arity;
     this.scope = opts.scope;
+    this.origin = opts.origin ?? this;
+    this.descriptor = opts.descriptor;
     this.#runner = opts.runner;
+  }
+
+  get siteId(): string | undefined {
+    return this.descriptor?.siteId;
+  }
+
+  get formals(): readonly string[] {
+    return this.descriptor?.formals ?? [];
+  }
+
+  get rest(): string | undefined {
+    return this.descriptor?.rest;
+  }
+
+  get bodyAst(): readonly SchemeValue[] {
+    return this.descriptor?.bodyAst ?? [];
+  }
+
+  /** Extract defunctionalized AST descriptor + lexical captures (absent for synthetic test lambdas). */
+  defunctionalize(): DefunctionalizedLambda | undefined {
+    const d = this.descriptor;
+    if (d === undefined) return undefined;
+    return {
+      ...(d.siteId === undefined ? {} : { siteId: d.siteId }),
+      formals: d.formals,
+      ...(d.rest === undefined ? {} : { rest: d.rest }),
+      bodyAst: d.bodyAst,
+      ...(d.selfName === undefined ? {} : { selfName: d.selfName }),
+      captures: d.extractCaptures(),
+    };
   }
 
   ["arrival/toJS"](exit?: MembraneExit): unknown {
@@ -227,7 +285,7 @@ export class ALambda extends AValue {
   }
 
   ["arrival/tagless-final/equals"](other: unknown): boolean {
-    return callableEquals(this, other);
+    return other instanceof ALambda && this.origin === other.origin;
   }
 }
 
@@ -246,6 +304,12 @@ export class DoorProcedure extends AValue {
   constructor(readonly door: DoorSymbolDef) {
     // Bound once at capability-assembly; never mints run-tagged output.
     super();
+  }
+
+  /** Mark this door as a syntax-form door (fires before evaluating operand subforms). */
+  asSyntax(): this {
+    (this.door as { syntax?: boolean }).syntax = true;
+    return this;
   }
 
   ["arrival/toJS"](exit?: MembraneExit): unknown {
@@ -284,17 +348,43 @@ export type ACallable = ALambda | ANativeProcedure | ARosettaProcedure | DoorPro
  * `makeCallCtx(runCtx)` is a literal, grep-able confession (real CallCtx with no
  * invocation), not a silent fallback.
  */
+export function assertNotClojureAnonFnVector(fn: unknown): void {
+  if (
+    fn !== null &&
+    typeof fn === "object" &&
+    "kind" in fn &&
+    (fn as { kind?: unknown }).kind === "vector" &&
+    "evalElements" in fn &&
+    (fn as { evalElements?: unknown }).evalElements === false
+  ) {
+    throw new NotCallableError("clojure-anon-fn", "vector");
+  }
+}
+
 export function applyCallback(
   fn: ACallable | null | undefined,
   args: readonly SchemeValue[],
   callCtx: CallCtx,
 ): MaybePromise<SchemeValue> {
+  assertNotClojureAnonFnVector(fn);
   TypeError.invariant(typeof fn?.[tf("apply")] === "function", () =>
     typeof fn === "function"
       ? "not applicable: bare host function (mint an ANativeProcedure / ARosettaProcedure / hostFnToCallable)"
       : `not applicable: ${fn === null ? "null" : typeof fn === "object" ? "a non-callable value" : typeof fn}`,
   );
-  return fn[tf("apply")](args, withResolvedCallee(callCtx, fn), false) as MaybePromise<SchemeValue>;
+  const result = fn[tf("apply")](args, withResolvedCallee(callCtx, fn), false) as MaybePromise<SchemeValue>;
+  if (fn instanceof ARosettaProcedure && fn.membrane === undefined) {
+    const hook = _getRosettaExitHook();
+    if (hook !== undefined) {
+      hook(
+        callCtx.runCtx,
+        callCtx.invocation.currentInvocation,
+        result as SchemeValue | Promise<SchemeValue>,
+        callCtx.closureCall,
+      );
+    }
+  }
+  return result;
 }
 
 /**
@@ -304,29 +394,60 @@ export function applyCallback(
  * restored the holder. Without per-call re-install, iteration ≥1 inherits the
  * WRONG dynamic parent.
  */
-export function wrapLambdaArgs(args: SchemeValue[], dynSite: unknown): SchemeValue[] {
+export function wrapLambdaArgs(
+  args: SchemeValue[],
+  dynSite: unknown,
+  exceptionHandlers?: readonly unknown[],
+  closureCall?: ClosureCallWindow,
+  callNode?: object,
+): SchemeValue[] {
+  if (dynSite === undefined && exceptionHandlers === undefined && closureCall === undefined && callNode === undefined) {
+    return args;
+  }
   let out: SchemeValue[] | null = null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a instanceof ALambda) {
       if (!out) out = [...args];
-      out[i] = wrapLambdaValue(a, dynSite);
+      out[i] = wrapLambdaValue(a, dynSite, exceptionHandlers, closureCall, callNode);
     }
   }
   return out ?? args;
 }
 
-/** Re-install dynamic call site on each HOF-arg lambda invocation. Delegates to
- *  the original's apply term inside {@link withDynamicCallSite}; the holder is
- *  read in the runner's synchronous prologue, so the finally-restore never races
- *  the bounced body. */
-function wrapLambdaValue(lambda: ALambda, dynSite: unknown): ALambda {
+/** Re-install dynamic call site, fiber exception handlers, and closure-call window on each HOF-arg lambda invocation.
+ *  Delegates to the original's apply term inside {@link withFiberContext}; holders are read in the
+ *  runner's synchronous prologue, so finally-restore never races the bounced async body. */
+function wrapLambdaValue(
+  lambda: ALambda,
+  dynSite: unknown,
+  exceptionHandlers?: readonly unknown[],
+  closureCall?: ClosureCallWindow,
+  callNode?: object,
+): ALambda {
+  const base = lambda.origin;
   const wrapped = new ALambda({
     name: lambda.name,
     arity: lambda.arity,
     scope: lambda.scope,
-    runner: (values, callCtx, canBounce) =>
-      withDynamicCallSite(callCtx.runCtx, dynSite, () => lambda[tf("apply")](values, callCtx, canBounce)),
+    origin: base,
+    descriptor: base.descriptor,
+    runner: (values, callCtx, canBounce) => {
+      const effectiveHandlers = callCtx.exceptionHandlers ?? exceptionHandlers;
+      const effectiveClosure = callCtx.closureCall ?? closureCall;
+      const effectiveCtx =
+        effectiveHandlers === callCtx.exceptionHandlers && effectiveClosure === callCtx.closureCall
+          ? callCtx
+          : { ...callCtx, exceptionHandlers: effectiveHandlers, closureCall: effectiveClosure };
+      return withFiberContext(
+        callCtx.runCtx,
+        dynSite,
+        effectiveHandlers,
+        () => base[tf("apply")](values, effectiveCtx, canBounce),
+        effectiveClosure,
+        callNode,
+      );
+    },
   });
   wrapped.__name__ = lambda.__name__;
   wrapped.__params__ = lambda.__params__;

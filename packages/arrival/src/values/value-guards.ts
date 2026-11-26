@@ -46,8 +46,8 @@ export function is_false(o: unknown): o is false | null | ABool {
 }
 
 /**
- * Macro/Syntax detection without an import edge into the evaluator. Macro / Syntax /
- * Syntax.Parameter each carry `readonly ["arrival/is-macro"] = true` (declared on
+ * Macro/Syntax detection without an import edge into the evaluator. Macro and
+ * Syntax each carry `readonly ["arrival/is-macro"] = true` (declared on
  * AValue for the protocol's typing home; none of the three extends AValue). Duck test,
  * not `instanceof`: a forged object would pass — acceptable for the shadow-cone skip
  * (false positive only records a form as macro-headed; never a soundness break).

@@ -24,6 +24,7 @@
 import type { EffectLog } from "./effect-log.js";
 import type { ReadTracker } from "./read-guard.js";
 import type { ResourcePath } from "./path-algebra.js";
+import type { OrdinalPath } from "../provenance/store/ids.js";
 import { runCacheKey, type RunCache, type RunCacheClass } from "./run-cache.js";
 
 /** Per-cache in-flight registry (single-flight). WeakMap keyed by the cache ENTITY: the pending
@@ -108,6 +109,8 @@ export async function penetrateThroughCache(
     pathQueries?: readonly ResourcePath[];
     /** Resource-path effects from contract producers (post-decode). */
     pathEffects?: readonly ResourcePath[];
+    /** Structural crossing coordinate assigned synchronously before await (`P18`). */
+    coordinate?: OrdinalPath;
     /** Replay served this call from the cache (view hit / effect tombstone) instead of firing.
      *  The caller owns the invocation to mark (`Invocation.cached`); no ambient lookup. */
     onServed?: () => void;
@@ -120,6 +123,7 @@ export async function penetrateThroughCache(
   const { symbolName, cacheClass, sink, rawArgs } = penetration;
   const pathEffects = penetration.pathEffects ?? [];
   const hasPathE = pathEffects.length > 0;
+  const coordinate = penetration.coordinate;
 
   // ARM 1 — classic void-sink gather during a PRIME run. Condition unchanged (not dual-keyed
   // with path E). `cache?.mode === "replay"` excludes a fold. Optional path E rides along.
@@ -130,6 +134,7 @@ export async function penetrateThroughCache(
       ...(reads === undefined ? {} : { enqueuedAtReadClock: reads.log.length }),
       ...(rawArgs === undefined ? {} : { rawArgs }),
       ...(hasPathE ? { resourcePaths: pathEffects } : {}),
+      ...(coordinate === undefined ? {} : { coordinate }),
     });
     return undefined;
   }
@@ -147,6 +152,7 @@ export async function penetrateThroughCache(
         ...(reads === undefined ? {} : { enqueuedAtReadClock: reads.log.length }),
         ...(rawArgs === undefined ? {} : { rawArgs }),
         resourcePaths: pathEffects,
+        ...(coordinate === undefined ? {} : { coordinate }),
       });
     }
     return value;

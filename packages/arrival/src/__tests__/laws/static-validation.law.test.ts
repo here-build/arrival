@@ -280,8 +280,13 @@ describe("LAW 5 — while/try programs validate clean (KEYWORD_SYNTAX baseline +
     expect(result).toBe(3);
   });
 
-  it("`define-macro` at program level: the name is swept, the body is expansion space, the use site is firewalled", async () => {
-    const results = await exec("(define-macro (my-id x) x) (my-id 5)", { staticValidation: "on" });
+  it("`define-macro` is a door (not a special form): validation reports it before anything runs; `define-syntax` stays firewalled", async () => {
+    await expect(exec("(define-macro (my-id x) x) (my-id 5)", { staticValidation: "on" })).rejects.toThrow(
+      /Static validation.*define-macro.*not available/s,
+    );
+    const results = await exec("(define-syntax my-id (syntax-rules () ((my-id x) x))) (my-id 5)", {
+      staticValidation: "on",
+    });
     expect(results[results.length - 1]).toBe(5);
   });
 });

@@ -6,6 +6,6 @@ import { AKernelKeyword } from "../../values/AKernelKeyword.js";
 
 /** Kernel keyword. Template is `name: doc`; mints AKernelKeyword; evaluator dispatches SPECIAL_FORMS[name]. */
 export function keyword(tpl: TemplateStringsArray, ...sub: unknown[]): AKernelKeyword {
-  const { name } = parseNameDoc(tpl, sub);
-  return new AKernelKeyword(name);
+  const { name, doc } = parseNameDoc(tpl, sub);
+  return new AKernelKeyword(name, doc);
 }

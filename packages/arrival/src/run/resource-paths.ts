@@ -31,14 +31,15 @@
 
 import { ArrivalError, type ErrorClass } from "../errors.js";
 import { pathsOverlap, serializeResourcePath, type ResourcePath } from "./path-algebra.js";
+import { coordinatePrecedes, coordinatesAreConcurrent, type OrdinalPath } from "../provenance/store/ids.js";
 
 /**
  * One journal entry on a resource-path log. Total order across Q and E is
  * what intervening-door needs; flat effectPaths is derived for compat.
  */
 export type ResourcePathEvent =
-  | { readonly kind: "Q"; readonly paths: readonly ResourcePath[] }
-  | { readonly kind: "E"; readonly paths: readonly ResourcePath[] };
+  | { readonly kind: "Q"; readonly paths: readonly ResourcePath[]; readonly coordinate?: OrdinalPath }
+  | { readonly kind: "E"; readonly paths: readonly ResourcePath[]; readonly coordinate?: OrdinalPath };
 
 /**
  * Decoded-arg path producer (contract field). Invoked after decode, before impl.
@@ -70,24 +71,89 @@ export type InterveningDoorWitness = {
 export function findInterveningDoor(
   log: Pick<ResourcePathLog, "events">,
   thisQPaths: readonly ResourcePath[],
+  thisCoord?: OrdinalPath,
 ): InterveningDoorWitness | undefined {
   const events = log.events;
-  for (const thisQ of thisQPaths) {
-    let seenOverlappingPriorQ = false;
-    let priorQuery: ResourcePath | undefined;
-    for (const event of events) {
-      if (event.kind === "Q") {
-        for (const p of event.paths) {
-          if (pathsOverlap(p, thisQ)) {
-            seenOverlappingPriorQ = true;
-            priorQuery = p;
-            break;
+  if (thisCoord === undefined) {
+    for (const thisQ of thisQPaths) {
+      let seenOverlappingPriorQ = false;
+      let priorQuery: ResourcePath | undefined;
+      // Concurrent overlapping E rejects unconditionally so E ∥ Q matches Q ∥ E regardless of arrival order.
+      for (const event of events) {
+        if (event.kind === "Q") {
+          for (const p of event.paths) {
+            if (pathsOverlap(p, thisQ)) {
+              seenOverlappingPriorQ = true;
+              priorQuery = p;
+              break;
+            }
+          }
+        } else if (event.kind === "E" && seenOverlappingPriorQ) {
+          for (const priorEffect of event.paths) {
+            if (pathsOverlap(priorEffect, thisQ)) {
+              return { priorQuery, priorEffect, thisQuery: thisQ };
+            }
           }
         }
-      } else if (event.kind === "E" && seenOverlappingPriorQ) {
+      }
+    }
+    return undefined;
+  }
+
+  // Concurrent overlapping E rejects unconditionally so E ∥ Q matches Q ∥ E regardless of arrival order.
+  for (const event of events) {
+    if (event.kind === "E" && event.coordinate !== undefined && coordinatesAreConcurrent(event.coordinate, thisCoord)) {
+      for (const thisQ of thisQPaths) {
         for (const priorEffect of event.paths) {
           if (pathsOverlap(priorEffect, thisQ)) {
-            return { priorQuery, priorEffect, thisQuery: thisQ };
+            return { priorEffect, thisQuery: thisQ };
+          }
+        }
+      }
+    }
+  }
+
+  const preds: { readonly event: ResourcePathEvent; readonly idx: number }[] = [];
+  for (const [idx, event] of events.entries()) {
+    if (event.coordinate === undefined || coordinatePrecedes(event.coordinate, thisCoord)) {
+      preds.push({ event, idx });
+    }
+  }
+  for (const thisQ of thisQPaths) {
+    for (const evE of preds) {
+      if (evE.event.kind !== "E") continue;
+      const priorEffect = evE.event.paths.find((e) => pathsOverlap(e, thisQ));
+      if (priorEffect === undefined) continue;
+      for (const evQ of preds) {
+        if (evQ.event.kind !== "Q") continue;
+        const qPrecedesE =
+          evQ.event.coordinate !== undefined && evE.event.coordinate !== undefined
+            ? coordinatePrecedes(evQ.event.coordinate, evE.event.coordinate)
+            : evQ.idx < evE.idx;
+        if (!qPrecedesE) continue;
+        const priorQuery = evQ.event.paths.find((q) => pathsOverlap(q, thisQ));
+        if (priorQuery !== undefined) {
+          return { priorQuery, priorEffect, thisQuery: thisQ };
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Symmetric P18 CQS check: rejects `Q ∥ E` symmetrically with `findInterveningDoor` (`E ∥ Q`) so race arrival order never hides a conflict. */
+function findConcurrentQueryConflict(
+  log: Pick<ResourcePathLog, "events">,
+  thisEPaths: readonly ResourcePath[],
+  thisCoord: OrdinalPath | undefined,
+): InterveningDoorWitness | undefined {
+  if (thisCoord === undefined || thisEPaths.length === 0) return undefined;
+  for (const event of log.events) {
+    if (event.kind === "Q" && event.coordinate !== undefined && coordinatesAreConcurrent(event.coordinate, thisCoord)) {
+      for (const thisE of thisEPaths) {
+        for (const priorQuery of event.paths) {
+          if (pathsOverlap(priorQuery, thisE)) {
+            return { priorQuery, priorEffect: thisE, thisQuery: priorQuery };
           }
         }
       }
@@ -111,9 +177,9 @@ export interface ResourcePathLog {
    */
   readonly effectPaths: readonly ResourcePath[];
   /** Append effect paths that passed the CQS check (pre-impl). Empty paths ignored. */
-  recordEffects(paths: readonly ResourcePath[]): void;
+  recordEffects(paths: readonly ResourcePath[], coordinate?: OrdinalPath): void;
   /** Append query paths that passed the CQS check (pre-impl). Empty paths ignored. */
-  recordQueries(paths: readonly ResourcePath[]): void;
+  recordQueries(paths: readonly ResourcePath[], coordinate?: OrdinalPath): void;
 }
 
 /**
@@ -132,16 +198,28 @@ export class MemoryResourcePathLog implements ResourcePathLog {
     return this._effects;
   }
 
-  recordQueries(paths: readonly ResourcePath[]): void {
+  recordQueries(paths: readonly ResourcePath[], coordinate?: OrdinalPath): void {
     const frozen = freezeNonEmptyPaths(paths);
     if (frozen.length === 0) return;
-    this._events.push(Object.freeze({ kind: "Q" as const, paths: frozen }));
+    this._events.push(
+      Object.freeze({
+        kind: "Q" as const,
+        paths: frozen,
+        ...(coordinate === undefined ? {} : { coordinate: Object.freeze([...coordinate]) as OrdinalPath }),
+      }),
+    );
   }
 
-  recordEffects(paths: readonly ResourcePath[]): void {
+  recordEffects(paths: readonly ResourcePath[], coordinate?: OrdinalPath): void {
     const frozen = freezeNonEmptyPaths(paths);
     if (frozen.length === 0) return;
-    this._events.push(Object.freeze({ kind: "E" as const, paths: frozen }));
+    this._events.push(
+      Object.freeze({
+        kind: "E" as const,
+        paths: frozen,
+        ...(coordinate === undefined ? {} : { coordinate: Object.freeze([...coordinate]) as OrdinalPath }),
+      }),
+    );
     for (const path of frozen) {
       this._effects.push(path);
     }
@@ -378,6 +456,7 @@ export function applyResourcePathCqs(opts: {
   effects?: ResourcePathFn;
   log: ResourcePathLog | undefined;
   strictCQSstrings?: boolean;
+  coordinate?: OrdinalPath;
 }): { queries: readonly ResourcePath[]; effects: readonly ResourcePath[] } {
   const strict = opts.strictCQSstrings === true;
   const Q = opts.queries ? producePaths(opts.verbName, "queries", opts.queries, opts.decodedArgs, strict) : [];
@@ -389,7 +468,7 @@ export function applyResourcePathCqs(opts: {
 
   // DOOR — prior log only (self-door: current Q/E not yet recorded)
   if (Q.length > 0) {
-    const witness = findInterveningDoor(log, Q);
+    const witness = findInterveningDoor(log, Q, opts.coordinate);
     if (witness !== undefined) {
       throw new ResourcePathConflictError(
         opts.verbName,
@@ -400,13 +479,25 @@ export function applyResourcePathCqs(opts: {
       );
     }
   }
+  if (E.length > 0 && opts.coordinate !== undefined) {
+    const concurrentWitness = findConcurrentQueryConflict(log, E, opts.coordinate);
+    if (concurrentWitness !== undefined) {
+      throw new ResourcePathConflictError(
+        opts.verbName,
+        concurrentWitness.priorEffect,
+        concurrentWitness.thisQuery,
+        concurrentWitness.priorQuery,
+        Q.length > 0,
+      );
+    }
+  }
 
   // RECORD — after pass; hybrid Q≺E (R-HYBRID-ORDER)
   if (Q.length > 0) {
-    log.recordQueries(Q);
+    log.recordQueries(Q, opts.coordinate);
   }
   if (E.length > 0) {
-    log.recordEffects(E);
+    log.recordEffects(E, opts.coordinate);
   }
   return { queries: Q, effects: E };
 }

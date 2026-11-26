@@ -14,6 +14,11 @@
 // like opaque until a binding-aware walker lands — honest classification, not behavior.
 
 import { EnvCapability } from "../../common/capability.js";
+import { EvalError, SpecialFormShapeError } from "../../errors.js";
+import { schemeTrue } from "../../values/primitives/ABool.js";
+import { ANil } from "../../values/primitives/ANil.js";
+import { APair } from "../../values/primitives/APair.js";
+import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 
 // Library / inclusion / feature-expand forms (§4.1.7 / §4.2.1 / §4.3.3 / §5.2 / §5.6.1)
 // are doored: file inclusion and library reification are ambient I/O + module-plane
@@ -28,33 +33,60 @@ const SYNTAX_ERROR =
   "syntax-error is not yet implemented — raise a static/teaching failure via error / raise at expansion or run time, or fail the capability bake, instead of a dedicated expand-time form";
 
 export default EnvCapability.define("scheme/r7rs/syntax", {
-  symbols: (symbol) => ({
+  symbols: (symbol, z) => ({
+    "%check-define-syntax": symbol.native`%check-define-syntax: validate (define-syntax name transformer) form shape`(
+      { input: [z.schemeValue], output: [z.boolean] },
+      function (rawArgs) {
+        if (!(rawArgs instanceof APair) || !(rawArgs.cdr instanceof APair) || !(rawArgs.cdr.cdr instanceof ANil)) {
+          throw new SpecialFormShapeError("define-syntax", "expected (define-syntax name transformer)");
+        }
+        if (rawArgs.car instanceof APair) {
+          throw new EvalError(
+            "`(define-syntax (name stx) ...)` is Racket procedural syntax-transformer shorthand. Procedural and unhygienic macros are omitted from the Scheme sandbox; use hygienic pattern rules `(define-syntax name (syntax-rules () ((name arg ...) template)))` or `(define-syntax-rule (name arg ...) template)` instead.",
+            { code: "E-DEFINE-SYNTAX-PROCEDURAL" },
+          );
+        }
+        if (!(rawArgs.car instanceof ASymbol) || rawArgs.car instanceof AKeywordSymbol) {
+          throw new SpecialFormShapeError("define-syntax", "expected symbol for syntax name");
+        }
+        return schemeTrue;
+      },
+    ),
+
+    "define-macro":
+      symbol.notImplemented`define-macro: unhygienic procedural macros are omitted from the Scheme sandbox by design — unhygienic transformers can only be defined outside Scheme on the host; inside Scheme, define hygienic pattern macros with (define-syntax name (syntax-rules () ((name arg ...) template))) or (define-syntax-rule (name arg ...) template)`.asSyntax(),
+
     "define-syntax":
       symbol.defineSyntax`define-syntax: (define-syntax name expr) — R7RS §5.3, bind a transformer at top scope. Exact alias of \`define\` — arrival's transformers are first-class values, not a separate namespace.`(
-        `(lambda (name expr)
-         \`(define ,name ,expr))`,
-        { macroAttribute: "binder" },
+        `(lambda args
+         (%check-define-syntax args)
+         (let ((name (car args))
+               (expr (cadr args)))
+           \`(define ,name ,expr)))`,
+        { macroAttribute: "binder", hygienic: ["define"] },
       ),
 
     "let-syntax":
       symbol.defineSyntax`let-syntax: (let-syntax ((name transformer) …) body …) — R7RS §4.3.1, bind transformers locally, non-recursively. Exact alias of \`let\` — non-recursive scoping falls out of let's own scoping math.`(
         `(lambda (vars . body)
          \`(let ,vars ,@body))`,
-        { macroAttribute: "binder" },
+        { macroAttribute: "binder", hygienic: ["let"] },
       ),
 
     "letrec-syntax":
       symbol.defineSyntax`letrec-syntax: (letrec-syntax ((name transformer) …) body …) — R7RS §4.3.1, bind transformers locally, allowing mutual self-reference. Exact alias of \`letrec\` — recursive scoping falls out of letrec's own scoping math.`(
         `(lambda (vars . body)
          \`(letrec ,vars ,@body))`,
-        { macroAttribute: "binder" },
+        { macroAttribute: "binder", hygienic: ["letrec"] },
       ),
 
-    include: symbol.notImplemented`include: ${INCLUDE}`,
-    "include-ci": symbol.notImplemented`include-ci: ${INCLUDE}`,
-    "cond-expand": symbol.notImplemented`cond-expand: ${COND_EXPAND}`,
-    "define-library": symbol.notImplemented`define-library: ${LIBRARY}`,
-    import: symbol.notImplemented`import: ${LIBRARY}`,
-    "syntax-error": symbol.notImplemented`syntax-error: ${SYNTAX_ERROR}`,
+    include: symbol.notImplemented`include: ${INCLUDE}`.asSyntax(),
+    "include-ci": symbol.notImplemented`include-ci: ${INCLUDE}`.asSyntax(),
+    "cond-expand": symbol.notImplemented`cond-expand: ${COND_EXPAND}`.asSyntax(),
+    "define-library": symbol.notImplemented`define-library: ${LIBRARY}`.asSyntax(),
+    import: symbol.notImplemented`import: ${LIBRARY}`.asSyntax(),
+    "syntax-error": symbol.notImplemented`syntax-error: ${SYNTAX_ERROR}`.asSyntax(),
+    "define-record-type":
+      symbol.notImplemented`define-record-type: record-type definitions are not implemented in arrival (R7RS §5.5) — use immutable association lists, tagged pairs, or dict literals ({:field value}) with explicit constructor/accessor functions instead`.asSyntax(),
   }),
 });

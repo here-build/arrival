@@ -114,14 +114,14 @@ describe("symbol.rosetta — JS-land, codec decode/encode", () => {
     await expect(fire(def, testCallCtx(), new AExact(3))).rejects.toThrow();
   });
 
-  it("can SKIP validation (trusted call site) but still runs the codec transform", async () => {
+  it("preserves metadata on options without validate knob (rosetta always validates)", async () => {
     const def = symbol.rosetta`echo: identity string`(
       { input: [z.string], output: [z.string] },
       function (this: CallCtx, s) {
         return s;
       },
       {
-        validate: false,
+        metadata: { category: "codec" },
       },
     );
     const out = await fire(def, testCallCtx(), new AString("x"));

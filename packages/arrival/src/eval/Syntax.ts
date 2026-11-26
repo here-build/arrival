@@ -6,18 +6,16 @@ import type { Expansion, MacroExpansion, MacroInvokeContext, MacroTransformer } 
 import type { APair } from "../values/primitives/APair.js";
 import type { Resolver } from "./Resolver.js";
 
-type SyntaxLike = Syntax | MacroTransformer;
-
 /**
  * A `syntax-rules` transformer. NOT a Macro: Macro is a runtime fexpr value;
  * Syntax is an EXPAND-TIME rewriter that captures its definition env
  * (`__env__`) for hygiene and returns an already-quoted expansion
  * (evaluatePair forwards Syntax results without re-evaluating). They share a
- * duck shape (`__name__`/`__fn__`/`__defmacro__`/`invoke`) treated uniformly
+ * duck shape (`__name__`/`__fn__`/`invoke`) treated uniformly
  * via `is_macro`, but neither is-a the other — hence no `extends`.
  *
  * Lineage: hygienic macro transformer (Kohlbecker et al. 1986; Clinger & Rees
- * 1991); nested Parameter is SRFI-139 syntax parameters.
+ * 1991).
  */
 export class Syntax {
   // Outside AValue/ArrivalError families — own interop stamp (same as Macro).
@@ -25,31 +23,12 @@ export class Syntax {
   // Value-layer macro identity — is_macro_value treats Syntax as a macro too.
   readonly ["arrival/is-macro"] = true;
   static __merge_env__ = MERGE;
-  // SRFI-139
-  static Parameter = class SyntaxParameter {
-    static [INTEROP_BOUNDARY] = true;
-    // is_macro_value must answer true for syntax parameters.
-    readonly ["arrival/is-macro"] = true;
-
-    _syntax!: SyntaxLike; // Definite assignment - set via Object.defineProperty
-    constructor(syntax: SyntaxLike) {
-      Object.defineProperty(this, "_syntax", {
-        value: syntax,
-        configurable: true,
-        enumerable: false,
-      });
-      Object.defineProperty(syntax, "_param", {
-        value: true,
-        configurable: true,
-        enumerable: false,
-      });
-    }
-  };
 
   __name__: string = "";
   __fn__: MacroTransformer;
-  __defmacro__: boolean;
   __env__: unknown;
+  /** Ternary static-walk attribute (read by classifyBoundValue in static-validation). */
+  macroAttribute?: "opaque" | "expression" | "binder";
   /**
    * Original macro FORM this transformer was built from (`(syntax-rules …)`
    * operands), stashed by the syntax-rules constructor for inspection/printing.
@@ -66,18 +45,18 @@ export class Syntax {
     this.__fn__ = fn;
     this.__env__ = env;
     this.__resolver__ = resolver;
-    this.__defmacro__ = true;
   }
 
   // Exp→Exp: always returns transcribed form + hygiene scope (MacroExpansion).
   // macro_expand pinned true; transformer ignores it — kept for fexpr-arg parity.
-  expand(code: unknown, { env, runCtx, resolver }: MacroInvokeContext): MacroExpansion {
+  expand(code: unknown, { env, runCtx, resolver, capturedLexicals }: MacroInvokeContext): MacroExpansion {
     const args = {
       env,
       macro_expand: true,
       runCtx,
       resolver,
       defResolver: this.__resolver__,
+      capturedLexicals,
     };
     return this.__fn__.call(
       env as AmbientRuntime,

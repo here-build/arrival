@@ -21,9 +21,11 @@ import type { Resolver } from "../Resolver.js";
 import type { Capabilities } from "../Capabilities.js";
 import { EvalError } from "../../errors.js";
 import { AString } from "../../values/primitives/AString.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
+import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 import { AValue } from "../../values/primitives/AValue.js";
 import { AVector } from "../../values/primitives/AVector.js";
+import { ADict, staticDictKey } from "../../values/primitives/ADict.js";
+import { isUnquoteForm } from "../../reader/dict-grammar.js";
 import { APair } from "../../values/primitives/APair.js";
 import { ANil, nil } from "../../values/primitives/ANil.js";
 import { eqv } from "../../values/structural-equal.js";
@@ -103,9 +105,6 @@ function same_atom(a, b) {
   if (atomKind(a) !== atomKind(b) || !is_atom(a)) {
     return false;
   }
-  if (a instanceof RegExp) {
-    return a.source === b.source;
-  }
   if (a instanceof AString) {
     return b instanceof AString && a.valueOf() === b.valueOf();
   }
@@ -158,6 +157,7 @@ export class Matcher {
     if (typeof pattern !== "object" || linear.has(pattern)) return;
     const seen = new Set<string | symbol>();
     const visit = (pat: SchemeValue): void => {
+      if (pat instanceof AKeywordSymbol) return;
       if (pat instanceof ASymbol) {
         if (this.isLiteral(pat) || this.isEllipsis(pat) || pat.literal() === "_") return;
         const name = pat.valueOf();
@@ -167,6 +167,13 @@ export class Matcher {
           });
         }
         seen.add(name);
+      } else if (ADict.isDictLiteral(pat)) {
+        const forms = pat.literalForms;
+        for (let i = 0; i + 1 < forms.length; i += 2) {
+          const k = forms[i];
+          if (isUnquoteForm(k) && k instanceof APair) visit(k.cdr);
+          visit(forms[i + 1]);
+        }
       } else if (pat instanceof APair || pat instanceof AVector) {
         const seq = this.seqOf(pat);
         seq.items.forEach(visit);
@@ -178,14 +185,23 @@ export class Matcher {
   }
 
   private isLiteral(sym: ASymbol): boolean {
-    return this.literals.includes(sym.literal());
+    if (sym instanceof AKeywordSymbol) return false;
+    return this.literals.includes(sym.valueOf());
   }
 
   /** Pattern variables of `pat` with their ellipsis depth (R7RS: literals, `_` and the
    *  ellipsis identifier are not variables). */
   patternVars(pat: SchemeValue, depth = 0, out = new Map<string | symbol, number>()): Map<string | symbol, number> {
+    if (pat instanceof AKeywordSymbol) return out;
     if (pat instanceof ASymbol) {
       if (!this.isLiteral(pat) && !this.isEllipsis(pat) && pat.literal() !== "_") out.set(pat.valueOf(), depth);
+    } else if (ADict.isDictLiteral(pat)) {
+      const forms = pat.literalForms;
+      for (let i = 0; i + 1 < forms.length; i += 2) {
+        const k = forms[i];
+        if (isUnquoteForm(k) && k instanceof APair) this.patternVars(k.cdr, depth, out);
+        this.patternVars(forms[i + 1], depth, out);
+      }
     } else if (pat instanceof APair || pat instanceof AVector) {
       const seq = this.seqOf(pat);
       for (const seg of this.segments(seq.items)) this.patternVars(seg.pat, depth + (seg.rep ? 1 : 0), out);
@@ -224,13 +240,74 @@ export class Matcher {
       return form instanceof ANil && this.matchSeq(seqOfPair(pattern), EMPTY_SEQ, out);
     }
     if (pattern instanceof AVector) {
-      return form instanceof AVector && this.matchSeq(seqOfVector(pattern), seqOfVector(form), out);
+      return (
+        form instanceof AVector &&
+        pattern.evalElements === form.evalElements &&
+        this.matchSeq(seqOfVector(pattern), seqOfVector(form), out)
+      );
+    }
+    if (ADict.isDictLiteral(pattern)) {
+      return this.matchDict(pattern, form, out);
     }
     if (pattern instanceof ANil) return form instanceof ANil;
     return same_atom(pattern, form);
   }
 
+  private matchDict(
+    pattern: ADict & { readonly literalForms: readonly SchemeValue[] },
+    form: unknown,
+    out: Bindings,
+  ): boolean {
+    if (!(form instanceof ADict)) return false;
+    const patStatic: Array<[string, SchemeValue]> = [];
+    const patUnquotes: Array<[SchemeValue, SchemeValue]> = [];
+    const pForms = pattern.literalForms;
+    for (let i = 0; i + 1 < pForms.length; i += 2) {
+      const k = pForms[i];
+      const v = pForms[i + 1];
+      const sk = staticDictKey(k);
+      if (sk === null) patUnquotes.push([k, v]);
+      else patStatic.push([sk, v]);
+    }
+    if (ADict.isDictLiteral(form)) {
+      const formStatic = new Map<string, SchemeValue>();
+      const formUnquotes: Array<[SchemeValue, SchemeValue]> = [];
+      const fForms = form.literalForms;
+      for (let i = 0; i + 1 < fForms.length; i += 2) {
+        const k = fForms[i];
+        const v = fForms[i + 1];
+        const sk = staticDictKey(k);
+        if (sk === null) formUnquotes.push([k, v]);
+        else formStatic.set(sk, v);
+      }
+      if (formStatic.size !== patStatic.length || formUnquotes.length !== patUnquotes.length) return false;
+      for (const [k, valPat] of patStatic) {
+        if (!formStatic.has(k)) return false;
+        if (!this.match(valPat, formStatic.get(k), out)) return false;
+      }
+      for (let i = 0; i < patUnquotes.length; i++) {
+        const [pk, pv] = patUnquotes[i];
+        const [fk, fv] = formUnquotes[i];
+        const pKeyExpr = isUnquoteForm(pk) && pk instanceof APair ? pk.cdr : pk;
+        const fKeyExpr = isUnquoteForm(fk) && fk instanceof APair ? fk.cdr : fk;
+        if (!this.match(pKeyExpr, fKeyExpr, out)) return false;
+        if (!this.match(pv, fv, out)) return false;
+      }
+      return true;
+    }
+    // Non-literal constructed ADict: matches static-key patterns only with exact key count.
+    if (patUnquotes.length > 0 || form.keys().length !== patStatic.length) return false;
+    for (const [k, valPat] of patStatic) {
+      if (!form.has(k)) return false;
+      if (!this.match(valPat, form.get(k) as SchemeValue, out)) return false;
+    }
+    return true;
+  }
+
   private matchSymbol(pattern: ASymbol, form: unknown, out: Bindings): boolean {
+    if (pattern instanceof AKeywordSymbol) {
+      return form instanceof AKeywordSymbol && form.literal() === pattern.literal();
+    }
     if (this.isLiteral(pattern)) return this.matchLiteral(pattern, form);
     if (this.isEllipsis(pattern)) {
       throw new EvalError("syntax-rules: misplaced `...` in pattern", {
@@ -242,19 +319,13 @@ export class Matcher {
   }
 
   private matchLiteral(pattern: ASymbol, code: unknown): boolean {
-    const literal = pattern.literal();
-    const codeAsName = code instanceof ASymbol || typeof code === "string" || code instanceof RegExp;
-    if (!ASymbol.is(code, literal) && !(codeAsName && ASymbol.is(pattern, code as ASymbol | string | RegExp))) {
-      return false;
+    if (!(code instanceof ASymbol) || code instanceof AKeywordSymbol) return false;
+    if (pattern.is_gensym()) {
+      return code.__name__ === pattern.__name__;
     }
-    // refFrame walks USE-site scope frames THEN capabilities, returning the owning frame
-    // (a LexicalScope for a lexical owner, the globalRoot env for an unshadowed builtin).
-    // unbound (!ref) and unshadowed-base (=== globalRoot) match; `=== defResolver.scope`
-    // compares the captured def frame. A literal shadowed by an intervening user `let`
-    // returns that user frame (≠ both) → no match.
-    const { useResolver, defResolver, capabilities } = this.scope;
-    const ref = useResolver.refFrame(literal);
-    return !ref || ref === defResolver.scope || ref === capabilities.globalRoot;
+    if (code.is_gensym() || code.literal() !== pattern.literal()) return false;
+    const { useResolver, defResolver } = this.scope;
+    return useResolver.refFrame(pattern.literal()) === defResolver.refFrame(pattern.literal());
   }
 
   private matchSeq(p: Seq, f: Seq, out: Bindings): boolean {

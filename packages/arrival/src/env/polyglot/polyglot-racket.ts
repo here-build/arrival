@@ -29,14 +29,18 @@
 // runs. Native contracts are type-only, so the throw is the validator.
 
 import { EnvCapability } from "../../common/capability.js";
+import { EvalError } from "../../errors.js";
 import { is_callable, is_macro } from "../../eval/guards.js";
 import { AJSObject } from "../../membrane/AJSObject.js";
 import { isSchemeNumber, schemeBool } from "../../values/op-helpers.js";
 import { mintExact } from "../../values/mint-numeric.js";
+import { schemeTrue } from "../../values/primitives/ABool.js";
 import { ADict, foldKeyName, type DictKey } from "../../values/primitives/ADict.js";
 import { ANil, nil } from "../../values/primitives/ANil.js";
 import { APair } from "../../values/primitives/APair.js";
 import { AString } from "../../values/primitives/AString.js";
+import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
+import { AVector } from "../../values/primitives/AVector.js";
 import type { SchemeValue } from "../../values/types.js";
 import { maybeThen } from "../../utils/promises.js";
 import { asReceiver, to_array } from "../pack-helpers.js";
@@ -77,12 +81,50 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     // ═══════════════════════════════════════════════════════════════════════════
     "~>": symbol.defineSyntax`~>: Racket's thread-first — an alias expanding to (-> …)`(
       `(lambda (x . forms) \`(-> ,x ,@forms))`,
-      { macroAttribute: "expression" },
+      { macroAttribute: "expression", hygienic: ["->"] },
     ),
     "~>>": symbol.defineSyntax`~>>: Racket's thread-last — an alias expanding to (->> …)`(
       `(lambda (x . forms) \`(->> ,x ,@forms))`,
-      { macroAttribute: "expression" },
+      { macroAttribute: "expression", hygienic: ["->>"] },
     ),
+    "%check-syntax-rule":
+      symbol.native`%check-syntax-rule: validate (define-syntax-rule (name arg ...) template) form shape`(
+        { input: [z.schemeValue], output: [z.boolean] },
+        function (rawArgs) {
+          if (!(rawArgs instanceof APair) || !(rawArgs.cdr instanceof APair) || !(rawArgs.cdr.cdr instanceof ANil)) {
+            throw new EvalError(
+              "define-syntax-rule: expected `(define-syntax-rule (name arg ...) template)` — " +
+                "write `(define-syntax-rule (my-mac x) (+ x 1))` or `(define-syntax name (syntax-rules () ((name x) ...)))`",
+              { code: "E-DEFINE-SYNTAX-RULE-SHAPE" },
+            );
+          }
+          const pat = rawArgs.car;
+          const head =
+            pat instanceof APair
+              ? pat.car
+              : pat instanceof AVector && pat.evalElements && pat.__vector__.length > 0
+                ? pat.__vector__[0]
+                : undefined;
+          if (!(head instanceof ASymbol) || head instanceof AKeywordSymbol) {
+            throw new EvalError(
+              "define-syntax-rule: pattern must start with a macro name symbol `(name arg ...)` or `[name arg ...]` — " +
+                "write `(define-syntax-rule (my-mac x) (+ x 1))` or `(define-syntax name (syntax-rules () ((name x) ...)))`",
+              { code: "E-DEFINE-SYNTAX-RULE-SHAPE" },
+            );
+          }
+          return schemeTrue;
+        },
+      ),
+    "define-syntax-rule":
+      symbol.defineSyntax`define-syntax-rule: Racket shorthand for single-rule define-syntax + syntax-rules — (define-syntax-rule (name arg ...) template)`(
+        `(lambda args
+           (%check-syntax-rule args)
+           (let ((pat (car args))
+                 (tmpl (cadr args)))
+             (let ((head (if (vector? pat) (vector-ref pat 0) (car pat))))
+               \`(define ,head (syntax-rules () (,pat ,tmpl))))))`,
+        { macroAttribute: "binder", hygienic: ["define", "syntax-rules"] },
+      ),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // RACKET — dict accessor family (Racket's dict library) — grain-completion

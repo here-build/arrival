@@ -365,6 +365,8 @@ export interface RosettaSymbolDef<
   /** Resolved cache class. Run-cache gates on this (docs/execution.md §CHOKEPOINT). Absent = regenerateable. */
   readonly cacheClass?: CacheClass;
   readonly callbackRoles?: CallbackRoles;
+  /** Authored callback roles passed from contract before bake extraction. */
+  readonly declaredCallbackRoles?: readonly CallbackRole[];
   readonly queries?: ResourcePathFn;
   readonly effects?: ResourcePathFn;
   readonly type?: string;
@@ -433,9 +435,13 @@ export interface SequenceSymbolDef {
   readonly provenance: ProvenanceRole;
   readonly cacheClass?: CacheClass;
   readonly callbackRoles?: CallbackRoles;
+  /** Authored callback roles passed from contract before bake extraction. */
+  readonly declaredCallbackRoles?: readonly CallbackRole[];
   readonly emit?: EmitRule;
   readonly narrows?: { readonly witness: string };
   readonly refPolicy?: RefPolicy;
+  readonly preludeOnly?: boolean;
+  readonly requiresConfig?: readonly (string | readonly string[])[];
   readonly metadata?: MetadataRecord;
 }
 
@@ -460,6 +466,9 @@ export interface DoorSymbolDef {
   readonly reason: string;
   readonly cause?: DoorCause;
   readonly preludeOnly?: boolean;
+  /** True for syntax-shaped macro doors (define-macro, defmacro, syntax-case, …) whose
+   *  arguments are syntactic forms/binders and must not be evaluated before firing. */
+  readonly syntax?: boolean;
   readonly metadata?: MetadataRecord;
 }
 
@@ -476,6 +485,7 @@ export interface KeywordSymbolDef {
 export interface MacroSymbolDef {
   readonly kind: "macro";
   readonly name: string;
+  readonly doc?: string;
   readonly macro: Macro;
   /** Assembly-time-only (same as `Contract.preludeOnly`). Used by `require/register-extension`
    *  so the resolver name is UNEVALUATED. */
@@ -511,8 +521,13 @@ export interface DefineSymbolDef {
   readonly declaredProvenance?: ProvenanceRole;
   readonly type?: string;
   readonly preludeOnly?: boolean;
+  readonly requiresConfig?: readonly (string | readonly string[])[];
   /** Per-call zod validation (default true) — same cost valve as rosetta. */
   readonly validate: boolean;
+  readonly cacheClass?: CacheClass;
+  readonly callbackRoles?: CallbackRoles;
+  /** Authored callback roles passed from contract before bake extraction. */
+  readonly declaredCallbackRoles?: readonly CallbackRole[];
   /** Procedure defines only — optional hand-polish for CoreForm-compiled bodies. */
   readonly emit?: EmitRule;
   readonly narrows?: { readonly witness: string };
@@ -529,6 +544,8 @@ export interface DefineSyntaxSymbolDef {
   readonly body: string;
   /** `"opaque"` (default, safe under-report) | `"expression"` | `"binder"`. Authored verbatim. */
   readonly macroAttribute: "opaque" | "expression" | "binder";
+  /** Optional list of template free names to isolate hygienically via def-time gensym + MERGE scope. */
+  readonly hygienic?: readonly string[];
   readonly preludeOnly?: boolean;
   readonly metadata?: MetadataRecord;
 }
@@ -632,12 +649,18 @@ export function isSingleOutput(output: VectorSpec): boolean {
 // Shape catches CONTRADICTIONS, not LIES (a JS body that fans while declared pipe is
 // invisible). Two decidable cases only.
 
-/** Top-level slots of a normalized VectorSchema: tuple items, array element as 1-list, or
- *  undefined (kwargs object / bare). Local `_zod.def` copy — importing schema-to-ts would
- *  pull harvest into the bake layer. Exported for rosetta's z.dynamic-callable door. */
+/** Top-level slots of a normalized VectorSchema: tuple items + optional rest, array
+ *  element as 1-list, or undefined (kwargs object / bare). Local `_zod.def` copy —
+ *  importing schema-to-ts would pull harvest into the bake layer. Exported for
+ *  rosetta's z.dynamic-callable door. */
 export function topLevelSchemas(schema: z.ZodTypeAny): readonly z.ZodTypeAny[] | undefined {
-  const def = z.defOf(schema) as { type?: string; items?: readonly z.ZodTypeAny[]; element?: z.ZodTypeAny } | undefined;
-  if (def?.type === "tuple") return def.items ?? [];
+  const def = z.defOf(schema) as
+    | { type?: string; items?: readonly z.ZodTypeAny[]; rest?: z.ZodTypeAny | null; element?: z.ZodTypeAny }
+    | undefined;
+  if (def?.type === "tuple") {
+    const items = def.items ?? [];
+    return def.rest == null ? items : [...items, def.rest];
+  }
   if (def?.type === "array" && def.element) return [def.element];
   return undefined;
 }
@@ -688,7 +711,64 @@ function cacheGateSlots(schema: z.ZodTypeAny): readonly z.ZodTypeAny[] {
   return [schema];
 }
 
-/** REGION-SCOPE GATE: does normalized INPUT carry a live-callable slot?
+const CALLABLE_CARRIER_NAMES: ReadonlySet<string> = new Set(["procedure", "dynamic"]);
+const VIEW_CALLABLE_NAMES: ReadonlySet<string> = new Set(["lambda", "procedure"]);
+const VIEW_RAW_NAMES: ReadonlySet<string> = new Set(["dynamic", "instance"]);
+const QUERY_NON_SERIALIZABLE_NAMES: ReadonlySet<string> = new Set(["lambda", "procedure", "dynamic", "instance"]);
+
+function directChildSchemas(schema: object): readonly unknown[] {
+  const out: unknown[] = [];
+  const collEl = z.lookupCollectionElement(schema);
+  if (Array.isArray(collEl)) out.push(...collEl);
+  else if (collEl !== undefined) out.push(collEl);
+
+  const def = z.defOf(schema) as
+    | {
+        innerType?: unknown;
+        element?: unknown;
+        items?: readonly unknown[];
+        rest?: unknown;
+        shape?: Record<string, unknown>;
+        keyType?: unknown;
+        valueType?: unknown;
+        options?: readonly unknown[];
+        in?: unknown;
+        out?: unknown;
+      }
+    | undefined;
+  if (!def) return out;
+
+  out.push(def.innerType, def.element, def.rest, def.keyType, def.valueType, def.in, def.out);
+  if (Array.isArray(def.items)) out.push(...def.items);
+  if (Array.isArray(def.options)) out.push(...def.options);
+  if (def.shape && typeof def.shape === "object") out.push(...Object.values(def.shape));
+  return out;
+}
+
+/** Cycle-safe recursive lookup of named scheme-zod codecs (through list/vector/dict/tuple/union/optional/codec). */
+export function findNestedNamed(
+  schema: unknown,
+  targetNames: ReadonlySet<string>,
+  seen = new WeakSet<object>(),
+): string | undefined {
+  if (!schema || typeof schema !== "object" || seen.has(schema)) return undefined;
+  seen.add(schema);
+
+  const name = z.lookupName(schema);
+  if (name !== undefined && targetNames.has(name)) return name;
+
+  for (const child of directChildSchemas(schema)) {
+    const hit = findNestedNamed(child, targetNames, seen);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+export function schemaContainsNamed(schema: unknown, targetNames: ReadonlySet<string>): boolean {
+  return findNestedNamed(schema, targetNames) !== undefined;
+}
+
+/** REGION-SCOPE GATE: does normalized INPUT carry a live-callable slot (top-level or nested)?
  *  - `z.procedure` — decode wraps into a host fn on ambient scope; without a real scope the
  *    wrapper binds detachedScope()/CONSTANT_CTX — the burst-bypass hole (lambda → sink fires
  *    inline instead of enqueueing under live `effects`).
@@ -698,10 +778,7 @@ function cacheGateSlots(schema: z.ZodTypeAny): readonly z.ZodTypeAny[] {
  *  INPUT only: scheme→JS reverse calls need the gate; JS→scheme encode has no region concern.
  *  Rosetta uses this once at bake — lambda-free verbs pay zero. docs/membrane.md §REGION. */
 export function contractMayCarryCallable(inSchema: z.ZodTypeAny): boolean {
-  return cacheGateSlots(inSchema).some((slot) => {
-    const slotName = z.lookupName(slot);
-    return slotName === "procedure" || slotName === "dynamic";
-  });
+  return schemaContainsNamed(inSchema, CALLABLE_CARRIER_NAMES);
 }
 
 /** RUNTIME TWIN of the §1.7 brand bans (audit B2a, ruling 2026-08-13): the type-level
@@ -732,9 +809,9 @@ export function assertSlotKinds(
   }
 }
 
-/** View shape gate: `view` demands serializable contract — no `z.lambda`, no `z.schemeValue`/
- *  `z.dynamic`. Both vectors (key + entry). Escape hatch: declare `pure` or nothing.
- *  docs/execution.md §CHOKEPOINT. */
+/** View shape gate: `view` demands serializable contract — no `z.lambda`/`z.procedure`,
+ *  no `z.schemeValue` (shallow)/`z.dynamic`/`z.instance`. Both vectors (key + entry).
+ *  Escape hatch: declare `pure` or nothing. docs/execution.md §CHOKEPOINT. */
 export function assertCacheClassShape(
   name: string,
   cacheClass: CacheClass | undefined,
@@ -747,21 +824,31 @@ export function assertCacheClassShape(
     ["output", outSchema],
   ] as const) {
     for (const slot of cacheGateSlots(schema)) {
-      const slotName = z.lookupName(slot);
-      if (slotName === "lambda") {
+      if (z.lookupName(slot) === "schemeValue") {
         throw new CacheClassShapeError(
           name,
           cacheClass,
-          `a view's cache entry must serialize, but this contract's ${side} vector carries a z.lambda arm — ` +
+          `a view's cache entry must serialize, but this contract's ${side} vector carries a z.schemeValue slot ` +
+            `(a raw scheme-value slot — raw crossings don't serialize); declare "pure" (recovery = ` +
+            `re-call) or narrow the slot to a data codec`,
+        );
+      }
+      const callableHit = findNestedNamed(slot, VIEW_CALLABLE_NAMES);
+      if (callableHit !== undefined) {
+        throw new CacheClassShapeError(
+          name,
+          cacheClass,
+          `a view's cache entry must serialize, but this contract's ${side} vector carries a z.${callableHit} arm — ` +
             `a callable is not a boundary snapshot; declare "pure" (recovery = re-call) or drop the declaration`,
         );
       }
-      if (slotName === "schemeValue" || slotName === "dynamic") {
+      const rawHit = findNestedNamed(slot, VIEW_RAW_NAMES);
+      if (rawHit !== undefined) {
         throw new CacheClassShapeError(
           name,
           cacheClass,
-          `a view's cache entry must serialize, but this contract's ${side} vector carries a z.${slotName} slot ` +
-            `(a raw scheme-value slot — raw crossings don't serialize); declare "pure" (recovery = ` +
+          `a view's cache entry must serialize, but this contract's ${side} vector carries a z.${rawHit} slot ` +
+            `(a raw/opaque value — raw crossings don't serialize); declare "pure" (recovery = ` +
             `re-call) or narrow the slot to a data codec`,
         );
       }
@@ -770,10 +857,10 @@ export function assertCacheClassShape(
 }
 
 /** Queries shape gate (ruling 2026-08-13): a queries-declaring contract must serialize on BOTH
- *  vectors — same slot rules as the `view` gate (`z.lambda` / `z.schemeValue` / `z.dynamic`
- *  refuse). Path producers name resources from decoded args; an unkeyable slot is not a
- *  resource id. (If the verb also declares `cacheClass: "view"`, those slots are the cache
- *  key — same gate, different axis.) Effects-only contracts are not gated (no keyed storage). */
+ *  vectors — same slot rules as the `view` gate (`z.lambda`/`z.procedure`/`z.schemeValue`/
+ *  `z.dynamic`/`z.instance` refuse). Path producers name resources from decoded args; an
+ *  unkeyable slot is not a resource id. (If the verb also declares `cacheClass: "view"`, those
+ *  slots are the cache key — same gate, different axis.) Effects-only contracts are not gated. */
 export function assertResourcePathContractShape(
   name: string,
   queries: ResourcePathFn | undefined,
@@ -786,9 +873,12 @@ export function assertResourcePathContractShape(
     ["output", outSchema],
   ] as const) {
     for (const slot of cacheGateSlots(schema)) {
-      const slotName = z.lookupName(slot);
-      if (slotName === "lambda" || slotName === "schemeValue" || slotName === "dynamic") {
-        throw new ResourcePathShapeError(name, side, slotName);
+      if (z.lookupName(slot) === "schemeValue") {
+        throw new ResourcePathShapeError(name, side, "schemeValue");
+      }
+      const hit = findNestedNamed(slot, QUERY_NON_SERIALIZABLE_NAMES);
+      if (hit !== undefined) {
+        throw new ResourcePathShapeError(name, side, hit);
       }
     }
   }
@@ -1021,6 +1111,10 @@ export type SequenceImpl<I extends VectorSpec, O extends VectorSpec> = (
 export interface BakeRuntimeOpts {
   /** Zod validation on decoded args + encoded output. Default true. */
   validate?: boolean;
+  metadata?: MetadataRecord;
+}
+
+export interface RosettaRuntimeOpts {
   metadata?: MetadataRecord;
 }
 

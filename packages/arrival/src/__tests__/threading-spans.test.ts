@@ -68,8 +68,8 @@ describe("threading step spans", () => {
     const { result, log } = await run(src);
     expect(result).toEqual([33]);
     expect(at(find(log, "(* 2 5)"))).toBe(`1:${src.indexOf("(* 5)")}`);
-    expect(at(find(log, "(+ 1 (-> 2 (* 5)))"))).toBe(`1:${src.indexOf("(+ (")}`);
-    expect(at(find(log, "(* (+ 1 (-> 2 (* 5))) 3)"))).toBe(`1:${src.indexOf("(* 3)")}`);
+    expect(at(find(log, "(+ 1 (* 2 5))"))).toBe(`1:${src.indexOf("(+ (")}`);
+    expect(at(find(log, "(* (+ 1 (* 2 5)) 3)"))).toBe(`1:${src.indexOf("(* 3)")}`);
   });
 
   it("~>> (racket) steps carry the user's step location", async () => {

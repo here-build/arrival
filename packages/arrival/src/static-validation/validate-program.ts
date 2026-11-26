@@ -38,6 +38,7 @@
 import type { SourceLocation } from "../errors.js";
 import type { SchemeValue } from "../values/types.js";
 import type { DoorCause } from "../common/symbols/_bake.js";
+import { ANil } from "../values/primitives/ANil.js";
 import { APair } from "../values/primitives/APair.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { suggestFromVocabulary } from "../unbound-variable.js";
@@ -102,16 +103,21 @@ const at = (s: SiteRef): string => `${s.span.line}:${s.span.col}`;
 const siteList = (sites: readonly SiteRef[]): string => sites.map(at).join(", ");
 
 /** The macro-aware FIRST SWEEP: the program's own top-level definition names —
- *  `define` (values) vs `define-macro`/`define-syntax` (macros; their call-site
+ *  `define` (values) vs `define-syntax`/`define-syntax-rule` (macros; their call-site
  *  interiors keep the firewall). Recurses through top-level `(begin …)` splices
  *  (R7RS §5.6.1). A program's forward reference between its own top-level forms is
  *  ordinary top-level semantics, never a diagnostic. */
-function collectProgramDefinitions(forms: readonly SchemeValue[]): {
+function collectProgramDefinitions(
+  forms: readonly SchemeValue[],
+  vocabulary: ProgramVocabulary,
+): {
   values: Set<string>;
   macros: Set<string>;
+  keywordAliases: Map<string, string>;
 } {
   const values = new Set<string>();
   const macros = new Set<string>();
+  const keywordAliases = new Map<string, string>();
   const visit = (form: unknown): void => {
     if (form instanceof APair && form.car instanceof ASymbol && form.car.__name__ === "begin") {
       let cur: unknown = form.cdr;
@@ -124,9 +130,26 @@ function collectProgramDefinitions(forms: readonly SchemeValue[]): {
     const def = definitionOf(form);
     if (def === null) return;
     (def.head === "define" ? values : macros).add(def.name);
+    if (
+      def.head === "define" &&
+      form instanceof APair &&
+      form.cdr instanceof APair &&
+      form.cdr.car instanceof ASymbol &&
+      form.cdr.cdr instanceof APair &&
+      form.cdr.cdr.car instanceof ASymbol &&
+      form.cdr.cdr.cdr instanceof ANil
+    ) {
+      const rhs = form.cdr.cdr.car;
+      const rhsName = typeof rhs.__name__ === "string" ? rhs.__name__ : null;
+      if (rhsName !== null) {
+        const aliased = keywordAliases.get(rhsName);
+        if (aliased !== undefined) keywordAliases.set(def.name, aliased);
+        else if (vocabulary.lookupStatic(rhsName)?.kind === "keyword") keywordAliases.set(def.name, rhsName);
+      }
+    }
   };
   for (const form of forms) visit(form);
-  return { values, macros };
+  return { values, macros, keywordAliases };
 }
 
 /**
@@ -135,7 +158,7 @@ function collectProgramDefinitions(forms: readonly SchemeValue[]): {
  * ordered by first reference site.
  */
 export function validateProgram(forms: readonly SchemeValue[], vocabulary: ProgramVocabulary): readonly Diagnostic[] {
-  const defs = collectProgramDefinitions(forms);
+  const defs = collectProgramDefinitions(forms, vocabulary);
 
   // Sweep 2 — the site-collecting reference walk, per top-level form, with the ternary
   // firewall composed from program macros (always "opaque" — unaudited) and
@@ -145,7 +168,13 @@ export function validateProgram(forms: readonly SchemeValue[], vocabulary: Progr
     const entry = vocabulary.lookupStatic(name);
     return entry?.kind === "macro" ? entry.macroAttribute : undefined;
   };
-  const occurrences = forms.flatMap((form) => collectReferences(form, { initialBound: defs.values, macroPolicyOf }));
+  const occurrences = forms.flatMap((form) =>
+    collectReferences(form, {
+      initialBound: defs.values,
+      keywordAliases: defs.keywordAliases,
+      macroPolicyOf,
+    }),
+  );
 
   const resolve = (name: string): VocabularyEntry | { readonly kind: "program" } | undefined =>
     defs.values.has(name) || defs.macros.has(name) ? { kind: "program" } : vocabulary.lookupStatic(name);

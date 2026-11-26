@@ -24,7 +24,7 @@ import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { execOverFrame, execStateOverFrame, execOverFrame as gexec } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
 import { INTEROP_BOUNDARY } from "../../well-known/symbols.js";
-import { accessMember, hasInheritedInteropStamp, isInteropBoundary } from "../interop-access.js";
+import { accessMember, hasInheritedInteropStamp, isInteropBoundary, NOT_FOUND } from "../interop-access.js";
 import { InteropAccessError } from "../../errors.js";
 import { AString } from "../../values/primitives/AString.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
@@ -125,10 +125,11 @@ describe("CRITICAL: sandbox escape vectors", () => {
     // one check), so the checker's verdict is the thing to pin — plus the
     // behavioral consequence.
     expect(isInteropBoundary(AString.prototype)).toBe(true);
-    // Behavioral half: a grafted String.prototype method is NOT reachable through
-    // the member walk on an AString instance.
+    // Behavioral half: no grafted String.prototype methods exist on AString.prototype,
+    // and inherited prototype methods remain blocked at the interop boundary.
     const str = new AString("abc");
-    expect(() => accessMember(str, "charCodeAt")).toThrow(InteropAccessError);
+    expect(accessMember(str, "charCodeAt")).toBe(NOT_FOUND);
+    expect(() => accessMember(str, "valueOf")).toThrow(InteropAccessError);
   });
 });
 

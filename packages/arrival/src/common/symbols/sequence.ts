@@ -2,6 +2,7 @@
 // Per-tag factory; shared types in ./_bake.js. docs/environments.md §SYMBOL-KINDS.
 
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
+import { buildSlotAdopter } from "../../membrane/adopt-spine.js";
 import { type SchemeValue } from "../../values/types.js";
 import { CallCtx } from "../../run/CallCtx.js";
 import {
@@ -37,9 +38,11 @@ export function sequence(tpl: TemplateStringsArray, ...sub: unknown[]) {
       cacheClass,
       declaredCallbackRoles: contract.callbackRoles,
     });
+    const adoptArgs = buildSlotAdopter(contract.input, contract.inputRest);
     // Erase to non-generic run shape (same boundary as rosetta's rawImpl).
     const run = function (this: CallCtx, ...args: readonly SchemeValue[]) {
-      return impl(args as DecodedArgs<I, "scheme">, this.runCtx);
+      const adopted = adoptArgs === undefined ? args : adoptArgs(args);
+      return impl(adopted as DecodedArgs<I, "scheme">, this.runCtx);
     } as SequenceSymbolDef["run"];
     return new ANativeProcedure({
       name,
@@ -58,6 +61,8 @@ export function sequence(tpl: TemplateStringsArray, ...sub: unknown[]) {
         emit: contract.emit,
         narrows: contract.narrows,
         refPolicy: contract.refPolicy,
+        preludeOnly: contract.preludeOnly,
+        requiresConfig: contract.requiresConfig,
         metadata: opts.metadata,
       } satisfies SequenceSymbolDef,
       impl: (args, callCtx) => run.call(callCtx, ...args),

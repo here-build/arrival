@@ -20,7 +20,8 @@
 // pair, every other pair op is untouched; this is one extra capability the receiver
 // offers when explicitly ASKED for it via `:key`, never general shape-sniffing.
 import { describe, expect, it } from "vitest";
-import { execOverFrame, execStateOverFrame } from "../eval/generator-exec.js";
+import { exec, execOverFrame, execStateOverFrame } from "../eval/generator-exec.js";
+import { EnvCapability, symbol, z } from "../index.js";
 import { inferenceEnv } from "../env/inference-env.js";
 import { CONSTANT_CTX } from "../run/RunContext.js";
 import { jsToScheme } from "../membrane/rosetta.js";
@@ -31,17 +32,38 @@ async function execOneBoxed(expr: string, env = inferenceEnv): Promise<any> {
 }
 
 describe("B2 — :key on a leaf receiver (no member protocol) throws, naming the kind", () => {
-  it('(:title "some string") throws, names "string", and routes to (detect-parse s)', async () => {
+  it('(:title "some string") throws, names "string", and gates detect-parse hint on vocabulary', async () => {
     await expect(
       execOverFrame('(:title "some string")', { env: inferenceEnv.child("kw-leaf-string") }),
     ).rejects.toThrow(/string/i);
-    await expect(
-      execOverFrame('(:title "some string")', { env: inferenceEnv.child("kw-leaf-string-2") }),
-    ).rejects.toThrow(/detect-parse/i);
+
+    const standaloneMsg = await exec('(:title "some string")').then(
+      () => "",
+      (error: Error) => error.message,
+    );
+    expect(standaloneMsg).toMatch(/string/i);
+    expect(standaloneMsg).not.toMatch(/detect-parse/i);
+
+    const parserCap = EnvCapability.define("test/detect-parse-cap", {
+      symbols: () => ({
+        "detect-parse": symbol.rosetta`detect-parse: test parser`(
+          { input: [z.string], output: [z.string] },
+          function (s) {
+            return s;
+          },
+        ),
+      }),
+    });
+    await expect(exec('(:title "some string")', { capabilities: [parserCap] })).rejects.toThrow(/detect-parse/i);
   });
 
-  it("(:title 5) throws — a number has no members either", async () => {
-    await expect(execOverFrame("(:title 5)", { env: inferenceEnv.child("kw-leaf-number") })).rejects.toThrow(/number/i);
+  it("(:title 5) throws — a number has no members either (and does not suggest parsing text)", async () => {
+    const msg = await exec("(:title 5)").then(
+      () => "",
+      (error: Error) => error.message,
+    );
+    expect(msg).toMatch(/number/i);
+    expect(msg).not.toMatch(/text that should be parsed/i);
   });
 
   it("(:title #t) throws — a boolean has no members either", async () => {

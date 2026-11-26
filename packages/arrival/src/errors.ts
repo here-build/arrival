@@ -179,7 +179,7 @@ export abstract class ArrivalError extends Error {
 // Message is the only discriminant (engine-authored phrases; arrival never writes them).
 // Host bug is an INTERNAL defect — keeps scheme stack. Matching is conservative.
 const HOST_RUNTIME_BUG_RE =
-  /Cannot read propert|reading '|is not a function|is not iterable|is not a constructor|Spread syntax requires|Maximum call stack|is not defined/;
+  /Cannot read propert|reading '|can't access property|undefined is not an object|null is not an object|is not a function|is not iterable|is not a constructor|Spread syntax requires|Maximum call stack|is not defined/;
 // Returns boolean, not `e is Error` — a predicate would make else-branch `never`.
 export function isHostRuntimeBug(e: unknown): boolean {
   return (
@@ -247,6 +247,30 @@ export class PurityError extends ArrivalError {
   ) {
     super(message);
     this.owner = owner ?? "owned-by/purity-invariant";
+  }
+}
+
+// -------------------------------------------------------------------------
+// :: RedefinitionError — duplicate `define` in the same frame/turn.
+// `define` is a single-assignment assertion (Lean/Coq/Agda style), never
+// mutation; overwriting an existing binding in the same scope falsifies
+// immutability and retroactively alters earlier closures.
+// -------------------------------------------------------------------------
+export class RedefinitionError extends ArrivalError {
+  public readonly name = "RedefinitionError";
+  readonly "arrival/error-category": ErrorClass = "prohibited-dynamics";
+  readonly code = "E-REDEFINE";
+  readonly location?: SourceLocation;
+
+  constructor(
+    public readonly bindingName: string,
+    location?: SourceLocation,
+  ) {
+    const at = location ? ` at ${formatLocation(location)}` : "";
+    super(
+      `cannot redefine "${bindingName}" in the same scope${at} — define is single-assignment (append-only); bind a new name or use a nested let`,
+    );
+    this.location = location;
   }
 }
 
@@ -449,6 +473,8 @@ export class R7RSError extends Error {
   constructor(message: string, ...irritants: unknown[]) {
     super(message);
     this.irritants = irritants;
+    // Strip host V8 stack frames at mint time so membrane own-property fast paths never leak them.
+    delete (this as { stack?: unknown }).stack;
   }
 }
 
@@ -826,6 +852,20 @@ export class RegionIncompleteError extends ArrivalError {
   }
 }
 
+/** Door (region-scope.ts): an exported callable was invoked AFTER its owning
+ *  RunContext was explicitly disposed via disposeRunContext / Symbol.asyncDispose. */
+export class RunDisposedError extends ArrivalError {
+  public readonly name = "RunDisposedError";
+  readonly "arrival/error-category": ErrorClass = "other";
+
+  constructor() {
+    super(
+      "cannot invoke exported callable after its RunContext has been disposed — " +
+        "dispose the RunContext only after all calls to callables exported from it have finished.",
+    );
+  }
+}
+
 // -------------------------------------------------------------------------
 // :: Name-resolution doors — three distinct failures of "the symbol you wrote."
 // -------------------------------------------------------------------------
@@ -862,6 +902,8 @@ export class UnboundVariableError extends ArrivalError {
      *  small hardcoded table (unbound-variable.ts's idiom routes), not a fuzzy vocabulary
      *  near-miss — the two never fire on the same name. (Benchmark defect B8.) */
     routingHint?: string,
+    /** Optional taxonomy code for specific LLM polyglot doors (e.g. E-POLYGLOT-DEFN). */
+    public readonly code?: string,
   ) {
     const hint =
       routingHint ??
@@ -883,9 +925,10 @@ export class UnboundVariableError extends ArrivalError {
 export class NotCallableError extends ArrivalError {
   public readonly name = "NotCallableError";
   readonly "arrival/error-category": ErrorClass = "type-mismatch";
+  public readonly code?: string;
 
   constructor(
-    public readonly kind: "type" | "quoted-string",
+    public readonly kind: "type" | "quoted-string" | "dict" | "clojure-anon-fn",
     /** The scheme-visible type name (`type()`, e.g. "dict"/"vector"/"number") — always
      *  set, used by the `"type"` variant. */
     public readonly typeName: string,
@@ -896,9 +939,17 @@ export class NotCallableError extends ArrivalError {
       kind === "quoted-string"
         ? `"${content}" is a string, not a function — a quoted name is data, it is never called. ` +
             `Drop the quotes and call the symbol directly: (${content} …).`
-        : `Not callable: a ${typeName} sits in operator/call-head position, and a ${typeName} is not a function` +
-            ` — common cause: extra parentheses — ((f x)) calls f's RESULT, not f; write (f x).`,
+        : kind === "clojure-anon-fn"
+          ? "Not callable: a vector sits in operator/call-head position, and a vector is not a function — " +
+            "`#(...)` is an R7RS constant vector literal, not a Clojure anonymous function. Write `(lambda (x) ...)` or `(cut ...)`."
+          : kind === "dict"
+            ? "Not callable: a dict sits in operator/call-head position, and a dict is not a function (unlike Clojure maps) — " +
+              "read keys with `(:key d)` or `(@ d :key)` instead of `(d :key)`."
+            : `Not callable: a ${typeName} sits in operator/call-head position, and a ${typeName} is not a function` +
+              ` — common cause: extra parentheses — ((f x)) calls f's RESULT, not f; write (f x).`,
     );
+    if (kind === "clojure-anon-fn") this.code = "E-CLOJURE-ANON-FN-VECTOR";
+    else if (kind === "dict") this.code = "E-DICT-AS-OPERATOR";
   }
 }
 
@@ -1258,6 +1309,7 @@ export class ComparatorRequiredError extends ArrivalError {
 export class ComplexNumberError extends ArrivalError {
   public readonly name = "ComplexNumberError";
   readonly "arrival/error-category": ErrorClass = "other";
+  public readonly code = "E-COMPLEX-UNSUPPORTED";
 
   constructor() {
     super("complex numbers are not supported in arrival — inexact reals only; pass real/imag as separate values");
@@ -1392,6 +1444,45 @@ export function offendingValueOf(error: unknown): unknown | undefined {
     node = (node as { cause?: unknown }).cause;
   }
   return undefined;
+}
+
+/**
+ * Control-flow signal raised by R7RS `guard` when one of its clauses matches.
+ * Unwinds through nested trampolines and inner `try/catch` without entering
+ * `try`'s `catch` handler, running `finally` blocks cleanly along the way.
+ */
+export class GuardEscapeSignal extends Error {
+  readonly token: symbol;
+  readonly value: SchemeValue;
+
+  constructor(token: symbol, value: SchemeValue) {
+    super("guard escape");
+    this.name = "GuardEscapeSignal";
+    this.token = token;
+    this.value = value;
+    delete (this as { stack?: unknown }).stack;
+  }
+}
+
+/** Side channel preserving the original raised Scheme value when `failAndWrap`
+ *  wraps a non-Error throw inside `ArrivalError`. */
+export const rawRaisedValues = new WeakMap<ArrivalError, SchemeValue>();
+
+/** Containment faults, host-runtime faults, and active guard escapes must skip
+ *  user `try/catch` handlers (`finally` still runs). */
+export function isUncatchable(error: Error, signal: AbortSignal | undefined): boolean {
+  if (error instanceof GuardEscapeSignal) return true;
+  for (
+    let e: unknown = error, depth = 0;
+    e instanceof Error && depth < 4;
+    e = (e as { cause?: unknown }).cause, depth++
+  ) {
+    if (e instanceof BudgetExceededError || e instanceof TraceBudgetError || isHostRuntimeBug(e)) return true;
+    // Only THIS call's signal makes an abort uncatchable: a host-raised AbortError from an
+    // unrelated controller is an ordinary, catchable failure.
+    if (signal?.aborted && (e === signal.reason || e.name === "AbortError")) return true;
+  }
+  return false;
 }
 
 // KwargsRejectionError lives in common/kwargs-rejection.ts (mechanism-local).

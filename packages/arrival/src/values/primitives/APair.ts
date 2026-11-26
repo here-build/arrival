@@ -17,11 +17,11 @@ import { makeCallCtx } from "../../run/CallCtx.js";
 import { applyCallback, type ACallable } from "./ACallable.js";
 import invariant from "tiny-invariant";
 import { AValue, EMPTY_PROVENANCE, mergeProvenance } from "./AValue.js";
-import { deriveSortCompare, withInputProvenance } from "../op-helpers.js";
+import { sortValues, withInputProvenance } from "../op-helpers.js";
 import { type SeenMap, structuralEqual } from "../structural-equal.js";
 import { NoLensError, type SourceLocation } from "../../errors.js";
-import { is_false, is_plain_object, is_promise } from "../../values/value-guards.js";
-import { promise_all } from "../../utils/promises.js";
+import { is_false, is_promise } from "../../values/value-guards.js";
+import { maybeThen, promise_all } from "../../utils/promises.js";
 // provenance-collapse.ts is a LEAF — it dispatches on the `arrival/provenanceChildren` term
 // rather than importing every value class to instanceof them. Structurally required: an import
 // cycle here would forbid any value class from `extends APair`, which AJSArrayList does.
@@ -38,31 +38,6 @@ import { printValue } from "../print.js";
 import { tf } from "../tagless-final.js";
 import { foldMemberName } from "../key-name.js";
 import type { MaybePromise } from "../../types/utility.js";
-
-// Trampoline thunk: `mark_cycles` walks arbitrarily deep lists, so it bounces
-// through these instead of recursing and overflowing the native stack.
-class Thunk {
-  constructor(
-    public readonly fn: () => Thunk | void,
-    public readonly cont: () => void = () => {},
-  ) {}
-
-  toString(): string {
-    return "#<Thunk>";
-  }
-}
-
-const trampoline =
-  (fn: (pair: SchemeValue, parents: AListAlike[]) => Thunk | void) => (pair: SchemeValue, parents: AListAlike[]) => {
-    let result = fn(pair, parents);
-    while (result instanceof Thunk) {
-      const thunk = result;
-      result = result.fn();
-      if (!(result instanceof Thunk)) {
-        thunk.cont();
-      }
-    }
-  };
 
 /**
  * Floyd's tortoise/hare cycle detection on the cdr-spine. O(n) time, O(1) space.
@@ -82,70 +57,83 @@ export function isCircularList(head: APair<any, any>): boolean {
   return false;
 }
 
+/** Iterative O(V + E) cycle detector/marker for datum printing (`#0=` / `#0#`). */
 function mark_cycles(pair: APair<any, any>): void {
-  const seen_pairs: AListAlike[] = [];
-  const cycles: AListAlike[] = [];
-  const refs: AListAlike[] = [];
+  const visited = new Set<APair<any, any>>();
+  const onStack = new Set<APair<any, any>>();
+  const refs = new Set<APair<any, any>>();
+  const cycles = new Set<APair<any, any>>();
 
-  function visit(pair2: APair<any, any>): void {
-    if (!seen_pairs.includes(pair2)) {
-      seen_pairs.push(pair2);
+  const recordCycle = (node: APair<any, any>, slot: "car" | "cdr", target: APair<any, any>): void => {
+    refs.add(target);
+    node[CYCLES] ??= {};
+    node[CYCLES][slot] = target;
+    cycles.add(node);
+  };
+
+  const stack: Array<{ node: APair<any, any>; phase: 0 | 1 | 2 }> = [{ node: pair, phase: 0 }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    const { node } = frame;
+
+    if (frame.phase === 0) {
+      if (visited.has(node)) {
+        stack.pop();
+        continue;
+      }
+      visited.add(node);
+      onStack.add(node);
+      delete node[REF];
+      delete node[CYCLES];
+      frame.phase = 1;
+
+      const car = node.car;
+      if (car instanceof APair) {
+        if (onStack.has(car)) {
+          recordCycle(node, "car", car);
+        } else if (!visited.has(car)) {
+          stack.push({ node: car, phase: 0 });
+          continue;
+        }
+      }
+    }
+
+    if (frame.phase === 1) {
+      frame.phase = 2;
+      const cdr = node.cdr;
+      if (cdr instanceof APair) {
+        if (onStack.has(cdr)) {
+          recordCycle(node, "cdr", cdr);
+        } else if (!visited.has(cdr)) {
+          stack.push({ node: cdr, phase: 0 });
+          continue;
+        }
+      }
+    }
+
+    stack.pop();
+    onStack.delete(node);
+  }
+
+  const refIndex = new Map<APair<any, any>, number>();
+  for (const node of visited) {
+    if (refs.has(node)) {
+      const idx = refIndex.size;
+      refIndex.set(node, idx);
+      node[REF] = `#${idx}=`;
     }
   }
 
-  function set(node: AListAlike, type: "car" | "cdr", child: unknown, parents: AListAlike[]): boolean {
-    if (child instanceof APair && parents.includes(child)) {
-      if (!refs.includes(child)) {
-        refs.push(child);
-      }
-      if (!node[CYCLES]) {
-        node[CYCLES] = {};
-      }
-      node[CYCLES][type] = child;
-      if (!cycles.includes(node)) {
-        cycles.push(node);
-      }
-      return true;
-    }
-    return false;
-  }
-
-  const detect = trampoline(function detect_thunk(pair2: SchemeValue, parents: AListAlike[]): Thunk | void {
-    if (pair2 instanceof APair) {
-      const pairWithCycles = pair2;
-      delete pairWithCycles[REF];
-      delete pairWithCycles[CYCLES];
-      visit(pair2);
-      parents.push(pair2);
-      const car = set(pairWithCycles, "car", pair2.car, parents);
-      const cdr = set(pairWithCycles, "cdr", pair2.cdr, parents);
-      if (!car) {
-        detect(pair2.car, [...parents]);
-      }
-      if (!cdr) {
-        return new Thunk(() => {
-          return detect_thunk(pair2.cdr, [...parents]);
-        });
-      }
-    }
-  });
-
-  function mark_node(node: AListAlike, type: "car" | "cdr"): void {
+  const markNode = (node: APair<any, any>, type: "car" | "cdr"): void => {
     const cycleData = node[CYCLES];
     if (cycleData && cycleData[type] instanceof APair) {
-      const count = ref_nodes.indexOf(cycleData[type]);
-      cycleData[type] = `#${count}#`;
+      const count = refIndex.get(cycleData[type]);
+      if (count !== undefined) cycleData[type] = `#${count}#`;
     }
-  }
-
-  detect(pair, []);
-  const ref_nodes = seen_pairs.filter((node) => refs.includes(node));
-  for (const [i, node] of ref_nodes.entries()) {
-    node[REF] = `#${i}=`;
-  }
+  };
   for (const node of cycles) {
-    mark_node(node, "car");
-    mark_node(node, "cdr");
+    markNode(node, "car");
+    markNode(node, "cdr");
   }
 }
 
@@ -188,6 +176,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   // setter); `__tieKnot` is the ONE mutation path and the only code that may touch `_car`/`_cdr`.
   protected _car: Car;
   protected _cdr: Cdr;
+  declare readonly origin: APair<Car, Cdr>;
 
   get car(): Car {
     return this._car;
@@ -197,23 +186,18 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
     return this._cdr;
   }
 
-  constructor(car: Car, cdr: Cdr, provenance: ReadonlySet<number> = EMPTY_PROVENANCE, location?: SourceLocation) {
+  constructor(
+    car: Car,
+    cdr: Cdr,
+    provenance: ReadonlySet<number> = EMPTY_PROVENANCE,
+    location?: SourceLocation,
+    origin?: APair<Car, Cdr>,
+  ) {
     super(provenance, location);
     this._car = car;
     this._cdr = cdr;
-  }
-
-  static match(obj: unknown, item: string | RegExp | ASymbol): boolean {
-    if (obj instanceof ASymbol) {
-      return ASymbol.is(obj, item);
-    } else if (obj instanceof APair) {
-      return APair.match(obj.car, item) || APair.match(obj.cdr, item);
-    } else if (Array.isArray(obj)) {
-      return obj.some((x) => APair.match(x, item));
-    } else if (is_plain_object(obj)) {
-      return Object.values(obj).some((x) => APair.match(x, item));
-    }
-    return false;
+    // Non-enumerable so `eq?` keeps origin across provenance clones without leaking into Object.keys/util.inspect.
+    Object.defineProperty(this, "origin", { value: origin ?? this, enumerable: false });
   }
 
   // `quote` false ⟹ APair | ANil; `quote: true` also admits DATA-marked array pass-through.
@@ -285,23 +269,6 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
     return new APair(value, nil);
   }
 
-  length(): number {
-    let len = 0;
-    let node: AListAlike | unknown = this;
-    while (true) {
-      if (!node || node instanceof ANil || !(node instanceof APair) || node.have_cycles("cdr")) {
-        break;
-      }
-      len++;
-      node = node.cdr;
-    }
-    return len;
-  }
-
-  find(item: string | RegExp | ASymbol): boolean {
-    return APair.match(this, item);
-  }
-
   clone(deep = true): AListAlike {
     const visited = new Map<AListAlike, AListAlike>();
 
@@ -322,19 +289,6 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
     }
 
     return cloneNode(this) as AListAlike;
-  }
-
-  last_pair(): AListAlike | undefined {
-    let node: AListAlike = this;
-    while (node instanceof APair) {
-      if (!(node.cdr instanceof APair)) {
-        return node;
-      }
-      if (node.have_cycles("cdr")) {
-        break;
-      }
-      node = node.cdr;
-    }
   }
 
   to_array(deep = true): APairAsListValue<Car, Cdr>[] {
@@ -502,7 +456,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
    * through the fresh cell's constructor.
    */
   withProvenance(p: ReadonlySet<number>): APair<Car, Cdr> {
-    const copy = new APair<Car, Cdr>(this.car, this.cdr, p, this.location);
+    const copy = new APair<Car, Cdr>(this.car, this.cdr, p, this.location, this.origin);
 
     if (this[CYCLES] !== undefined) copy[CYCLES] = this[CYCLES];
     if (this[REF] !== undefined) copy[REF] = this[REF];
@@ -512,7 +466,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   /** RE-STAMP twin of withProvenance for location — fresh cell sharing car/cdr/provenance/
    *  CYCLES/REF. Callers: Parser list-head re-stamp, syntax-rules carrySpan. */
   override withLocation(loc: SourceLocation): APair<Car, Cdr> {
-    const copy = new APair<Car, Cdr>(this.car, this.cdr, this.provenance, loc);
+    const copy = new APair<Car, Cdr>(this.car, this.cdr, this.provenance, loc, this.origin);
 
     if (this[CYCLES] !== undefined) copy[CYCLES] = this[CYCLES];
     if (this[REF] !== undefined) copy[REF] = this[REF];
@@ -532,6 +486,8 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
       reStampChild(this.cdr, ctx, p, seen),
       // UNION, not replace — crossing ADDS its origin.
       mergeProvenance(this.provenance, p),
+      undefined,
+      this.origin,
     );
   }
 
@@ -608,12 +564,12 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   }
 
   // Structure-preserving sort — LENGTH-PRESERVING, PROXIED stamp (must agree with AVector).
-  // Comparator is ACallable when supplied — bare host less? mints via contourCallback in tests.
-  ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): AListAlike {
-    const out = spineElements(this);
-    // runCtx threaded for ctx-honesty. Host-schedule/RegionScope wiring is a separate concern.
-    out.sort(deriveSortCompare(comparator, runCtx));
-    return withInputProvenance(runCtx, [this], APair.fromArray(CONSTANT_CTX, out, false));
+  // Comparator is ACallable when supplied — sync native or async Scheme lambda.
+  ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AListAlike> {
+    const items = spineElements(this);
+    return maybeThen(sortValues(items, comparator, runCtx), (sorted) =>
+      withInputProvenance(runCtx, [this], APair.fromArray(runCtx, sorted, false)),
+    );
   }
 
   // SRFI-1 take — FRESH list, dotted-tail tolerant. LENGTH-CHANGING (PROVENANCED fresh).
@@ -818,9 +774,10 @@ export class AJSArrayList extends APair<SchemeValue, SchemeValue> {
   private constructor(
     readonly owner: BorrowedArray,
     readonly offset: number,
+    origin?: APair<SchemeValue, SchemeValue>,
   ) {
     // nil,nil placeholders never read: accessors overridden; __tieKnot refuses views.
-    super(nil, nil, owner.provenance);
+    super(nil, nil, owner.provenance, undefined, origin);
   }
 
   /**
@@ -892,7 +849,10 @@ export class AJSArrayList extends APair<SchemeValue, SchemeValue> {
     return applyMembraneClosure(runCtx, () => super["arrival/tagless-final/reduce"](fn, initial, runCtx));
   }
 
-  override ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): AListAlike {
+  override ["arrival/tagless-final/sort"](
+    comparator: ACallable | undefined,
+    runCtx: RunContext,
+  ): MaybePromise<AListAlike> {
     return applyMembraneClosure(runCtx, () => super["arrival/tagless-final/sort"](comparator, runCtx));
   }
 
@@ -934,6 +894,6 @@ export class AJSArrayList extends APair<SchemeValue, SchemeValue> {
 
   /** Re-stamp OWNER and re-project — never rebuild a spine. Constructs directly (not via at). */
   override withProvenance(p: ReadonlySet<number>): AJSArrayList {
-    return new AJSArrayList(this.owner.withProvenance(p), this.offset);
+    return new AJSArrayList(this.owner.withProvenance(p), this.offset, this.origin);
   }
 }

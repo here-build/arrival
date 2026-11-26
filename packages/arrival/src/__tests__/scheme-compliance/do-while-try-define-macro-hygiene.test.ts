@@ -55,17 +55,12 @@ describe("do/while/try/define-macro — hygiene-renamed heads resolve via symbol
     expect(String(val(await exec(src, { env: sandboxedEnv.child("dw3") })))).toBe("caught");
   });
 
-  it("user syntax-rules macro expanding to `define-macro` resolves the keyword", async () => {
-    // Definition + use inside the SAME expanded `begin` — sidesteps an orthogonal,
-    // pre-existing limitation where a top-level `define` (already keyworded, unrelated
-    // to this fix) made from inside a syntax-rules expansion doesn't escape to later,
-    // separately-evaluated top-level forms. That escape gap reproduces identically for
-    // plain `define` and is out of scope for this hygiene fix.
+  it("syntax-rules macro cannot bypass sandbox `define-macro` door", async () => {
     const src = `
       (define-syntax use-doubler
         (syntax-rules ()
           ((use-doubler x) (begin (define-macro (dbl y) (list '+ y y)) (dbl x)))))
       (use-doubler 21)`;
-    expect(val(await exec(src, { env: sandboxedEnv.child("dw4") }))).toBe(42);
+    await expect(exec(src, { env: sandboxedEnv.child("dw4") })).rejects.toThrow(/define-macro @ scheme\/r7rs\/syntax/);
   });
 });

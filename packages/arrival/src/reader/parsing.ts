@@ -1,6 +1,7 @@
 // Pure token→value parsers for the Scheme numeric tower (exact/inexact, rational, complex, radix
 // prefixes), string literals, characters, and symbols. No I/O, no lexer state — given a token string,
 // returns the boxed value. Numeric-grammar helpers originate from the heritage reader.
+import { decodeComposedSymbolSegments, decodeHexScalar, decodeSchemeString } from "@here.build/arrival-syntax";
 import invariant from "tiny-invariant";
 import { schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
 import { AString } from "../values/primitives/AString.js";
@@ -10,29 +11,33 @@ import { AInexact } from "../values/primitives/AInexact.js";
 import { EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import { complexDoor } from "../values/numbers.js";
 import { mintExact } from "../values/mint-numeric.js";
-import { ParseError, strictGate, type SourceLocation } from "../errors.js";
-import {
-  char_re,
-  complex_re,
-  float_re,
-  int_re,
-  parsable_contants,
-  pre_num_parse_re,
-  rational_re,
-} from "./lexical-grammar.js";
+import { ParseError, Unterminated, strictGate, type SourceLocation } from "../errors.js";
+import { complex_re, float_re, int_re, parsable_contants, pre_num_parse_re, rational_re } from "./lexical-grammar.js";
 import { ACharacter } from "../values/primitives/ACharacter.js";
 import type { SchemeValue } from "../values/types.js";
 
+const RADIX_BIGINT: Record<number, { re: RegExp; prefix: string }> = {
+  2: { re: /^[01]+$/, prefix: "0b" },
+  8: { re: /^[0-7]+$/, prefix: "0o" },
+  10: { re: /^\d+$/, prefix: "" },
+  16: { re: /^[0-9a-f]+$/i, prefix: "0x" },
+};
+
 // Radix-aware bigint parser — the only consumer is the exact/rational/float parsers below.
 function parseBigInt(str: string, radix: number = 10): bigint {
-  str = str.trim();
-  const negative = str.startsWith("-");
-  if (negative || str.startsWith("+")) {
-    str = str.slice(1);
+  let body = str.trim();
+  const negative = body.startsWith("-");
+  if (negative || body.startsWith("+")) {
+    body = body.slice(1);
+  }
+  const spec = RADIX_BIGINT[radix];
+  if (spec !== undefined && body.length > 0 && spec.re.test(body)) {
+    const value = BigInt(`${spec.prefix}${body}`);
+    return negative ? -value : value;
   }
   let result = 0n;
   const base = BigInt(radix);
-  for (const char of str.toLowerCase()) {
+  for (const char of body.toLowerCase()) {
     const digit = Number.parseInt(char, radix);
     invariant(!Number.isNaN(digit), `Invalid digit '${char}' for radix ${radix}`);
     result = result * base + BigInt(digit);
@@ -66,37 +71,55 @@ function toSafeExactComponent(magnitude: bigint, original: string): number {
   return Number(magnitude);
 }
 
-// Gates a magnitude that is already a JS `number` (from Number.parseFloat/Math.round) —
-// the float-literal arms below, where the value started life as an IEEE double rather
-// than a hand-parsed digit string.
-function assertSafeExactComponent(value: number, original: string): number {
-  if (!Number.isSafeInteger(value)) exactOverflowInLiteral(original);
-  return value;
+function gcdBigInt(a: bigint, b: bigint): bigint {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x === 0n ? 1n : x;
 }
 
-// ref: https://github.com/bestiejs/punycode.js/blob/master/punycode.js
-function ucs2decode(string: string): number[] {
-  const output: number[] = [];
-  let counter = 0;
-  const length = string.length;
-  while (counter < length) {
-    const value = string.charCodeAt(counter++);
-    if (value >= 0xd8_00 && value <= 0xdb_ff && counter < length) {
-      // High surrogate — decode the pair with the next code unit.
-      const extra = string.charCodeAt(counter++);
-      if ((extra & 0xfc_00) === 0xdc_00) {
-        // Low surrogate: combine into one astral codepoint.
-        output.push(((value & 0x3_ff) << 10) + (extra & 0x3_ff) + 0x1_00_00);
-      } else {
-        // Unmatched high surrogate — keep it standalone; back up so the next unit is re-read.
-        output.push(value);
-        counter--;
-      }
-    } else {
-      output.push(value);
-    }
+const EXACT_DECIMAL_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i;
+
+function parseExactDecimalAsRatio(body: string, original: string, loc?: SourceLocation): AExact {
+  const m = EXACT_DECIMAL_RE.exec(body);
+  if (!m) {
+    throw new ParseError(`Invalid exact decimal literal: ${original}`, loc, "E-NUMERIC-CONSTANT");
   }
-  return output;
+  const negative = m[1] === "-";
+  const intDigits = m[2] ?? "0";
+  const fracDigits = m[3] ?? m[4] ?? "";
+  const rawDigits = `${intDigits}${fracDigits}`.replace(/^0+/, "");
+  if (rawDigits.length === 0) {
+    return mintExact(0, 1, undefined, "parse float", loc);
+  }
+  const exp = (m[5] ? Number.parseInt(m[5], 10) : 0) - fracDigits.length;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 30) {
+    exactOverflowInLiteral(original);
+  }
+  const coeff = BigInt(rawDigits);
+  let numBig: bigint;
+  let denomBig: bigint;
+  if (exp >= 0) {
+    numBig = coeff * 10n ** BigInt(exp);
+    denomBig = 1n;
+  } else {
+    const rawDenom = 10n ** BigInt(-exp);
+    const g = gcdBigInt(coeff, rawDenom);
+    numBig = coeff / g;
+    denomBig = rawDenom / g;
+  }
+  if (negative) numBig = -numBig;
+  return mintExact(
+    toSafeExactComponent(numBig, original),
+    toSafeExactComponent(denomBig, original),
+    undefined,
+    "parse float",
+    loc,
+  );
 }
 
 function num_pre_parse(arg: string): {
@@ -145,6 +168,9 @@ export function parse_rational(arg: string, radix = 10, loc?: SourceLocation): A
   const r = parse.radix || radix;
   const numBig = parseBigInt(parts[0], r);
   const denomBig = parseBigInt(parts[1], r);
+  if (denomBig === 0n) {
+    throw new ParseError(`Invalid rational literal '${arg}': denominator cannot be zero`, loc, "E-NUMERIC-CONSTANT");
+  }
   if (parse.inexact) {
     return new AInexact(Number(numBig) / Number(denomBig), EMPTY_PROVENANCE, loc);
   }
@@ -169,63 +195,41 @@ export function parse_integer(arg: string, radix = 10, loc?: SourceLocation): AE
 }
 
 function parse_character(arg: string, loc?: SourceLocation): ACharacter {
-  let m = arg.match(/#\\x([0-9a-f]+)$/i);
-  let char: string | undefined;
-  if (m) {
-    const ord = Number.parseInt(m[1], 16);
-    char = String.fromCodePoint(ord);
-  } else {
-    m = arg.match(/#\\([\s\S]+)$/);
-    if (m) {
-      char = m[1];
-    }
+  const payload = arg.slice(2);
+  if (payload.length === 0) {
+    throw new ParseError(String.raw`Empty character literal '#\'`, loc, "E-CHAR-INVALID");
   }
-  invariant(char !== undefined, `Parse: invalid character in ${arg}`);
-  return new ACharacter(char, EMPTY_PROVENANCE, loc);
-}
-
-function string_to_float(str: string): number {
-  return Number.parseFloat(str);
+  const codepoints = [...payload];
+  if (codepoints.length === 1) {
+    return new ACharacter(payload, EMPTY_PROVENANCE, loc);
+  }
+  if ((payload[0] === "x" || payload[0] === "X") && /^[0-9a-f]+$/i.test(payload.slice(1))) {
+    const decoded = decodeHexScalar(payload.slice(1));
+    if (decoded === null) {
+      throw new ParseError(`Invalid Unicode scalar value in character literal '${arg}'`, loc, "E-CHAR-INVALID");
+    }
+    return new ACharacter(decoded, EMPTY_PROVENANCE, loc);
+  }
+  const lower = payload.toLowerCase();
+  if (Object.hasOwn(ACharacter.__names__, lower)) {
+    return new ACharacter(lower, EMPTY_PROVENANCE, loc);
+  }
+  if (/^u[0-9a-f]{4}$/i.test(payload)) {
+    throw new ParseError(
+      String.raw`Invalid character literal '${arg}' — R7RS uses hex scalar notation #\x${payload.slice(1)}, not #\u...`,
+      loc,
+      "E-CHAR-INVALID",
+    );
+  }
+  throw new ParseError(`Unknown character name '${arg}'`, loc, "E-CHAR-INVALID");
 }
 
 export function parse_float(arg: string, loc?: SourceLocation): AExact | AInexact {
   const parse = num_pre_parse(arg);
-  const value = string_to_float(parse.number!);
-  const simple_number = (parse.number!.match(/\.0$/) || !/\./.test(parse.number!)) && !/e/i.test(parse.number!);
-  if (!parse.inexact && parse.exact && simple_number) {
-    return mintExact(assertSafeExactComponent(Math.round(value), arg), 1, undefined, "parse float", loc);
+  if (parse.exact && !parse.inexact) {
+    return parseExactDecimalAsRatio(parse.number!, arg, loc);
   }
-  // An EXPONENT numeral (e.g. "1e2") defaults to INEXACT regardless of magnitude
-  // (R7RS §7.1.1: only a decimal-point-free, exponent-free numeral defaults exact) —
-  // an explicit #e is required to reach the exact arm at all, and that arm (below,
-  // "approximate as a rational via its decimal string") already handles any
-  // integer-valued float uniformly, whether it came from decimal or exponent form. A
-  // magnitude too big for a safe-int component ParseErrors there instead of
-  // constructing an unbounded rational — there is no bignum fallback under RATIO.
-  // Inexact float, but exact was requested — approximate as a rational via its decimal string.
-  if (parse.exact) {
-    const floatVal = value;
-    if (Number.isInteger(floatVal)) {
-      return mintExact(assertSafeExactComponent(Math.round(floatVal), arg), 1, undefined, "parse float", loc);
-    }
-    const str = floatVal.toString();
-    const decimalIndex = str.indexOf(".");
-    if (decimalIndex !== -1) {
-      const decimals = str.length - decimalIndex - 1;
-      const denom = 10 ** decimals;
-      const num = Number(str.replace(".", "").replace("-", ""));
-      const sign = floatVal < 0 ? -1 : 1;
-      return mintExact(
-        assertSafeExactComponent(sign * num, arg),
-        assertSafeExactComponent(denom, arg),
-        undefined,
-        "parse float",
-        loc,
-      );
-    }
-    return mintExact(assertSafeExactComponent(Math.round(floatVal), arg), 1, undefined, "parse float", loc);
-  }
-  return new AInexact(value, EMPTY_PROVENANCE, loc);
+  return new AInexact(Number.parseFloat(parse.number!), EMPTY_PROVENANCE, loc);
 }
 
 export function parse_complex(_arg: string, _radix = 10): AExact | AInexact {
@@ -238,123 +242,31 @@ export function parse_complex(_arg: string, _radix = 10): AExact | AInexact {
   return complexDoor();
 }
 
-function parse_string(string: string, loc?: SourceLocation): AString {
-  // handle non JSON escapes and skip unicode escape \u (even partial)
-  string = string
-    .replaceAll(/\\x([0-9a-f]+);/gi, function (_, hex) {
-      // Emit the real codepoint as JSON \uXXXX escape(s). For astral codepoints
-      // (> U+FFFF) String.fromCodePoint yields a UTF-16 surrogate pair, which we
-      // re-emit as two \uXXXX units so JSON.parse reconstructs the true char.
-      const codepoint = Number.parseInt(hex, 16);
-      const utf16 = String.fromCodePoint(codepoint);
-      let out = "";
-      for (let i = 0; i < utf16.length; i++) {
-        out += String.raw`\u` + utf16.charCodeAt(i).toString(16).padStart(4, "0");
-      }
-      return out;
-    })
-    .replaceAll("\n", String.raw`\n`); // scheme strings can be multiline
-  const m = string.match(/(\\*)(\\x[0-9A-F])/i);
-  if (m && m[1].length % 2 === 0) {
-    throw new ParseError(`Invalid string literal, unclosed: ${m[2]}`, undefined, "E-STRING-UNCLOSED");
+function parse_string(token: string, loc?: SourceLocation): AString {
+  const decoded = decodeSchemeString(token.slice(1, -1));
+  if (!decoded.ok) {
+    throw new ParseError(decoded.message, loc, decoded.code);
   }
-  try {
-    const str = new AString(JSON.parse(string), EMPTY_PROVENANCE, loc);
-    str.freeze();
-    return str;
-  } catch (error) {
-    throw new ParseError(
-      `Invalid string literal: ${(error as Error).message.replace(/in JSON /, "").replace(/.*Error: /, "")}`,
-      undefined,
-      "E-STRING-INVALID",
-    );
-  }
+  const str = new AString(decoded.value, EMPTY_PROVENANCE, loc);
+  str.freeze();
+  return str;
 }
 
-// R7RS §7.1.1 escape grammar for `|...|` bar-quoted symbols: the five mnemonic escapes,
-// a literal bar/backslash, an inline hex escape (`\x<hex>;`, any Unicode scalar — astral
-// codepoints round-trip through `String.fromCodePoint`), and the line-continuation escape
-// (`\`, intraline whitespace, a line ending, intraline whitespace — folds to nothing).
-// Shared with nothing else: `parse_string` decodes JSON-shaped escapes via `JSON.parse`
-// (a different delimiter, no `\a`/`\|`), so bar-symbols get their own small decoder rather
-// than a forced, awkward reuse.
-const BAR_SYMBOL_MNEMONICS: Record<string, string> = {
-  a: "",
-  b: "\b",
-  t: "\t",
-  n: "\n",
-  r: "\r",
-};
-
-const BAR_SYMBOL_ESCAPE_RE = /\\(?:x([0-9a-fA-F]+);|([|\\abtnr])|[ \t]*\r?\n[ \t]*)/g;
-
-// Decodes the content between one `|...|` pair's bars. Escapes are only meaningful inside
-// the bars — the plain-text runs a token may adjoin (see `splitBarSegments`) are copied verbatim.
-function decodeBarSymbolEscapes(content: string): string {
-  // A backslash that doesn't open one of the four recognized escape forms is invalid R7RS
-  // syntax — reject it rather than silently passing the stray backslash through.
-  const stray = content.match(/\\(?!x[0-9a-fA-F]+;|[|\\abtnr]|[ \t]*\r?\n)/);
-  if (stray !== null) {
-    throw new ParseError(
-      `Parse: invalid escape '\\${content.slice((stray.index ?? 0) + 1, (stray.index ?? 0) + 9)}' in |...| symbol literal`,
-      undefined,
-      "E-SYMBOL-BAR-ESCAPE",
-    );
-  }
-  return content.replaceAll(BAR_SYMBOL_ESCAPE_RE, (_match, hex?: string, mnemonic?: string) => {
-    if (hex !== undefined) {
-      return String.fromCodePoint(Number.parseInt(hex, 16));
-    }
-    if (mnemonic !== undefined) {
-      return mnemonic === "|" || mnemonic === "\\" ? mnemonic : BAR_SYMBOL_MNEMONICS[mnemonic];
-    }
-    // line continuation: intraline whitespace* line-ending intraline whitespace* → nothing
-    return "";
-  });
-}
-
-// Splits a reader token on UNESCAPED `|` boundaries into alternating plain/quoted runs.
-// `|foo bar|` is a single quoted run; `abc|d e|fgh` (plain text directly adjoining a bar
-// run with no separating whitespace — an existing reader tolerance, see the Lexer's
-// `b_symbol_ex` state) is plain+quoted+plain. Inside a quoted run, `\` always escapes
-// exactly the following character, so an escaped `\|` can never be mistaken for the close.
-function splitBarSegments(token: string): { text: string; quoted: boolean }[] {
-  const segments: { text: string; quoted: boolean }[] = [];
-  let buf = "";
-  let quoted = false;
-  for (let i = 0; i < token.length; ++i) {
-    const char = token[i];
-    if (quoted && char === "\\") {
-      buf += char + (token[i + 1] ?? "");
-      ++i;
-      continue;
-    }
-    if (char === "|") {
-      segments.push({ text: buf, quoted });
-      buf = "";
-      quoted = !quoted;
-      continue;
-    }
-    buf += char;
-  }
-  if (quoted) {
-    throw new ParseError(
-      `Parse: unterminated |...| symbol literal in ${token}`,
-      undefined,
-      "E-SYMBOL-BAR-UNTERMINATED",
-    );
-  }
-  segments.push({ text: buf, quoted: false });
-  return segments;
-}
-
-function parse_symbol(arg: string): ASymbol {
+function parse_symbol(arg: string, loc?: SourceLocation): ASymbol {
   if (!arg.includes("|")) {
     return new ASymbol(arg);
   }
-  const name = splitBarSegments(arg)
-    .map((segment) => (segment.quoted ? decodeBarSymbolEscapes(segment.text) : segment.text))
-    .join("");
+  const decoded = decodeComposedSymbolSegments(arg);
+  if (!decoded.ok) {
+    if (decoded.code === "E-UNTERMINATED") {
+      throw new Unterminated(decoded.message, loc);
+    }
+    throw new ParseError(decoded.message, loc, decoded.code);
+  }
+  const name = decoded.segments.map((s) => s.text).join("");
+  if (decoded.segments[0]?.quoted === true && name.startsWith("#:")) {
+    return ASymbol.plain(name);
+  }
   return new ASymbol(name);
 }
 
@@ -383,51 +295,89 @@ const constants: Record<string, SchemeValue> = {
 // Constants first, then string, then the `#`-prefixed family (char), then the numeric tower;
 // anything that falls through is a symbol. Order matters — the cheap `Object.hasOwn` and prefix tests
 // gate the expensive numeric regexes.
+const FOREIGN_HEX_RE = /^[+-]?0x([0-9a-f_]+)$/i;
+const FOREIGN_BIN_RE = /^[+-]?0b([01_]+)$/i;
+const FOREIGN_OCT_RE = /^[+-]?0o([0-7_]+)$/i;
+const FOREIGN_UNDERSCORE_NUM_RE = /^[+-]?\d+(?:_\d+)+(?:\.\d+(?:_\d+)*)?$/;
+
 export function parse_argument(arg: string, strict = false, loc?: SourceLocation): SchemeValue {
-  // Strict (the R7RS portability control) rejects the loose-mode `#void`/`#null`
-  // reader literals — a program that writes them is not portable to a stock Scheme.
-  // The VALUES (void/nil) still exist; only the non-standard readable LITERAL is gated.
   if (arg === "#void" || arg === "#null") {
     strictGate(
       { strict },
       { op: "reader-literal", rule: `\`${arg}' has no R7RS reader syntax — it is a loose-mode-only literal` },
     );
   }
-  // Constants stay SHARED singletons (#t/#f/±inf/nan) — deliberately location-less:
-  // per-occurrence identity would break the shared-by-reference-forever design.
   if (Object.hasOwn(constants, arg)) {
     return constants[arg];
   }
+  const lower = arg.toLowerCase();
+  if (lower === "+inf.0" || lower === "#i+inf.0") return posInf;
+  if (lower === "-inf.0" || lower === "#i-inf.0") return negInf;
+  if (lower === "+nan.0" || lower === "-nan.0" || lower === "#i+nan.0" || lower === "#i-nan.0") return nan;
+  if (lower === "#e+inf.0" || lower === "#e-inf.0" || lower === "#e+nan.0" || lower === "#e-nan.0") {
+    throw new ParseError(`no exact representation for '${arg}'`, loc, "E-NUMERIC-CONSTANT");
+  }
   if (/^"[\s\S]*"$/.test(arg)) {
     return parse_string(arg, loc);
-  } else if (arg[0] === "#") {
-    if (char_re.test(arg)) {
-      return parse_character(arg, loc);
-    }
-    // characters with more than one codepoint
-    // Anchored: an unanchored match let a symbol like `##\a` pass as a character.
-    const m = arg.match(/^#\\(.+)$/s);
-    if (m && ucs2decode(m[1]).length === 1) {
-      return parse_character(arg, loc);
-    }
+  }
+  if (arg.startsWith("#\\")) {
+    return parse_character(arg, loc);
   }
   if (/[0-9a-f]|[+-]i/i.test(arg)) {
     if (arg.match(int_re)) {
       return parse_integer(arg, 10, loc);
-    } else if (float_re.test(arg)) {
+    }
+    if (float_re.test(arg)) {
       return parse_float(arg, loc);
-    } else if (arg.match(rational_re)) {
+    }
+    if (arg.match(rational_re)) {
       return parse_rational(arg, 10, loc);
-    } else if (arg.match(complex_re)) {
+    }
+    if (arg.match(complex_re)) {
       return parse_complex(arg);
     }
   }
-  if (/^#[iexobd]/.test(arg)) throw new ParseError(`Invalid numeric constant: ${arg}`, undefined, "E-NUMERIC-CONSTANT");
-  // SYMBOLS deliberately stay LOCATION-LESS (interning off CONSTANT_CTX's flyweight table):
-  // a per-occurrence span would mint per-occurrence instances — and raw reference identity
-  // on interned symbols is load-bearing: memq/assq compare with `===` (env/r7rs/lists.ts),
-  // and the specials quote-family table shares instances with parsed source through that
-  // same table. deferred: per-occurrence symbol spans blocked until those `===` sites
-  // delegate to `eq()` (structural-equal.ts).
-  return parse_symbol(arg);
+  if (/^#[iexobd]/i.test(arg)) {
+    throw new ParseError(`Invalid numeric constant: ${arg}`, loc, "E-NUMERIC-CONSTANT");
+  }
+  if (arg.startsWith("#")) {
+    if (arg.length > 2 && arg.startsWith("#:") && !arg.startsWith("#::")) {
+      return parse_symbol(arg, loc);
+    }
+    throw new ParseError(`Unknown reader '#' form '${arg}'`, loc, "E-READER-UNKNOWN-SHARP");
+  }
+  if (!arg.includes("|")) {
+    const hexMatch = FOREIGN_HEX_RE.exec(arg);
+    if (hexMatch) {
+      throw new ParseError(
+        `'${arg}' uses C/JS/Python hex syntax — R7RS writes #x${hexMatch[1]!.replaceAll("_", "")} instead.`,
+        loc,
+        "E-NUMERIC-FOREIGN-LITERAL",
+      );
+    }
+    const binMatch = FOREIGN_BIN_RE.exec(arg);
+    if (binMatch) {
+      throw new ParseError(
+        `'${arg}' uses C/JS/Python binary syntax — R7RS writes #b${binMatch[1]!.replaceAll("_", "")} instead.`,
+        loc,
+        "E-NUMERIC-FOREIGN-LITERAL",
+      );
+    }
+    const octMatch = FOREIGN_OCT_RE.exec(arg);
+    if (octMatch) {
+      throw new ParseError(
+        `'${arg}' uses JS/Python octal syntax — R7RS writes #o${octMatch[1]!.replaceAll("_", "")} instead.`,
+        loc,
+        "E-NUMERIC-FOREIGN-LITERAL",
+      );
+    }
+    if (FOREIGN_UNDERSCORE_NUM_RE.test(arg)) {
+      throw new ParseError(
+        `'${arg}' uses underscore digit separators — write plain digits without underscores (${arg.replaceAll("_", "")}).`,
+        loc,
+        "E-NUMERIC-FOREIGN-LITERAL",
+      );
+    }
+  }
+  return parse_symbol(arg, loc);
 }

@@ -29,6 +29,7 @@
 // null/true; formKind/strict derive structurally from the enclosing form's head where cheaply
 // knowable, defaulting to application/top.
 
+import { lexScheme, TokenFlags, TokenKind } from "@here.build/arrival-syntax";
 import * as specials from "../reader/specials.js";
 import type {
   CursorPosition,
@@ -40,9 +41,6 @@ import type {
   TypeTag,
 } from "./contract.js";
 import { computeValidSymbols, type OracleEnvΣ } from "./sigma.js";
-
-const OPEN = new Set(["(", "[", "{"]);
-const CLOSE = new Set([")", "]", "}"]);
 
 /** Reader-macro prefixes whose following datum is QUOTED (data, not code → lazy, Σ/T off). A subset
  *  of arrival's reader-macro set; the assertion below pins that coupling so a future change to the
@@ -65,12 +63,20 @@ const QUOTE_HEADS = new Set(["quote"]);
 interface Frame {
   /** How many COMPLETE elements have been seen in this form (0 ⇒ next atom is the operator). */
   elems: number;
-  /** The opening delimiter char ( [ { — for matched-close diagnostics if needed later. */
+  /** The opening delimiter (`(`, `[`, `{`, `#(`, `#u8(`). */
   open: string;
+  /** Matching closing delimiter (`)`, `]`, `}`). */
+  close: string;
   /** The operator symbol of this form once known (elems ≥ 1 started with an atom), else null. */
   head: string | null;
   /** True iff this form was opened immediately after a quote/quasiquote reader macro. */
   quoted: boolean;
+  /** Local binder names introduced by this frame for shadowing checks. */
+  locals: string[];
+  /** Structural binder role inside `scan` for lightweight shadowing tracking. */
+  role: "lambda-list" | "let-bindings" | "let-bracket-bindings" | "let-pair" | "plain";
+  /** True after reading the loop symbol of `(let loop ...)`. */
+  namedLet: boolean;
 }
 
 /** The raw structural scan result — every field a pure function of the prefix. Exported
@@ -88,141 +94,230 @@ export interface ScanResult {
   overClosed: boolean;
 }
 
+function openerInfo(kind: TokenKind): { open: string; close: string } | null {
+  switch (kind) {
+    case TokenKind.LParen:
+      return { open: "(", close: ")" };
+    case TokenKind.LBracket:
+      return { open: "[", close: "]" };
+    case TokenKind.LBrace:
+      return { open: "{", close: "}" };
+    case TokenKind.VectorOpen:
+      return { open: "#(", close: ")" };
+    case TokenKind.BytevectorOpen:
+      return { open: "#u8(", close: ")" };
+    default:
+      return null;
+  }
+}
+
+function isCloserKind(kind: TokenKind): boolean {
+  return kind === TokenKind.RParen || kind === TokenKind.RBracket || kind === TokenKind.RBrace;
+}
+
+function isPrefixKind(kind: TokenKind): boolean {
+  return (
+    kind === TokenKind.Quote ||
+    kind === TokenKind.Quasiquote ||
+    kind === TokenKind.Unquote ||
+    kind === TokenKind.UnquoteSplicing ||
+    kind === TokenKind.DatumComment ||
+    kind === TokenKind.DatumLabelDef
+  );
+}
+
 /**
- * Scan a partial program and report the parse state at its end. Pure, O(n), single pass.
- * String escapes, `;` line comments, and nested `#| |#` block comments are honored so a `)` or
- * `(` inside them is text, not structure. Truncation is the normal case: an unterminated string
- * reports `inString:true`, an unterminated block comment `inComment:true` — never a throw.
+ * Scan a partial program and report the parse state at its end via `@here.build/arrival-syntax`.
+ * Truncation is the normal case: an unterminated string reports `inString:true`, an unterminated
+ * block or EOF line comment reports `inComment:true` — never a throw.
  */
 export function scan(src: string): ScanResult {
   const stack: Frame[] = [];
   let depth = 0;
   let min = 0;
+  let mismatched = false;
   let inString = false;
   let inComment = false;
-  let blockComment = 0;
-  let esc = false;
+  let inBarSymbol = false;
   let midToken = false;
-  // The token currently being accumulated (for head/quote classification at boundaries).
-  let cur = "";
+  let curToken = "";
+  let pendingQuote = false;
+  let pendingPrefix = false;
 
-  const finishToken = () => {
-    if (!midToken) return;
-    midToken = false;
-    const top = stack.at(-1);
-    if (top) {
-      if (top.elems === 0) top.head = cur; // first element is the operator
-      top.elems++;
-    }
-    cur = "";
-  };
-
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i]!;
-
-    if (inString) {
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inString = false;
+  const { tokens } = lexScheme(src, { attachTrivia: true, tolerant: true });
+  for (const tok of tokens) {
+    const atEnd = tok.span[1] === src.length;
+    if (tok.kind === TokenKind.Whitespace) {
+      midToken = false;
+      curToken = "";
       continue;
     }
-    if (blockComment > 0) {
-      if (c === "#" && src[i + 1] === "|") {
-        blockComment++;
-        i++;
-      } else if (c === "|" && src[i + 1] === "#") {
-        blockComment--;
-        i++;
+    if (tok.kind === TokenKind.LineComment) {
+      if (atEnd) inComment = true;
+      midToken = false;
+      curToken = "";
+      continue;
+    }
+    if (tok.kind === TokenKind.BlockComment) {
+      if ((tok.flags & TokenFlags.Unterminated) !== 0) inComment = true;
+      midToken = false;
+      curToken = "";
+      continue;
+    }
+    if (tok.kind === TokenKind.String) {
+      pendingQuote = false;
+      pendingPrefix = false;
+      if ((tok.flags & TokenFlags.Unterminated) === 0) {
+        const top = stack.at(-1);
+        if (top) top.elems++;
+      } else {
+        inString = true;
       }
+      midToken = false;
+      curToken = "";
       continue;
     }
-    if (inComment) {
-      if (c === "\n") inComment = false;
-      continue;
-    }
-
-    if (c === '"') {
-      finishToken();
-      inString = true;
-      continue;
-    }
-    if (c === ";") {
-      finishToken();
-      inComment = true;
-      continue;
-    }
-    if (c === "#" && src[i + 1] === "|") {
-      finishToken();
-      blockComment = 1;
-      i++;
-      continue;
-    }
-
-    if (OPEN.has(c)) {
-      // A lone quote/quasiquote prefix immediately before `(` quotes the new form. The reference
-      // reader treats `'` as ordinary atom content, so we mirror that for the structural counters:
-      // detect the quote prefix from the in-flight token, then finishToken (which counts it exactly
-      // as the reference does — a no-op increment with no live frame, an element with one).
-      const quotePrefix = midToken && QUOTE_PREFIXES.has(cur);
-      finishToken();
+    const opened = openerInfo(tok.kind);
+    if (opened !== null) {
       const parent = stack.at(-1);
-      // A child form is data (quoted) if a quote prefix precedes it, OR its parent is already
-      // quoted, OR its parent's head is `quote`/`quasiquote` (its operands are data).
+      const quoteShadowed = stack.some((f) => f.locals.includes("quote"));
       const quoted =
-        quotePrefix || (parent ? parent.quoted || (parent.head !== null && QUOTE_HEADS.has(parent.head)) : false);
+        pendingQuote ||
+        (parent ? parent.quoted || (parent.head !== null && QUOTE_HEADS.has(parent.head) && !quoteShadowed) : false);
+      let role: Frame["role"] = "plain";
+      if (!quoted && parent && parent.head !== null && !stack.some((f) => f.locals.includes(parent.head!))) {
+        if (parent.head === "lambda" && parent.elems === 1 && (opened.open === "(" || opened.open === "[")) {
+          role = "lambda-list";
+        } else if (
+          (parent.head === "let" || parent.head === "let*" || parent.head === "letrec" || parent.head === "letrec*") &&
+          parent.elems === (parent.namedLet ? 2 : 1)
+        ) {
+          role = opened.open === "[" ? "let-bracket-bindings" : opened.open === "(" ? "let-bindings" : "plain";
+        } else if (parent.role === "let-bindings" && (opened.open === "(" || opened.open === "[")) {
+          role = "let-pair";
+        }
+      }
+      pendingQuote = false;
+      pendingPrefix = false;
       depth++;
-      stack.push({ elems: 0, open: c, head: null, quoted });
+      stack.push({
+        elems: 0,
+        open: opened.open,
+        close: opened.close,
+        head: null,
+        quoted,
+        locals: [],
+        role,
+        namedLet: false,
+      });
+      midToken = false;
+      curToken = "";
       continue;
     }
-    if (CLOSE.has(c)) {
-      finishToken();
+    if (isCloserKind(tok.kind)) {
+      pendingQuote = false;
+      pendingPrefix = false;
+      const top = stack.at(-1);
+      if (top !== undefined && top.close !== tok.raw) {
+        mismatched = true;
+      }
       depth--;
       if (depth < min) min = depth;
       stack.pop();
       const parent = stack.at(-1);
-      if (parent) parent.elems++; // a finished sub-form is one element of its parent
+      if (parent) parent.elems++;
+      midToken = false;
+      curToken = "";
       continue;
     }
-    if (/\s/.test(c)) {
-      finishToken();
+    if (isPrefixKind(tok.kind)) {
+      pendingPrefix = true;
+      if (tok.kind === TokenKind.Quote || tok.kind === TokenKind.Quasiquote) {
+        pendingQuote = true;
+      }
+      const isShortQuoteAbbrev =
+        tok.kind === TokenKind.Quote ||
+        tok.kind === TokenKind.Quasiquote ||
+        tok.kind === TokenKind.Unquote ||
+        tok.kind === TokenKind.UnquoteSplicing;
+      if (atEnd && isShortQuoteAbbrev) {
+        midToken = true;
+        curToken = tok.raw;
+      } else {
+        midToken = false;
+        curToken = "";
+      }
+      continue;
+    }
+    if (tok.kind === TokenKind.Directive) {
+      midToken = atEnd;
+      curToken = atEnd ? tok.raw : "";
       continue;
     }
 
-    // any other char (including the reader-macro prefixes '  `  , @) is atom content — exactly
-    // as the reference reader treats it. We classify a lone quote prefix at the next `(` instead.
-    // A character literal `#\x` is ONE atom: its payload char (`(`, `)`, `"`, `;`, whitespace…) is
-    // data, never structure — exactly as the reader takes it. A name run (`#\space`) is plain atom content.
-    if (c === "#" && src[i + 1] === "\\") {
+    if (
+      tok.kind === TokenKind.Invalid &&
+      (tok.flags & TokenFlags.Unterminated) !== 0 &&
+      tok.errorMessage?.includes("bar-quoted")
+    ) {
+      inBarSymbol = true;
+    }
+    pendingQuote = false;
+    pendingPrefix = false;
+    if (atEnd) {
       midToken = true;
-      cur += src.slice(i, i + 3);
-      i = Math.min(i + 2, src.length - 1);
-      continue;
+      curToken = tok.raw;
+    } else {
+      const top = stack.at(-1);
+      if (top) {
+        if (top.elems === 0 && tok.kind === TokenKind.Symbol) top.head = tok.raw;
+        if (!top.quoted && tok.kind === TokenKind.Symbol) {
+          if (top.role === "lambda-list") {
+            const owner = stack.at(-2);
+            if (owner && tok.raw !== ".") owner.locals.push(tok.raw);
+          } else if (top.role === "let-pair" && top.elems === 0) {
+            const owner = stack.at(-3);
+            if (owner) owner.locals.push(tok.raw);
+          } else if (top.role === "let-bracket-bindings" && top.elems % 2 === 0) {
+            const owner = stack.at(-2);
+            if (owner) owner.locals.push(tok.raw);
+          } else if (top.head === "let" && top.elems === 1 && !stack.some((f) => f.locals.includes("let"))) {
+            top.namedLet = true;
+            top.locals.push(tok.raw);
+          }
+        }
+        top.elems++;
+      }
+      midToken = false;
+      curToken = "";
     }
-
-    midToken = true;
-    cur += c;
   }
 
-  const inText = inString || inComment || blockComment > 0;
+  const inText = inString || inComment || inBarSymbol;
   const top = stack.at(-1);
-
   let position: CursorPosition;
   if (depth === 0) position = "top";
   else position = top && top.elems === 0 ? "operator" : "argument";
 
-  const { formKind, strict } = classifyForm(stack, position, cur);
+  const { formKind, strict } = classifyForm(stack, position, curToken, pendingQuote);
 
   return {
     depth,
     inString,
-    inComment: inComment || blockComment > 0,
+    inComment,
     midToken,
     position,
     formKind,
     strict,
-    closeable: depth === 0 && !inText,
-    closeSuffix: depth > 0 ? ")".repeat(depth) : "",
-    overClosed: min < 0,
+    closeable: depth === 0 && !inText && !pendingPrefix && !mismatched,
+    closeSuffix:
+      depth > 0
+        ? stack
+            .map((f) => f.close)
+            .reverse()
+            .join("")
+        : "",
+    overClosed: min < 0 || mismatched,
   };
 }
 
@@ -232,32 +327,36 @@ function classifyForm(
   stack: Frame[],
   position: CursorPosition,
   curToken: string,
+  pendingQuote: boolean,
 ): { formKind: FormKind; strict: boolean } {
   const top = stack.at(-1);
   if (!top) {
+    if (pendingQuote || QUOTE_PREFIXES.has(curToken)) return { formKind: "quote", strict: false };
     // Top level: a form completed here is inevitable ⇒ strict.
     return { formKind: "top", strict: true };
   }
 
-  // A quoted form (opened under ' or `, or whose head is `quote`) is pure data: lazy, Σ/T off.
-  if (top.quoted || (top.head !== null && QUOTE_HEADS.has(top.head))) {
+  const isShadowed = (name: string): boolean => stack.some((f) => f.locals.includes(name));
+
+  // A quoted form (opened under ' or `, or whose head is unshadowed `quote`) is pure data: lazy, Σ/T off.
+  if (top.quoted || (top.head !== null && QUOTE_HEADS.has(top.head) && !isShadowed(top.head))) {
     return { formKind: "quote", strict: false };
   }
 
-  // Lambda-list: the first operand slot of lambda/define/named-lambda is a parameter list.
-  if (top.head !== null && LAMBDA_HEADS.has(top.head)) {
+  // Lambda-list: the first operand slot of unshadowed lambda/define/named-lambda is a parameter list.
+  if (top.head !== null && LAMBDA_HEADS.has(top.head) && !isShadowed(top.head)) {
     // operand index 1 is the lambda-list; later operands are the (lazy) body.
     if (top.elems === 1 && position === "argument") return { formKind: "lambda-list", strict: false };
     if (top.elems >= 1) return { formKind: "lazy-arm", strict: false };
   }
 
-  // Lazy arms: operands of if/and/or/cond/case/when/unless run only on a runtime condition.
-  if (top.head !== null && LAZY_HEADS.has(top.head) && position === "argument") {
+  // Lazy arms: operands of unshadowed if/and/or/cond/case/when/unless run only on a runtime condition.
+  if (top.head !== null && LAZY_HEADS.has(top.head) && !isShadowed(top.head) && position === "argument") {
     return { formKind: "lazy-arm", strict: false };
   }
 
   // A lone quote/quasiquote prefix being typed at the cursor quotes the next datum.
-  if (QUOTE_PREFIXES.has(curToken)) return { formKind: "quote", strict: false };
+  if (pendingQuote || QUOTE_PREFIXES.has(curToken)) return { formKind: "quote", strict: false };
 
   // Default: an ordinary application in a strict position.
   return { formKind: "application", strict: true };

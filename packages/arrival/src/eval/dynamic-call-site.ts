@@ -74,6 +74,7 @@ export function enterCallSite<T>(
   closureCall: ClosureCallWindow | undefined,
   callNode: object,
   fn: () => T,
+  exceptionHandlers?: readonly unknown[],
 ): T {
   const holder = runCtx.ambient;
   if (Object.isFrozen(holder)) return fn();
@@ -81,8 +82,11 @@ export function enterCallSite<T>(
   const savedWindow = holder.closureCall;
   const hadNode = Object.hasOwn(holder, "callNode");
   const savedNode = holder.callNode;
+  const hadHandlers = Object.hasOwn(holder, "exceptionHandlers");
+  const savedHandlers = holder.exceptionHandlers;
   holder.closureCall = closureCall;
   holder.callNode = callNode;
+  holder.exceptionHandlers = exceptionHandlers;
   try {
     return windowDynSite(runCtx, site, fn);
   } finally {
@@ -90,6 +94,53 @@ export function enterCallSite<T>(
     else delete holder.closureCall;
     if (hadNode) holder.callNode = savedNode;
     else delete holder.callNode;
+    if (hadHandlers) holder.exceptionHandlers = savedHandlers;
+    else delete holder.exceptionHandlers;
+  }
+}
+
+/** Sync-window installation of a fiber's immutable exception-handler stack for HOF callbacks
+ *  that invoke `makeCallCtx(runCtx)` before returning their Promise. */
+export function withExceptionHandlers<T>(
+  runCtx: RunContext,
+  exceptionHandlers: readonly unknown[] | undefined,
+  fn: () => T,
+): T {
+  const holder = runCtx.ambient;
+  if (Object.isFrozen(holder)) return fn();
+  const hadHandlers = Object.hasOwn(holder, "exceptionHandlers");
+  const savedHandlers = holder.exceptionHandlers;
+  holder.exceptionHandlers = exceptionHandlers;
+  try {
+    return fn();
+  } finally {
+    if (hadHandlers) holder.exceptionHandlers = savedHandlers;
+    else delete holder.exceptionHandlers;
+  }
+}
+
+/** Sync-window installation of deeper dynamic call site, fiber exception handlers, and optional closure-call window/site for async HOF microtask hops. */
+export function withFiberContext<T>(
+  runCtx: RunContext,
+  dynSite: Invocation | undefined,
+  exceptionHandlers: readonly unknown[] | undefined,
+  fn: () => T,
+  closureCall?: ClosureCallWindow,
+  callNode?: object,
+): T {
+  const holder = runCtx.ambient;
+  if (Object.isFrozen(holder)) return fn();
+  const setClosureCall = closureCall !== undefined && !Object.hasOwn(holder, "closureCall");
+  const setCallNode = callNode !== undefined && !Object.hasOwn(holder, "callNode");
+  if (setClosureCall) holder.closureCall = closureCall;
+  if (setCallNode) holder.callNode = callNode;
+  try {
+    return withExceptionHandlers(runCtx, exceptionHandlers, () =>
+      dynSite === undefined ? fn() : withDynamicCallSite(runCtx, dynSite, fn),
+    );
+  } finally {
+    if (setClosureCall) delete holder.closureCall;
+    if (setCallNode) delete holder.callNode;
   }
 }
 

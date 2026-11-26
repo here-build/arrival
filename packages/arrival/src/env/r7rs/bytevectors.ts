@@ -23,7 +23,7 @@ import { AString } from "../../values/primitives/AString.js";
 import {
   asBytevector,
   assertAllocatable,
-  schemeBool,
+  mintVerdict,
   stringValue,
   toIndex,
   withInputProvenance,
@@ -63,7 +63,9 @@ export default EnvCapability.define("scheme/bytevectors", {
         // DataView/Buffer genuinely IS bytevector-like. The predicate accepts boxed
         // OR raw, mirroring asBytevector's coercion. (Vectors differ: a raw JS array
         // is an R7RS list, not a vector, so vector? is instanceof-only.)
-        return schemeBool(
+        return mintVerdict(
+          this.runCtx,
+          [obj],
           obj instanceof ABytevector ||
             obj instanceof Uint8Array ||
             obj instanceof ArrayBuffer ||
@@ -85,7 +87,7 @@ export default EnvCapability.define("scheme/bytevectors", {
         if (byte !== undefined) {
           arr.fill(byteValue("make-bytevector", byte));
         }
-        return withInputProvenance(this.runCtx, [byte], new ABytevector(arr));
+        return withInputProvenance(this.runCtx, byte === undefined ? [k] : [k, byte], new ABytevector(arr));
       },
     ),
 
@@ -108,7 +110,7 @@ export default EnvCapability.define("scheme/bytevectors", {
     "bytevector-length": symbol.native`bytevector-length: number of bytes in the bytevector`(
       { input: [z.bytevector], output: [z.number] },
       function (bv) {
-        return new AExact(asBytevector(bv, "bytevector-length").byteLength);
+        return withInputProvenance(this.runCtx, [bv], new AExact(asBytevector(bv, "bytevector-length").byteLength));
       },
     ),
 
@@ -122,7 +124,7 @@ export default EnvCapability.define("scheme/bytevectors", {
             `bytevector-u8-ref: index ${idx} out of range for a bytevector of length ${view.byteLength}`,
           );
         }
-        return new AExact(view[idx]);
+        return withInputProvenance(this.runCtx, [bv, k], new AExact(view[idx]));
       },
     ),
 
@@ -177,12 +179,13 @@ export default EnvCapability.define("scheme/bytevectors", {
     "string->utf8": symbol.native`string->utf8: encode a string slice as UTF-8 bytes`(
       { input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()], output: [z.bytevector] },
       function (str, start, end) {
-        const s_str = stringValue(str);
-        const range = sliceRange("string->utf8", s_str.length, start, end, "string");
+        const chars = [...stringValue(str)];
+        const range = sliceRange("string->utf8", chars.length, start, end, "string");
+        const inputs = [str, ...(start === undefined ? [] : [start]), ...(end === undefined ? [] : [end])];
         return withInputProvenance(
           this.runCtx,
-          [str],
-          new ABytevector(new TextEncoder().encode(s_str.slice(range.start, range.end))),
+          inputs,
+          new ABytevector(new TextEncoder().encode(chars.slice(range.start, range.end).join(""))),
         );
       },
     ),

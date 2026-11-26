@@ -28,8 +28,13 @@
 import "@here.build/error-invariant";
 import { adoptSpine } from "../../membrane/adopt-spine.js";
 import dedent from "dedent";
-import { CONSTANT_CTX, type RunContext } from "../../run/RunContext.js";
-import { applyCallback, wrapLambdaArgs, type ACallable } from "../../values/primitives/ACallable.js";
+import type { RunContext } from "../../run/RunContext.js";
+import {
+  applyCallback,
+  assertNotClojureAnonFnVector,
+  wrapLambdaArgs,
+  type ACallable,
+} from "../../values/primitives/ACallable.js";
 import type { MaybePromise } from "../../types/utility.js";
 import { assertAllocatable, toIndex, withInputProvenance } from "../../values/op-helpers.js";
 import { schemeFalse } from "../../values/primitives/ABool.js";
@@ -38,7 +43,7 @@ import { APair, concatPair, isCircularList } from "../../values/primitives/APair
 import { is_applyable, is_false, is_lambda, is_promise } from "../../values/value-guards.js";
 import { type, typeErrorMessage } from "../../membrane/typecheck.js";
 import { attachOffendingValue, CarrierMismatchError } from "../../errors.js";
-import { eqv, structuralEqual } from "../../values/structural-equal.js";
+import { eq, eqv, structuralEqual } from "../../values/structural-equal.js";
 import { asReceiver, exactly, freshBinding, provesArray, to_array } from "../pack-helpers.js";
 import { ANil, nil } from "../../values/primitives/ANil.js";
 import { printValue } from "../../values/print.js";
@@ -152,7 +157,7 @@ function multiListMap(fn: ACallable, lists: readonly SchemeValue[], runCtx: RunC
       ),
     );
   }
-  return maybeThen(settleAll(results), (resolved) => APair.fromArray(CONSTANT_CTX, resolved));
+  return maybeThen(settleAll(results), (resolved) => APair.fromArray(runCtx, resolved));
 }
 
 // mapImpl vs multiListMap differ on improper-list error text: mapImpl's per-arg
@@ -177,7 +182,7 @@ function mapImpl(runCtx: RunContext, fn: ACallable, lists: readonly AListAlike[]
     const args = arrays.map((arr) => arr[i]);
     results.push(call_function(fn, args, { runCtx }));
   }
-  return maybeThen(settleAll(results), (resolved) => APair.fromArray(CONSTANT_CTX, resolved));
+  return maybeThen(settleAll(results), (resolved) => APair.fromArray(runCtx, resolved));
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -304,6 +309,7 @@ export default EnvCapability.define("scheme/lists", {
       },
       (args, runCtx) => {
         const [fn, ...lists] = args;
+        assertNotClojureAnonFnVector(fn);
         if (lists.length === 1) {
           const seq = lists[0];
           const m = asReceiver(seq)?.[tf("map")];
@@ -341,6 +347,7 @@ export default EnvCapability.define("scheme/lists", {
       },
       // Thread `this.runCtx` into mapImpl (not CONSTANT_CTX).
       function (fn, ...lists) {
+        assertNotClojureAnonFnVector(fn);
         const ret = mapImpl(this.runCtx, fn, lists);
         // R7RS unspecified → theVoid on the scheme face.
         if (is_promise(ret)) {
@@ -452,7 +459,11 @@ export default EnvCapability.define("scheme/lists", {
         const last = rest.at(-1);
         invariant(last !== undefined, "apply: requires an argument list as the final argument");
         const spread = listToArray(last);
-        const args = wrapLambdaArgs([...rest.slice(0, -1), ...spread], this.invocation.currentInvocation);
+        const args = wrapLambdaArgs(
+          [...rest.slice(0, -1), ...spread],
+          this.invocation.currentInvocation,
+          this.exceptionHandlers,
+        );
         // Tail position (R7RS §3.5): the evaluator granted `canBounce`, so a lambda callee hands
         // back its body generator for the caller's trampoline instead of nesting a run() per
         // level (which overflowed the host stack at ~20k). The grant is consumed here, not
@@ -553,19 +564,20 @@ export default EnvCapability.define("scheme/lists", {
       },
       function (list) {
         // instanceof ANil (not === nil): Nil clones from provenance stamping must
-        // not fall through to the improper-list alias branch.
-        if (list instanceof ANil) return nil;
+        // not fall through to the improper-list alias branch. Allocate a fresh ANil
+        // (never return `nil` or `list`) to uphold R7RS freshness identity.
+        if (list instanceof ANil) return withInputProvenance(this.runCtx, [list], new ANil());
         if (!(list instanceof APair)) return list;
         TypeError.invariant(!isCircularList(list), "list-copy: circular list");
         // Iterative (a recursive copy overflows the stack on long lists): collect cars,
-        // then cons them back onto the original dangling tail (nil, or an improper tail).
+        // then cons them back onto a fresh ANil or an improper dangling tail.
         const cars: SchemeValue[] = [];
         let tail: SchemeValue = list;
         while (tail instanceof APair) {
           cars.push(tail.car);
           tail = tail.cdr;
         }
-        let copy: SchemeValue = tail instanceof ANil ? nil : tail;
+        let copy: SchemeValue = tail instanceof ANil ? new ANil() : tail;
         for (let i = cars.length - 1; i >= 0; i--) copy = new APair(cars[i], copy);
         return withInputProvenance(this.runCtx, [list], copy);
       },
@@ -573,10 +585,8 @@ export default EnvCapability.define("scheme/lists", {
 
     // R7RS 6.4 search — match arm ∪ z.booleanFalse (no-match sentinel), never match alone.
     memq: symbol.native`memq: first sublist whose car is eq? to obj, else #f`(
-      // obj is z.schemeValue BY DESIGN: eq? is representation-blind ===.
       {
-        input: [z.schemeValue],
-        inputRest: z.pair,
+        input: [z.schemeValue, z.listAlike],
         output: [z.union([z.pair, z.booleanFalse])],
         type: dedent`
           {
@@ -587,9 +597,9 @@ export default EnvCapability.define("scheme/lists", {
       function (obj, list) {
         let current: SchemeValue = list;
         requireListArg("memq", list);
-        TypeError.invariant(!isCircularList(list), "memq: circular list");
+        TypeError.invariant(!(list instanceof APair && isCircularList(list)), "memq: circular list");
         while (current instanceof APair) {
-          if (current.car === obj) return current;
+          if (eq(current.car, obj)) return current;
           current = current.cdr;
         }
         return schemeFalse;
@@ -640,7 +650,7 @@ export default EnvCapability.define("scheme/lists", {
           // cons cells and non-pair entries pass through (R7RS leniency on bare values).
           // Affordance at point of use — does not promote alists to dicts.
           const pair = adoptSpine(current.car);
-          if (pair instanceof APair && pair.car === obj) return pair;
+          if (pair instanceof APair && eq(pair.car, obj)) return pair;
           current = current.cdr;
         }
         return schemeFalse;
@@ -686,22 +696,31 @@ export default EnvCapability.define("scheme/lists", {
         callbackRoles: ["control"],
       },
       function (obj, list, compare) {
-        let current: SchemeValue = list;
+        const current: SchemeValue = list;
         requireListArg("member", list);
         TypeError.invariant(!(list instanceof APair && isCircularList(list)), "member: circular list");
-        while (current instanceof APair) {
-          const hit =
-            compare === undefined
-              ? structuralEqual(obj, current.car)
-              : !is_false(
-                  call_function(compare, [obj, current.car], {
-                    runCtx: this.runCtx,
-                  }),
-                );
-          if (hit) return current;
-          current = current.cdr;
+        if (compare === undefined) {
+          let cursor = current;
+          while (cursor instanceof APair) {
+            if (structuralEqual(obj, cursor.car)) return cursor;
+            cursor = cursor.cdr;
+          }
+          return schemeFalse;
         }
-        return schemeFalse;
+        const step = (node: SchemeValue): MaybePromise<SchemeValue> => {
+          let cursor = node;
+          while (cursor instanceof APair) {
+            const cell = cursor;
+            const matched = applyCallback(compare, [obj, cell.car], this);
+            if (is_promise(matched)) {
+              return matched.then((v) => (is_false(v) ? step(cell.cdr) : cell));
+            }
+            if (!is_false(matched)) return cell;
+            cursor = cell.cdr;
+          }
+          return schemeFalse;
+        };
+        return step(current);
       },
     ),
 
@@ -719,26 +738,35 @@ export default EnvCapability.define("scheme/lists", {
         callbackRoles: ["control"],
       },
       function (obj, alist, compare) {
-        let current: SchemeValue = alist;
+        const current: SchemeValue = alist;
         TypeError.invariant(!(alist instanceof APair && isCircularList(alist)), "assoc: circular list");
         requireListArg("assoc", alist);
-        while (current instanceof APair) {
-          // ENTRY ADOPTION — see assq.
-          const pair = adoptSpine(current.car);
-          if (pair instanceof APair) {
-            const hit =
-              compare === undefined
-                ? structuralEqual(obj, pair.car)
-                : !is_false(
-                    call_function(compare, [obj, pair.car], {
-                      runCtx: this.runCtx,
-                    }),
-                  );
-            if (hit) return pair;
+        if (compare === undefined) {
+          let cursor = current;
+          while (cursor instanceof APair) {
+            const pair = adoptSpine(cursor.car);
+            if (pair instanceof APair && structuralEqual(obj, pair.car)) return pair;
+            cursor = cursor.cdr;
           }
-          current = current.cdr;
+          return schemeFalse;
         }
-        return schemeFalse;
+        const step = (node: SchemeValue): MaybePromise<SchemeValue> => {
+          let cursor = node;
+          while (cursor instanceof APair) {
+            const cell = cursor;
+            const pair = adoptSpine(cell.car);
+            if (pair instanceof APair) {
+              const matched = applyCallback(compare, [obj, pair.car], this);
+              if (is_promise(matched)) {
+                return matched.then((v) => (is_false(v) ? step(cell.cdr) : pair));
+              }
+              if (!is_false(matched)) return pair;
+            }
+            cursor = cell.cdr;
+          }
+          return schemeFalse;
+        };
+        return step(current);
       },
     ),
 
@@ -800,11 +828,11 @@ export default EnvCapability.define("scheme/lists", {
       },
       function (arg) {
         if (arg instanceof ANil) {
-          return nil;
+          return withInputProvenance(this.runCtx, [arg], nil);
         }
         if (arg instanceof APair) {
           const arr = listToArray(arg).toReversed();
-          return arrayToList(this.runCtx, arr);
+          return withInputProvenance(this.runCtx, [arg], arrayToList(this.runCtx, arr));
         }
         throw attachOffendingValue(new TypeError(typeErrorMessage("reverse", type(arg), "array or pair")), arg);
       },

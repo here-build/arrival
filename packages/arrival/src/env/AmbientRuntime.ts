@@ -10,7 +10,7 @@ import { quote } from "../values/values-repr.js";
 import { APair } from "../values/primitives/APair.js";
 import type { RunContext } from "../run/RunContext.js";
 import { unboundVariableError } from "../unbound-variable.js";
-import { RawCrossingError } from "../errors.js";
+import { RawCrossingError, RedefinitionError, type SourceLocation } from "../errors.js";
 import { INTEROP_BOUNDARY } from "../well-known/symbols.js";
 
 export type BindingName = string | symbol | ASymbol | AString;
@@ -22,6 +22,26 @@ export type AmbientValue = SchemeValue | Macro | Syntax | AmbientRuntime | RegEx
 
 function ownProps(obj: object): (string | symbol)[] {
   return [...Object.keys(obj), ...Object.getOwnPropertySymbols(obj)];
+}
+
+/** Module-private tracker for speculative hygiene copies on MERGE frames so a macro
+ *  expanding `(define tmp v)` may shadow-bind its fresh placeholder once while a second
+ *  `(define tmp ...)` in the same expansion still triggers RedefinitionError. */
+const hygienePlaceholders = new WeakMap<AmbientRuntime, Set<symbol>>();
+
+export function markHygienePlaceholders(frame: AmbientRuntime, keys: Iterable<symbol>): void {
+  let set = hygienePlaceholders.get(frame);
+  for (const key of keys) {
+    if (!set) {
+      set = new Set<symbol>();
+      hygienePlaceholders.set(frame, set);
+    }
+    set.add(key);
+  }
+}
+
+export function getHygienePlaceholders(frame: AmbientRuntime): Iterable<symbol> | undefined {
+  return hygienePlaceholders.get(frame);
 }
 
 /** File-local constructor captures — protected ctor is only callable from each class's
@@ -86,6 +106,7 @@ export interface LexicalScopeInternals<E extends AmbientRuntime = AmbientRuntime
  */
 export type EnvWithInternals<T extends AmbientRuntime = AmbientRuntime> = T & {
   bind(name: BindingName, value: AmbientValue): void;
+  bindOnce(name: BindingName, value: AmbientValue, location?: SourceLocation): void;
 };
 export class AmbientRuntime {
   // Outside the AValue/ArrivalError families (interop-access.ts FAMILY RULEs); own stamp.
@@ -93,6 +114,8 @@ export class AmbientRuntime {
   // Module-dup-robust brand for `isAmbientRuntime` — plain STRING key survives Vite HMR
   // multi-instance loads where `instanceof` fails across copies.
   static ["arrival/is-environment"] = true;
+
+  private _sealed = false;
 
   protected constructor(
     // `string | symbol`: merge-frame identity is MERGE (`well-known/symbols.ts`;
@@ -201,6 +224,28 @@ export class AmbientRuntime {
   has(name: string): boolean {
     return Object.hasOwn(this.__env__, name);
   }
+
+  hasOwnBinding(name: BindingName): boolean {
+    const key = name instanceof ASymbol ? name.__name__ : name instanceof AString ? name.valueOf() : name;
+    return Object.hasOwn(this.__env__, key);
+  }
+
+  hasInAncestor(name: BindingName): boolean {
+    const key = name instanceof ASymbol ? name.__name__ : name instanceof AString ? name.valueOf() : name;
+    for (let env = this.__parent__; env !== null; env = env.__parent__) {
+      if (Object.hasOwn(env.__env__, key)) return true;
+    }
+    return false;
+  }
+
+  get sealed(): boolean {
+    return this._sealed;
+  }
+
+  /** Permanently freeze writes into this frame so closures capturing it can never observe later mutation. */
+  seal(): void {
+    this._sealed = true;
+  }
 }
 
 /**
@@ -250,8 +295,18 @@ export class AmbientRuntime {
  *     introspection; see the sanction comment at that file for why rerouting through
  *     `_lookupWithResolvers` would NOT be behavior-identical (audit S3).
  */
+function resolveKey(name: BindingName): string | symbol {
+  if (name instanceof ASymbol) return name.__name__;
+  if (name instanceof AString) return name.valueOf();
+  return name;
+}
+
 function bind(this: AmbientRuntime, name: BindingName, value: AmbientValue): void {
   const keyName = String(name instanceof ASymbol ? name.__name__ : name instanceof AString ? name.valueOf() : name);
+
+  if (this.sealed) {
+    throw new Error(`bind: cannot write "${keyName}" into sealed frame "${String(this.__name__)}"`);
+  }
 
   if (typeof value === "function") {
     throw new TypeError(
@@ -265,19 +320,36 @@ function bind(this: AmbientRuntime, name: BindingName, value: AmbientValue): voi
     );
   }
 
-  let key: string | symbol;
-  if (name instanceof ASymbol) {
-    key = name.__name__;
-  } else if (name instanceof AString) {
-    key = name.valueOf();
-  } else {
-    key = name;
+  this.__env__[resolveKey(name)] = value;
+}
+
+// Single-assignment Scheme `define` write (contrast internal `bind` for host/bake/letrec); both refuse sealed frames.
+function bindOnce(this: AmbientRuntime, name: BindingName, value: AmbientValue, location?: SourceLocation): void {
+  const keyName = String(name instanceof ASymbol ? name.__name__ : name instanceof AString ? name.valueOf() : name);
+  if (this.sealed) {
+    throw new Error(`bindOnce: cannot write "${keyName}" into sealed frame "${String(this.__name__)}"`);
   }
-  this.__env__[key] = value;
+  const key = resolveKey(name);
+  if (Object.hasOwn(this.__env__, key)) {
+    const placeholders = typeof key === "symbol" ? hygienePlaceholders.get(this) : undefined;
+    if (placeholders?.has(key as symbol)) {
+      placeholders.delete(key as symbol);
+    } else {
+      throw new RedefinitionError(keyName, location);
+    }
+  }
+  bind.call(this, name, value);
 }
 
 Object.defineProperty(AmbientRuntime.prototype, "bind", {
   value: bind,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
+Object.defineProperty(AmbientRuntime.prototype, "bindOnce", {
+  value: bindOnce,
   writable: false,
   enumerable: false,
   configurable: false,

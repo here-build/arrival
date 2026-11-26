@@ -93,6 +93,7 @@ describe("V0 pin — barrel surface", () => {
         "jsToScheme",
         "makeCallCtx",
         "parse",
+        "parseSync",
         "symbol",
         "testCallCtx",
         "toJS",
@@ -249,15 +250,19 @@ describe("V8 pin — MONADIC BIRTH (public inheritance dissolved, 2026-07-11)", 
 
   it("LexicalScope.child is the one public frame-birth door — empty child, subtype-preserving (SchemeEnv contract kept)", async () => {
     const session = LexicalScope.fresh("pin-child-session");
+    await exec("(define session-bound 41)", { scope: session });
     const run = session.child("pin-child-run");
     // Born EMPTY: no bindings-record parameter exists; the child frame owns nothing yet.
     expect(run.env.list()).toEqual([]);
     // Subtype-preserving: a SessionScope's child keeps the structural pack-write contract
     // (the per-run capability re-lower consumer, inhuman run-traced, targets child.env).
     expect(typeof (run.env as { registerResolver?: unknown }).registerResolver).toBe("function");
-    // And it chains: a define landing in the SESSION frame resolves from the child scope.
-    await exec("(define session-bound 41)", { scope: session });
+    // And it chains: a define already settled in the SESSION frame resolves from the child scope.
     const [v] = await exec("(+ session-bound 1)", { scope: run });
     expect(v).toBe(42);
+    // Ruling 1a snapshot isolation: later session turns seal into newer child frames and never
+    // mutate an already-forked child scope.
+    await exec("(define later-bound 99)", { scope: session });
+    await expect(exec("later-bound", { scope: run })).rejects.toThrow();
   });
 });

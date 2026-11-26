@@ -104,8 +104,12 @@ function editDistanceAtMost(a: string, b: string, max: number): number {
  * resolved), but the self-exclusion is kept as a cheap invariant for glass callers
  * enumerating a DIFFERENT env than the one that missed.
  */
-export function suggestFromVocabulary(unboundName: string, vocabulary: Iterable<string | symbol>): readonly string[] {
-  const candidates = new Set<string>(SYNTH_NAMES);
+export function suggestFromVocabulary(
+  unboundName: string,
+  vocabulary: Iterable<string | symbol>,
+  opts?: { includeSynth?: boolean },
+): readonly string[] {
+  const candidates = new Set<string>(opts?.includeSynth === false ? [] : SYNTH_NAMES);
   for (const key of vocabulary) {
     if (typeof key !== "string") continue;
     if (key.startsWith("%")) continue;
@@ -145,37 +149,99 @@ export function suggestFromVocabulary(unboundName: string, vocabulary: Iterable<
 
 /** No-file-IO explanation for unbound file/port idioms that have no host door: the
  *  sandbox has no filesystem or port layer by design — a tool's own result already IS
- *  the data; parse it in-program. Live host doors (with-input-from-file, open-input-file,
- *  …) teach via their own `symbol.notImplemented` reason instead. */
-const NO_FILE_IO_HINT =
+ *  the data. Manifold-only parser hints (`(detect-parse s)`, `(parse-json s)`) are
+ *  gated on the caller's actual vocabulary so standalone arrival never suggests an
+ *  unbound procedure. */
+const NO_FILE_IO_MANIFOLD_HINT =
   "there is no file/port IO in this sandbox; the tool's own result is already the data — parse it with (detect-parse s).";
+const NO_FILE_IO_STANDALONE_HINT =
+  "there is no file/port IO in this sandbox — tool results arrive directly as in-memory values.";
+
+interface IdiomRoute {
+  readonly hint: string;
+  readonly code?: string;
+}
 
 /** Exact-name idiom routes: a name with no declaration site, routed to its native form.
  *  ONLY truly-unbound names — if a name is a BASE_PACKS door, drop it from here. */
-const IDIOM_ROUTES: ReadonlyMap<string, string> = new Map([
-  ["require", "the parsers are already bound here — try (parse-json s) or (detect-parse s), not require."],
-  ["read-all", NO_FILE_IO_HINT],
+const IDIOM_ROUTES: ReadonlyMap<string, IdiomRoute> = new Map([
   // Free `,` / `,@` outside quasiquote: the reader always expands them to (unquote …)
   // / (unquote-splicing …); evaluating that as a call looks up the name and hits this
   // door. Not a missing capability — unquote is syntax only inside `` ` ``.
   [
     "unquote",
-    "`,` is R7RS unquote — only legal inside quasiquote (`…`). A free `,x` or `(unquote x)` " +
-      "is evaluated as a call and fails. Scheme lists use spaces, not JS commas: write " +
-      "(list 1 2 3), not (list 1, 2, 3). Inside `[…]` / `{…}` one comma per element " +
-      "boundary is absorbed as a separator (docs/grammar.md §COMMA).",
+    {
+      hint:
+        "`,` is R7RS unquote — only legal inside quasiquote (`…`). A free `,x` or `(unquote x)` " +
+        "is evaluated as a call and fails. Scheme lists use spaces, not JS commas: write " +
+        "(list 1 2 3), not (list 1, 2, 3). Inside `[…]` / `{…}` one comma per element " +
+        "boundary is absorbed as a separator (docs/grammar.md §COMMA).",
+    },
   ],
   [
     "unquote-splicing",
-    "`,@` is R7RS unquote-splicing — only legal inside quasiquote (`…`). Free `,@xs` outside " +
-      "` is evaluated as a call and fails.",
+    {
+      hint:
+        "`,@` is R7RS unquote-splicing — only legal inside quasiquote (`…`). Free `,@xs` outside " +
+        "` is evaluated as a call and fails.",
+    },
+  ],
+  ["fn", { code: "E-POLYGLOT-FN", hint: "Clojure `fn' is not bound — write `(lambda (x) ...)'." }],
+  [
+    "defn",
+    { code: "E-POLYGLOT-DEFN", hint: "Clojure `defn' is not bound — write `(define (name args ...) body ...)'." },
+  ],
+  [
+    "",
+    {
+      code: "E-UNBOUND-JS-OPERATOR",
+      hint: "`||' reads as an empty bar-quoted symbol, not logical OR — write `(or a b)'.",
+    },
+  ],
+  ["&&", { code: "E-UNBOUND-JS-OPERATOR", hint: "`&&' is JS syntax — write `(and a b)'." }],
+  [
+    "===",
+    { code: "E-UNBOUND-JS-OPERATOR", hint: "`===' is JS syntax — write `(equal? a b)' (or `(= a b)' for numbers)." },
+  ],
+  ["!==", { code: "E-UNBOUND-JS-OPERATOR", hint: "`!==' is JS syntax — write `(not (equal? a b))'." }],
+  [
+    "!=",
+    {
+      code: "E-UNBOUND-JS-OPERATOR",
+      hint: "`!=' is JS/Python syntax — write `(not (equal? a b))' (or `(not (= a b))' for numbers).",
+    },
+  ],
+  ["!", { code: "E-UNBOUND-JS-OPERATOR", hint: "`!' is JS negation — write `(not x)'." }],
+  [
+    "t",
+    {
+      code: "E-UNBOUND-CL-T",
+      hint: "Common Lisp `t' is not bound in Scheme — write `#t' for true, or `else' as the final branch of `(cond ...)'.",
+    },
   ],
 ]);
 
 /** Known dead-end idioms (name-exact). `#:name` mints as the keyword `:name` at
  *  `ASymbol` construction (identical to arrival's spelling), so it never reaches
- *  unbound-variable. */
-function idiomRoutingHint(name: string): string | undefined {
+ *  unbound-variable. Parser hints for `require`/`read-all` are vocab-gated so
+ *  standalone runs never recommend unbound manifold helpers. */
+function idiomRoutingHint(name: string, vocabSet: ReadonlySet<string>): IdiomRoute | undefined {
+  if (name === "require") {
+    const parsers = ["parse-json", "detect-parse"].filter((p) => vocabSet.has(p));
+    if (parsers.length > 0) {
+      return {
+        hint: `the parsers are already bound here — try ${parsers.map((p) => `(${p} s)`).join(" or ")}, not require.`,
+      };
+    }
+    return {
+      hint: "there is no `require' or module import in this sandbox — all available primitives and tools are already bound directly in scope.",
+    };
+  }
+  if (name === "read-all") {
+    return {
+      hint: vocabSet.has("detect-parse") ? NO_FILE_IO_MANIFOLD_HINT : NO_FILE_IO_STANDALONE_HINT,
+    };
+  }
   return IDIOM_ROUTES.get(name);
 }
 
@@ -196,7 +262,22 @@ function idiomRoutingHint(name: string): string | undefined {
  * of sniffing the SHAPE of `.message`.
  */
 export function unboundVariableError(name: string, vocabulary: Iterable<string | symbol> = []): UnboundVariableError {
-  const routingHint = idiomRoutingHint(name);
-  if (routingHint !== undefined) return new UnboundVariableError(name, [], routingHint);
-  return new UnboundVariableError(name, suggestFromVocabulary(name, vocabulary));
+  const vocabList: (string | symbol)[] = [];
+  const vocabStrings = new Set<string>();
+  for (const key of vocabulary) {
+    vocabList.push(key);
+    if (typeof key === "string") vocabStrings.add(key);
+  }
+  const route = idiomRoutingHint(name, vocabStrings);
+  if (route !== undefined) return new UnboundVariableError(name, [], route.hint, route.code);
+  if (name.startsWith("@") && name.length > 1) {
+    const target = name.slice(1);
+    return new UnboundVariableError(
+      name,
+      [],
+      `\`${name}' looks like Clojure @deref — in Arrival, \`@' is the dict/field accessor function: write (@ ${target} :key) or (:key ${target}).`,
+      "E-UNBOUND-AT-DEREF",
+    );
+  }
+  return new UnboundVariableError(name, suggestFromVocabulary(name, vocabList));
 }

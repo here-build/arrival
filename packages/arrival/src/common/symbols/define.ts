@@ -19,6 +19,7 @@ import {
   type Contract,
   type DefineSymbolDef,
   type DefineSyntaxSymbolDef,
+  type MetadataRecord,
   type RestSpec,
   type VectorSpec,
 } from "./_bake.js";
@@ -74,7 +75,14 @@ export function define(tpl: TemplateStringsArray, ...sub: unknown[]): DefineFact
       declaredProvenance: procedureContract?.provenance,
       type: procedureContract?.type,
       preludeOnly: procedureContract?.preludeOnly,
+      requiresConfig: procedureContract?.requiresConfig,
       validate: opts.validate !== false,
+      cacheClass: procedureContract?.cacheClass,
+      callbackRoles: procedureContract?.callbackRoles,
+      declaredCallbackRoles: procedureContract?.callbackRoles,
+      emit: procedureContract?.emit,
+      narrows: procedureContract?.narrows,
+      refPolicy: procedureContract?.refPolicy,
       // Extension bag — data only; dynamic fields resolve at read time.
       metadata: opts.metadata,
     };
@@ -86,12 +94,23 @@ export function define(tpl: TemplateStringsArray, ...sub: unknown[]): DefineFact
  *  Contract-free; carries ternary macroAttribute. bodyString is a lambda over fexpr formals. */
 export function defineSyntax(tpl: TemplateStringsArray, ...sub: unknown[]) {
   const { name, doc } = parseNameDoc(tpl, sub);
-  return (body: string, opts: { macroAttribute?: "opaque" | "expression" | "binder" } = {}): DefineSyntaxSymbolDef => ({
+  return (
+    body: string,
+    opts: {
+      macroAttribute?: "opaque" | "expression" | "binder";
+      hygienic?: readonly string[];
+      preludeOnly?: boolean;
+      metadata?: MetadataRecord;
+    } = {},
+  ): DefineSyntaxSymbolDef => ({
     kind: "define-syntax",
     name,
     doc,
     body,
     // "opaque" default — under-report, never guess: unaudited macro contributes nothing to FV buckets.
     macroAttribute: opts.macroAttribute ?? "opaque",
+    ...(opts.hygienic === undefined ? {} : { hygienic: opts.hygienic }),
+    ...(opts.preludeOnly === undefined ? {} : { preludeOnly: opts.preludeOnly }),
+    ...(opts.metadata === undefined ? {} : { metadata: opts.metadata }),
   });
 }

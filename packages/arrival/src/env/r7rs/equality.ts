@@ -25,7 +25,7 @@ import { AJSArray } from "../../membrane/AJSArray.js";
 import { strictGate } from "../../errors.js";
 import dedent from "dedent";
 import { withContractFields } from "../../common/symbols/_bake.js";
-import { ABool, schemeFalse, schemeTrue } from "../../values/primitives/ABool.js";
+import { ABool } from "../../values/primitives/ABool.js";
 import { AJSObject } from "../../membrane/AJSObject.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
@@ -37,7 +37,7 @@ import { is_callable, is_macro } from "../../eval/guards.js";
 import { ANil } from "../../values/primitives/ANil.js";
 import { AString } from "../../values/primitives/AString.js";
 import { APair, isCircularList } from "../../values/primitives/APair.js";
-import { schemeBool as bool, mintVerdict, stringValue, withInputProvenance } from "../../values/op-helpers.js";
+import { mintVerdict, stringValue, withInputProvenance } from "../../values/op-helpers.js";
 import { printValue } from "../../values/print.js";
 import { SchemeValue } from "../../values/types.js";
 // TYPE-ONLY import of the compiler-facing Contract.emit surface.
@@ -113,7 +113,7 @@ export default EnvCapability.define("scheme/equality", {
       // z.boolean would reject the raw half. Output is always ABool flyweight.
       { input: [], inputRest: z.schemeValue, output: [z.boolean] },
       function (...bools) {
-        if (bools.length < 2) return schemeTrue;
+        if (bools.length < 2) return mintVerdict(this.runCtx, bools, true);
         // Representation-blind: raw JS boolean OR boxed ABool (rosetta membrane).
         const unwrap = (b: SchemeValue): boolean | undefined => {
           if (typeof b === "boolean") return b;
@@ -121,8 +121,12 @@ export default EnvCapability.define("scheme/equality", {
           return undefined;
         };
         const first = unwrap(bools[0]);
-        if (first === undefined) return schemeFalse;
-        return new ABool(bools.every((b) => unwrap(b) === first));
+        if (first === undefined) return mintVerdict(this.runCtx, bools, false);
+        return mintVerdict(
+          this.runCtx,
+          bools,
+          bools.every((b) => unwrap(b) === first),
+        );
       },
     ),
 
@@ -130,11 +134,15 @@ export default EnvCapability.define("scheme/equality", {
     "symbol=?": symbol.native`symbol=?: typed equivalence over symbols`(
       { input: [z.symbol, z.symbol], inputRest: z.symbol, output: [z.boolean] },
       function (...syms) {
-        if (syms.length < 2) return schemeTrue;
+        if (syms.length < 2) return mintVerdict(this.runCtx, syms, true);
         const first = syms[0];
-        if (!(first instanceof ASymbol)) return schemeFalse;
+        if (!(first instanceof ASymbol)) return mintVerdict(this.runCtx, syms, false);
         const firstName = first.__name__;
-        return new ABool(syms.every((s) => s instanceof ASymbol && s.__name__ === firstName));
+        return mintVerdict(
+          this.runCtx,
+          syms,
+          syms.every((s) => s instanceof ASymbol && s.__name__ === firstName),
+        );
       },
     ),
 
@@ -172,7 +180,7 @@ export default EnvCapability.define("scheme/equality", {
       },
       // Callable excluding macros — includes membrane SchemeJSFunction (typeof "object").
       function (obj) {
-        return new ABool(is_callable(obj) && !is_macro(obj));
+        return mintVerdict(this.runCtx, [obj], is_callable(obj) && !is_macro(obj));
       },
     ),
 
@@ -180,7 +188,7 @@ export default EnvCapability.define("scheme/equality", {
     repr: symbol.native`repr: render a value to its external representation string`(
       { input: [z.schemeValue], output: [z.string] },
       function (obj) {
-        return new AString(printValue(obj));
+        return withInputProvenance(this.runCtx, [obj], new AString(printValue(obj)));
       },
     ),
 
@@ -212,7 +220,7 @@ export default EnvCapability.define("scheme/equality", {
     not: symbol.native`not: #t iff value is #f (the only scheme-falsy)`(
       { input: [z.schemeValue], output: [z.boolean], emit: notEmitRule },
       function (value) {
-        return bool(is_false(value));
+        return mintVerdict(this.runCtx, [value], is_false(value));
       },
     ),
 
@@ -232,7 +240,7 @@ export default EnvCapability.define("scheme/equality", {
         `,
       },
       function (obj) {
-        return bool(obj instanceof AString);
+        return mintVerdict(this.runCtx, [obj], obj instanceof AString);
       },
     ),
 
@@ -284,16 +292,16 @@ export default EnvCapability.define("scheme/equality", {
       // exists to express — the cost of the loose answer is one value reading #t to both
       // `null?` and `vector?`, and strict declines to pay it.
       function (obj) {
-        if (obj instanceof ANil) return bool(true);
+        if (obj instanceof ANil) return mintVerdict(this.runCtx, [obj], true);
         if (obj instanceof AJSArray && obj.source.length === 0) {
           strictGate(this.runCtx, {
             op: "null?",
             rule: "an empty borrowed JSON array is a VECTOR, and `null?` holds only of the empty LIST",
             alternative: "test `(vector? x)` / `(= 0 (vector-length x))`, or adopt the list chart first",
           });
-          return bool(true);
+          return mintVerdict(this.runCtx, [obj], true);
         }
-        return bool(false);
+        return mintVerdict(this.runCtx, [obj], false);
       },
     ),
     // Clojure / polyglot spelling — same empty-list test as null? (arrival's nil ≡ '()).
@@ -314,7 +322,7 @@ export default EnvCapability.define("scheme/equality", {
       },
       // harvest `type:` is the dual boolean guard
       function (obj) {
-        return bool(obj instanceof ABool);
+        return mintVerdict(this.runCtx, [obj], obj instanceof ABool);
       },
     ),
 
@@ -350,7 +358,7 @@ export default EnvCapability.define("scheme/equality", {
         `,
         },
         function (obj) {
-          return new ABool(obj instanceof AJSObject || obj instanceof ADict);
+          return mintVerdict(this.runCtx, [obj], obj instanceof AJSObject || obj instanceof ADict);
         },
       ),
 
@@ -369,18 +377,18 @@ export default EnvCapability.define("scheme/equality", {
       // (have_cycles below only catches reader #0= cycles).
       function (obj) {
         if (obj instanceof APair && isCircularList(obj)) {
-          return schemeFalse;
+          return mintVerdict(this.runCtx, [obj], false);
         }
         let node: unknown = obj;
         while (true) {
           if (node instanceof ANil) {
-            return schemeTrue;
+            return mintVerdict(this.runCtx, [obj], true);
           }
           if (!(node instanceof APair)) {
-            return schemeFalse;
+            return mintVerdict(this.runCtx, [obj], false);
           }
           if (node.have_cycles("cdr")) {
-            return schemeFalse;
+            return mintVerdict(this.runCtx, [obj], false);
           }
           node = node.cdr;
         }
