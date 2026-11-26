@@ -36,8 +36,17 @@
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { APair } from "../values/primitives/APair.js";
 import { AValue } from "../values/primitives/AValue.js";
+import { AVector } from "../values/primitives/AVector.js";
 import type { ProvenanceRole } from "../common/symbols/_bake.js";
-import { bindingEntries, clauseElements, literalElements } from "./surface.js";
+import {
+  bindingEntries,
+  chain,
+  clauseElements,
+  isSymbol,
+  literalElements,
+  symSourceName,
+  walkQuasi,
+} from "./surface.js";
 
 /** Exhaustiveness helper for LineageNode walkers — shared by sibling modules. */
 export function assertNever(x: never): never {
@@ -112,6 +121,7 @@ export interface Classifier {
 }
 
 function opName(x: unknown): string {
+  if (isSymbol(x)) return symSourceName(x);
   const v = (x as { valueOf?: () => unknown })?.valueOf?.();
   return typeof v === "string" || typeof v === "symbol" ? String(v) : String(x);
 }
@@ -120,14 +130,11 @@ function opName(x: unknown): string {
  * Special forms `classify` models by shape (switch in classify). Live env
  * resolves them as SPECIAL_FORMS macros — consumers that skip "macro heads" must
  * EXCLUDE these. Keep this set lock-step with that switch.
- *
- * Not exhaustive over SPECIAL_FORMS: unmodeled heads (`case`/`while`/`quasiquote`/…)
- * fall through as applications (mis-modeled by shape). `do` → `binder{cycles:true}`
- * via `classifyDo`.
  */
 export const CLASSIFIED_SPECIAL_FORMS: ReadonlySet<string> = new Set([
   "if",
   "cond",
+  "case",
   "let",
   "let*",
   "letrec",
@@ -139,7 +146,11 @@ export const CLASSIFIED_SPECIAL_FORMS: ReadonlySet<string> = new Set([
   "or",
   "lambda",
   "quote",
+  "quasiquote",
+  "try",
+  "guard",
   "do",
+  "while",
 ]);
 
 const isSym = (x: unknown, name: string): boolean => x instanceof ASymbol && opName(x) === name;
@@ -220,6 +231,12 @@ function memberRead(head: unknown, args: unknown[]): { step: PathStep; argExpr: 
  *  it as an element leaf over-approximates (never under) what flows in. */
 function lambdaParams(formals: unknown): string[] {
   const out: string[] = [];
+  if (formals instanceof AVector && formals.evalElements) {
+    for (const el of formals.__vector__) {
+      if (el instanceof ASymbol) out.push(opName(el));
+    }
+    return out;
+  }
   let n: unknown = formals;
   while (n instanceof APair) {
     if (n.car instanceof ASymbol) out.push(opName(n.car));
@@ -275,6 +292,116 @@ const NO_SUBST: Subst = Object.freeze(
   }),
 );
 
+function inlineLineage(node: LineageNode, bindings: ReadonlyMap<string, LineageNode>): LineageNode {
+  if (bindings.size === 0) return node;
+  switch (node.kind) {
+    case "literal":
+    case "source":
+      return node;
+    case "leaf":
+      return bindings.get(node.slot) ?? node;
+    case "closure": {
+      const inner = new Map(bindings);
+      for (const p of node.params) inner.delete(p);
+      return inner.size === 0 ? node : { kind: "closure", params: node.params, body: inlineLineage(node.body, inner) };
+    }
+    case "pipe":
+    case "transparent":
+    case "field":
+      return { ...node, child: inlineLineage(node.child, bindings) };
+    case "fan":
+      return {
+        ...node,
+        source: inlineLineage(node.source, bindings),
+        ...(node.template ? { template: inlineLineage(node.template, bindings) } : {}),
+      };
+    case "mux":
+      return {
+        ...node,
+        selector: inlineLineage(node.selector, bindings),
+        arms: node.arms.map((arm) => inlineLineage(arm, bindings)),
+      };
+    case "merge":
+    case "opaque":
+    case "sink":
+    case "binder":
+      return { ...node, children: node.children.map((ch) => inlineLineage(ch, bindings)) };
+    default:
+      return assertNever(node);
+  }
+}
+
+function applyLineage(callee: LineageNode, args: readonly LineageNode[], op: string): LineageNode {
+  if (callee.kind === "closure") {
+    const bindings = new Map<string, LineageNode>();
+    const count = callee.params.length;
+    for (let i = 0; i < count; i++) {
+      const p = callee.params[i]!;
+      if (i === count - 1 && args.length > count) {
+        bindings.set(p, combine(op, args.slice(i)));
+      } else {
+        bindings.set(p, args[i] ?? { kind: "literal" });
+      }
+    }
+    return inlineLineage(callee.body, bindings);
+  }
+  return combine(op, [callee, ...args]);
+}
+
+function classifySpecialForm(
+  form: string,
+  ast: APair<any, any>,
+  rest: unknown,
+  c: Classifier,
+  subst: Subst,
+): LineageNode | undefined {
+  switch (form) {
+    case "if":
+      return classifyIf(rest, c, subst);
+    case "cond":
+      return classifyCond(rest, c, subst);
+    case "case":
+      return classifyCase(rest, c, subst);
+    case "let":
+    case "let*":
+    case "letrec":
+    case "letrec*":
+      return classifyLet(rest, c, subst, form);
+    case "begin":
+      return classifyBegin(rest, c, subst);
+    case "when":
+    case "unless":
+      return classifyGuardedBody(rest, c, subst, form);
+    case "and":
+    case "or":
+      return combine(
+        form,
+        operands(ast).map((a) => classify(a, c, subst)),
+      );
+    case "lambda": {
+      if (!(rest instanceof APair)) return { kind: "literal" };
+      const params = lambdaParams(rest.car);
+      const extended = new Map(subst);
+      for (const p of params) extended.set(p, { kind: "leaf", slot: p });
+      return { kind: "closure", params, body: classifyBegin(rest.cdr, c, extended) };
+    }
+    case "quote":
+      return { kind: "literal" };
+    case "quasiquote":
+      return classifyQuasiquote(rest, c, subst);
+    case "try":
+      return classifyTry(rest, c, subst);
+    case "guard":
+      return classifyGuard(rest, c, subst);
+    case "do":
+      return classifyDo(rest, c, subst);
+    case "while":
+      return classifyWhile(rest, c, subst);
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Static lineage skeleton from AST — no evaluation. Pipe/merge by bearing-operand
  * count; special forms by shape (file header). Optional `subst` seeds let
@@ -298,52 +425,28 @@ export function classify(ast: unknown, c: Classifier, subst: Subst = NO_SUBST): 
     return subst.get(slot) ?? { kind: "leaf", slot };
   }
 
-  const head = (ast as APair<any, any>).car;
+  const pairAst = ast as APair<any, any>;
+  const head = pairAst.car;
 
   if (head instanceof ASymbol) {
     const form = opName(head);
-    const rest = (ast as APair<any, any>).cdr;
-    switch (form) {
-      case "if":
-        return classifyIf(rest, c, subst);
-      case "cond":
-        return classifyCond(rest, c, subst);
-      case "let":
-      case "let*":
-      case "letrec":
-      case "letrec*":
-        return classifyLet(rest, c, subst, form !== "let");
-      case "begin":
-        return classifyBegin(rest, c, subst);
-      case "when":
-      case "unless":
-        return classifyGuardedBody(rest, c, subst, form);
-      case "and":
-      case "or":
-        // Value-select: union of operand cones, no predicate-taint.
-        return combine(
-          form,
-          operands(ast as APair<any, any>).map((a) => classify(a, c, subst)),
-        );
-      case "lambda": {
-        if (!(rest instanceof APair)) return { kind: "literal" };
-        const params = lambdaParams(rest.car);
-        const extended = new Map(subst);
-        for (const p of params) extended.set(p, { kind: "leaf", slot: p });
-        return { kind: "closure", params, body: classifyBegin(rest.cdr, c, extended) };
-      }
-      case "quote":
-        return { kind: "literal" };
-      case "do":
-        return classifyDo(rest, c, subst);
-      default:
-        break;
+    if (!subst.has(form)) {
+      const special = classifySpecialForm(form, pairAst, pairAst.cdr, c, subst);
+      if (special !== undefined) return special;
     }
   }
 
-  // Application. Computed operator `((f a) b)` stringifies via opName (HOF hole).
+  // Application. Computed operator `((f a) b)` or let-bound closure/var resolves first.
   const op = opName(head);
-  const args = operands(ast as APair<any, any>);
+  const args = operands(pairAst);
+  const argNodes = () => args.map((a) => classify(a, c, subst));
+
+  if (!(head instanceof ASymbol)) {
+    return applyLineage(classify(head, c, subst), argNodes(), op);
+  }
+  if (subst.has(op)) {
+    return applyLineage(subst.get(op)!, argNodes(), op);
+  }
 
   // Where-provenance before role dispatch so projection heads aren't pure ops.
   // cdr/cadr/rest stay pipes (over-approx — consumers pin keyword/car/index only).
@@ -372,46 +475,42 @@ export function classify(ast: unknown, c: Classifier, subst: Subst = NO_SUBST): 
     const fanOp = opName(fn);
     const lengthPreserving = op === "map" || op === "vector-map";
     const template = classifyFanTemplate(fn, c, subst);
+    const sourceNodes = args.slice(1).map((a) => classify(a, c, subst));
+    const source = sourceNodes.length === 1 ? sourceNodes[0]! : combine(op, sourceNodes);
     return {
       kind: "fan",
       op: fanOp,
       introduces: c.roleOf(fanOp) === "source",
       lengthPreserving,
-      source: classify(args[1], c, subst),
+      source,
       // eslint-disable-next-line unicorn/no-negated-condition -- omit template when the fan has none
       ...(template !== undefined ? { template } : {}),
     };
   }
 
   if (role === "sink") {
-    const children = args.map((a) => classify(a, c, subst)).filter(isProvBearing);
+    const children = argNodes().filter(isProvBearing);
     return { kind: "sink", op, children };
   }
 
   if (role === "transparent") {
-    const combined = combine(
-      op,
-      args.map((a) => classify(a, c, subst)),
-    );
+    const combined = combine(op, argNodes());
     return isProvBearing(combined) ? { kind: "transparent", op, child: combined } : combined;
   }
 
   if (role === "loop") {
     // Same binder shape as named-let / do special forms.
-    const children = args.map((a) => classify(a, c, subst)).filter(isProvBearing);
+    const children = argNodes().filter(isProvBearing);
     return { kind: "binder", op, cycles: true, children };
   }
 
   if (role === "opaque") {
-    const children = args.map((a) => classify(a, c, subst)).filter(isProvBearing);
+    const children = argNodes().filter(isProvBearing);
     return { kind: "opaque", op, children };
   }
 
   // pipe or undefined → pure-application default.
-  return combine(
-    op,
-    args.map((a) => classify(a, c, subst)),
-  );
+  return combine(op, argNodes());
 }
 
 function classifyIf(rest: unknown, c: Classifier, subst: Subst): LineageNode {
@@ -449,7 +548,7 @@ function classifyCond(rest: unknown, c: Classifier, subst: Subst): LineageNode {
     const test = parts[0];
     const body = parts.slice(1);
 
-    if (isSym(test, "else")) {
+    if ((!subst.has("else") && isSym(test, "else")) || isSym(test, ":else")) {
       arms.push(classifyBody(body, c, subst)); // else: no selector, the body is the value
       continue;
     }
@@ -457,11 +556,9 @@ function classifyCond(rest: unknown, c: Classifier, subst: Subst): LineageNode {
     const testNode = classify(test, c, subst);
     tests.push(testNode);
 
-    if (body.length > 0 && isSym(body[0], "=>")) {
-      // (test => proc): arm value is (proc test) — proc's operand cone unioned
-      // with the test cone (the test value flows into the arm).
+    if (body.length > 0 && !subst.has("=>") && isSym(body[0], "=>")) {
       const procNode = body.length > 1 ? classify(body[1], c, subst) : ({ kind: "literal" } as LineageNode);
-      arms.push(combine("=>", [procNode, testNode]));
+      arms.push(applyLineage(procNode, [testNode], "=>"));
     } else if (body.length > 0) {
       arms.push(classifyBody(body, c, subst));
     } else {
@@ -471,88 +568,205 @@ function classifyCond(rest: unknown, c: Classifier, subst: Subst): LineageNode {
   return { kind: "mux", op: "cond", selector: combine("cond", tests), arms };
 }
 
+function classifyCase(rest: unknown, c: Classifier, subst: Subst): LineageNode {
+  if (!(rest instanceof APair)) return { kind: "literal" };
+  const keyNode = classify(rest.car, c, subst);
+  const arms: LineageNode[] = [];
+  let node: unknown = rest.cdr;
+  while (node instanceof APair) {
+    const parts = clauseElements(node.car);
+    node = node.cdr;
+    if (parts === undefined || parts.length === 0) continue;
+    const body = parts.slice(1);
+    if (body.length === 0) continue;
+    if (!subst.has("=>") && isSym(body[0], "=>")) {
+      const procNode = body.length > 1 ? classify(body[1], c, subst) : ({ kind: "literal" } as LineageNode);
+      arms.push(applyLineage(procNode, [keyNode], "=>"));
+    } else {
+      arms.push(classifyBody(body, c, subst));
+    }
+  }
+  return { kind: "mux", op: "case", selector: keyNode, arms };
+}
+
+function classifyQuasiquote(rest: unknown, c: Classifier, subst: Subst): LineageNode {
+  if (!(rest instanceof APair)) return { kind: "literal" };
+  const holes: LineageNode[] = [];
+  walkQuasi(rest.car, 1, (expr) => holes.push(classify(expr, c, subst)));
+  return combine("quasiquote", holes);
+}
+
+function classifyTry(rest: unknown, c: Classifier, subst: Subst): LineageNode {
+  if (!(rest instanceof APair)) return { kind: "literal" };
+  const bodyForms: unknown[] = [];
+  const arms: LineageNode[] = [];
+  let node: unknown = rest;
+  while (node instanceof APair) {
+    const item = node.car;
+    node = node.cdr;
+    if (item instanceof APair && isSym(item.car, "catch") && !subst.has("catch") && item.cdr instanceof APair) {
+      const varSpec = item.cdr.car;
+      const catchSubst = new Map(subst);
+      if (varSpec instanceof APair && varSpec.car instanceof ASymbol) {
+        const varName = opName(varSpec.car);
+        catchSubst.set(varName, { kind: "leaf", slot: varName });
+      }
+      arms.push(classifyBegin(item.cdr.cdr, c, catchSubst));
+    } else if (item instanceof APair && isSym(item.car, "finally") && !subst.has("finally")) {
+      for (const f of chain(item.cdr)) arms.push(classify(f, c, subst));
+    } else {
+      bodyForms.push(item);
+    }
+  }
+  return { kind: "mux", op: "try", selector: classifyBody(bodyForms, c, subst), arms };
+}
+
+function classifyGuard(rest: unknown, c: Classifier, subst: Subst): LineageNode {
+  if (!(rest instanceof APair)) return { kind: "literal" };
+  const spec = rest.car;
+  let condNode: LineageNode = { kind: "literal" };
+  if (spec instanceof APair) {
+    const clauseSubst = new Map(subst);
+    if (spec.car instanceof ASymbol) {
+      const varName = opName(spec.car);
+      clauseSubst.set(varName, { kind: "leaf", slot: varName });
+    }
+    condNode = classifyCond(spec.cdr, c, clauseSubst);
+  }
+  const bodyNode = classifyBegin(rest.cdr, c, subst);
+  const arms = condNode.kind === "mux" ? [bodyNode, ...condNode.arms] : [bodyNode];
+  const selector = condNode.kind === "mux" ? condNode.selector : condNode;
+  return { kind: "mux", op: "guard", selector, arms };
+}
+
+function classifyWhile(rest: unknown, c: Classifier, subst: Subst): LineageNode {
+  const children = chain(rest)
+    .map((form) => classify(form, c, subst))
+    .filter(isProvBearing);
+  return { kind: "binder", op: "while", cycles: true, children };
+}
+
 /**
  * Let-family TRANSPARENT: body under subst name → classify(RHS). Sequential forms
- * thread left-to-right. Named let → `binder{cycles:true}` over RHSs+body (same
- * shape as `do`).
+ * thread left-to-right; `letrec`/`letrec*` pre-shadow all bound names; named let →
+ * `binder{cycles:true}` over outer RHSs + shadowed body.
  */
-function classifyLet(rest: unknown, c: Classifier, subst: Subst, sequential: boolean): LineageNode {
+function classifyLet(
+  rest: unknown,
+  c: Classifier,
+  subst: Subst,
+  form: "let" | "let*" | "letrec" | "letrec*",
+): LineageNode {
   if (!(rest instanceof APair)) return { kind: "literal" };
 
-  // Named let: (let name (bindings) body…) — recursion ⇒ a cyclic binder (not
-  // transparently inlineable, but a genuine loop shape, not opaque).
-  if (rest.car instanceof ASymbol) {
+  if (form === "let" && rest.car instanceof ASymbol) {
+    const loopName = opName(rest.car);
     const afterName = rest.cdr;
     if (!(afterName instanceof APair)) return { kind: "literal" };
-    const rhss = bindingEntries(afterName.car).map((b) =>
+    const entries = bindingEntries(afterName.car);
+    const rhss = entries.map((b) =>
       b.rest.length > 0 ? classify(b.rest[0], c, subst) : ({ kind: "literal" } as LineageNode),
     );
-    const body = classifyBegin(afterName.cdr, c, subst);
+    const bodySubst = new Map(subst);
+    bodySubst.set(loopName, { kind: "leaf", slot: loopName });
+    for (const b of entries) {
+      const bName = opName(b.symbol);
+      bodySubst.set(bName, { kind: "leaf", slot: bName });
+    }
+    const body = classifyBegin(afterName.cdr, c, bodySubst);
     return { kind: "binder", op: "named-let", cycles: true, children: [...rhss, body].filter(isProvBearing) };
   }
 
   const bindings = rest.car;
   const body = rest.cdr;
+  const entries = bindingEntries(bindings);
+  const sequential = form !== "let";
+  const isRec = form === "letrec" || form === "letrec*";
 
-  // Build the substitution: leaf-slot ← classify(RHS). `let` classifies every
-  // RHS in the OUTER subst (parallel); `let*`/`letrec` extend as they go.
-  const sequentialSubst = new Map(subst);
+  const workingSubst = new Map(subst);
+  if (isRec) {
+    for (const entry of entries) {
+      const name = opName(entry.symbol);
+      workingSubst.set(name, { kind: "leaf", slot: name });
+    }
+  }
   const parallelOuterSubst = subst;
-  for (const entry of bindingEntries(bindings)) {
-    const rhsSubst = sequential ? sequentialSubst : parallelOuterSubst;
+  for (const entry of entries) {
+    const rhsSubst = sequential ? workingSubst : parallelOuterSubst;
     const rhsNode =
       entry.rest.length === 0 ? ({ kind: "literal" } as LineageNode) : classify(entry.rest[0], c, rhsSubst);
-    sequentialSubst.set(entry.name, rhsNode);
+    workingSubst.set(opName(entry.symbol), rhsNode);
   }
 
-  return classifyBegin(body, c, sequentialSubst);
+  return classifyBegin(body, c, workingSubst);
 }
 
 /**
- * `(do …)` → `binder{cycles:true}`: steps read prior iteration vars (back-edge).
- * Conservative barrier — classify every init/step/test/result/body, flat union.
- * deferred: per-iteration attribution / real backedge topology.
- *
- * Bracket bindings/clauses are read via `surface.ts` (normalizeBindings /
- * normalizeClause twins). `case`/`while`/… stay unmodeled by shape.
+ * `(do …)` → `binder{cycles:true}`: inits run in outer subst; steps, exit clause,
+ * and body run under shadowed iteration bindings.
  */
 function classifyDo(rest: unknown, c: Classifier, subst: Subst): LineageNode {
   if (!(rest instanceof APair)) return { kind: "literal" };
   const children: LineageNode[] = [];
+  const entries = bindingEntries(rest.car, false);
+  const loopSubst = new Map(subst);
 
-  // Bracket entries `[var init step?]` read like paren ones (normalizeBindings' twin).
-  for (const entry of bindingEntries(rest.car, false)) {
-    for (const form of entry.rest) children.push(classify(form, c, subst));
+  for (const entry of entries) {
+    const bName = opName(entry.symbol);
+    loopSubst.set(bName, { kind: "leaf", slot: bName });
+    if (entry.rest.length > 0) children.push(classify(entry.rest[0], c, subst));
+  }
+  for (const entry of entries) {
+    for (const stepForm of entry.rest.slice(1)) children.push(classify(stepForm, c, loopSubst));
   }
 
-  // (test result…) body… — the test/result clause, then the per-iteration commands.
   const afterBindings = rest.cdr;
   if (afterBindings instanceof APair) {
-    for (const form of clauseElements(afterBindings.car) ?? []) children.push(classify(form, c, subst));
-    let bodyNode: unknown = afterBindings.cdr;
-    while (bodyNode instanceof APair) {
-      children.push(classify(bodyNode.car, c, subst));
-      bodyNode = bodyNode.cdr;
-    }
+    for (const form of clauseElements(afterBindings.car) ?? []) children.push(classify(form, c, loopSubst));
+    for (const form of chain(afterBindings.cdr)) children.push(classify(form, c, loopSubst));
   }
 
   return { kind: "binder", op: "do", cycles: true, children: children.filter(isProvBearing) };
 }
 
-/** `(begin e…)` — pass-through of the LAST expression (earlier values dropped). */
-function classifyBegin(body: unknown, c: Classifier, subst: Subst): LineageNode {
-  let last: unknown;
-  let n: unknown = body;
-  while (n instanceof APair) {
-    last = n.car;
-    n = n.cdr;
+function extendSubstWithDefine(form: unknown, c: Classifier, subst: Subst): Subst {
+  if (!(form instanceof APair) || !isSym(form.car, "define") || subst.has("define") || !(form.cdr instanceof APair)) {
+    return subst;
   }
-  return last === undefined ? { kind: "literal" } : classify(last, c, subst);
+  const defTarget = form.cdr.car;
+  if (defTarget instanceof ASymbol) {
+    const name = opName(defTarget);
+    const rhsNode = classifyBody(chain(form.cdr.cdr), c, subst);
+    const next = new Map(subst);
+    next.set(name, rhsNode);
+    return next;
+  }
+  if (defTarget instanceof APair && defTarget.car instanceof ASymbol) {
+    const name = opName(defTarget.car);
+    const params = lambdaParams(defTarget.cdr);
+    const bodyEnv = new Map(subst);
+    bodyEnv.set(name, { kind: "leaf", slot: name });
+    for (const p of params) bodyEnv.set(p, { kind: "leaf", slot: p });
+    const next = new Map(subst);
+    next.set(name, { kind: "closure", params, body: classifyBegin(form.cdr.cdr, c, bodyEnv) });
+    return next;
+  }
+  return subst;
+}
+
+/** `(begin e…)` — internal defines extend `subst`, returning last expression's lineage. */
+function classifyBegin(body: unknown, c: Classifier, subst: Subst): LineageNode {
+  return classifyBody(chain(body), c, subst);
 }
 
 /** `classifyBegin` over an already-split body list. */
 function classifyBody(body: readonly unknown[], c: Classifier, subst: Subst): LineageNode {
-  return body.length === 0 ? { kind: "literal" } : classify(body.at(-1), c, subst);
+  if (body.length === 0) return { kind: "literal" };
+  let curSubst = subst;
+  for (let i = 0; i < body.length - 1; i++) {
+    curSubst = extendSubstWithDefine(body[i], c, curSubst);
+  }
+  return classify(body[body.length - 1], c, curSubst);
 }
 
 /** Runtime bindings: a slot/source name → the provenance ids it carries. */

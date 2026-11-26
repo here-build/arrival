@@ -696,8 +696,10 @@ describe("V4 — cone-traversal termination over cyclic binder nodes (§1; Q8a�
       "them — a loop-heavy program never emits a record with no template (Q8a′ is a " +
       "HARD gate before Q11a for exactly this reason)",
     async () => {
-      const forms = await parse("(emit! (let loop ((i 0)) (if (> i 3) i (loop (+ i 1)))))");
-      const C: Classifier = { roleOf: (op) => (op === "emit!" ? "sink" : undefined) };
+      const forms = await parse("(emit! (let loop ((i 0)) (if (> i 3) (fetch-item i) (loop (+ i 1)))))");
+      const C: Classifier = {
+        roleOf: (op) => (op === "emit!" ? "sink" : op === "fetch-item" ? "source" : undefined),
+      };
       const p = buildWireframe(forms, { classifier: C, isBaseName: (n) => ["+", ">"].includes(n) });
       const binder = p.main.nodes.find((n) => n.kind === "binder");
       expect(binder).toBeDefined();

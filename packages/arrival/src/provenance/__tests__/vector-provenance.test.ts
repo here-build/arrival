@@ -7,6 +7,7 @@ import bytevectorsCap from "../../env/r7rs/bytevectors.js";
 import vectorsCap from "../../env/r7rs/vectors.js";
 import type { EnvCapability } from "../../common/capability.js";
 import { ABytevector } from "../../values/primitives/ABytevector.js";
+import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { AString } from "../../values/primitives/AString.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { eagerCallCtx } from "../../__tests__/_require-eager-oracle.js";
@@ -70,7 +71,9 @@ describe("vector/bytevector builtins propagate input provenance (goal b)", () =>
     expect(prov(r)).toEqual([42]);
   });
   it("vector->string returns a SchemeString and carries provenance", () => {
-    const r = ops["vector->string"].call(eagerCallCtx(), provVec([new AString("a")]));
+    const r = ops["vector->string"].call(eagerCallCtx(), provVec([new ACharacter("a")]));
     expect(r).toBeInstanceOf(AString);
+    expect(r.valueOf()).toBe("a");
+    expect(prov(r)).toEqual([42]);
   });
 });

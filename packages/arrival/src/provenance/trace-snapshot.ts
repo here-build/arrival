@@ -13,10 +13,12 @@
  */
 import { toJS } from "../membrane/rosetta.js";
 import type { APair } from "../values/primitives/APair.js";
+import { isDictShaped } from "../values/primitives/ADict.js";
 import type { SchemeValue } from "../values/types.js";
 
-import { EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
-import { scopeId } from "./scope-id.js";
+import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
+import { R7RSError } from "../errors.js";
+import { headOf, scopeId } from "./scope-id.js";
 import { BRANCH_HEADS, type EvalTrace, type InvocationState } from "./trace.js";
 
 /** Exactly the Invocation fields the flow-graph build reads. The AST `node` is a
@@ -70,15 +72,73 @@ export interface PlainTrace {
   invocations: PlainInv[];
 }
 
-/** Branch heads ({@link BRANCH_HEADS}) whose children carry decision-relevant values. A child of one
- *  of these is a branch TEST or chosen-ARM evaluation; we materialize its `value`
- *  so the region build can substitute the runtime outcome into a readable decision
- *  pill (`fails is empty → yes`). Bounded — a branch has a few children, not O(n). */
-const headName = (node: APair<SchemeValue, SchemeValue> | undefined): string | undefined => {
-  const car = (node as { car?: unknown } | undefined)?.car;
-  const n = (car as { __name__?: unknown } | undefined)?.__name__;
-  return typeof n === "string" ? n : undefined;
-};
+/** Materialize any peeled JS value into a genuinely structuredClone-safe value (plain arrays/objects,
+ *  binary buffers, Errors/Dates/RegExps, primitives; functions/symbols/exotics stringified). */
+function materializeCloneSafe(value: unknown, seen = new Map<object, unknown>()): unknown {
+  if (value == null) return value;
+  switch (typeof value) {
+    case "boolean":
+    case "number":
+    case "string":
+    case "bigint":
+      return value;
+    case "function":
+      return value.name ? `#<procedure:${value.name}>` : "#<procedure>";
+    case "symbol":
+      return String(value);
+    case "undefined":
+    case "object":
+      break;
+  }
+  if (typeof value !== "object") return String(value);
+  if (seen.has(value)) return seen.get(value);
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return value;
+  }
+  if (value instanceof Error || value instanceof Date || value instanceof RegExp) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i++) out.push(materializeCloneSafe(value[i], seen));
+    return out;
+  }
+  if (isDictShaped(value)) {
+    const out: Record<string, unknown> = {};
+    seen.set(value, out);
+    for (const key of Object.keys(value)) {
+      out[key] = materializeCloneSafe((value as Record<string, unknown>)[key], seen);
+    }
+    return out;
+  }
+  const name = (value as { constructor?: { name?: string } }).constructor?.name ?? "Object";
+  return `#<${name}>`;
+}
+
+/**
+ * Safely project an invocation or call result (`SchemeValue`, raw JS scalar/container, binary
+ * passthrough `Uint8Array`/`ArrayBuffer`/`DataView`, or `Macro`/`Syntax`) to a plain
+ * structuredClone-safe JS value without throwing `RedundantCrossingError` or `DataCloneError`.
+ */
+export function peelSnapshotValue(value: unknown): unknown {
+  if (value == null || typeof value !== "object") return materializeCloneSafe(value);
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return value;
+  }
+  if (value instanceof AValue || value instanceof R7RSError) {
+    try {
+      return materializeCloneSafe(toJS(value as SchemeValue));
+    } catch {
+      const name = (value as { constructor?: { name?: string } }).constructor?.name ?? "Object";
+      return `#<${name}>`;
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((el) => peelSnapshotValue(el));
+  }
+  return materializeCloneSafe(value);
+}
 
 /** Stringify a rejection for the snapshot. An `Error` is its message; anything else its
  *  `String(…)`; nullish → undefined. A string is structured-clone-safe (the live `error:
@@ -92,66 +152,34 @@ const NO_PROVENANCE: ReadonlySet<number> = EMPTY_PROVENANCE;
 export function snapshotTrace(trace: EvalTrace): PlainTrace {
   const byId = new Map<number, PlainInv>();
   const invocations: PlainInv[] = [];
-  for (const rec of trace.records.values()) {
-    for (const inv of rec.bindings) {
-      const isPoint = inv.isProvenancePoint;
-      // A parentless invocation is a top-level form; the LAST one is the program's
-      // STATEMENT OUTPUT. We materialize its value + provenance too (a handful of
-      // roots, so still O(n)) so the region build can render the program's returned
-      // value as a terminal node wired from its producers.
-      const isRoot = !inv.parent;
-      // A child of a branch form is a test/arm evaluation — materialize its value so
-      // the readable decision pill can show the runtime outcome (`→ yes` / `→ no`).
-      const isBranchChild = BRANCH_HEADS.has(headName(inv.parent?.node) ?? "");
-      const plain: PlainInv = {
-        id: inv.id,
-        node: inv.node,
-        // Pre-derive scope NOW, while `inv.node` is the live Pair (its symbol-keyed
-        // `__location__` is gone after a structuredClone). This is the one piece of
-        // node's identity the build needs that does not survive the worker boundary.
-        scope: scopeId(inv.node),
-        parent: null,
-        children: [],
-        // Only children of provenance points — plus the top-level roots — have their
-        // provenance read downstream; everything else accumulates O(n) provenance we'd
-        // never look at.
-        provenance: inv.parent?.isProvenancePoint || isRoot ? new Set(inv.provenance) : NO_PROVENANCE,
-        isProvenancePoint: isPoint,
-        // value + metadata are read by the render only for the leaves it draws
-        // (provenance points) and the program-output root; copying them for every
-        // invocation would make the snapshot track every intermediate value's
-        // resolution.
-        //
-        // `inv.value` is the rosetta result AS SCHEME SEES IT — a provenance-stamped
-        // AValue (the wrapper `jsToScheme`'d it on the way back). `toJS` peels that
-        // envelope to plain JS so the render shows the string, not
-        // `{ provenance, kind, __string__ }`.
-        value:
-          isPoint || isRoot || isBranchChild
-            ? inv.value === undefined
-              ? undefined
-              : toJS(inv.value as SchemeValue)
-            : undefined,
-        metadata: isPoint ? inv.metadata : undefined,
-        state: inv.state,
-        // Rejection detail + cache flag — points only (the leaves the render draws), gated
-        // exactly like `value`/`metadata`. Both are clone-safe primitives (string/boolean).
-        error: isPoint && inv.state === "rejected" ? errText(inv.error) : undefined,
-        cached: isPoint ? inv.cached : undefined,
-      };
-      byId.set(inv.id, plain);
-      invocations.push(plain);
-    }
+  for (const inv of trace.invocationLog) {
+    const isPoint = inv.isProvenancePoint;
+    const isRoot = !inv.parent;
+    const isBranchChild = inv.parent !== null && BRANCH_HEADS.has(headOf(inv.parent.node));
+    const plain: PlainInv = {
+      id: inv.id,
+      node: inv.node,
+      scope: scopeId(inv.node),
+      parent: null,
+      children: [],
+      provenance: inv.parent?.isProvenancePoint || isRoot ? new Set(inv.provenance) : NO_PROVENANCE,
+      isProvenancePoint: isPoint,
+      value: isPoint || isRoot || isBranchChild ? peelSnapshotValue(inv.value) : undefined,
+      metadata: isPoint ? inv.metadata : undefined,
+      state: inv.state,
+      error: isPoint && inv.state === "rejected" ? errText(inv.error) : undefined,
+      cached: isPoint ? inv.cached : undefined,
+    };
+    byId.set(inv.id, plain);
+    invocations.push(plain);
   }
   // Pass 2: wire parent/children by id (both endpoints now exist as plain nodes).
-  for (const rec of trace.records.values()) {
-    for (const inv of rec.bindings) {
-      const plain = byId.get(inv.id)!;
-      if (inv.parent) plain.parent = byId.get(inv.parent.id) ?? null;
-      for (const child of inv.children) {
-        const childPlain = byId.get(child.id);
-        if (childPlain) plain.children.push(childPlain);
-      }
+  for (const inv of trace.invocationLog) {
+    const plain = byId.get(inv.id)!;
+    if (inv.parent) plain.parent = byId.get(inv.parent.id) ?? null;
+    for (const child of inv.children) {
+      const childPlain = byId.get(child.id);
+      if (childPlain) plain.children.push(childPlain);
     }
   }
   return { invocations };

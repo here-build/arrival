@@ -209,8 +209,8 @@ describe("v0.1 FINALIZATION GATES (G1–G7)", () => {
   );
 
   // [impl-pinning] pins the CURRENT eager mechanism (grouping-fact stamp survives map,
-  // drops on count/convert), not a behavioral guarantee — the static path may reshape this.
-  it("G6-eager-golden(SchemeVector): a length-preserving vector-map PRESERVES the collection-level grouping fact; vector-length/vector->list drop to the bare scalar/Pair exactly as eager does (this map IS the G2 oracle)", async () => {
+  // length/vector-length, and vector->list conversion), matching the G2 oracle.
+  it("G6-eager-golden(SchemeVector): vector-map, vector-length, and vector->list PRESERVE the collection-level grouping fact identically to length/map (this map IS the G2 oracle)", async () => {
     const mkVec = () => new AVector([sStr("a", 100), sStr("b", 101)], new Set([7]));
     const summary = (r: unknown) => ({
       ctor: (r as { constructor?: { name?: string } })?.constructor?.name ?? typeof r,
@@ -229,15 +229,12 @@ describe("v0.1 FINALIZATION GATES (G1–G7)", () => {
       vectorMap: await oneShot(`(vector-map (lambda (e) e) xs)`),
       // Stacked length-preserving fans: the box still survives.
       vectorMapTwice: await oneShot(`(vector-map (lambda (e) e) (vector-map (lambda (e) e) xs))`),
-      // A cardinality observation reduces to a bare Number — the grouping box
-      // is NOT carried onto the count today (the eager reality the static path
-      // must match; G2 forbids "improving" it under the flag).
+      // Cardinality observation preserves the collection's grouping-fact stamp {7}.
       vectorLength: await oneShot(`(vector-length xs)`),
       // `length` reads the CONTAINER's own flat grouping-fact stamp; `map` PROXIES
       // `xs`'s own stamp {7} through unchanged [GATE: G2].
       mapLengthCoerce: await oneShot(`(length (map (lambda (e) e) xs))`),
-      // vector->list converts the carrier; the collection-level box does not
-      // ride onto the resulting Pair today.
+      // vector->list converts the carrier while preserving the collection-level box {7}.
       vectorToList: await oneShot(`(vector->list xs)`),
     };
     expect(golden).toMatchInlineSnapshot(`
@@ -250,7 +247,9 @@ describe("v0.1 FINALIZATION GATES (G1–G7)", () => {
         },
         "vectorLength": {
           "ctor": "AExact",
-          "prov": [],
+          "prov": [
+            7,
+          ],
         },
         "vectorMap": {
           "ctor": "AVector",
@@ -266,7 +265,9 @@ describe("v0.1 FINALIZATION GATES (G1–G7)", () => {
         },
         "vectorToList": {
           "ctor": "APair",
-          "prov": [],
+          "prov": [
+            7,
+          ],
         },
       }
     `);

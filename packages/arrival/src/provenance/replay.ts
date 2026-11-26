@@ -14,7 +14,7 @@
  *      site's node index, `k` = the call's instance among its defining window's calls of that
  *      site). Calls WITHIN a track are sequential, so FIFO inside one (op, track) is exact;
  *      ACROSS a fan's tracks the order is unobservable (P18) and never consulted — a payload
- *      reaches the demand at ITS coordinate whatever order the live tracks completed in. The
+ *      reaches the demand at ITS coordinate whatever order the live tracks completed in.
  *      A γ demand also names its static SITE (`scopeId` of the crossing's call expression — the
  *      recorder's `currentCallNode`), so a crossing γ never demands (a value-dropped call) cannot
  *      shift the queue: FIFO runs only among calls of the SAME site within a track. Residual: a
@@ -36,12 +36,26 @@
  *      per call; a fan applies the verb (`(op fn s…)`) to replay callables; a guard catches via the
  *      evaluator's own `guard` and routes the condition to clause wires (`slot: "condition"`).
  */
-import { R7RSError } from "../errors.js";
-import { currentClosureCall } from "../eval/dynamic-call-site.js";
-import { execState } from "../eval/generator-exec.js";
-import { type AmbientValue } from "../env/AmbientRuntime.js";
-import type { LexicalScopeWithInternals } from "../eval/LexicalScope.js";
+import { ArrivalError, R7RSError, type ErrorClass } from "../errors.js";
+import { currentCallNode, currentClosureCall } from "../eval/dynamic-call-site.js";
+import { ensureInferenceEnvPopulated, execInFrame, execState, resolverForRun } from "../eval/generator-exec.js";
+import { type EvalTap } from "../eval/evaluator.js";
+import { flushEmission, type ClosureSite } from "../eval/provenance-hooks.js";
+import { scopeId, siteIdOf } from "./scope-id.js";
+import {
+  type AmbientRuntime,
+  type AmbientValue,
+  type EnvWithInternals,
+  ResolvingAmbient,
+} from "../env/AmbientRuntime.js";
+import { type LexicalScope, type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
+import { Resolver } from "../eval/Resolver.js";
+import { Capabilities } from "../eval/Capabilities.js";
+import { buildVocabulary } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
+import { inferenceEnv } from "../env/inference-env.js";
+import { baseNamePredicate } from "./base-names.js";
+import type { DeclaredRole } from "./lineage.js";
 import { collapseProvenance } from "./provenance-collapse.js";
 import { AValue, EMPTY_PROVENANCE, pointProvenance } from "../values/primitives/AValue.js";
 import { theVoid } from "../values/primitives/AVoid.js";
@@ -50,18 +64,40 @@ import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { APair } from "../values/primitives/APair.js";
 import { nil } from "../values/primitives/ANil.js";
 import { toJS, jsToScheme } from "../membrane/rosetta.js";
-import { CONSTANT_CTX, type RunContext, type RunEmission } from "../run/RunContext.js";
+import { attestDeep, freshIfSingleton } from "../values/attestation.js";
+import {
+  CONSTANT_CTX,
+  type PlaybackLookup,
+  type RunContext,
+  type RunEmission,
+  type RunPlayback,
+} from "../run/RunContext.js";
+import type { RunCache } from "../run/run-cache.js";
 import type { CallCtx } from "../run/CallCtx.js";
+import type { EffectLog } from "../run/effect-log.js";
 import type { SchemeValue } from "../values/types.js";
 import type { EnvCapability } from "../common/capability.js";
 import { applyWireInEnv } from "./gamma.js";
 import { hermeticEnv, leaseNestedEnv, type HermeticEnv, type IngressBindings } from "./hermetic-env.js";
+import { seedResumeEmission } from "./store/emit.js";
 import { foldRegionStream } from "./store/fold.js";
 import type { Payload, PayloadStore, ProvenanceStore } from "./store/interfaces.js";
+import type { SigmaStore } from "./store/sigma.js";
+import { expandProgram } from "../eval/expand-program.js";
 import { parseProgram } from "../eval/exec-phases.js";
 import { buildWireframe, type WireframeBuildOptions } from "./wireframe/builder.js";
-import type { MintRecord } from "./store/records.js";
-import type { RegionId } from "./store/ids.js";
+import type { CallbackRoles } from "../common/symbols/_bake.js";
+import type { MintRecord, ProvenanceRecord } from "./store/records.js";
+import {
+  compareOrdinalPaths,
+  stripBranchTrackSegments,
+  type OrdinalPath,
+  type RegionEpoch,
+  type RegionId,
+  type TemplateHash,
+} from "./store/ids.js";
+import { revolvePlan } from "./revolve.js";
+import type { ReplayWalkStep } from "./replay-walk.js";
 import type { EmittedWire, Wire, WireframeGraph, WireframeNode, WireframeProgram } from "./wireframe/types.js";
 
 /** Teaching door: demand outside this driver's scope — routes, never silently wrong. */
@@ -73,6 +109,46 @@ export class ReplayScopeError extends Error {
   ) {
     super(`replay: ${nodeKind} node at ${span} is outside this driver's scope — ${teach}`);
     this.name = "ReplayScopeError";
+  }
+}
+
+/** Raised during `resumeExec` when live program crossings diverge from recorded history (`argsHash` or op mismatch). */
+export class ReplayDivergenceError extends ArrivalError {
+  public readonly name = "ReplayDivergenceError";
+  readonly "arrival/error-category": ErrorClass = "other";
+  readonly op: string;
+  readonly track: TrackPath;
+  readonly site?: string;
+  readonly siteId?: string;
+  readonly reason: "args-mismatch" | "unexpected-crossing";
+  readonly expectedArgsHash?: string;
+  readonly actualArgsHash?: string;
+  readonly expectedOp?: string;
+
+  constructor(opts: {
+    readonly op: string;
+    readonly track: TrackPath;
+    readonly site?: string;
+    readonly siteId?: string;
+    readonly reason: "args-mismatch" | "unexpected-crossing";
+    readonly expectedArgsHash?: string;
+    readonly actualArgsHash?: string;
+    readonly expectedOp?: string;
+  }) {
+    const where = opts.siteId ?? opts.site ?? opts.track.join(".");
+    const detail =
+      opts.reason === "args-mismatch"
+        ? `argsHash mismatch at ${opts.op} (${where}): expected ${opts.expectedArgsHash}, got ${opts.actualArgsHash}`
+        : `unexpected crossing ${opts.op} (${where}): expected recorded ${opts.expectedOp}`;
+    super(`resume divergence: ${detail}`);
+    this.op = opts.op;
+    this.track = opts.track;
+    this.site = opts.site;
+    this.siteId = opts.siteId;
+    this.reason = opts.reason;
+    this.expectedArgsHash = opts.expectedArgsHash;
+    this.actualArgsHash = opts.actualArgsHash;
+    this.expectedOp = opts.expectedOp;
   }
 }
 
@@ -136,34 +212,138 @@ function callerInstance(ctx: ReplayCtx, callCtx: CallCtx): TrackInstance {
   return (inPrologue ? instanceOnRun.get(callCtx.runCtx) : undefined) ?? ctx.instance;
 }
 
-/** A recorded payload, optionally addressed by the track it was minted under. */
 export interface PlaybackEntry extends Payload {
   readonly track?: TrackPath;
   /** The static crossing site (`scopeId` of the call expression the host verb ran under). */
   readonly site?: string;
+  /** Structural pre-expanded AST site identifier (`SITE_ID`). */
+  readonly siteId?: string;
+  /** Content hash of canonical decoded args (`runCacheKey`-compatible). */
+  readonly argsHash?: string;
 }
 
-/** D1: (op, track)-keyed FIFO of recorded mint payloads + D2 sentinel ledger. */
+interface MintSlot {
+  readonly op: string;
+  readonly payload: Payload;
+  readonly trackKey: string | undefined;
+  readonly site: string | undefined;
+  readonly siteId: string | undefined;
+  readonly argsHash: string | undefined;
+  consumed: boolean;
+}
+
+interface SlotQueue {
+  readonly items: MintSlot[];
+  cursor: number;
+}
+
+function pushSlot(map: Map<string, SlotQueue>, key: string, slot: MintSlot): void {
+  let q = map.get(key);
+  if (q === undefined) {
+    q = { items: [], cursor: 0 };
+    map.set(key, q);
+  }
+  q.items.push(slot);
+}
+
+function peekUnconsumed(map: Map<string, SlotQueue>, key: string): MintSlot | undefined {
+  const q = map.get(key);
+  if (q === undefined) return undefined;
+  while (q.cursor < q.items.length) {
+    const slot = q.items[q.cursor]!;
+    if (!slot.consumed) return slot;
+    q.cursor += 1;
+  }
+  return undefined;
+}
+
+interface TrackIndexGroup {
+  readonly any: Map<string, SlotQueue>;
+  readonly opTrack: Map<string, SlotQueue>;
+  readonly siteId: Map<string, SlotQueue>;
+  readonly site: Map<string, SlotQueue>;
+  readonly siteLegacy: Map<string, SlotQueue>;
+}
+
+function createTrackIndexGroup(): TrackIndexGroup {
+  return {
+    any: new Map(),
+    opTrack: new Map(),
+    siteId: new Map(),
+    site: new Map(),
+    siteLegacy: new Map(),
+  };
+}
+
+function pushToTrackGroup(group: TrackIndexGroup, op: string, tk: string, slot: MintSlot): void {
+  pushSlot(group.any, tk, slot);
+  pushSlot(group.opTrack, `${op}\0${tk}`, slot);
+  if (slot.siteId !== undefined) pushSlot(group.siteId, `${op}\0${tk}\0${slot.siteId}`, slot);
+  if (slot.site !== undefined) {
+    pushSlot(group.site, `${op}\0${tk}\0${slot.site}`, slot);
+    if (slot.siteId === undefined) pushSlot(group.siteLegacy, `${op}\0${tk}\0${slot.site}`, slot);
+  }
+}
+
+/** Replay payload ledger: exact TrackPath queues first, closureTrack fallback for closure-reconstructed calls, siteLegacy for un-ID'd records, and sentinel mints on miss (`hasNestedTracks` suppresses unsound flat fallback). */
 export class FrozenMints {
-  private readonly queues = new Map<
-    string,
-    { readonly payload: Payload; readonly key: string | undefined; readonly site: string | undefined }[]
-  >();
-  /** Spans of every static crossing node (source / closure / fan) of the programs replayed against this
-   *  ledger — the sites a γ demand can name. A recorded crossing at any OTHER site came through an
-   *  alias (`(let ((h fetch)) (h 1))`) whose call site γ cannot see. */
+  private readonly exactTrack = createTrackIndexGroup();
+  private readonly closureTrack = createTrackIndexGroup();
+  private readonly byOpSiteId = new Map<string, SlotQueue>();
+  private readonly byOpSite = new Map<string, SlotQueue>();
+  private readonly byOpSiteLegacy = new Map<string, SlotQueue>();
+  private readonly byUnaddressed = new Map<string, SlotQueue>();
+  private readonly byOpAll = new Map<string, SlotQueue>();
+  /** Static sites registered from the active wireframe so alias/stale records with matching op cannot match live sites. */
   private readonly staticSites = new Set<string>();
+  private readonly staticSiteIds = new Set<string>();
   /** sentinel id → demand site (op+span). */
   readonly sentinels = new Map<number, string>();
   /** Instance state, not module-global: one `FrozenMints` per replay ⇒ two replays of the same
    *  program mint identical sentinel ids (replay is a pure function of its frozen ingress). */
   private nextSentinel = SENTINEL_BASE;
+  private hasNestedTracks = false;
+
+  /** Populate `FrozenMints` in canonical `compareOrdinalPaths` order (never completion `seq`) so P18 fan replay is arrival-order independent. */
+  static async fromRecords(
+    records: readonly ProvenanceRecord[],
+    payloads: PayloadStore,
+    rootCoord: OrdinalPath = [0],
+  ): Promise<FrozenMints> {
+    const frozen = new FrozenMints();
+    const mints = records
+      .filter((r): r is MintRecord => r.kind === "mint" && r.op !== undefined)
+      .toSorted((a, b) => compareOrdinalPaths(a.id.ordinalPath, b.id.ordinalPath));
+    for (const m of mints) {
+      const p = await payloads.get(m.payloadHash);
+      const payload: Payload = {
+        value: p.value,
+        stampIds: p.stampIds,
+        ...(p.raised === true ? { raised: true as const } : {}),
+        ...(p.retention === undefined ? {} : { retention: p.retention }),
+      };
+      frozen.push(m.op!, payload, trackOfRecord(m.id.ordinalPath, rootCoord), m.site, m.siteId, m.argsHash);
+    }
+    return frozen;
+  }
+
+  static async fromStore(
+    store: ProvenanceStore,
+    payloads: PayloadStore,
+    regionId: RegionId,
+    rootCoord: OrdinalPath = [0],
+  ): Promise<FrozenMints> {
+    return FrozenMints.fromRecords(await store.readStream(regionId), payloads, rootCoord);
+  }
 
   /** Register `program`'s static crossing sites (idempotent). Drivers call this before demanding. */
   declareProgram(program: WireframeProgram): void {
     const visit = (graph: WireframeGraph): void => {
       for (const node of graph.nodes) {
-        if (node.kind === "source" || node.kind === "closure" || node.kind === "fan") this.staticSites.add(node.span);
+        if (node.kind === "source" || node.kind === "closure" || node.kind === "fan") {
+          this.staticSites.add(node.span);
+          if (node.siteId !== undefined) this.staticSiteIds.add(node.siteId);
+        }
         if ((node.kind === "closure" || node.kind === "fan") && node.template !== undefined) visit(node.template);
       }
     };
@@ -171,31 +351,162 @@ export class FrozenMints {
     for (const template of program.templates.values()) visit(template.graph);
   }
 
-  push(op: string, payload: Payload, track?: TrackPath, site?: string): void {
-    const entry = { payload, key: track === undefined ? undefined : trackKey(track), site };
-    const q = this.queues.get(op);
-    if (q === undefined) this.queues.set(op, [entry]);
-    else q.push(entry);
+  push(op: string, payload: Payload, track?: TrackPath, site?: string, siteId?: string, argsHash?: string): void {
+    const stripped = track === undefined ? undefined : stripBranchTrackSegments(track);
+    if (stripped !== undefined && stripped.length > 0) this.hasNestedTracks = true;
+    const tk = track === undefined ? undefined : trackKey(track);
+    const slot: MintSlot = { op, payload, trackKey: tk, site, siteId, argsHash, consumed: false };
+    pushSlot(this.byOpAll, op, slot);
+    if (siteId !== undefined) pushSlot(this.byOpSiteId, `${op}\0${siteId}`, slot);
+    if (site !== undefined) {
+      pushSlot(this.byOpSite, `${op}\0${site}`, slot);
+      if (siteId === undefined) pushSlot(this.byOpSiteLegacy, `${op}\0${site}`, slot);
+    }
+    if (tk === undefined) {
+      pushSlot(this.byUnaddressed, op, slot);
+      return;
+    }
+    pushToTrackGroup(this.exactTrack, op, tk, slot);
+    if (stripped !== undefined) {
+      const ctk = trackKey(stripped);
+      if (ctk !== tk) pushToTrackGroup(this.closureTrack, op, ctk, slot);
+    }
   }
 
-  /** The demand's payload. Within its own track, a demand that names its crossing SITE takes the first
-   *  entry recorded at that site, else the first entry no static site accounts for (an alias call) —
-   *  never another static site's: a crossing γ never demands (value-dropped) cannot shift the queue.
-   *  A site-less demand takes the track's first entry; then the first coordinate-less record; a
-   *  coordinate-less demand takes the op's first entry (plain FIFO). `undefined` ⇒ unrecorded (D2). */
-  next(op: string, track?: TrackPath, site?: string): Payload | undefined {
-    const q = this.queues.get(op);
+  private isAliasSlot(slot: MintSlot): boolean {
+    const knownSiteId = slot.siteId !== undefined && this.staticSiteIds.has(slot.siteId);
+    const knownSite = slot.site !== undefined && this.staticSites.has(slot.site);
+    return !knownSiteId && !knownSite;
+  }
+
+  private peekAlias(map: Map<string, SlotQueue>, key: string): MintSlot | undefined {
+    const q = map.get(key);
     if (q === undefined) return undefined;
-    const key = track === undefined ? undefined : trackKey(track);
-    if (key === undefined) return q.shift()?.payload;
-    let at: number;
-    if (site === undefined) at = q.findIndex((e) => e.key === key);
-    else {
-      at = q.findIndex((e) => e.key === key && e.site === site);
-      if (at < 0) at = q.findIndex((e) => e.key === key && (e.site === undefined || !this.staticSites.has(e.site)));
+    while (q.cursor < q.items.length && q.items[q.cursor]!.consumed) q.cursor += 1;
+    for (let i = q.cursor; i < q.items.length; i++) {
+      const slot = q.items[i]!;
+      if (!slot.consumed && this.isAliasSlot(slot)) return slot;
     }
-    if (at < 0) at = q.findIndex((e) => e.key === undefined);
-    return at < 0 ? undefined : q.splice(at, 1)[0].payload;
+    return undefined;
+  }
+
+  private findInTrack(
+    group: TrackIndexGroup,
+    op: string,
+    tk: string,
+    site?: string,
+    siteId?: string,
+  ): MintSlot | undefined {
+    const hasSiteId = siteId !== undefined;
+    const hasSite = site !== undefined;
+    if (hasSiteId) {
+      const exactId = peekUnconsumed(group.siteId, `${op}\0${tk}\0${siteId}`);
+      if (exactId !== undefined) return exactId;
+      if (hasSite) {
+        const legacy = peekUnconsumed(group.siteLegacy, `${op}\0${tk}\0${site}`);
+        if (legacy !== undefined) return legacy;
+      }
+    } else if (hasSite) {
+      const exactSpan = peekUnconsumed(group.site, `${op}\0${tk}\0${site}`);
+      if (exactSpan !== undefined) return exactSpan;
+    }
+
+    if (hasSiteId || hasSite) {
+      return this.peekAlias(group.opTrack, `${op}\0${tk}`);
+    }
+    return peekUnconsumed(group.opTrack, `${op}\0${tk}`);
+  }
+
+  private findMatch(op: string, track?: TrackPath, site?: string, siteId?: string): MintSlot | undefined {
+    const hasSiteId = siteId !== undefined;
+    const hasSite = site !== undefined;
+    if (track === undefined) {
+      if (hasSiteId) {
+        const byId = peekUnconsumed(this.byOpSiteId, `${op}\0${siteId}`);
+        if (byId !== undefined) return byId;
+        if (hasSite) {
+          const byLegacy = peekUnconsumed(this.byOpSiteLegacy, `${op}\0${site}`);
+          if (byLegacy !== undefined) return byLegacy;
+        }
+      } else if (hasSite) {
+        const bySpan = peekUnconsumed(this.byOpSite, `${op}\0${site}`);
+        if (bySpan !== undefined) return bySpan;
+      }
+      if (hasSiteId || hasSite) {
+        const unaddr = peekUnconsumed(this.byUnaddressed, op);
+        if (unaddr !== undefined) return unaddr;
+        return this.peekAlias(this.byOpAll, op);
+      }
+      return peekUnconsumed(this.byOpAll, op);
+    }
+
+    const tk = trackKey(track);
+    const exactMatched = this.findInTrack(this.exactTrack, op, tk, site, siteId);
+    if (exactMatched !== undefined) return exactMatched;
+
+    const closureMatched = this.findInTrack(this.closureTrack, op, tk, site, siteId);
+    if (closureMatched !== undefined) return closureMatched;
+
+    if (track.length > 0 && !this.hasNestedTracks) {
+      const rootMatched =
+        this.findInTrack(this.exactTrack, op, "", site, siteId) ??
+        this.findInTrack(this.closureTrack, op, "", site, siteId);
+      if (rootMatched !== undefined) return rootMatched;
+    }
+    return peekUnconsumed(this.byUnaddressed, op);
+  }
+
+  /**
+   * Look up the next matching mint payload by coordinate `(op, track, siteId, site)` without
+   * cross-site FIFO borrowing. Falls back to alias slots (calls whose site is not statically
+   * known) and then coordinate-less entries when unindexed. `undefined` ⇒ unrecorded (D2).
+   */
+  next(op: string, track?: TrackPath, site?: string, siteId?: string): Payload | undefined {
+    const slot = this.findMatch(op, track, site, siteId);
+    if (slot === undefined) return undefined;
+    slot.consumed = true;
+    return slot.payload;
+  }
+
+  /** Consume a slot for `resumeExec`: verify `argsHash`, reject unconsumed track crossings via `exactTrack.any` (`ReplayDivergenceError`), and fall through to live execution only when this track is cleanly exhausted. */
+  consumeForResume(query: {
+    readonly op: string;
+    readonly track: TrackPath;
+    readonly site?: string;
+    readonly siteId?: string;
+    readonly argsHash?: string;
+  }): PlaybackLookup {
+    const slot = this.findMatch(query.op, query.track, query.site, query.siteId);
+    if (slot !== undefined) {
+      if (slot.argsHash !== undefined && query.argsHash !== undefined && slot.argsHash !== query.argsHash) {
+        throw new ReplayDivergenceError({
+          op: query.op,
+          track: query.track,
+          site: query.site,
+          siteId: query.siteId,
+          reason: "args-mismatch",
+          expectedArgsHash: slot.argsHash,
+          actualArgsHash: query.argsHash,
+        });
+      }
+      slot.consumed = true;
+      return { hit: true, payload: slot.payload };
+    }
+    // Diverge when this track still holds ANY unconsumed crossing (reordering/unexpected call); only clean exhaustion resumes live.
+    const remaining = peekUnconsumed(this.exactTrack.any, trackKey(query.track));
+    if (remaining !== undefined) {
+      throw new ReplayDivergenceError({
+        op: query.op,
+        track: query.track,
+        site: query.site,
+        siteId: query.siteId,
+        reason: "unexpected-crossing",
+        expectedOp: remaining.op,
+        expectedArgsHash: remaining.argsHash,
+        actualArgsHash: query.argsHash,
+      });
+    }
+    return { hit: false };
   }
 
   sentinel(runCtx: RunContext, desc: string): SchemeValue {
@@ -323,9 +634,9 @@ export function sourceValue(
   span: string,
   runCtx: RunContext,
   track?: TrackPath,
+  siteId?: string,
 ): SchemeValue {
-  // `span` is the demanding node's static site: the recorder names the same expression (`scopeId`).
-  const payload = frozen.next(op, track, span);
+  const payload = frozen.next(op, track, span, siteId);
   if (payload === undefined) return frozen.sentinel(runCtx, `source:${op}@${span}`);
   if (payload.raised === true) throw new ReplayRaise(String(payload.value), span);
   return boxPayload(payload, runCtx);
@@ -335,7 +646,7 @@ export function sourceValue(
 function portCrossing(ctx: ReplayCtx, node: ClosureNode & { ref: { kind: "port" } }): SchemeValue {
   const { op, role } = node.ref;
   if (role === "source") {
-    return sourceValue(ctx.frozen, op, node.span, ctx.base.runCtx, ctx.instance.track);
+    return sourceValue(ctx.frozen, op, node.span, ctx.base.runCtx, ctx.instance.track, node.siteId);
   }
   if (role === "sink") return ctx.frozen.sentinel(ctx.base.runCtx, `sink:${op}@${node.span}`);
   throw new ReplayScopeError(
@@ -488,7 +799,8 @@ export async function reraise(base: HermeticEnv, span: string, condition: Scheme
 /** Payload → boxed scheme (live rosetta boxing idiom) with recorded stamps. `runCtx` is the
  *  replay's hermetic run; run-less construction (slots minted before any replay run) omits it. */
 export function boxPayload(payload: Payload, runCtx: RunContext = CONSTANT_CTX): SchemeValue {
-  return jsToScheme(runCtx, payload.value, {}, new Set(payload.stampIds));
+  const boxed = jsToScheme(runCtx, payload.value, {}, new Set(payload.stampIds));
+  return payload.stampIds.length > 0 ? attestDeep(freshIfSingleton(boxed)) : boxed;
 }
 
 /** Boxed (cone queries) + peeled (payload compare). */
@@ -523,6 +835,32 @@ export async function replayGraphEgress(opts: ReplayGraphOptions): Promise<Repla
   return { boxed, value: toJS(boxed) };
 }
 
+async function drainSteps<T>(gen: AsyncGenerator<ReplayWalkStep, T>): Promise<T> {
+  let step = await gen.next();
+  while (step.done !== true) step = await gen.next();
+  return step.value;
+}
+
+/** Shared step-yielding / whole-graph replay engine consumed by both `replayGraphIn` and `walkGraphReplay`. */
+export async function* walkGraphIn(
+  base: HermeticEnv,
+  program: WireframeProgram,
+  graph: WireframeGraph,
+  frozen: FrozenMints,
+  slots: IngressBindings,
+  decisions: ReadonlyMap<number, number> | undefined,
+  instance: TrackInstance,
+  emitSteps: boolean,
+  goal?: GraphGoal,
+): AsyncGenerator<ReplayWalkStep, SchemeValue> {
+  const leave = enterInstance(base.runCtx, instance);
+  try {
+    return yield* walkGraphInstance(base, program, graph, frozen, slots, decisions, instance, emitSteps, goal);
+  } finally {
+    leave();
+  }
+}
+
 async function replayGraphIn(
   base: HermeticEnv,
   program: WireframeProgram,
@@ -533,12 +871,7 @@ async function replayGraphIn(
   instance: TrackInstance,
   goal?: GraphGoal,
 ): Promise<SchemeValue> {
-  const leave = enterInstance(base.runCtx, instance);
-  try {
-    return await replayGraphInstance(base, program, graph, frozen, slots, decisions, instance, goal);
-  } finally {
-    leave();
-  }
+  return drainSteps(walkGraphIn(base, program, graph, frozen, slots, decisions, instance, false, goal));
 }
 
 /** Alternative demand root (default: the graph's egress) — `fanCaptureSlots` demands capture wires. */
@@ -547,7 +880,7 @@ type GraphGoal = (h: {
   gammaWire: (w: EmittedWire) => Promise<SchemeValue>;
 }) => Promise<SchemeValue>;
 
-async function replayGraphInstance(
+async function* walkGraphInstance(
   base: HermeticEnv,
   program: WireframeProgram,
   graph: WireframeGraph,
@@ -556,8 +889,9 @@ async function replayGraphInstance(
   decisions: ReadonlyMap<number, number> | undefined,
   /** This graph instance's track + call counters (D1). */
   instance: TrackInstance,
+  emitSteps: boolean,
   goal?: GraphGoal,
-): Promise<SchemeValue> {
+): AsyncGenerator<ReplayWalkStep, SchemeValue> {
   const nodeMemo = new Map<number, SchemeValue>();
   /** guard idx → the caught condition (`{node: guard, slot: "condition"}` refs read it). */
   const conditions = new Map<number, SchemeValue>();
@@ -588,7 +922,7 @@ async function replayGraphInstance(
     return wire;
   };
 
-  const ingressOf = async (wire: EmittedWire): Promise<Record<string, AmbientValue>> => {
+  async function* ingressOf(wire: EmittedWire): AsyncGenerator<ReplayWalkStep, Record<string, AmbientValue>> {
     const ingress: Record<string, AmbientValue> = {};
     for (const ref of wire.paramRefs) {
       if (ref.kind === "slot") {
@@ -610,14 +944,26 @@ async function replayGraphInstance(
       } else {
         // `slot` = the node INPUT's value (a recur's `argK`), not the node's egress.
         ingress[ref.name] =
-          ref.slot === undefined ? await nodeValue(ref.node) : await gammaWire(wireFor(ref.node, ref.slot));
+          ref.slot === undefined
+            ? yield* nodeValue(ref.node)
+            : yield* gammaWire(wireFor(ref.node, ref.slot), ref.node, ref.slot);
       }
     }
     return ingress;
-  };
+  }
 
-  const gammaWire = async (wire: EmittedWire): Promise<SchemeValue> =>
-    applyWireInEnv(current, wire, await ingressOf(wire));
+  async function* gammaWire(
+    wire: EmittedWire,
+    consumerNode: number,
+    consumerSlot: string,
+  ): AsyncGenerator<ReplayWalkStep, SchemeValue> {
+    const ingress = yield* ingressOf(wire);
+    const boxed = await applyWireInEnv(current, wire, ingress);
+    if (emitSteps) {
+      yield { node: consumerNode, slot: consumerSlot, span: wire.span, boxed, value: toJS(boxed) };
+    }
+    return boxed;
+  }
 
   /** Lazy memoized capture γ for a node (sealed once, at first use). */
   const capturesOf = (idx: number, names: readonly string[]): ((inner: HermeticEnv) => Promise<IngressBindings>) => {
@@ -628,7 +974,9 @@ async function replayGraphInstance(
         const prev = current;
         current = inner;
         try {
-          for (const name of names) out[name] = await gammaWire(wireFor(idx, `capture:${name}`));
+          for (const name of names) {
+            out[name] = await drainSteps(gammaWire(wireFor(idx, `capture:${name}`), idx, `capture:${name}`));
+          }
         } finally {
           current = prev;
         }
@@ -636,7 +984,7 @@ async function replayGraphInstance(
       })());
   };
 
-  const nodeValue = async (idx: number): Promise<SchemeValue> => {
+  async function* nodeValue(idx: number): AsyncGenerator<ReplayWalkStep, SchemeValue> {
     const memo = nodeMemo.get(idx);
     if (memo !== undefined) return memo;
     const node = graph.nodes[idx];
@@ -644,7 +992,7 @@ async function replayGraphInstance(
     switch (node.kind) {
       case "source": {
         // R1: recorded payload is the value; unrecorded demand → sentinel (D2).
-        value = sourceValue(frozen, node.op, node.span, current.runCtx, instance.track);
+        value = sourceValue(frozen, node.op, node.span, current.runCtx, instance.track, node.siteId);
         break;
       }
       case "sink":
@@ -660,7 +1008,7 @@ async function replayGraphInstance(
           let arm: number | null = null;
           let taint: SchemeValue | undefined;
           for (let k = 0; k < count; k++) {
-            const sel = await gammaWire(wireFor(idx, `selector${k}`));
+            const sel = yield* gammaWire(wireFor(idx, `selector${k}`), idx, `selector${k}`);
             taint = taint === undefined ? sel : withUnionedProvenance(sel, taint);
             if (forced === undefined ? toJS(sel) !== false : forced === k) {
               arm = k;
@@ -668,19 +1016,19 @@ async function replayGraphInstance(
             }
           }
           arm ??= forced ?? seqMuxFallbackArm(node, count);
-          value =
-            arm === null
-              ? theVoid
-              : await gammaWire(wireFor(idx, `arm${arm}`)).then((v) =>
-                  taint === undefined ? v : withUnionedProvenance(v, taint as SchemeValue),
-                );
+          if (arm === null) {
+            value = theVoid;
+          } else {
+            const armVal = yield* gammaWire(wireFor(idx, `arm${arm}`), idx, `arm${arm}`);
+            value = taint === undefined ? armVal : withUnionedProvenance(armVal, taint);
+          }
           break;
         }
-        const selBoxed = await gammaWire(wireFor(idx, "selector"));
+        const selBoxed = yield* gammaWire(wireFor(idx, "selector"), idx, "selector");
         const arm = decisions?.get(idx) ?? muxArmFor(node, selBoxed);
         if (arm === null) value = muxFallthrough(node, selBoxed);
         else {
-          const armValue = await gammaWire(wireFor(idx, `arm${arm}`));
+          const armValue = yield* gammaWire(wireFor(idx, `arm${arm}`), idx, `arm${arm}`);
           value = muxCarriesSelector(node) ? withUnionedProvenance(armValue, selBoxed) : armValue;
         }
         break;
@@ -696,14 +1044,14 @@ async function replayGraphInstance(
         }
         const argValues: SchemeValue[] = [];
         for (let k = 0; graph.wires.some((w) => w.consumer.node === idx && w.consumer.slot === `arg${k}`); k++) {
-          argValues.push(await gammaWire(wireFor(idx, `arg${k}`)));
+          argValues.push(yield* gammaWire(wireFor(idx, `arg${k}`), idx, `arg${k}`));
         }
         const args: Record<string, AmbientValue> = { ...bindFormals(template.params, template.rest, argValues) };
         for (const capName of template.captures ?? []) {
-          args[capName] = await gammaWire(wireFor(idx, `capture:${capName}`));
+          args[capName] = yield* gammaWire(wireFor(idx, `capture:${capName}`), idx, `capture:${capName}`);
         }
         // decisions index THIS graph's nodes; a template graph has its own node space (A6).
-        value = await replayGraphIn(base, program, template.graph, frozen, args, undefined, instance);
+        value = yield* walkGraphIn(base, program, template.graph, frozen, args, undefined, instance, emitSteps);
         break;
       }
       case "closure":
@@ -717,11 +1065,12 @@ async function replayGraphInstance(
           graph.wires.some((w) => w.consumer.node === idx && w.consumer.slot === (k === 0 ? "source" : `source${k}`));
           k++
         ) {
-          sources.push(await gammaWire(wireFor(idx, k === 0 ? "source" : `source${k}`)));
+          const slot = k === 0 ? "source" : `source${k}`;
+          sources.push(yield* gammaWire(wireFor(idx, slot), idx, slot));
         }
         let fn: SchemeValue | undefined;
         if (node.template !== undefined) fn = fanTemplateValue(ctx, node, idx, capturesOf(idx, node.captures));
-        else if (node.fnOp === undefined) fn = await gammaWire(wireFor(idx, "fn"));
+        else if (node.fnOp === undefined) fn = yield* gammaWire(wireFor(idx, "fn"), idx, "fn");
         value = await applyFan(ctx, node, fn, sources);
         break;
       }
@@ -729,7 +1078,7 @@ async function replayGraphInstance(
         const body = wireFor(idx, "body");
         let outcome: GuardOutcome;
         try {
-          outcome = await applyGuardBody(current, body, await ingressOf(body));
+          outcome = await applyGuardBody(current, body, yield* ingressOf(body));
         } catch (error) {
           // A recorded rejected crossing demanded while resolving the body's ingress IS the raise.
           if (!(error instanceof ReplayRaise)) throw error;
@@ -744,7 +1093,7 @@ async function replayGraphInstance(
         let arm: number | null = null;
         let taint: SchemeValue = outcome.condition;
         for (let k = 0; k < count; k++) {
-          const sel = await gammaWire(wireFor(idx, `selector${k}`));
+          const sel = yield* gammaWire(wireFor(idx, `selector${k}`), idx, `selector${k}`);
           taint = withUnionedProvenance(sel, taint);
           if (toJS(sel) !== false) {
             arm = k;
@@ -753,7 +1102,7 @@ async function replayGraphInstance(
         }
         arm ??= node.clauses > count ? count : null;
         if (arm === null) return reraise(current, node.span, outcome.condition);
-        value = withUnionedProvenance(await gammaWire(wireFor(idx, `arm${arm}`)), taint);
+        value = withUnionedProvenance(yield* gammaWire(wireFor(idx, `arm${arm}`), idx, `arm${arm}`), taint);
         break;
       }
       case "binder":
@@ -770,6 +1119,9 @@ async function replayGraphInstance(
           node.span,
           "a crossing with no recorded payload has nothing to be stable FROM — record it (source) or declare it pure",
         );
+      case "field":
+        value = yield* gammaWire(wireFor(idx, "value"), idx, "value");
+        break;
       case "port":
         throw new ReplayScopeError("port", node.span, "the out-port is the egress consumer, never a value producer");
       default: {
@@ -779,9 +1131,9 @@ async function replayGraphInstance(
     }
     nodeMemo.set(idx, value);
     return value;
-  };
+  }
 
-  if (goal !== undefined) return goal({ wireFor, gammaWire: (w) => gammaWire(w) });
+  if (goal !== undefined) return goal({ wireFor, gammaWire: (w) => drainSteps(gammaWire(w, -1, "goal")) });
   if (graph.egress === null) {
     throw new ReplayScopeError(
       "port",
@@ -789,7 +1141,7 @@ async function replayGraphInstance(
       "graph has no value egress (all-defines or sink-tail program) — nothing to replay",
     );
   }
-  return gammaWire(wireFor(graph.egress, "out"));
+  return yield* gammaWire(wireFor(graph.egress, "out"), graph.egress, "out");
 }
 
 /**
@@ -863,6 +1215,7 @@ function untouchable<T extends object>(what: string): T {
 export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Promise<ReplayedValue> {
   const { source, playback, wireframe, root = [0], basePacks = [], config } = opts;
   const parsed = await parseProgram(source);
+  const closureSitesMap = wireframe === undefined ? undefined : new Map<object, ClosureSite>();
   const emission: RunEmission | undefined =
     wireframe === undefined
       ? undefined
@@ -871,12 +1224,14 @@ export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Pr
           payloads: untouchable("the payload store"),
           regionId: "replay-playback",
           coordinate: { templateHash: "replay-playback", ordinalPath: root, regionEpoch: "replay" },
-          closureSites: buildWireframe(parsed.forms, wireframe).closureSites,
+          closureSites: closureSitesMap,
         };
   const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], "", {}, config, emission);
   const playbackScope = base.scope.child("provenance-playback") as LexicalScopeWithInternals<typeof base.scope>;
   const frozen = new FrozenMints();
-  for (const [op, entries] of playback) for (const entry of entries) frozen.push(op, entry, entry.track, entry.site);
+  for (const [op, entries] of playback) {
+    for (const entry of entries) frozen.push(op, entry, entry.track, entry.site, entry.siteId);
+  }
   for (const op of playback.keys()) {
     // ARosettaProcedure — `.bind` doors a bare host fn. Fresh source point per
     // fire (same mint as a live source crossing); recorded stamps ride in boxPayload.
@@ -893,7 +1248,10 @@ export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Pr
               : ((callCtx.closureCall ?? currentClosureCall(callCtx.runCtx))?.coordinate.ordinalPath ?? root).slice(
                   root.length,
                 );
-          const next = frozen.next(op, track);
+          const callNode = currentCallNode(callCtx.runCtx);
+          const site = callNode === undefined ? undefined : scopeId(callNode);
+          const siteId = siteIdOf(callNode);
+          const next = frozen.next(op, track, site, siteId);
           if (next === undefined) {
             throw new ReplayScopeError(
               "source",
@@ -910,23 +1268,195 @@ export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Pr
             resultProvenance = pointProvenance(inv.id);
           }
           if (next.raised === true) throw new ReplayRaise(String(next.value), op);
-          return jsToScheme(runCtx, boxPayload(next, runCtx), undefined, resultProvenance);
+          return resultProvenance.size > 0
+            ? attestDeep(freshIfSingleton(jsToScheme(runCtx, boxPayload(next, runCtx), undefined, resultProvenance)))
+            : boxPayload(next, runCtx);
         },
       }),
     );
+  }
+  const expanded = await expandProgram(parsed, resolverForRun(playbackScope.env, base.runCtx), base.runCtx);
+  if (wireframe !== undefined) {
+    const built = buildWireframe(expanded.forms, wireframe);
+    frozen.declareProgram(built);
+    if (built.closureSites !== undefined) {
+      for (const [k, v] of built.closureSites) closureSitesMap!.set(k, v);
+    }
   }
   const state = await execState(source, {
     capabilities: base.capabilities,
     config: base.config,
     scope: playbackScope,
     runCtx: base.runCtx,
-    program: parsed,
+    program: expanded,
   });
   const boxed = state.values.at(-1);
   if (boxed === undefined) {
     throw new ReplayScopeError("port", "program", "the program evaluated zero forms — nothing to replay");
   }
   return { boxed, value: toJS(boxed) };
+}
+
+export async function defaultWireframeBuildOptions(opts?: {
+  readonly mintOps?: Iterable<string>;
+  readonly basePacks?: readonly EnvCapability[];
+  readonly config?: object;
+}): Promise<WireframeBuildOptions> {
+  await ensureInferenceEnvPopulated();
+  const basePred = baseNamePredicate(inferenceEnv);
+  const mintOps = opts?.mintOps === undefined ? undefined : new Set(opts.mintOps);
+  const basePacks = opts?.basePacks;
+  let vocabMap: ReadonlyMap<string, unknown> | undefined;
+  if (basePacks !== undefined && basePacks.length > 0) {
+    const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as AmbientRuntime);
+    const vocab = await buildVocabulary([...basePacks, ...BASE_ROSTER], opts?.config, evalScheme);
+    vocabMap = vocab.map;
+  }
+  const entryOf = (op: string): { provenanceRole?: DeclaredRole; callbackRoles?: CallbackRoles } | undefined =>
+    (vocabMap?.get(op) ?? inferenceEnv.get(op, { throwError: false })) as
+      | { provenanceRole?: DeclaredRole; callbackRoles?: CallbackRoles }
+      | undefined;
+
+  return {
+    classifier: {
+      roleOf: (op) => {
+        const declared = entryOf(op)?.provenanceRole;
+        if (declared !== undefined) return declared;
+        if (mintOps?.has(op)) return "source";
+        return undefined;
+      },
+    },
+    isBaseName:
+      vocabMap === undefined ? basePred : (name) => basePred(name) || (!mintOps?.has(name) && vocabMap.has(name)),
+    callbackRolesOf: (op) => entryOf(op)?.callbackRoles,
+  };
+}
+
+export interface ResumeExecOptions {
+  readonly source: string;
+  readonly sigma: SigmaStore;
+  readonly regionId: RegionId;
+  readonly capabilities?: readonly EnvCapability[];
+  readonly config?: object;
+  readonly scope?: LexicalScope;
+  readonly root?: OrdinalPath;
+  readonly templateHash?: TemplateHash;
+  readonly regionEpoch?: RegionEpoch;
+  readonly wireframe?: WireframeBuildOptions;
+  readonly signal?: AbortSignal;
+  readonly budgetMs?: number;
+  readonly cache?: RunCache;
+  readonly effects?: EffectLog;
+  readonly strict?: boolean;
+  readonly tap?: EvalTap;
+}
+
+export interface ResumeExecResult {
+  readonly values: readonly SchemeValue[];
+  readonly boxed: SchemeValue;
+  readonly value: unknown;
+  readonly scope: LexicalScope;
+  readonly runCtx: RunContext;
+  readonly replayedCount: number;
+  readonly liveCount: number;
+  readonly switchedToLive: boolean;
+}
+
+/**
+ * Resume an aborted or suspended program against `sigma`: replay recorded crossings
+ * deterministically from coordinate history (verifying `argsHash`), then transition
+ * cleanly to live execution and durable emission on history underflow.
+ */
+export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecResult> {
+  const {
+    source,
+    sigma,
+    regionId,
+    capabilities = [],
+    config,
+    scope,
+    root = [0],
+    templateHash = "resume",
+    regionEpoch = "e0",
+    wireframe,
+    signal,
+    budgetMs,
+    cache,
+    effects,
+    strict,
+    tap,
+  } = opts;
+
+  await ensureInferenceEnvPopulated();
+  const records = await sigma.provenance.readStream(regionId);
+  const frozen = await FrozenMints.fromRecords(records, sigma.payloads, root);
+
+  const effectiveCapabilities = [...capabilities, ...BASE_ROSTER];
+  const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as AmbientRuntime);
+  const vocab = await buildVocabulary(effectiveCapabilities, config, evalScheme);
+  const baseFrame = ResolvingAmbient.root("resume-expand") as EnvWithInternals<ResolvingAmbient>;
+  for (const [k, v] of vocab.map) baseFrame.bind(k, v);
+  const baseLexical = scope?.env ?? (ResolvingAmbient.root("resume-lexical") as AmbientRuntime);
+  const expandResolver = new Resolver(baseLexical, new Capabilities(baseFrame));
+
+  const effectiveWireframe: WireframeBuildOptions = wireframe ?? {
+    classifier: {
+      roleOf: (op) => (vocab.map.get(op) as { provenanceRole?: DeclaredRole } | undefined)?.provenanceRole,
+    },
+    isBaseName: baseNamePredicate(inferenceEnv),
+  };
+
+  const parsed = await parseProgram(source, { strict });
+  const expanded = await expandProgram(parsed, expandResolver, CONSTANT_CTX);
+  const built = buildWireframe(expanded.forms, effectiveWireframe);
+  frozen.declareProgram(built);
+
+  const emission = sigma.emissionFor(regionId, { templateHash, ordinalPath: root, regionEpoch }, built.closureSites);
+  seedResumeEmission(emission, records, root);
+
+  let replayedCount = 0;
+  let liveCount = 0;
+  const playback: RunPlayback = {
+    root,
+    consume(query) {
+      const res = frozen.consumeForResume(query);
+      if (res.hit) replayedCount += 1;
+      else liveCount += 1;
+      return res;
+    },
+  };
+
+  let state;
+  try {
+    state = await execState(source, {
+      capabilities,
+      config,
+      scope,
+      program: expanded,
+      emission,
+      playback,
+      signal,
+      budgetMs,
+      cache,
+      effects,
+      strict,
+      tap,
+    });
+  } finally {
+    await flushEmission(emission);
+  }
+
+  const boxed = state.values.at(-1) ?? theVoid;
+  return {
+    values: state.values,
+    boxed,
+    value: state.values.length > 0 ? toJS(boxed) : undefined,
+    scope: state.scope,
+    runCtx: state.runCtx,
+    replayedCount,
+    liveCount,
+    switchedToLive: liveCount > 0,
+  };
 }
 
 // ── Face 3 — effect-track replay-between-records ────────────────────────────
@@ -953,6 +1483,11 @@ interface ReplayBetweenRecordsOptions {
   readonly prelude?: string;
   readonly basePacks?: readonly EnvCapability[];
   readonly config?: object;
+  readonly checkpoints?: SigmaStore;
+  /** Maximum checkpoint slots along `[0..mints.length - 1]` under Griewank–Walther scheduling. */
+  readonly revolveBudget?: number;
+  /** Inclusive 0-based mint index to fold up to (defaults to `mints.length - 1`). */
+  readonly targetStep?: number;
 }
 
 /**
@@ -960,7 +1495,7 @@ interface ReplayBetweenRecordsOptions {
  *   1. fold first — region must complete (`pending === 0`)
  *   2. mints in stream order are the events (never re-sorted)
  *   3. between events, γ stretch(acc, recorded payload) — middle of pure-only
- *      and record-only
+ *      and record-only (resuming from nearest stored Revolve checkpoint when available)
  */
 export async function replayBetweenRecords(opts: ReplayBetweenRecordsOptions): Promise<{
   readonly steps: readonly ReplayStep[];
@@ -978,19 +1513,51 @@ export async function replayBetweenRecords(opts: ReplayBetweenRecordsOptions): P
     );
   }
   const mints = stream.filter((r): r is MintRecord => r.kind === "mint");
+  const effectiveTarget =
+    opts.targetStep === undefined ? mints.length - 1 : Math.max(-1, Math.min(mints.length - 1, opts.targetStep));
 
   const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], prelude, {}, config);
   const steps: ReplayStep[] = [];
+  let startIndex = 0;
   let acc: SchemeValue = initial;
-  for (const record of mints) {
-    const payload = await payloads.get(record.payloadHash);
-    const frozen: Payload = { value: payload.value, stampIds: payload.stampIds };
-    steps.push({ kind: "port-event", record, payload: frozen });
-    acc = await applyWireInEnv(base, stretch.wire, {
-      [stretch.accParam]: acc,
-      [stretch.eventParam]: boxPayload(frozen, base.runCtx),
-    });
-    steps.push({ kind: "pure", value: toJS(acc) });
+
+  try {
+    if (opts.checkpoints !== undefined && effectiveTarget >= 0) {
+      const existing = await opts.checkpoints.listCheckpoints(regionId);
+      for (const ckpt of existing) {
+        const idx = ckpt.key.stepIndex;
+        if (idx !== undefined && idx <= effectiveTarget && idx + 1 > startIndex) {
+          startIndex = idx + 1;
+          acc = boxPayload(ckpt.payload, base.runCtx);
+        }
+      }
+    }
+
+    const scheduled =
+      opts.checkpoints !== undefined && opts.revolveBudget !== undefined
+        ? new Set(revolvePlan(mints.length, opts.revolveBudget).indices)
+        : undefined;
+
+    for (let i = startIndex; i <= effectiveTarget; i++) {
+      const record = mints[i]!;
+      const payload = await payloads.get(record.payloadHash);
+      const frozen: Payload = { value: payload.value, stampIds: payload.stampIds };
+      steps.push({ kind: "port-event", record, payload: frozen });
+      acc = await applyWireInEnv(base, stretch.wire, {
+        [stretch.accParam]: acc,
+        [stretch.eventParam]: boxPayload(frozen, base.runCtx),
+      });
+      steps.push({ kind: "pure", value: toJS(acc) });
+      if (scheduled?.has(i) && opts.checkpoints !== undefined) {
+        await opts.checkpoints.putCheckpoint(
+          regionId,
+          { ordinalPath: record.id.ordinalPath, stepIndex: i },
+          { value: toJS(acc), stampIds: [...collapseProvenance(acc)] },
+        );
+      }
+    }
+    return { steps, egress: toJS(acc), egressBoxed: acc };
+  } finally {
+    await base.dispose();
   }
-  return { steps, egress: toJS(acc), egressBoxed: acc };
 }

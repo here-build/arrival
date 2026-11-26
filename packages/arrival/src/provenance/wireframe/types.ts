@@ -86,14 +86,21 @@ export interface Wire extends EmittedWire {
   readonly consumer: WireConsumer;
 }
 
+/** Static structural projection step carried on a `field` node. */
+export type WirePathStep =
+  | { readonly kind: "car" }
+  | { readonly kind: "cdr" }
+  | { readonly kind: "index"; readonly index: number }
+  | { readonly kind: "key"; readonly key: string };
+
 export type WireframeNode =
   /** Rosetta-in mint port — provenance is born here (`source`). */
-  | { readonly kind: "source"; readonly op: string; readonly span: string }
+  | { readonly kind: "source"; readonly op: string; readonly span: string; readonly siteId?: string }
   /** Effect/output port — "a port with no egress wire" (`sink`). */
-  | { readonly kind: "sink"; readonly op: string; readonly span: string }
+  | { readonly kind: "sink"; readonly op: string; readonly span: string; readonly siteId?: string }
   /** Membrane crossing that neither mints nor stamps (`transparent`) — still a
    *  designated crossing FACT, hence a node, though cone-inert. */
-  | { readonly kind: "transparent"; readonly op: string; readonly span: string }
+  | { readonly kind: "transparent"; readonly op: string; readonly span: string; readonly siteId?: string }
   /** PORT-COUPLED mux only: its selector cone reaches a port, so its decision
    *  is genuine runtime information (a decision record). A pure-selector mux
    *  never becomes a node — it collapses into its wire and γ rederives it. */
@@ -105,6 +112,7 @@ export type WireframeNode =
       readonly kind: "fan";
       readonly op: string;
       readonly span: string;
+      readonly siteId?: string;
       readonly lengthPreserving: boolean;
       /** The callback body's own graph, when the callback is a lambda literal. */
       readonly template?: WireframeGraph;
@@ -155,6 +163,7 @@ export type WireframeNode =
   | {
       readonly kind: "closure";
       readonly span: string;
+      readonly siteId?: string;
       readonly params: readonly string[];
       readonly rest?: string;
       readonly template?: WireframeGraph;
@@ -193,7 +202,11 @@ export type WireframeNode =
    *  subgraph in `WireframeProgram.templates` by name. */
   | { readonly kind: "template-ref"; readonly name: string; readonly span: string }
   /** Declared black box — quarantined escape hatch. */
-  | { readonly kind: "opaque"; readonly op: string; readonly span: string }
+  | { readonly kind: "opaque"; readonly op: string; readonly span: string; readonly siteId?: string }
+  /** Static structural projection (`car`/`cdr`/`c[ad]+r`/`list-ref`/`vector-ref`/`:key`/`dict-ref`/`@`)
+   *  over a port-reaching constructor (`cons`/`list`/`vector`/`[...]`/`dict`/`{...}`), pruning
+   *  discarded sibling branches from downstream cones while preserving dropped sinks. */
+  | { readonly kind: "field"; readonly op: string; readonly step: WirePathStep; readonly span: string }
   /** The graph's egress port. NOTE deliberately absent: region FIELD-ports — a
    *  LIMIT: field-demand at a region boundary answers by REPLAY, not by records;
    *  no per-field egress node kind exists until a workload demands one. */
@@ -236,6 +249,8 @@ export interface WireframeProgram {
 export interface WireFrame {
   readonly kind: "let" | "let*" | "letrec" | "letrec*";
   readonly entries: readonly WireFrameEntry[];
+  /** Synthetic frame required intact for replay slots (e.g. guard/try caught condition). */
+  readonly pinned?: boolean;
 }
 
 export interface WireFrameEntry {

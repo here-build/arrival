@@ -82,7 +82,7 @@ function canonicalNode(node: WireframeNode): string {
         "closure",
         `params:${node.params.join(",")}`,
         `rest:${node.rest ?? ""}`,
-        `ref:${node.ref ? `${node.ref.kind}:${node.ref.kind === "define" ? node.ref.name : node.ref.op}` : ""}`,
+        `ref:${node.ref ? `${node.ref.kind}:${node.ref.kind === "define" ? node.ref.name : `${node.ref.op}:${node.ref.role}`}` : ""}`,
         `captures:${node.captures.join(",")}`,
         `template:${node.template ? hashGraph(node.template) : ""}`,
       ].join("/");
@@ -92,6 +92,11 @@ function canonicalNode(node: WireframeNode): string {
       return "recur";
     case "template-ref":
       return `template-ref:${node.name}`;
+    case "field": {
+      const s = node.step;
+      const stepCanon = s.kind === "index" ? `index:${s.index}` : s.kind === "key" ? `key:${s.key}` : s.kind;
+      return `field:${node.op}:${stepCanon}`;
+    }
     case "port":
       return `port:${node.direction}`;
   }

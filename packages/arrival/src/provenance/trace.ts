@@ -16,10 +16,7 @@
  *
  * PLAIN FIELDS (P12). Deep TCO mints one Invocation per step; MobX admin on each
  * (~10× memory) plus O(n²) retained provenance Sets GC-freezes the tab. Chart
- * reads `snapshotTrace` over plain objects. Reactive signal is one SEAM pair:
- * `_entries` / `bumpEntries()` — `ObservableEvalTrace` (arrival-provenance)
- * overrides them with `observable.box` and wraps `enter` in `action`. Core
- * stays mobx-free.
+ * reads `snapshotTrace` over plain objects. Core stays mobx-free.
  */
 import invariant from "tiny-invariant";
 import { TraceBudgetError } from "../errors.js";
@@ -28,9 +25,11 @@ import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import { AString } from "../values/primitives/AString.js";
 import { AutoBindings } from "./lineage-auto-bindings.js";
 import { collapseProvenance } from "./provenance-collapse.js";
+import { chain, isSymbol, symSourceName } from "./surface.js";
 import type { EvalTap } from "../eval/evaluator.js";
 import { APair } from "../values/primitives/APair.js";
 import type { ASymbol } from "../values/primitives/ASymbol.js";
+import { tf } from "../values/tagless-final.js";
 import type { AListAlike, SchemeValue } from "../values/types.js";
 
 export type InvocationState = "running" | "resolved" | "rejected";
@@ -39,34 +38,90 @@ export type InvocationState = "running" | "resolved" | "rejected";
  *  (`trace-snapshot.ts` isBranchChild reads the same set). */
 export const BRANCH_HEADS: ReadonlySet<string> = new Set(["if", "cond", "case", "when", "unless"]);
 
+const HOF_OR_UPDATE_HEADS: ReadonlySet<string> = new Set([
+  "update",
+  "update-in",
+  "assoc-in",
+  "filter",
+  "remove",
+  "reduce",
+  "fold",
+  "fold-left",
+  "fold-right",
+  "sort",
+  "find",
+  "apply",
+  "map",
+  "vector-map",
+  "string-map",
+  "flat-map",
+  "mapcat",
+  "partition",
+  "span",
+  "break",
+  "take-while",
+  "drop-while",
+  "any",
+  "every",
+  "for-each",
+  "vector-for-each",
+  "string-for-each",
+]);
+
+const PROJECTION_HEADS: ReadonlySet<string> = new Set(["@", "dict-ref", "car", "vector-ref", "list-ref"]);
+const PROXIED_MAP_HEADS: ReadonlySet<string> = new Set(["map", "vector-map", "string-map"]);
+
+function proxiedMapContainerProvenance(inv: Invocation, trace: EvalTrace): ReadonlySet<number> {
+  const distinct = new Set<ReadonlySet<number>>();
+  if (inv.value instanceof AValue && inv.value.provenance.size > 0) {
+    distinct.add(inv.value.provenance);
+  }
+  const lowerSym = tf("lower");
+  for (const arg of chain(inv.node.cdr).slice(1)) {
+    if (isSymbol(arg)) {
+      const v = trace.symbolValueIn(inv, symSourceName(arg));
+      if (v instanceof AValue && v.provenance.size > 0) distinct.add(v.provenance);
+      continue;
+    }
+    const loweredArg =
+      arg !== null && typeof arg === "object" ? (arg as { [lowerSym]?: () => unknown })[lowerSym]?.() : undefined;
+    const target = loweredArg ?? arg;
+    for (const child of inv.children) {
+      if (child.node === target && child.provenance.size > 0) distinct.add(child.provenance);
+    }
+  }
+  if (distinct.size === 0) return EMPTY_PROVENANCE;
+  if (distinct.size === 1) return distinct.values().next().value!;
+  const merged = new Set<number>();
+  for (const s of distinct) for (const x of s) merged.add(x);
+  return merged;
+}
+
 function headNameOf(node: APair<SchemeValue, SchemeValue>): string | null {
   const head = (node as { car: unknown }).car;
-  if (head === null || typeof head !== "object" || !("__name__" in head)) return null;
-  const name = (head as { __name__: unknown }).__name__;
-  return typeof name === "string" ? name : null;
+  return isSymbol(head) ? (symSourceName(head) ?? null) : null;
 }
 
 /** Bare field name of `(:field x)` → `"verdict"`, else null. Head `":"` (no field) is not one. */
 function accessorField(node: APair<SchemeValue, SchemeValue>): string | null {
-  const head = (node as { car: unknown }).car;
-  if (head === null || typeof head !== "object" || !("__name__" in head)) return null;
-  const name = (head as { __name__: unknown }).__name__;
-  return typeof name === "string" && name.length > 1 && name.startsWith(":") ? name.slice(1) : null;
+  const name = headNameOf(node);
+  return name !== null && name.length > 1 && name.startsWith(":") ? name.slice(1) : null;
 }
 
 /**
  * Provenance at exit:
- *   - provenance point → `{ self.id }` (authoritative)
+ *   - provenance point → `{ self.id }` (authoritative; branch/update/HOF points union upstream)
+ *   - `(dict ...)` → `EMPTY_PROVENANCE` (native dicts isolate per-field stamps)
  *   - authoritative set on a non-field form → forward by reference (no re-union —
  *     re-union collapses O(1)-per-hop links into O(history) flat sets)
- *   - else distinct non-empty child/symbol sets by reference: 0 empty, 1 forward, many union
- *   - `(:field …)` forwards producer points, marks authoritative (key lives in static carrier)
+ *   - else distinct non-empty child/own-symbol sets by reference: 0 empty, 1 forward, many union
+ *   - `(:field …)` forwards projected value or container owner's points, marks authoritative
  * Control-flow restriction is rosetta wrappers, not here.
  */
 function computeProvenance(inv: Invocation, trace: EvalTrace): ReadonlySet<number> {
+  const head = headNameOf(inv.node);
   if (inv.isProvenancePoint) {
-    const head = headNameOf(inv.node);
-    if (head !== null && (BRANCH_HEADS.has(head) || head === "update" || head === "update-in")) {
+    if (head !== null && (BRANCH_HEADS.has(head) || HOF_OR_UPDATE_HEADS.has(head))) {
       const out = new Set<number>([inv.id]);
       if (inv.value instanceof AValue) {
         for (const p of inv.value.provenance) out.add(p);
@@ -82,20 +137,32 @@ function computeProvenance(inv: Invocation, trace: EvalTrace): ReadonlySet<numbe
     return trace.markAuthoritativeProvenance(new Set<number>([inv.id]));
   }
 
-  const field = accessorField(inv.node);
+  if (head === "dict") return EMPTY_PROVENANCE;
+  if (head !== null && PROXIED_MAP_HEADS.has(head)) return proxiedMapContainerProvenance(inv, trace);
 
-  if (field === null && inv.value instanceof AValue && trace.isAuthoritativeProvenance(inv.value.provenance)) {
-    return inv.value.provenance;
+  const field = accessorField(inv.node);
+  const valProv = inv.value instanceof AValue ? inv.value.provenance : EMPTY_PROVENANCE;
+  if (field !== null && valProv.size > 0) {
+    return trace.isAuthoritativeProvenance(valProv) ? valProv : trace.markAuthoritativeProvenance(new Set(valProv));
+  }
+  if (field === null && trace.isAuthoritativeProvenance(valProv)) {
+    return valProv;
+  }
+  if (head !== null && PROJECTION_HEADS.has(head) && valProv.size > 0) {
+    return valProv;
   }
 
   const distinct = new Set<ReadonlySet<number>>();
   for (const child of inv.children) {
     if (child.provenance.size > 0) distinct.add(child.provenance);
   }
-  if (inv.symbolContributions) {
-    for (const s of inv.symbolContributions) {
+  if (inv.ownSymbolContributions) {
+    for (const s of inv.ownSymbolContributions) {
       if (s.size > 0) distinct.add(s);
     }
+  }
+  if (field === null && valProv.size > 0) {
+    distinct.add(valProv);
   }
   if (distinct.size === 0) return EMPTY_PROVENANCE;
 
@@ -134,6 +201,8 @@ export class Invocation {
   tailPosition = false;
   /** Symbol-resolution provenance; lazy (most invocations: none). */
   symbolContributions: Set<ReadonlySet<number>> | null = null;
+  /** Direct (shallow `.provenance`) symbol contributions, excluding deep container walks. */
+  ownSymbolContributions: Set<ReadonlySet<number>> | null = null;
 
   constructor(id: number, node: APair<SchemeValue, SchemeValue>, parent: Invocation | null) {
     this.id = id;
@@ -175,6 +244,10 @@ export const DEFAULT_TRACE_CAP = 500_000;
 /** Flat per-point overhead for {@link EvalTrace.stats} (approximation, not measurement). */
 const STATS_PER_ENTRY_OVERHEAD_BYTES = 128;
 
+/**
+ * @deprecated Production code uses `(WireframeProgram, SigmaStore)` + hermetic playback;
+ * `EvalTrace` remains as the test-only P15 coherence oracle.
+ */
 export class EvalTrace implements EvalTap {
   readonly records = new Map<APair<SchemeValue, SchemeValue>, NodeRecord>();
   /** Symbol-resolution log — symbol eval skips enter/exit. */
@@ -195,18 +268,10 @@ export class EvalTrace implements EvalTap {
 
   #nextId = 0;
 
-  /**
-   * Monotonic enter-count (incl. re-entry of a seen Pair). Renderer "trace grew"
-   * signal without scanning invocations. SEAM: `ObservableEvalTrace` overrides.
-   */
-  protected _entries = 0;
+  /** Monotonic enter-count since construction or last {@link clear} (incl. re-entry of a seen Pair). */
+  #entries = 0;
   get entries(): number {
-    return this._entries;
-  }
-
-  /** SEAM: plain increment — subclass may make observable. */
-  protected bumpEntries(): void {
-    this._entries++;
+    return this.#entries;
   }
 
   /**
@@ -303,12 +368,12 @@ export class EvalTrace implements EvalTap {
     rec.bindings.add(inv);
     this.#invocationLog.push(inv);
     rec.entered += 1;
-    this.bumpEntries();
+    this.#entries++;
     return inv;
   };
 
   exit = (inv: Invocation, result: Parameters<EvalTap["exit"]>[1]): ReturnType<EvalTap["exit"]> => {
-    this.#openCount--;
+    if (this.#openCount > 0) this.#openCount--;
     if (!("value" in result)) {
       inv.state = "rejected";
       inv.error = result.error;
@@ -374,7 +439,7 @@ export class EvalTrace implements EvalTap {
    */
   clear(): void {
     invariant(
-      this.#openCount === 0,
+      this.#openCount <= 0,
       "EvalTrace.clear() called while an invocation is still running — only legal between evals " +
         "(call it after a run's exec/execState promise resolves, not from inside a tap callback).",
     );
@@ -383,6 +448,8 @@ export class EvalTrace implements EvalTap {
     this.#invocationLog.length = 0;
     this.#logBaseId = this.#nextId;
     this.#mintedSinceReset = 0;
+    this.#entries = 0;
+    this.#openCount = 0;
   }
 
   /**
@@ -432,14 +499,21 @@ export class EvalTrace implements EvalTap {
         map = new Map<string, unknown>();
         this.symbolValues.set(invocation, map);
       }
-      const name = (symbol as { __name__?: unknown }).__name__;
-      if (typeof name === "string") map.set(name, value);
+      const name = symSourceName(symbol);
+      if (name !== undefined) map.set(name, value);
 
       if (value instanceof AValue) {
-        const prov = value.provenance.size > 0 ? value.provenance : collapseProvenance(value);
-        if (prov.size > 0) {
+        if (value.provenance.size > 0) {
           if (!invocation.symbolContributions) invocation.symbolContributions = new Set();
-          invocation.symbolContributions.add(prov);
+          invocation.symbolContributions.add(value.provenance);
+          if (!invocation.ownSymbolContributions) invocation.ownSymbolContributions = new Set();
+          invocation.ownSymbolContributions.add(value.provenance);
+        } else {
+          const deep = collapseProvenance(value);
+          if (deep.size > 0) {
+            if (!invocation.symbolContributions) invocation.symbolContributions = new Set();
+            invocation.symbolContributions.add(deep);
+          }
         }
       }
     } catch (error) {

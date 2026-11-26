@@ -82,6 +82,41 @@ export function compareOrdinalPaths(a: OrdinalPath, b: OrdinalPath): number {
   return a.length - b.length;
 }
 
+/** Sentinel ordinal separating a fork point from a parallel branch index (`[..., forkOrd, -1, branchIdx, ...]`). */
+export const PARALLEL_BRANCH_MARKER = -1;
+
+/** Strip `[forkOrd, PARALLEL_BRANCH_MARKER, branchIdx]` segments to project to enclosing closure tracks only. */
+export function stripBranchTrackSegments(track: readonly number[]): readonly number[] {
+  if (!track.includes(PARALLEL_BRANCH_MARKER)) return track;
+  const out: number[] = [];
+  let i = 0;
+  while (i < track.length) {
+    if (i + 2 < track.length && track[i + 1] === PARALLEL_BRANCH_MARKER) {
+      i += 3;
+    } else {
+      out.push(track[i]!);
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** True iff `a` and `b` diverge across sibling arms of a shared `PARALLEL_BRANCH_MARKER` fork. */
+export function coordinatesAreConcurrent(a: OrdinalPath, b: OrdinalPath): boolean {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) {
+      return i >= 1 && a[i - 1] === PARALLEL_BRANCH_MARKER;
+    }
+  }
+  return false;
+}
+
+/** Strict causal precedence under P18 partial order (`a ≺ b` iff comparable and ordered earlier). */
+export function coordinatePrecedes(a: OrdinalPath, b: OrdinalPath): boolean {
+  return !coordinatesAreConcurrent(a, b) && compareOrdinalPaths(a, b) < 0;
+}
+
 /** Stable string key for an `OrdinalPath` alone — the same collision-free JSON
  *  encoding `recordIdKey` folds in below, exposed standalone for consumers keying
  *  purely on the instance coordinate (the template-store's reverse index: one

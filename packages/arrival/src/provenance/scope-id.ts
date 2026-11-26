@@ -4,10 +4,88 @@
  * identity without import cycles.
  */
 
+import { isSymbol, kindOf, symSourceName } from "./surface.js";
+
+/** Non-enumerable structural node path stamped by pre-execution expansion. */
+export const SITE_ID = Symbol.for("arrival/site-id");
+
+/** Read the pre-execution structural site identifier attached to an AST node, if present. */
+export function siteIdOf(node: unknown): string | undefined {
+  if (typeof node !== "object" || node === null) return undefined;
+  const val = (node as Record<symbol, unknown>)[SITE_ID];
+  return typeof val === "string" ? val : undefined;
+}
+
+function setSiteId(node: object, id: string): void {
+  Object.defineProperty(node, SITE_ID, {
+    value: id,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+/**
+ * Deterministically stamp non-enumerable structural `[SITE_ID]` strings (`f0`, `f0.0`, ...,
+ * or `${prefix}:f0.1`) onto `APair` spines, dotted tails (`t`), evaluated `AVector`s (`vK`),
+ * and literal `ADict` forms (`dK`). Guarded against cycles and shared references.
+ */
+export function stampSiteIds(forms: readonly unknown[], prefix?: string): void {
+  const seen = new Set<object>();
+  const basePrefix = prefix !== undefined && prefix !== "" ? `${prefix}:` : "";
+
+  const walk = (node: unknown, path: string): void => {
+    if (typeof node !== "object" || node === null || seen.has(node)) return;
+    const k = kindOf(node);
+    if (k === "pair") {
+      seen.add(node);
+      setSiteId(node, path);
+      let idx = 0;
+      let cur: unknown = node;
+      while (kindOf(cur) === "pair") {
+        const pair = cur as { car: unknown; cdr: unknown };
+        if (idx > 0) {
+          if (seen.has(pair)) return;
+          seen.add(pair);
+        }
+        walk(pair.car, `${path}.${idx}`);
+        cur = pair.cdr;
+        idx++;
+      }
+      if (cur !== null && cur !== undefined && kindOf(cur) !== "nil") {
+        walk(cur, `${path}.t`);
+      }
+      return;
+    }
+    if (k === "vector" && (node as { evalElements?: boolean }).evalElements === true) {
+      seen.add(node);
+      setSiteId(node, path);
+      const vec = (node as { __vector__: readonly unknown[] }).__vector__;
+      for (let i = 0; i < vec.length; i++) {
+        walk(vec[i], `${path}.v${i}`);
+      }
+      return;
+    }
+    if (k === "dict") {
+      const literalForms = (node as { literalForms?: readonly unknown[] }).literalForms;
+      if (literalForms !== undefined) {
+        seen.add(node);
+        setSiteId(node, path);
+        for (let i = 0; i < literalForms.length; i++) {
+          walk(literalForms[i], `${path}.d${i}`);
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < forms.length; i++) {
+    walk(forms[i], `${basePrefix}f${i}`);
+  }
+}
+
 export function headOf(node: unknown): string {
-  const car = (node as { car?: { __name__?: unknown } } | null)?.car;
-  const name = (car as { __name__?: unknown } | undefined)?.__name__;
-  return typeof name === "string" ? name : "?";
+  const car = (node as { car?: unknown } | null)?.car;
+  return isSymbol(car) ? symSourceName(car) : "?";
 }
 
 /**

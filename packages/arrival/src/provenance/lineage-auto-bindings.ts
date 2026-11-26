@@ -53,6 +53,7 @@ export function slotsOf(n: LineageNode, out: Set<string> = new Set()): Set<strin
       return out;
     case "fan":
       slotsOf(n.source, out);
+      if (n.introduces) out.add(n.op);
       if (n.template) slotsOf(n.template, out);
       return out;
     case "mux":

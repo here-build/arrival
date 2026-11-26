@@ -47,6 +47,7 @@ describe("EvalTrace.stats() / .points() / .clear() — explicit provenance GC", 
     const before = trace.stats();
     expect(before.points).toBe(1);
     expect(before.entries).toBeGreaterThanOrEqual(1);
+    expect(trace.entries).toBe(before.entries);
     // 1_000_000 UTF-16 code units × 2 bytes/unit, plus flat overhead — comfortably over 1.5MB.
     expect(before.retainedValueBytes).toBeGreaterThan(1_900_000);
 
@@ -60,6 +61,7 @@ describe("EvalTrace.stats() / .points() / .clear() — explicit provenance GC", 
 
     const after = trace.stats();
     expect(after).toEqual({ entries: 0, points: 0, retainedValueBytes: 0 });
+    expect(trace.entries).toBe(0);
     // Enumerating after clear() finds nothing — the graph is gone.
     expect([...trace.points()]).toHaveLength(0);
   });

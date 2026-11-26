@@ -7,26 +7,24 @@
  *      (tape decides roster). This module never folds `BASE_ROSTER` — callers that
  *      need standard base (`gamma.ts` / `replay.ts` / `replay-walk.ts`) fold it
  *      into `basePacks` at their own call site (`env/base-roster.ts`).
- *   2. Fresh `LexicalScope.fresh()` root — isolation; top-level lexical home for
- *      replayed defines (not the ambient/vocabulary map).
+ *   2. Lexical root hangs below `preludeDefinesOf(runCtx)` when present (preserving
+ *      capability `.spec.prelude` `(define …)` bindings), else `LexicalScope.fresh()`.
  *   3. PRELUDE — pure top-level defines as source (`buildPreludeSource`), evaluated
- *      via `execState` into that root scope as REAL bindings. Capability-prelude
- *      discard discipline from `assembleRun` is wrong here: wires must resolve
- *      prelude names as ordinary bindings for the whole base lifetime.
- *   4. Ingress binds into the SAME root AFTER prelude (ingress wins on collision).
- *      Multi-wire callers (`applyWireInEnv`, graph replay) pass `{}` and bind
- *      per-wire in child scopes so wires never share ingress.
+ *      via `execState` into `preludeScope` as REAL bindings.
+ *   4. Ingress (when passed directly) binds into a FRESH CHILD of `preludeScope`,
+ *      never mutating `preludeScope` itself (so prelude closures remain intact).
  *
  * Callers MUST partition with `classifyProgramPrelude` / `assertPreludeEligible`
  * first — a port-reaching define must never enter `prelude` (source smuggling).
  */
 import invariant from "tiny-invariant";
-import { isAmbientRuntime, type AmbientValue } from "../env/AmbientRuntime.js";
+import { isAmbientRuntime, type AmbientValue, type ResolvingAmbient } from "../env/AmbientRuntime.js";
 import { LexicalScope, type LexicalScopeWithInternals, type SessionScope } from "../eval/LexicalScope.js";
 import type { EnvCapability } from "../common/capability.js";
 import type { EvalPreludeInto, EvalSchemeInto } from "../common/scheme-env.js";
-import { assembleRun } from "../env/assemble-run.js";
+import { assembleRun, preludeDefinesOf } from "../env/assemble-run.js";
 import { execState, execInFrame } from "../eval/generator-exec.js";
+import { disposeRunContext } from "../run/run-lifecycle.js";
 import type { RunContext, RunEmission } from "../run/RunContext.js";
 
 /** Bake seam for basePack `symbol.define` / `defineSyntax` — `execInFrame`, same
@@ -63,6 +61,8 @@ export interface HermeticEnv {
    * (`map` callbacks) — must instantiate on a different run each. Pooled: released bases are reused.
    */
   readonly lease: () => Promise<HermeticLease>;
+  /** Tear down this hermetic base's `RunContext` and any pooled child leases. */
+  readonly dispose: () => Promise<void>;
 }
 
 export interface HermeticLease {
@@ -99,22 +99,54 @@ export async function hermeticEnv(
     eagerStamps: true,
     emission,
   });
-  const scope = LexicalScope.fresh("provenance-hermetic-replay") as LexicalScopeWithInternals<SessionScope>;
-  // Prelude as ordinary top-level into persistent root (header: non-discarded bindings).
-  if (prelude.length > 0) {
-    await execState(prelude, { capabilities: basePacks, config, scope, runCtx });
+  const defines = preludeDefinesOf(runCtx);
+  const preludeScope = (
+    defines === undefined
+      ? LexicalScope.fresh("provenance-hermetic-replay")
+      : LexicalScope.for(defines.child("provenance-hermetic-replay") as ResolvingAmbient)
+  ) as LexicalScopeWithInternals<SessionScope>;
+  try {
+    // Prelude as ordinary top-level into persistent root (header: non-discarded bindings).
+    if (prelude.length > 0) {
+      await execState(prelude, { capabilities: basePacks, config, scope: preludeScope, runCtx });
+    }
+  } catch (error) {
+    await disposeRunContext(runCtx);
+    throw error;
   }
-  // Ingress after prelude — wins on name collision.
-  for (const [name, value] of Object.entries(ingress)) scope.env.bind(name, value);
+  const ingressEntries = Object.entries(ingress);
+  let rootScope: SessionScope = preludeScope;
+  if (ingressEntries.length > 0) {
+    const ingressScope = preludeScope.child("provenance-hermetic-ingress") as LexicalScopeWithInternals<SessionScope>;
+    for (const [name, value] of ingressEntries) ingressScope.env.bind(name, value);
+    rootScope = ingressScope;
+  }
   const free: HermeticEnv[] = [];
+  const allLeased: HermeticEnv[] = [];
   const env: HermeticEnv = {
     runCtx,
-    scope,
+    scope: rootScope,
     capabilities: basePacks,
     config,
     lease: async () => {
-      const leased = free.pop() ?? (await hermeticEnv(basePacks, prelude, {}, config, emission));
-      return { env: leased, release: () => void free.push(leased) };
+      let leased = free.pop();
+      if (leased === undefined) {
+        leased = await hermeticEnv(basePacks, prelude, {}, config, emission);
+        allLeased.push(leased);
+      }
+      let released = false;
+      return {
+        env: leased,
+        release: () => {
+          if (released) return;
+          released = true;
+          free.push(leased);
+        },
+      };
+    },
+    dispose: async () => {
+      await disposeRunContext(runCtx);
+      for (const l of allLeased) await l.dispose();
     },
   };
   envByRun.set(runCtx, env);

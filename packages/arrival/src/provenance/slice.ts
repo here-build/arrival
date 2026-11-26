@@ -18,24 +18,18 @@
 // The provenance points are still surfaced (`points`) — derived from which reads land in the kept
 // forms — as the attestation per-leaf→read join key and a UI source-highlight seed.
 
+import {
+  encodeSchemeString,
+  formatBarSymbol,
+  formatCharLiteral,
+  formatSchemeNumber,
+  needsBarQuoting,
+} from "@here.build/arrival-syntax";
 import invariant from "tiny-invariant";
 
-import { scopeId } from "./scope-id.js";
+import { scopeId, siteIdOf } from "./scope-id.js";
+import { clauseElements, isPair, isSymbol, kindOf, symName, symSourceName, walkQuasi } from "./surface.js";
 import type { EvalTrace, Invocation } from "./trace.js";
-
-// Datum kinds are discriminated on the authoritative `kind` tag every AValue carries — NOT on
-// structural duck-typing. (A SchemeCharacter carries `__name__` for its named form like #\space,
-// so `"__name__" in v` misclassifies chars as symbols.)
-const kindOf = (v: unknown): string | undefined =>
-  v !== null && typeof v === "object" ? (v as { kind?: string }).kind : undefined;
-
-type DuckPair = { car: unknown; cdr: unknown };
-type DuckSymbol = { __name__: string | symbol };
-
-const isPair = (v: unknown): v is DuckPair => kindOf(v) === "pair";
-const isSymbol = (v: unknown): v is DuckSymbol => kindOf(v) === "symbol";
-const symName = (s: DuckSymbol): string =>
-  typeof s.__name__ === "string" ? s.__name__ : (s.__name__.description ?? String(s.__name__));
 
 /** Duck shape of an ADict (values/primitives/ADict.ts) — kept duck-typed like every other
  *  kind here (this module never imports value classes, only discriminates on `.kind`).
@@ -65,8 +59,10 @@ export function writeFormWith(
   node: unknown,
   sub: (n: unknown) => string | undefined,
   subCell?: (cell: unknown) => string | undefined,
+  subElement?: (container: unknown, index: number) => string | undefined,
+  rewrite?: (n: unknown) => unknown,
 ): string {
-  return writeDatum(node, new Set<unknown>(), sub, subCell);
+  return writeDatum(node, new Set<unknown>(), sub, subCell, subElement, rewrite);
 }
 
 /** Re-serialize an inexact/number datum to a RE-PARSEABLE numeral. JS `String()` (via the boxed
@@ -82,20 +78,31 @@ function writeNumber(node: unknown): string {
   return String(node).replace(/(e[+-]?\d+)\.0$/i, "$1");
 }
 
+interface GensymNameState {
+  readonly map: Map<symbol, string>;
+  readonly used: Set<string>;
+}
+
 function writeDatum(
   node: unknown,
   seen: Set<unknown>,
   sub?: (n: unknown) => string | undefined,
   subCell?: (cell: unknown) => string | undefined,
+  subElement?: (container: unknown, index: number) => string | undefined,
+  rewrite?: (n: unknown) => unknown,
+  gensymState: GensymNameState = { map: new Map(), used: new Set() },
 ): string {
   // Substitution hook first (writeFormWith): a matched subtree is replaced verbatim, never descended.
   const replaced = sub?.(node);
   if (replaced !== undefined) return replaced;
-  // Raw JS primitives — defensive; parsed forms are boxed, but a stray unbox shouldn't corrupt.
-  if (typeof node === "string") return JSON.stringify(node);
-  if (typeof node === "number" || typeof node === "bigint") {
-    return typeof node === "number" && Object.is(node, -0) ? "-0.0" : String(node);
+  const rewritten = rewrite?.(node);
+  if (rewritten !== undefined && rewritten !== node) {
+    return writeDatum(rewritten, seen, sub, subCell, subElement, rewrite, gensymState);
   }
+  // Raw JS primitives — defensive; parsed forms are boxed, but a stray unbox shouldn't corrupt.
+  if (typeof node === "string") return encodeSchemeString(node);
+  if (typeof node === "number") return formatSchemeNumber(node);
+  if (typeof node === "bigint") return String(node);
   if (typeof node === "boolean") return node ? "#t" : "#f";
   invariant(node !== null && node !== undefined, () => `writeForm: cannot serialize ${String(node)} to Scheme source`);
   const kind = kindOf(node);
@@ -104,70 +111,114 @@ function writeDatum(
   switch (kind) {
     case "pair": {
       invariant(!seen.has(node), CYCLE);
+      const spineSeen: unknown[] = [node];
       seen.add(node);
-      const parts: string[] = [];
-      let cur: unknown = node;
-      while (isPair(cur)) {
-        parts.push(subCell?.(cur) ?? writeDatum(cur.car, seen, sub, subCell));
-        cur = cur.cdr;
-        // A substituted tail replaces the rest of the spine (a cut pair in cdr position).
-        const tailSub = sub?.(cur);
-        if (tailSub !== undefined) {
-          parts.push(".", tailSub);
-          return `(${parts.join(" ")})`;
+      try {
+        const parts: string[] = [];
+        let cur: unknown = node;
+        while (isPair(cur)) {
+          parts.push(subCell?.(cur) ?? writeDatum(cur.car, seen, sub, subCell, subElement, rewrite, gensymState));
+          cur = cur.cdr;
+          // A substituted tail replaces the rest of the spine (a cut pair in cdr position).
+          const tailSub = sub?.(cur);
+          if (tailSub !== undefined) {
+            parts.push(".", tailSub);
+            return `(${parts.join(" ")})`;
+          }
+          if (isPair(cur)) {
+            invariant(!seen.has(cur), CYCLE);
+            seen.add(cur); // every spine cell, not just the head — a cdr-cycle never returns to the head
+            spineSeen.push(cur);
+          }
         }
-        if (isPair(cur)) {
-          invariant(!seen.has(cur), CYCLE);
-          seen.add(cur); // every spine cell, not just the head — a cdr-cycle never returns to the head
-        }
+        if (kindOf(cur) !== "nil")
+          parts.push(".", writeDatum(cur, seen, sub, subCell, subElement, rewrite, gensymState)); // improper/dotted tail
+        return `(${parts.join(" ")})`;
+      } finally {
+        for (const cell of spineSeen) seen.delete(cell);
       }
-      if (kindOf(cur) !== "nil") parts.push(".", writeDatum(cur, seen, sub, subCell)); // improper/dotted tail
-      return `(${parts.join(" ")})`;
     }
     case "string":
-      return JSON.stringify((node as { __string__: string }).__string__);
+      return encodeSchemeString((node as { __string__: string }).__string__);
     case "vector": {
       invariant(!seen.has(node), CYCLE);
       seen.add(node);
-      const body = (node as { __vector__: unknown[] }).__vector__
-        .map((el) => writeDatum(el, seen, sub, subCell))
-        .join(" ");
-      // `evalElements` (AVector.ts) marks a `[…]` reader literal — re-emit its OWN read
-      // syntax, not the R7RS `#(…)` constant syntax; the two re-parse to different
-      // datum kinds under `quote` (a `[…]` re-read STAYS a `[…]` node), so silently
-      // downgrading to `#(…)` here would be a silent semantics change on re-parse
-      // (the sibling bug this fix closes alongside the "dict" case below — both are
-      // the SAME family of gap: a reader-literal flag the old code forgot to re-emit).
-      return (node as { evalElements?: boolean }).evalElements === true ? `[${body}]` : `#(${body})`;
+      try {
+        const evalEl = (node as { evalElements?: boolean }).evalElements === true;
+        const body = (node as { __vector__: unknown[] }).__vector__
+          .map(
+            (el, i) =>
+              (evalEl ? subElement?.(node, i) : undefined) ??
+              writeDatum(el, seen, sub, subCell, subElement, rewrite, gensymState),
+          )
+          .join(" ");
+        // `evalElements` (AVector.ts) marks a `[…]` reader literal — re-emit its OWN read
+        // syntax, not the R7RS `#(…)` constant syntax; the two re-parse to different
+        // datum kinds under `quote` (a `[…]` re-read STAYS a `[…]` node).
+        return evalEl ? `[${body}]` : `#(${body})`;
+      } finally {
+        seen.delete(node);
+      }
     }
     case "dict": {
       invariant(!seen.has(node), CYCLE);
       seen.add(node);
-      const dict = node as DuckDict;
-      // `literalForms` present ⇒ a `{…}` reader literal: re-emit the flat validated
-      // form sequence verbatim — an EXACT round-trip, unquote-form keys included
-      // (`{,k 1 :b 2}` re-reads to the identical template; there is no static entry
-      // for an unquote key, so the entry-map path below could never reproduce it).
-      if (dict.literalForms !== undefined) {
-        return `{${dict.literalForms.map((el) => writeDatum(el, seen, sub, subCell)).join(" ")}}`;
+      try {
+        const dict = node as DuckDict;
+        if (dict.literalForms !== undefined) {
+          return `{${dict.literalForms
+            .map(
+              (el, i) => subElement?.(node, i) ?? writeDatum(el, seen, sub, subCell, subElement, rewrite, gensymState),
+            )
+            .join(" ")}}`;
+        }
+        const parts = dict.keys().map((name) => {
+          const keyTok =
+            !needsBarQuoting(name) && !name.startsWith(":") && !name.endsWith(":")
+              ? `:${name}`
+              : encodeSchemeString(name);
+          return `${keyTok} ${writeDatum(dict.get(name), seen, sub, subCell, subElement, rewrite, gensymState)}`;
+        });
+        return `{${parts.join(" ")}}`;
+      } finally {
+        seen.delete(node);
       }
-      // Plain runtime dict (`dict`-constructed or quasiquote-folded): serialize each
-      // entry as `name: value` (the suffix-colon key spelling — Parser.ts's
-      // `make_dict_literal` flips it back to the `:name` keyword canonical form on
-      // re-read), recursing into each value; a non-datum value still hits the loud
-      // default throw below, as it must.
-      const parts = dict.keys().map((name) => `${name}: ${writeDatum(dict.get(name), seen, sub, subCell)}`);
-      return `{${parts.join(" ")}}`;
     }
     case "bytevector":
       return `#u8(${[...(node as { __bytevector__: Uint8Array }).__bytevector__].join(" ")})`;
     case "number":
       return writeNumber(node);
-    case "symbol":
-    case "character":
+    case "symbol": {
+      const rawName = (node as { __name__: unknown }).__name__;
+      if (typeof rawName === "string") {
+        gensymState.used.add(rawName);
+        return formatBarSymbol(rawName);
+      }
+      if (typeof rawName === "symbol") {
+        // Uninterned JS symbols are macro-hygiene gensyms; allocate deterministic per-slice aliases avoiding `gensymState.used` collisions.
+        let mapped = gensymState.map.get(rawName);
+        if (mapped === undefined) {
+          const base = String(node);
+          let candidate = base;
+          let suffix = 1;
+          while (gensymState.used.has(candidate)) {
+            candidate = `${base}$${suffix++}`;
+          }
+          gensymState.used.add(candidate);
+          gensymState.map.set(rawName, candidate);
+          mapped = candidate;
+        }
+        return formatBarSymbol(mapped);
+      }
+      return formatBarSymbol(String(node));
+    }
+    case "character": {
+      const ch = (node as { __char__?: unknown }).__char__;
+      return typeof ch === "string" ? formatCharLiteral(ch) : String(node);
+    }
     case "boolean":
     case "nil":
-      return String(node); // each round-trips: name / #\c / #t#f / ()
+      return String(node);
     default:
       // A procedure / host object has no read syntax — a slice must be re-runnable source, so fail
       // loud rather than emit `[object Object]` that re-parses to a different datum.
@@ -198,42 +249,48 @@ export function defineNameOf(form: unknown): string | null {
   return null;
 }
 
+function syntaxDefineNameOf(form: unknown): string | null {
+  if (!isPair(form) || !isSymbol(form.car) || !isPair(form.cdr)) return null;
+  const head = symName(form.car);
+  if (head === "define-syntax") {
+    return isSymbol(form.cdr.car) ? symName(form.cdr.car) : null;
+  }
+  if (head === "define-syntax-rule") {
+    const pat = form.cdr.car;
+    return isPair(pat) && isSymbol(pat.car) ? symName(pat.car) : null;
+  }
+  return null;
+}
+
+/** All top-level binding names introduced by a form, flattening top-level `(begin …)` wrappers. */
+export function topLevelBindingNames(form: unknown): string[] {
+  const def = defineNameOf(form);
+  if (def !== null) return [def];
+  const syn = syntaxDefineNameOf(form);
+  if (syn !== null) return [syn];
+  if (isPair(form) && isSymbol(form.car) && symName(form.car) === "begin") {
+    const names: string[] = [];
+    for (let cur: unknown = form.cdr; isPair(cur); cur = cur.cdr) {
+      names.push(...topLevelBindingNames(cur.car));
+    }
+    return names;
+  }
+  return [];
+}
+
 /** Every symbol name referenced anywhere in a form's EVALUATED tree (cycle-guarded,
  *  kind-discriminated). Coarse by design — the closure wants an over-approximation, not
  *  lexical-scope precision. Two exactness rules keep it honest in both directions:
- *    - `{…}` dict literals (`literalForms`) and `[…]` vectors are EVALUATED forms — descended
- *      (skipping them under-attributes: `(let* ((b {:x a})) (fetch b))` must reach `a`);
+ *    - `{…}` dict literals (`literalForms`) and `[…]` vectors are EVALUATED forms — descended;
+ *      `#(…)` constant vectors and `case` datum lists are DATA — skipped;
  *    - `(quote datum)` is DATA — skipped; `quasiquote` descends only its unquoted parts. */
 export function referencedSymbols(form: unknown): Set<string> {
   const out = new Set<string>();
-  const seen = new Set<unknown>();
-  const walkQuasi = (n: unknown, depth: number): void => {
-    if (n === null || typeof n !== "object" || seen.has(n)) return;
-    seen.add(n);
-    if (isPair(n)) {
-      if (isSymbol(n.car)) {
-        const hn = symName(n.car);
-        if ((hn === "unquote" || hn === "unquote-splicing") && isPair(n.cdr)) {
-          if (depth === 1) walk(n.cdr.car);
-          else walkQuasi(n.cdr.car, depth - 1);
-          return;
-        }
-        if (hn === "quasiquote" && isPair(n.cdr)) {
-          walkQuasi(n.cdr.car, depth + 1);
-          return;
-        }
-      }
-      walkQuasi(n.car, depth);
-      walkQuasi(n.cdr, depth);
-      return;
-    }
-    const kind = kindOf(n);
-    if (kind === "vector") for (const el of (n as { __vector__: unknown[] }).__vector__) walkQuasi(el, depth);
-    else if (kind === "dict") for (const el of (n as DuckDict).literalForms ?? []) walkQuasi(el, depth);
-  };
+  const seenEval = new Set<unknown>();
+  const seenQuasi = new Set<unknown>();
   const walk = (n: unknown): void => {
-    if (n === null || typeof n !== "object" || seen.has(n)) return;
-    seen.add(n);
+    if (n === null || typeof n !== "object" || seenEval.has(n)) return;
+    seenEval.add(n);
     if (isSymbol(n)) {
       out.add(symName(n));
       return;
@@ -244,7 +301,24 @@ export function referencedSymbols(form: unknown): Set<string> {
         if (head === "quote") return; // data, not references
         if (head === "quasiquote") {
           out.add(head);
-          walkQuasi(n.cdr.car, 1);
+          walkQuasi(n.cdr.car, 1, (u) => walk(u), seenQuasi);
+          return;
+        }
+        if (head === "case") {
+          out.add(head);
+          walk(n.cdr.car);
+          for (let cur: unknown = n.cdr.cdr; isPair(cur); cur = cur.cdr) {
+            const els = clauseElements(cur.car);
+            if (!els || els.length === 0) continue;
+            const first = els[0];
+            if (isSymbol(first) && (symSourceName(first) === "else" || symName(first) === ":else")) {
+              for (let i = 1; i < els.length; i++) walk(els[i]);
+            } else {
+              const hasArrow = els.length >= 3 && isSymbol(els[1]) && symSourceName(els[1]) === "=>";
+              const bodyStart = hasArrow ? 2 : 1;
+              for (let i = bodyStart; i < els.length; i++) walk(els[i]);
+            }
+          }
           return;
         }
       }
@@ -253,8 +327,13 @@ export function referencedSymbols(form: unknown): Set<string> {
       return;
     }
     const kind = kindOf(n);
-    if (kind === "vector") for (const el of (n as { __vector__: unknown[] }).__vector__) walk(el);
-    else if (kind === "dict") for (const el of (n as DuckDict).literalForms ?? []) walk(el);
+    if (kind === "vector") {
+      if ((n as { evalElements?: boolean }).evalElements === true) {
+        for (const el of (n as { __vector__: unknown[] }).__vector__) walk(el);
+      }
+    } else if (kind === "dict") {
+      for (const el of (n as DuckDict).literalForms ?? []) walk(el);
+    }
   };
   walk(form);
   return out;
@@ -264,68 +343,57 @@ export function referencedSymbols(form: unknown): Set<string> {
  *  producer's point (no separate field-point id), so every provenance id is already an
  *  evidence-read id — this is identity. `_trace` is accepted for sift-seal call-site symmetry
  *  and is unused. */
-export function resolveReadIds(_trace: EvalTrace, ids: Iterable<number>): number[] {
+export function resolveReadIds(_trace: EvalTrace | undefined, ids: Iterable<number>): number[] {
   return [...ids];
 }
 
-/** The last-entered top-level form in the trace (the run's output expression) — the natural anchor
- *  for a self-contained reverse chain. */
-export function lastTopLevelForm(trace: EvalTrace): unknown {
-  let best: unknown;
-  let bestId = -1;
-  for (const rec of trace.records.values()) {
-    for (const inv of rec.bindings) {
-      if (inv.parent === null && inv.id > bestId) {
-        bestId = inv.id;
-        best = inv.node;
-      }
-    }
-  }
-  return best;
+export interface FormSliceMint {
+  readonly stampIds: readonly number[];
+  readonly site?: string;
+  readonly siteId?: string;
+  readonly rootSite?: string;
 }
 
-/** Build the reverse-chain slice: the reachable top-level defines that the run's OUTPUT FORM
- *  depends on, by STATIC BACKWARD REFERENCE-CLOSURE from the symbols it references. Pure +
- *  deterministic. `program` is the DEFINES ONLY (in source order); the caller appends its
- *  terminator (the output expression, or `(define result …)` + selector). `points` counts the
- *  evidence reads in the kept defines AND in the output form itself (its inline reads — the common
- *  forensic case `(list (:Field (car (read))))` has no defines at all). */
-export function buildSlice(trace: EvalTrace, outputNode: unknown): Slice {
-  const anchorSymbols = outputNode === undefined ? new Set<string>() : referencedSymbols(outputNode);
-  // id → Invocation, and every top-level form node → its enter-order id (min across re-entries).
-  const invById = new Map<number, Invocation>();
-  const formId = new Map<unknown, number>();
-  const rootOf = (inv: Invocation): Invocation => {
-    let c = inv;
-    while (c.parent) c = c.parent;
-    return c;
-  };
-  for (const rec of trace.records.values()) {
-    for (const inv of rec.bindings) {
-      invById.set(inv.id, inv);
-      const root = rootOf(inv);
-      const prev = formId.get(root.node);
-      if (prev === undefined || root.id < prev) formId.set(root.node, root.id);
-    }
+export type SliceMintInput =
+  | FormSliceMint
+  | {
+      readonly record: { readonly site?: string; readonly siteId?: string; readonly rootSite?: string };
+      readonly payload: { readonly stampIds: readonly number[] };
+    };
+
+/** The last-entered top-level form in the trace (the run's output expression) — the natural anchor
+ *  for a self-contained reverse chain. Scans `invocationLog` backwards in chronological enter order. */
+export function lastTopLevelForm(trace: EvalTrace): unknown {
+  const log = trace.invocationLog;
+  for (let i = log.length - 1; i >= 0; i--) {
+    if (log[i]!.parent === null) return log[i]!.node;
+  }
+  return undefined;
+}
+
+function collectSliceDefines(orderedForms: readonly unknown[], outputNode: unknown): unknown[] {
+  const formOrder = new Map<unknown, number>();
+  for (let i = 0; i < orderedForms.length; i++) {
+    const f = orderedForms[i];
+    if (!formOrder.has(f)) formOrder.set(f, i);
   }
 
-  // Index top-level defines by name — ALL of them, not just the last. A name can be (re)defined
-  // multiple times: an accumulator `(define x (f x))`, or sift's REPL replay (history + expr as
-  // separate top-level forms re-binding a name). Keeping only the last form drops the earlier
-  // binding the later one depends on → unbound on re-run. Keep every form for a referenced name; in
-  // source order they reproduce the rebinding sequence.
+  // Index top-level bindings by name — ALL of them, not just the last (including
+  // `define-syntax`/`define-syntax-rule` and `(begin (define …))` wrappers). Keeping every
+  // form for a referenced name in chronological order reproduces rebinding sequences.
   const defineForms = new Map<string, unknown[]>();
-  for (const node of formId.keys()) {
-    const name = defineNameOf(node);
-    if (name === null) continue;
-    const arr = defineForms.get(name);
-    if (arr) arr.push(node);
-    else defineForms.set(name, [node]);
+  for (const node of formOrder.keys()) {
+    for (const name of topLevelBindingNames(node)) {
+      const arr = defineForms.get(name);
+      if (arr) arr.push(node);
+      else defineForms.set(name, [node]);
+    }
   }
 
   // STATIC BACKWARD CLOSURE: seed from the anchor symbols, then keep any top-level define a kept
-  // form references, to a fixpoint. This pulls in the value's binding form(s) AND its whole consumer
-  // chain (the structural fix for the cone's under-inclusion).
+  // form references, to a fixpoint.
+  const anchorSymbols =
+    outputNode === undefined || outputNode === null ? new Set<string>() : referencedSymbols(outputNode);
   const kept = new Set<unknown>();
   const keepName = (sym: string): boolean => {
     let added = false;
@@ -338,8 +406,6 @@ export function buildSlice(trace: EvalTrace, outputNode: unknown): Slice {
     return added;
   };
   for (const sym of anchorSymbols) keepName(sym);
-  // `referencedSymbols` is a pure walk of one form; memoize it so each kept form is scanned once
-  // across all fixpoint passes.
   const refsOf = new Map<unknown, ReadonlySet<string>>();
   const refsFor = (node: unknown): ReadonlySet<string> => {
     let refs = refsOf.get(node);
@@ -359,20 +425,125 @@ export function buildSlice(trace: EvalTrace, outputNode: unknown): Slice {
     }
   }
 
-  // points = the provenance-point reads whose producing form is in the slice OR in the output form
-  // (the evidence the derivation reads — the attestation join key). The output form's inline reads
-  // count even though it isn't a kept define (the caller emits it as the terminator).
-  const points: number[] = [];
-  for (const inv of invById.values()) {
-    if (!inv.isProvenancePoint) continue;
-    const root = rootOf(inv).node;
-    if (kept.has(root) || root === outputNode) points.push(inv.id);
-  }
+  return [...kept].toSorted((a, b) => (formOrder.get(a) ?? 0) - (formOrder.get(b) ?? 0));
+}
 
-  const ordered = [...kept].toSorted((a, b) => (formId.get(a) ?? 0) - (formId.get(b) ?? 0));
+function finalizeSlice(ordered: unknown[], points: number[]): Slice {
   const program = ordered.map((n) => writeForm(n)).join("\n");
   // Structural backstop: writeForm throws on a non-serializable datum, but assert no object slipped
   // through any raw path — a slice must never carry `[object Object]`.
   invariant(!program.includes("[object "), "buildSlice: emitted a non-serialized object — writeForm coverage gap");
   return { program, points, scopeIds: ordered.map((n) => scopeId(n)), formNodes: ordered };
+}
+
+function collectKeptSites(
+  nodes: readonly unknown[],
+  keptRootSites: Set<string>,
+  keptSubSites: Set<string>,
+  keptSubSiteIds: Set<string>,
+): void {
+  const seen = new Set<unknown>();
+  const walk = (n: unknown): void => {
+    if (n === null || typeof n !== "object" || seen.has(n)) return;
+    seen.add(n);
+    const sid = siteIdOf(n);
+    if (sid !== undefined) keptSubSiteIds.add(sid);
+    if (isPair(n)) {
+      keptSubSites.add(scopeId(n));
+      walk(n.car);
+      walk(n.cdr);
+      return;
+    }
+    const kind = kindOf(n);
+    if (kind === "vector") {
+      if ((n as { evalElements?: boolean }).evalElements === true) {
+        for (const el of (n as { __vector__: unknown[] }).__vector__) walk(el);
+      }
+    } else if (kind === "dict") {
+      for (const el of (n as DuckDict).literalForms ?? []) walk(el);
+    }
+  };
+  for (const root of nodes) {
+    if (root === null || root === undefined) continue;
+    if (isPair(root)) keptRootSites.add(scopeId(root));
+    walk(root);
+  }
+}
+
+/** Trace-free reverse-chain slicer matching Σ mints by `rootSite` (when present) else `siteId` / `site`. */
+export function buildSliceFromForms(opts: {
+  readonly forms: readonly unknown[];
+  readonly outputNode?: unknown;
+  readonly mints?: readonly SliceMintInput[];
+}): Slice {
+  const outputNode = opts.outputNode === undefined ? opts.forms.at(-1) : opts.outputNode;
+  const ordered = collectSliceDefines(opts.forms, outputNode);
+  const keptRootSites = new Set<string>();
+  const keptSubSites = new Set<string>();
+  const keptSubSiteIds = new Set<string>();
+  collectKeptSites(
+    outputNode == null ? ordered : [...ordered, outputNode],
+    keptRootSites,
+    keptSubSites,
+    keptSubSiteIds,
+  );
+
+  const points: number[] = [];
+  const seenPoints = new Set<number>();
+  for (const rawMint of opts.mints ?? []) {
+    const stampIds = "payload" in rawMint ? rawMint.payload.stampIds : rawMint.stampIds;
+    const site = "record" in rawMint ? rawMint.record.site : rawMint.site;
+    const siteId = "record" in rawMint ? rawMint.record.siteId : rawMint.siteId;
+    const rootSite = "record" in rawMint ? rawMint.record.rootSite : rawMint.rootSite;
+    const matched =
+      rootSite === undefined
+        ? (siteId !== undefined && keptSubSiteIds.has(siteId)) || (site !== undefined && keptSubSites.has(site))
+        : keptRootSites.has(rootSite);
+    if (!matched) continue;
+    for (const id of stampIds) {
+      if (!seenPoints.has(id)) {
+        seenPoints.add(id);
+        points.push(id);
+      }
+    }
+  }
+
+  return finalizeSlice(ordered, points);
+}
+
+/** Build the reverse-chain slice: the reachable top-level defines that the run's OUTPUT FORM
+ *  depends on, by STATIC BACKWARD REFERENCE-CLOSURE from the symbols it references. Pure +
+ *  deterministic. `program` is the DEFINES ONLY (in source order); the caller appends its
+ *  terminator (the output expression, or `(define result …)` + selector). `points` counts the
+ *  evidence reads in the kept defines AND in the output form itself (its inline reads — the common
+ *  forensic case `(list (:Field (car (read))))` has no defines at all). */
+export function buildSlice(trace: EvalTrace, outputNode: unknown): Slice {
+  // Earliest enter id per top-level form node fixes emission order even across re-entries.
+  const firstEnterIdByForm = new Map<unknown, number>();
+  const rootOf = (inv: Invocation): Invocation => {
+    let c = inv;
+    while (c.parent) c = c.parent;
+    return c;
+  };
+  for (const inv of trace.invocationLog) {
+    const root = rootOf(inv);
+    const prev = firstEnterIdByForm.get(root.node);
+    if (prev === undefined || root.id < prev) firstEnterIdByForm.set(root.node, root.id);
+  }
+  const orderedForms = [...firstEnterIdByForm.keys()].toSorted(
+    (a, b) => (firstEnterIdByForm.get(a) ?? 0) - (firstEnterIdByForm.get(b) ?? 0),
+  );
+  const ordered = collectSliceDefines(orderedForms, outputNode);
+  const kept = new Set<unknown>(ordered);
+
+  // points = the provenance-point reads whose producing form is in the slice OR in the output form,
+  // emitted in chronological `invocationLog` enter order.
+  const points: number[] = [];
+  for (const inv of trace.invocationLog) {
+    if (!inv.isProvenancePoint) continue;
+    const root = rootOf(inv).node;
+    if (kept.has(root) || root === outputNode) points.push(inv.id);
+  }
+
+  return finalizeSlice(ordered, points);
 }

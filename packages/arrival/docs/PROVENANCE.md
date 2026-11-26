@@ -438,7 +438,7 @@ Two artifacts share the word "provenance" and must not be conflated:
   The store/emission plane (`provenance/store/`, behind §7's aggregation and fold laws) is STAGED:
   built and law-tested, not yet armed by production hosts.
 - **`@here.build/arrival-provenance`** (a separate package) owns the RETROSPECTIVE half:
-  analysis of a FINISHED trace — `ObservableEvalTrace`, `buildUneval`/`Uneval`/
+  analysis of a FINISHED trace — `buildUneval`/`Uneval`/
   `UnevalContainer` (`analysis/uneval.ts`), and the rest of `analysis/*` (flow graphs, region
   folding, statecharts, lineage).
 

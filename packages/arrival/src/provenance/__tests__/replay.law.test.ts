@@ -584,7 +584,7 @@ describe("effect-track replay-between-records (§4 CHOSEN, §7 sub-gate)", () =>
     await emitTrackOpen({
       store: run.store,
       regionId: run.regionId,
-      id: { templateHash: "q16:pending-track", ordinalPath: [99], regionEpoch: "e0" },
+      id: { templateHash: "pending-track", ordinalPath: [99], regionEpoch: "e0" },
     });
     await expect(
       replayBetweenRecords({

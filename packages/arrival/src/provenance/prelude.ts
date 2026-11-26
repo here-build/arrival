@@ -5,7 +5,7 @@
  * wireframe nodes; its call sites reference its template subgraph).
  *
  * THE CHECK (per define): run the declaration-driven classifier (`provenance/lineage.ts`'s
- * `classify`) over the define's body directly. classify()'s bare-symbol arm already
+ * `classify`) over each define body expression directly. classify()'s bare-symbol arm already
  * treats any unbound name as a `leaf` (`subst.get(slot) ?? {kind:"leaf", slot}` over the
  * empty top-level substitution) — so a function's formal params need no special
  * leaf-binding here; calling `classify(body, classifier)` on the raw parsed body is
@@ -35,48 +35,20 @@
 import type { SchemeValue } from "../values/types.js";
 import { assertNever, classify, type Classifier, type LineageNode } from "./lineage.js";
 import { defineNameOf, referencedSymbols, writeForm } from "./slice.js";
+import { chain, isPair, isSymbol, symSourceName } from "./surface.js";
 import { PreludeMembershipError } from "../errors.js";
 
-// Kind-discriminated duck typing over the reader's Pair/Symbol — mirrors slice.ts's
-// private `isPair`/`isSymbol`/`symName` (same package, same convention; not exported
-// there, so a tiny local copy — every provenance/ file that walks raw forms writes its
-// own). The concrete APair/ASymbol instances still flow into
-// `classify()` unchanged; this file's own traversal never needs their static types.
-type DuckPair = { car: unknown; cdr: unknown };
-type DuckSymbol = { __name__: string | symbol };
-const kindOf = (v: unknown): string | undefined =>
-  v !== null && typeof v === "object" ? (v as { kind?: string }).kind : undefined;
-const isPair = (v: unknown): v is DuckPair => kindOf(v) === "pair";
-const isSymbol = (v: unknown): v is DuckSymbol => kindOf(v) === "symbol";
-const symName = (s: DuckSymbol): string =>
-  typeof s.__name__ === "string" ? s.__name__ : (s.__name__.description ?? String(s.__name__));
-
-/** The LAST element of a Pair chain — matches `classifyBegin`'s (lineage.ts) own
- *  pass-through convention: only the final body expression carries the define's return
- *  value's lineage. */
-function lastOf(chain: unknown): unknown {
-  let last: unknown;
-  let n = chain;
-  while (isPair(n)) {
-    last = n.car;
-    n = n.cdr;
-  }
-  return last;
-}
-
-/** The classifiable BODY of a top-level `(define …)` form — the last function-body
- *  expression, or a constant's sole RHS. `undefined` for a malformed/bodyless define
- *  (`(define (f))`). Name extraction is `slice.ts`'s `defineNameOf` (reused, not
- *  duplicated); this only adds the body half `defineNameOf` doesn't carry. */
-function defineBodyOf(form: unknown): unknown {
-  if (!isPair(form) || !isSymbol(form.car) || symName(form.car) !== "define") return undefined;
+/** All classifiable BODY expressions of a top-level `(define …)` form — every function-body
+ *  expression, or a constant's sole RHS. Empty for a malformed/bodyless define `(define (f))`. */
+function defineBodiesOf(form: unknown): unknown[] {
+  if (!isPair(form) || !isSymbol(form.car) || symSourceName(form.car) !== "define") return [];
   const cdr1 = form.cdr;
-  if (!isPair(cdr1)) return undefined;
+  if (!isPair(cdr1)) return [];
   const head = cdr1.car;
   const tail = cdr1.cdr;
-  if (isPair(head) && isSymbol(head.car)) return lastOf(tail);
-  if (isSymbol(head)) return isPair(tail) ? tail.car : undefined;
-  return undefined;
+  if (isPair(head) && isSymbol(head.car)) return chain(tail);
+  if (isSymbol(head)) return isPair(tail) ? [tail.car] : [];
+  return [];
 }
 
 /**
@@ -132,44 +104,55 @@ export interface PreludeMembership {
  * is the declaration-driven `Classifier` (`provenance/lineage-classifier-from-env.ts`'s
  * `classifierFromEnv(env)` in production; a synthetic `Classifier` in tests). Non-define
  * top-level forms are ignored (this module partitions DEFINES, not general forms).
+ *
+ * Redefinitions union across ALL definitions of a name so an earlier port-reaching
+ * `(define x (src-a))` can never be smuggled into the pure prelude by a later pure
+ * `(define x 42)`.
  */
 export function classifyProgramPrelude(forms: readonly SchemeValue[], classifier: Classifier): PreludeMembership {
-  const refsOf = new Map<string, ReadonlySet<string>>();
-  const bodyOf = new Map<string, unknown>();
+  const refsOf = new Map<string, Set<string>>();
+  const bodiesOf = new Map<string, unknown[]>();
   for (const form of forms) {
     const name = defineNameOf(form);
     if (name === null) continue;
-    // A later redefinition of the same name overwrites the earlier entry — matches
-    // ordinary top-level `define` rebinding semantics (the last one wins at runtime).
-    bodyOf.set(name, defineBodyOf(form));
-    refsOf.set(name, referencedSymbols(form));
+    let refs = refsOf.get(name);
+    if (refs === undefined) {
+      refs = new Set<string>();
+      refsOf.set(name, refs);
+    }
+    for (const r of referencedSymbols(form)) refs.add(r);
+    let bodies = bodiesOf.get(name);
+    if (bodies === undefined) {
+      bodies = [];
+      bodiesOf.set(name, bodies);
+    }
+    bodies.push(...defineBodiesOf(form));
   }
-  const names = new Set(bodyOf.keys());
+  const names = new Set(bodiesOf.keys());
 
   const wireframe = new Set<string>();
   const reasons = new Map<string, string>();
 
-  // Pass 0 — DIRECT port reach, two independent witnesses (either marks material):
-  //   (a) classify() over the define's final body expression — gives the teaching reason;
-  //   (b) a ROLE-BEARING NAME anywhere in the define form (minus its own name). classify()
-  //       sees one expression structurally: it returns `literal` for a lambda (so
-  //       `(define f (lambda (x) (src x)))` looked pure), reads only the LAST body form
-  //       (`defineBodyOf`), and never enters a lambda passed to a non-fan HOF. The name scan
-  //       over-approximates (a shadowing local named like a source also trips) — the SAFE
-  //       side: a false MATERIAL costs a template; a false PURE lets γ re-invoke a port.
+  // Pass 0 — DIRECT port reach across ALL definitions of each name:
+  //   (a) classify() over every body expression;
+  //   (b) a ROLE-BEARING NAME anywhere in any form defining the name (minus its own name).
   const PORT_ROLES: ReadonlySet<string> = new Set(["source", "sink", "transparent", "opaque"]);
   for (const name of names) {
-    const body = bodyOf.get(name);
-    const tree: LineageNode = body === undefined ? { kind: "literal" } : classify(body as SchemeValue, classifier);
-    if (reachesPort(tree)) {
-      wireframe.add(name);
-      reasons.set(
-        name,
-        `its own body crosses a port directly (a source/sink/transparent membrane crossing, ` +
-          `or an opaque black box) — port-reaching defines are wireframe material, never prelude`,
-      );
-      continue;
+    let direct = false;
+    for (const body of bodiesOf.get(name) ?? []) {
+      const tree: LineageNode = classify(body as SchemeValue, classifier);
+      if (reachesPort(tree)) {
+        wireframe.add(name);
+        reasons.set(
+          name,
+          `its own body crosses a port directly (a source/sink/transparent membrane crossing, ` +
+            `or an opaque black box) — port-reaching defines are wireframe material, never prelude`,
+        );
+        direct = true;
+        break;
+      }
     }
+    if (direct) continue;
     for (const ref of refsOf.get(name) ?? []) {
       if (ref === name) continue;
       const role = classifier.roleOf(ref);

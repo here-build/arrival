@@ -73,11 +73,13 @@ export interface DoBinding {
 export function parseDoBindings(bindingList: unknown): DoBinding[] {
   // Bracket entries `[var init step?]` read like paren ones (`normalizeBindings`' twin);
   // the whole-list bracket form is a runtime door for `do`, so it yields nothing here.
-  return bindingEntries(bindingList, false).map((b) => ({
-    name: b.name,
-    init: b.rest[0],
-    step: b.rest.length > 1 ? b.rest[1] : b.symbol, // R7RS default: carry the var itself
-  }));
+  return bindingEntries(bindingList, false)
+    .filter((b) => b.rest.length > 0)
+    .map((b) => ({
+      name: b.name,
+      init: b.rest[0],
+      step: b.rest.length > 1 ? b.rest[1] : b.symbol, // R7RS default: carry the var itself
+    }));
 }
 
 export interface DoClause {
@@ -107,8 +109,16 @@ export function reachableNodes(graph: WireframeGraph, from: number): ReadonlySet
  *  file's header, item 3, and `builder.ts`'s `factTagOf`). */
 export type DemandGrade = "value" | "count";
 
+function isCountStructuralProducer(node: WireframeGraph["nodes"][number] | undefined, slot: string): boolean {
+  if (node === undefined) return false;
+  if (node.kind === "mux" || node.kind === "guard" || node.kind === "binder") return true;
+  if (node.kind !== "fan") return false;
+  if (slot.startsWith("source")) return true;
+  return !node.lengthPreserving && (slot === "fn" || slot.startsWith("capture:"));
+}
+
 /** `reachableNodes`, graded by demand. Same visited-set discipline as the ungraded walk.
- *  `"count"` follows `fact` tags plus a fan's `source*` wire; other untagged wires prune wholesale. */
+ *  `"count"` follows `fact` tags plus fan structural producers and mux/guard/binder control-flow wires. */
 export function reachableNodesForDemand(graph: WireframeGraph, from: number, demand: DemandGrade): ReadonlySet<number> {
   const visited = new Set<number>();
   const stack: number[] = [from];
@@ -117,16 +127,11 @@ export function reachableNodesForDemand(graph: WireframeGraph, from: number, dem
     if (visited.has(idx)) continue; // the termination guard — without it, a cyclic
     visited.add(idx); // index topology sends this loop into unbounded iteration.
     const expanding = graph.nodes[idx];
-    const isFanNode = expanding !== undefined && expanding.kind === "fan";
     for (const w of graph.wires) {
       if (w.consumer.node !== idx) continue;
-      // A non-length-preserving fan's callback VALUE (`fn` wire) decides the count (predicate);
-      // a length-preserving fan's `fn` wire is pruned under count demand.
-      const isStructuralProducer =
-        isFanNode &&
-        (w.consumer.slot.startsWith("source") ||
-          (w.consumer.slot === "fn" && expanding.kind === "fan" && !expanding.lengthPreserving));
-      if (demand === "count" && w.fact === undefined && !isStructuralProducer) continue;
+      if (demand === "count" && w.fact === undefined && !isCountStructuralProducer(expanding, w.consumer.slot)) {
+        continue;
+      }
       for (const ref of w.paramRefs) {
         if (ref.kind === "node" && !visited.has(ref.node)) stack.push(ref.node);
       }

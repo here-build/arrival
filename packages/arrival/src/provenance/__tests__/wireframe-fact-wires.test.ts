@@ -78,18 +78,14 @@ describe("factTagOf — the wire fact TAG (§2 A5: one edge species, a tag not a
     expect(w?.fact).toBeUndefined();
   });
 
-  it("a lambda-PARAMETER-shadowed `length` (inside a fan's private template) is NOT tagged — isolates the `env.subst` guard directly (no let-wrapping this time: the wire body IS exactly `(length xs)`); the source TEXT alone is byte-IDENTICAL to the genuinely-tagged plain-slot row above, proving the fact tag carries information `source` cannot (hash.ts's Q8c touch note)", async () => {
+  it("a lambda-PARAMETER-shadowed `length` (inside a fan's private template) is NOT tagged — both `env.subst` in `factTagOf` and `lexicalBound` in `unevalWire` honor the shadowed binding", async () => {
     const p = await wf("(map (lambda (length) (length xs)) container)");
     const fan = p.main.nodes.find((n) => n.kind === "fan");
     if (fan?.kind !== "fan" || !fan.template) throw new Error("expected a fan node with a template");
     const w = wireTo(fan.template, "out");
-    // unevalWire's own FV computation is UNAWARE of the builder's `env.subst`
-    // shadowing (it only tracks LET-family `frames`, never lambda formals) — it
-    // resolves the shadowed "length" as the BASE primitive BY NAME regardless, so
-    // the emitted text is indistinguishable from an unshadowed `(length xs)` wire.
-    // `factTagOf` reads the BUILDER's own `env.subst` (the source of truth for
-    // shadowing) and correctly declines to tag despite the identical text.
-    expect(w?.source).toBe("(lambda (xs) (length xs))");
+    // `unevalWire` now honors enclosing `lexicalBound` (`length` is emitted as an honest slot
+    // parameter alongside `xs`), and `factTagOf` declines to tag the locally-shadowed call.
+    expect(w?.source).toBe("(lambda (length xs) (length xs))");
     expect(w?.fact).toBeUndefined();
   });
 

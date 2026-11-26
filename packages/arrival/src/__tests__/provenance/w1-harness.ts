@@ -227,6 +227,7 @@ function graphSourceNames(
       case "mux":
       case "recur":
       case "opaque":
+      case "field":
       case "port":
         break; // no source name of their own; their own ingress wires are already
       // covered generically by `reachableNodes`'s per-node wire scan above.

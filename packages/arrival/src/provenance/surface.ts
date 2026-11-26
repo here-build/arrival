@@ -10,17 +10,26 @@
  * EVALUATED forms — their elements are expressions, not quoted data.
  */
 
-type DuckPair = { car: unknown; cdr: unknown };
-type DuckSymbol = { __name__: string | symbol };
-const kindOf = (v: unknown): string | undefined =>
+export type DuckPair = { car: unknown; cdr: unknown };
+export type DuckSymbol = { __name__: string | symbol; literal?: () => string };
+export const kindOf = (v: unknown): string | undefined =>
   v !== null && typeof v === "object" ? (v as { kind?: string }).kind : undefined;
-const isPair = (v: unknown): v is DuckPair => kindOf(v) === "pair";
-const isSymbol = (v: unknown): v is DuckSymbol => kindOf(v) === "symbol";
-const symName = (s: DuckSymbol): string =>
+export const isPair = (v: unknown): v is DuckPair => kindOf(v) === "pair";
+export const isSymbol = (v: unknown): v is DuckSymbol => kindOf(v) === "symbol";
+export const symName = (s: DuckSymbol): string =>
   typeof s.__name__ === "string" ? s.__name__ : (s.__name__.description ?? String(s.__name__));
 
+/** Source-level printable name of a symbol (resolves hygiene gensym literal names like `cond`/`if`). */
+export function symSourceName(s: DuckSymbol): string {
+  if (typeof s.__name__ === "string") return s.__name__;
+  if (typeof s.literal === "function") {
+    return String(s.literal());
+  }
+  return s.__name__.description ?? String(s.__name__);
+}
+
 /** Proper-list elements of a pair chain (improper tail ignored). */
-function chain(n: unknown): unknown[] {
+export function chain(n: unknown): unknown[] {
   const out: unknown[] = [];
   let cur: unknown = n;
   while (isPair(cur)) {
@@ -28,6 +37,74 @@ function chain(n: unknown): unknown[] {
     cur = cur.cdr;
   }
   return out;
+}
+
+/**
+ * Walk a quasiquote template body at `depth >= 1`, invoking `onUnquote(expr, cell)`
+ * whenever `depth === 1` reaches an unquote/unquote-splicing expression. Matches
+ * `evaluator.ts`'s quasiquote traversal (dotted tail `(a . ,x)` only triggers for
+ * 2-element `(unquote expr)` in `cdr` position; terminates safely on cdr-cycles).
+ */
+export function walkQuasi(
+  node: unknown,
+  depth: number,
+  onUnquote: (expr: unknown, cell?: unknown) => void,
+  seen: Set<unknown> = new Set(),
+): void {
+  if (node === null || typeof node !== "object" || seen.has(node)) return;
+  seen.add(node);
+  try {
+    if (isPair(node)) {
+      if (isSymbol(node.car)) {
+        const hn = symSourceName(node.car);
+        if ((hn === "unquote" || hn === "unquote-splicing") && isPair(node.cdr)) {
+          if (depth === 1) onUnquote(node.cdr.car, node.cdr);
+          else walkQuasi(node.cdr.car, depth - 1, onUnquote, seen);
+          return;
+        }
+        if (hn === "quasiquote" && isPair(node.cdr)) {
+          walkQuasi(node.cdr.car, depth + 1, onUnquote, seen);
+          return;
+        }
+      }
+      const spine: unknown[] = [];
+      walkQuasi(node.car, depth, onUnquote, seen);
+      let cur: unknown = node.cdr;
+      while (isPair(cur)) {
+        if (seen.has(cur)) break;
+        if (
+          isSymbol(cur.car) &&
+          symSourceName(cur.car) === "unquote" &&
+          isPair(cur.cdr) &&
+          kindOf(cur.cdr.cdr) === "nil"
+        ) {
+          seen.add(cur);
+          spine.push(cur);
+          if (depth === 1) onUnquote(cur.cdr.car, cur.cdr);
+          else walkQuasi(cur.cdr.car, depth - 1, onUnquote, seen);
+          cur = undefined;
+          break;
+        }
+        seen.add(cur);
+        spine.push(cur);
+        walkQuasi(cur.car, depth, onUnquote, seen);
+        cur = cur.cdr;
+      }
+      if (cur !== undefined) walkQuasi(cur, depth, onUnquote, seen);
+      for (const cell of spine) seen.delete(cell);
+      return;
+    }
+    const kind = kindOf(node);
+    if (kind === "vector") {
+      for (const el of (node as { __vector__: unknown[] }).__vector__) walkQuasi(el, depth, onUnquote, seen);
+    } else if (kind === "dict") {
+      for (const el of (node as { literalForms?: readonly unknown[] }).literalForms ?? []) {
+        walkQuasi(el, depth, onUnquote, seen);
+      }
+    }
+  } finally {
+    seen.delete(node);
+  }
 }
 
 /** The expression elements of an evaluated `[…]` vector or `{…}` dict literal; `undefined`

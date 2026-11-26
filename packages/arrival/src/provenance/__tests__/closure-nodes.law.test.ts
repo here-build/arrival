@@ -18,10 +18,13 @@ import { inferenceEnv } from "../../env/inference-env.js";
 import { freezeMints, recordRun, replayedCone, type RecordingShape } from "../../__tests__/provenance/q16-harness.js";
 import { fanCaptureSlots, FrozenMints, replayGraphEgress } from "../replay.js";
 import type { CallCtx } from "../../run/CallCtx.js";
-import { execStateOverFrame as execState, parse } from "../../eval/generator-exec.js";
+import { ensureInferenceEnvPopulated, execStateOverFrame as execState, parse } from "../../eval/generator-exec.js";
+import { expandProgram } from "../../eval/expand-program.js";
+import { parseProgram } from "../../eval/exec-phases.js";
+import { Resolver } from "../../eval/Resolver.js";
 import { EvalTrace } from "../trace.js";
 import { toJS } from "../../membrane/rosetta.js";
-import type { RunEmission } from "../../run/RunContext.js";
+import { CONSTANT_CTX, type RunEmission } from "../../run/RunContext.js";
 import { foldRegionStream } from "../store/fold.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../store/fakes.js";
 import type { SchemeValue } from "../../values/types.js";
@@ -222,10 +225,12 @@ describe("closure nodes — builder shape pins", () => {
     expect(w?.paramRefs).toEqual([{ kind: "node", name: "in0", node: idx }]);
   });
 
-  it("row 4: mutual recursion — each capture wire sees BOTH sibling cuts (deferred flush)", async () => {
+  it("row 4: mutual recursion — each capture wire sees only its live sibling cut", async () => {
     const p = await wf(CORPUS[3].code);
-    const w = p.main.wires.find((x) => x.consumer.slot === "capture:od");
-    expect(w?.source).toBe("(lambda (in0 in1) (letrec ((ev in0) (od in1)) od))");
+    const wOd = p.main.wires.find((x) => x.consumer.slot === "capture:od");
+    expect(wOd?.source).toBe("(lambda (in0) (letrec ((od in0)) od))");
+    const wEv = p.main.wires.find((x) => x.consumer.slot === "capture:ev");
+    expect(wEv?.source).toBe("(lambda (in0) (letrec ((ev in0)) ev))");
   });
 
   it("row 22: fan.captures = [k], supplied by a wire to the src-b node", async () => {
@@ -451,16 +456,6 @@ describe("closure nodes — raised crossings (step 7)", () => {
 async function recordWithClosureSites(code: string) {
   const store = new ProvenanceStoreFake();
   const payloads = new PayloadStoreFake();
-  const [form] = await parse(code);
-  // the SAME parsed form feeds the wireframe and the evaluator: sites are keyed by pair identity
-  const program = buildWireframe([form], { classifier: CLASSIFIER, isBaseName });
-  const emission: RunEmission = {
-    store,
-    payloads,
-    regionId: "closure-calls",
-    coordinate: { templateHash: "th", ordinalPath: [0], regionEpoch: "e0" },
-    closureSites: program.closureSites,
-  };
   const env = inferenceEnv.child("closure-calls-world");
   await applyCapability(env, [
     EnvCapability.define("test/closure-calls", {
@@ -474,7 +469,19 @@ async function recordWithClosureSites(code: string) {
       }),
     }),
   ]);
-  const result = await execState(form, { env, tap: new EvalTrace(), emission });
+  await ensureInferenceEnvPopulated();
+  const parsed = await parseProgram(code);
+  const expanded = await expandProgram(parsed, new Resolver(env), CONSTANT_CTX);
+  // the SAME expanded AST feeds the wireframe and the evaluator: sites are keyed by pair identity
+  const program = buildWireframe(expanded.forms, { classifier: CLASSIFIER, isBaseName });
+  const emission: RunEmission = {
+    store,
+    payloads,
+    regionId: "closure-calls",
+    coordinate: { templateHash: "th", ordinalPath: [0], regionEpoch: "e0" },
+    closureSites: program.closureSites,
+  };
+  const result = await execState(code, { env, tap: new EvalTrace(), emission, program: expanded });
   for (let i = 0; i < 10; i++) await Promise.resolve();
   const stream = await store.readStream("closure-calls");
   return { program, stream, egress: toJS(result.values.at(-1) as SchemeValue) };
@@ -547,16 +554,7 @@ describe("closure nodes — closure-call coordinates (step 8)", () => {
   });
 
   it("a silent run emits nothing (closure windows are an emission concern only)", async () => {
-    const [form] = await parse(CORPUS[0].code);
     const store = new ProvenanceStoreFake();
-    const program = buildWireframe([form], { classifier: CLASSIFIER, isBaseName });
-    const emission: RunEmission = {
-      store,
-      payloads: new PayloadStoreFake(),
-      regionId: "closure-silent",
-      coordinate: { templateHash: "th", ordinalPath: [0], regionEpoch: "e0" },
-      closureSites: program.closureSites,
-    };
     const env = inferenceEnv.child("closure-silent-world");
     await applyCapability(env, [
       EnvCapability.define("test/closure-silent", {
@@ -570,7 +568,18 @@ describe("closure nodes — closure-call coordinates (step 8)", () => {
         }),
       }),
     ]);
-    await execState(form, { env, tap: new EvalTrace(), emission, silent: true });
+    await ensureInferenceEnvPopulated();
+    const parsed = await parseProgram(CORPUS[0].code);
+    const expanded = await expandProgram(parsed, new Resolver(env), CONSTANT_CTX);
+    const program = buildWireframe(expanded.forms, { classifier: CLASSIFIER, isBaseName });
+    const emission: RunEmission = {
+      store,
+      payloads: new PayloadStoreFake(),
+      regionId: "closure-silent",
+      coordinate: { templateHash: "th", ordinalPath: [0], regionEpoch: "e0" },
+      closureSites: program.closureSites,
+    };
+    await execState(CORPUS[0].code, { env, tap: new EvalTrace(), emission, silent: true, program: expanded });
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(await store.readStream("closure-silent")).toHaveLength(0);
   });

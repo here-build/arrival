@@ -44,7 +44,49 @@ interface RecordBase<K extends RecordKind> {
  *  is one instance of this kind, a source rosetta's return is another. */
 export interface MintRecord extends RecordBase<"mint"> {
   readonly payloadHash: PayloadHash;
+  /** Crossing verb name (e.g. `"fetch-item"`, `"gensym"`). */
+  readonly op?: string;
+  /** Static crossing site span (`scopeId` of the call expression). */
+  readonly site?: string;
+  /** Structural pre-expanded AST site identifier (`SITE_ID`). */
+  readonly siteId?: string;
+  /** Top-level form `scopeId` under which this crossing executed. */
+  readonly rootSite?: string;
+  /** Content hash of canonical decoded args (`runCacheKey`-compatible) for determinism/resume checks. */
+  readonly argsHash?: string;
 }
+
+/** Synchronous/async crossing lifecycle notifications delivered to optional `RunEmission.onCrossing` observers. */
+export type CrossingLifecycleEvent =
+  | {
+      readonly phase: "start";
+      readonly id: RecordId;
+      readonly op: string;
+      readonly site?: string;
+      readonly siteId?: string;
+      readonly rootSite?: string;
+      readonly args?: readonly unknown[];
+    }
+  | {
+      readonly phase: "resolve";
+      readonly id: RecordId;
+      readonly op: string;
+      readonly site?: string;
+      readonly siteId?: string;
+      readonly rootSite?: string;
+      readonly value: unknown;
+      readonly stampIds: readonly number[];
+      readonly cached?: boolean;
+    }
+  | {
+      readonly phase: "reject";
+      readonly id: RecordId;
+      readonly op: string;
+      readonly site?: string;
+      readonly siteId?: string;
+      readonly rootSite?: string;
+      readonly error: unknown;
+    };
 
 /** Only PORT-COUPLED muxes ever reach here — a pure-selector mux
  *  collapses into its wire and is rederived by γ, never recorded. `arm` is the taken

@@ -90,6 +90,26 @@ export const arrivalDomainRules = {
   "react-hooks/refs": "off",
 };
 
+export const noNewEvalTrace = {
+  selector:
+    "NewExpression[callee.name='EvalTrace'], NewExpression[callee.type='MemberExpression'][callee.property.name='EvalTrace']",
+  message:
+    "EvalTrace is retired to test-only P15 coherence oracle — do not instantiate `new EvalTrace(...)` in production src/; use `(WireframeProgram, SigmaStore)` / `RunEmission` instead.",
+};
+
+export const arrivalNonProdIgnores = [
+  "src/**/__tests__/**",
+  "src/**/__benchmarks__/**",
+  "src/**/__experiments__/**",
+  "src/**/__visual__/**",
+  "src/**/__fixtures__/**",
+  "src/**/__research__/**",
+  "src/**/__custdev__/**",
+  "src/**/*.test.{ts,tsx}",
+  "src/**/*.test-d.{ts,tsx}",
+  "src/**/*.stories.{ts,tsx}",
+];
+
 /**
  * @param {{ tsconfigRootDir?: string, extraRules?: Record<string, unknown>, extraIgnores?: string[], extraConfigs?: object[] }} [options]
  */
@@ -104,6 +124,11 @@ export function arrivalOverlay({ tsconfigRootDir, extraRules = {}, extraIgnores 
       },
     },
     { rules: { ...arrivalDomainRules, ...extraRules } },
+    {
+      files: ["src/**/*.{ts,tsx}"],
+      ignores: arrivalNonProdIgnores,
+      rules: { "no-restricted-syntax": ["error", noNewEvalTrace] },
+    },
     ...extraConfigs,
     // `!eslint.config.mjs` re-includes the package config, which the shared preset ignores by default.
     { ignores: [...arrivalIgnores, ...extraIgnores, "!eslint.config.mjs"] },

@@ -58,13 +58,14 @@ directory name; names survive `git mv`, links rot.
 
 The ledgers and reference material are not subsystems:
 
-| Doc             | Role                                                                                                                                                                                                                                    |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PRINCIPLES.md` | The constitution — cross-cutting invariants (P-series) every subsystem obeys.                                                                                                                                                           |
-| `RULINGS.md`    | Numbered, append-only cross-subsystem rulings (R-series) — the shared citation vocabulary.                                                                                                                                              |
-| `strata.md`     | The bottom-up dependency-order registry — leaves, the closed-member-list interpreter knot, the one-directional layers above it, and the rules for extending them. The wall registry every subsystem doc's cycle notes should cite INTO. |
-| `GLOSSARY.md`   | One-line canonical definition per invented term (box, membrane, egress, wire, …); a reference-canon, mints no ID series.                                                                                                                |
-| `reference/`    | Exhaustive coverage/mapping tables (r7rs, srfi). Facts only.                                                                                                                                                                            |
+| Doc                       | Role                                                                                                                                                                                                                                    |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PRINCIPLES.md`           | The constitution — cross-cutting invariants (P-series) every subsystem obeys.                                                                                                                                                           |
+| `RULINGS.md`              | Numbered, append-only cross-subsystem rulings (R-series) — the shared citation vocabulary.                                                                                                                                              |
+| `strata.md`               | The bottom-up dependency-order registry — leaves, the closed-member-list interpreter knot, the one-directional layers above it, and the rules for extending them. The wall registry every subsystem doc's cycle notes should cite INTO. |
+| `GLOSSARY.md`             | One-line canonical definition per invented term (box, membrane, egress, wire, …); a reference-canon, mints no ID series.                                                                                                                |
+| `PLATONIC_UNIFICATION.md` | Unified architecture (event coordinates + `(WireframeProgram, Σ)`), locked rulings (1a, 2b, 3–5), non-goals, and 6-wave plan.                                                                                                           |
+| `reference/`              | Exhaustive coverage/mapping tables (r7rs, srfi). Facts only.                                                                                                                                                                            |
 
 ## Reading paths
 
@@ -83,7 +84,8 @@ Filename case is the normative-vs-explanatory signal, readable in `ls`:
 - **`SHOUT.md` = normative / ledger / canon.** Mints its own stable-ID series, is the
   constitution, or is a declared reference-canon: `PRINCIPLES.md` (P-series), `RULINGS.md`
   (R-series), `PROVENANCE.md` (the spec, `§N` + Appendix A), `GLOSSARY.md` (term canon — mints
-  no ID series). A citation resolves to a heading here.
+  no ID series), `PLATONIC_UNIFICATION.md` (converged unification rulings & 6-wave plan). A
+  citation resolves to a heading here.
 - **`kebab-case.md` = explanation / how-to.** _Cites_ P/R IDs and `§ANCHOR`s; mints none:
   `grammar.md`, `environments.md`, `membrane.md`, `execution.md`, `static-plane.md`,
   `numbers.md`, `writing-capabilities.md`, `test-suite-architecture.md`.

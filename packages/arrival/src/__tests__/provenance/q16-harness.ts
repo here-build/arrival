@@ -20,7 +20,8 @@
  */
 import invariant from "tiny-invariant";
 import type { AmbientRuntime, ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { execStateOverFrame } from "../../eval/generator-exec.js";
+import { ensureInferenceEnvPopulated, execStateOverFrame } from "../../eval/generator-exec.js";
+import { Resolver } from "../../eval/Resolver.js";
 import { collapseProvenance } from "../../provenance/provenance-collapse.js";
 import { toJS, jsToScheme } from "../../membrane/rosetta.js";
 import { CONSTANT_CTX, type RunEmission } from "../../run/RunContext.js";
@@ -30,8 +31,10 @@ import { AValue } from "../../values/primitives/AValue.js";
 import { compareOrdinalPaths } from "../../provenance/store/ids.js";
 import { emitMint } from "../../provenance/store/emit.js";
 import { currentCallNode, currentClosureCall } from "../../eval/dynamic-call-site.js";
-import { scopeId } from "../../provenance/scope-id.js";
+import { scopeId, siteIdOf } from "../../provenance/scope-id.js";
 import { mintId } from "../../eval/provenance-hooks.js";
+import { runCacheKey } from "../../run/run-cache.js";
+import { expandProgram } from "../../eval/expand-program.js";
 import { parseProgram } from "../../eval/exec-phases.js";
 import { buildWireframe, type WireframeBuildOptions } from "../../provenance/wireframe/builder.js";
 import type { Classifier } from "../../provenance/lineage.js";
@@ -63,6 +66,14 @@ export type RecordingShape =
   | "echo"
   | { readonly dict: readonly string[] }
   | { readonly value: (callSeq: number) => unknown };
+
+function safeArgsHash(op: string, decodedArgs: readonly unknown[]): string | undefined {
+  try {
+    return runCacheKey(op, decodedArgs);
+  } catch {
+    return undefined;
+  }
+}
 
 /** The eager-oracle + emission side in one object: mints fresh stamped values like
  *  Q9's `SourceRegistry` (so eager cones still project ids → op names), AND lands
@@ -127,11 +138,11 @@ export class RecordingRegistry {
               // fan starts its calls in index order, but they COMPLETE in whatever order the world answers.
               const emission = this.runCtx.emission;
               invariant(emission !== undefined, `q16 source "${op}" ran outside a recording run`);
-              const recordId = {
-                ...mintId(emission, this.closureCall ?? currentClosureCall(this.runCtx)),
-                // The op AND the static call site ride the template hash (store records carry no more).
-                templateHash: `q16:${op}|${scopeId(currentCallNode(this.runCtx))}`,
-              };
+              const recordId = mintId(emission, this.closureCall ?? currentClosureCall(this.runCtx));
+              const callNode = currentCallNode(this.runCtx);
+              const site = callNode === undefined ? undefined : scopeId(callNode);
+              const siteId = siteIdOf(callNode);
+              const argsHash = safeArgsHash(op, args);
               await registry.completion?.admit(op);
               registry.calls.set(op, (registry.calls.get(op) ?? 0) + 1);
               const callSeq = registry.calls.get(op) ?? 1;
@@ -180,6 +191,10 @@ export class RecordingRegistry {
                 payloads: registry.payloads,
                 regionId: registry.regionId,
                 id: recordId,
+                op,
+                ...(site === undefined ? {} : { site }),
+                ...(siteId === undefined ? {} : { siteId }),
+                ...(argsHash === undefined ? {} : { argsHash }),
                 value: peeled,
                 stampIds,
               });
@@ -192,11 +207,6 @@ export class RecordingRegistry {
   }
 }
 
-function splitOnce(text: string, sep: string): [string, string] {
-  const at = text.indexOf(sep);
-  return [text.slice(0, at), text.slice(at + 1)];
-}
-
 /** One recorded crossing, read back THROUGH the store (never a side channel). */
 export interface RecordedMint {
   readonly op: string;
@@ -207,6 +217,10 @@ export interface RecordedMint {
   /** The static crossing site: `scopeId` of the call expression the source ran under (a HOF's own
    *  call for its element callbacks) — what a γ demand names. */
   readonly site: string;
+  /** Structural pre-expanded AST site identifier (`SITE_ID`). */
+  readonly siteId?: string;
+  /** Content hash of canonical decoded args (`runCacheKey`-compatible). */
+  readonly argsHash?: string;
 }
 
 /** The run's root coordinate path (`RunEmission.coordinate`) — track paths are relative to it. */
@@ -233,7 +247,7 @@ let runCounter = 0;
  *  `recordRun` so a law can thaw the SAME stream twice (FIFO queues are consumed). */
 export function freezeMints(mints: readonly RecordedMint[]): FrozenMints {
   const frozen = new FrozenMints();
-  for (const m of inCallOrder(mints)) frozen.push(m.op, m.payload, m.track, m.site);
+  for (const m of inCallOrder(mints)) frozen.push(m.op, m.payload, m.track, m.site, m.siteId);
   return frozen;
 }
 
@@ -248,7 +262,13 @@ export function inCallOrder(mints: readonly RecordedMint[]): RecordedMint[] {
 export function playbackOf(run: { readonly mints: readonly RecordedMint[] }): Map<string, PlaybackEntry[]> {
   const playback = new Map<string, PlaybackEntry[]>();
   for (const m of inCallOrder(run.mints)) {
-    const entry: PlaybackEntry = { ...m.payload, track: m.track, site: m.site };
+    const entry: PlaybackEntry = {
+      ...m.payload,
+      track: m.track,
+      site: m.site,
+      ...(m.siteId === undefined ? {} : { siteId: m.siteId }),
+      ...(m.argsHash === undefined ? {} : { argsHash: m.argsHash }),
+    };
     const q = playback.get(m.op);
     if (q === undefined) playback.set(m.op, [entry]);
     else q.push(entry);
@@ -345,8 +365,10 @@ export async function recordRun(
   const env = baseEnv.child(`q16-record-${regionId}`);
   for (const [op, shape] of Object.entries(sources)) await registry.register(env, op, shape);
 
-  // The wireframe and the evaluator share ONE parse: closure sites are keyed by pair identity.
-  const program = await parseProgram(code);
+  // The wireframe and the evaluator share ONE expanded AST: closure sites are keyed by pair identity.
+  await ensureInferenceEnvPopulated();
+  const parsed = await parseProgram(code);
+  const program = await expandProgram(parsed, new Resolver(env), CONSTANT_CTX);
   const emission: RunEmission = {
     store,
     payloads,
@@ -360,14 +382,14 @@ export async function recordRun(
   const stream = await store.readStream(regionId);
   const mints: RecordedMint[] = [];
   for (const record of stream) {
-    // Only the harness's own source crossings (`q16:<op>`); the hook's rosetta mints carry no op.
-    if (record.kind !== "mint" || !record.id.templateHash.startsWith("q16:")) continue;
+    if (record.kind !== "mint" || record.op === undefined || !Object.hasOwn(sources, record.op)) continue;
     const stored = await payloads.get(record.payloadHash);
     const payload: Payload = { value: stored.value, stampIds: stored.stampIds };
-    const [op, site] = splitOnce(record.id.templateHash.slice(4), "|");
     mints.push({
-      op,
-      site,
+      op: record.op,
+      site: record.site ?? "?",
+      ...(record.siteId === undefined ? {} : { siteId: record.siteId }),
+      ...(record.argsHash === undefined ? {} : { argsHash: record.argsHash }),
       record,
       payload,
       track: trackOfRecord(record.id.ordinalPath, RECORD_ROOT),

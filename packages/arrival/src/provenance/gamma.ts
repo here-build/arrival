@@ -3,24 +3,26 @@
  * in a hermetic env on a SILENT run (doors/discipline on, stream emission
  * off). Named composition, not new machinery:
  *
- *   1. `hermeticEnv` — base packs + program prelude + ingress on fresh
- *      `RunContext`/`LexicalScope`;
- *   2. the hermetic run is minted `silent` (RunContext.silent) — nothing emits;
- *   3. textual application `` `(${wire.source} ${params…})` `` — wire params
- *      already bound by name into the hermetic root scope.
+ *   1. `hermeticEnv` — base packs + program prelude on fresh `RunContext`/`LexicalScope`;
+ *   2. ingress bound in a per-wire child scope (ONLY `wire.params`, never polluting prelude);
+ *   3. textual application `` `(${wire.source} ${params…})` `` using R7RS bar-quoted param
+ *      names, followed by `base.dispose()` on exit.
  *
  * Wire-locality (checked at emission by `unevalWire`) guarantees
  * `FV(body) ⊆ params ∪ prelude ∪ hermetic-base`. This runner relies on that
  * closure; it does not re-verify it.
  */
+import { formatBarSymbol } from "@here.build/arrival-syntax";
 import invariant from "tiny-invariant";
-import { exec, execState } from "../eval/generator-exec.js";
+import { exec, execState, parseSync } from "../eval/generator-exec.js";
+import type { ParsedProgram } from "../eval/exec-phases.js";
 import type { EnvCapability } from "../common/capability.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import type { SchemeValue } from "../values/types.js";
 import { hermeticEnv, type HermeticEnv, type IngressBindings } from "./hermetic-env.js";
 import type { LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 import { IngressBindingError } from "../errors.js";
+import { contentHash } from "./store/hash.js";
 import type { EmittedWire } from "./wireframe/types.js";
 
 /** Wire + name-keyed ingress (never positional — params are `unevalWire` port/slot
@@ -46,16 +48,21 @@ export async function hermeticApply(opts: HermeticApplyOptions): Promise<unknown
   assertIngressCovers(wire, ingress);
   // Standard-base fold is THIS call site's job — `hermeticEnv` never hardcodes
   // `BASE_ROSTER` (see that module). Live ambient always inherited full base.
-  const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], prelude, ingress, config);
-  // Apply wire lambda to its own params by name — already bound in hermetic scope.
-  // `capabilities`/`config`/`runCtx` match the assemble-run reuse-identity tuple.
-  const [egress] = await exec(wireApplication(wire), {
-    capabilities: base.capabilities,
-    config: base.config,
-    scope: base.scope,
-    runCtx: base.runCtx,
-  });
-  return egress;
+  const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], prelude, {}, config);
+  try {
+    const wireScope = base.scope.child(`gamma-wire-${wire.span}`) as LexicalScopeWithInternals<typeof base.scope>;
+    for (const name of wire.params) wireScope.env.bind(name, ingress[name]!);
+    const [egress] = await exec(wireApplication(wire), {
+      capabilities: base.capabilities,
+      config: base.config,
+      scope: wireScope,
+      runCtx: base.runCtx,
+      program: getCachedWireAst(wire),
+    });
+    return egress;
+  } finally {
+    await base.dispose();
+  }
 }
 
 // ── Boxed γ face (replay walks many wires against one prebuilt base) ─────────
@@ -70,13 +77,39 @@ function assertIngressCovers(wire: EmittedWire, ingress: IngressBindings): void 
 }
 
 function wireApplication(wire: EmittedWire): string {
-  return wire.params.length > 0 ? `(${wire.source} ${wire.params.join(" ")})` : `(${wire.source})`;
+  return wire.params.length > 0 ? `(${wire.source} ${wire.params.map(formatBarSymbol).join(" ")})` : `(${wire.source})`;
+}
+
+const MAX_WIRE_AST_CACHE = 4096;
+const WIRE_AST_CACHE = new Map<string, ParsedProgram>();
+
+/** Content digest for the closed wire application `(wire.source ...wire.params)`. */
+function wireLensHash(wire: EmittedWire): string {
+  return contentHash("lens-v1", wireApplication(wire));
+}
+
+/** Cached parsed AST for `wireApplication(wire)` keyed by `wireLensHash(wire)` (bounded LRU). */
+function getCachedWireAst(wire: EmittedWire): ParsedProgram {
+  const key = wireLensHash(wire);
+  const hit = WIRE_AST_CACHE.get(key);
+  if (hit !== undefined) {
+    WIRE_AST_CACHE.delete(key);
+    WIRE_AST_CACHE.set(key, hit);
+    return hit;
+  }
+  const program: ParsedProgram = { forms: parseSync(wireApplication(wire)), strict: false };
+  if (WIRE_AST_CACHE.size >= MAX_WIRE_AST_CACHE) {
+    const oldest = WIRE_AST_CACHE.keys().next().value;
+    if (oldest !== undefined) WIRE_AST_CACHE.delete(oldest);
+  }
+  WIRE_AST_CACHE.set(key, program);
+  return program;
 }
 
 /**
  * γ against a prebuilt hermetic base; returns BOXED egress (provenance intact).
  * Caller owns the base (empty ingress), minted silent by `hermeticEnv`.
- * Each call binds this wire's ingress in a FRESH child of `base.scope`.
+ * Each call binds ONLY this wire's declared `params` in a FRESH child of `base.scope`.
  * Reuses `runCtx` + the same capabilities/config tuple `hermeticEnv` minted.
  */
 export async function applyWireInEnv(
@@ -86,12 +119,13 @@ export async function applyWireInEnv(
 ): Promise<SchemeValue> {
   assertIngressCovers(wire, ingress);
   const wireScope = base.scope.child(`gamma-wire-${wire.span}`) as LexicalScopeWithInternals<typeof base.scope>;
-  for (const [name, value] of Object.entries(ingress)) wireScope.env.bind(name, value);
+  for (const name of wire.params) wireScope.env.bind(name, ingress[name]!);
   const state = await execState(wireApplication(wire), {
     capabilities: base.capabilities,
     config: base.config,
     scope: wireScope,
     runCtx: base.runCtx,
+    program: getCachedWireAst(wire),
   });
   const boxed = state.values.at(-1);
   invariant(boxed !== undefined, "applyWireInEnv: a wire application evaluates exactly one form — exec returned none");

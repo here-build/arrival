@@ -219,32 +219,22 @@ describe("W1 agreement (§7: eager-oracle cone == wireframe cone, SCOPED per the
   // documented first-landing limits (builder.ts's header comment); two are NEWLY
   // surfaced by this corpus (named distinctly, not conflated with the three).
   // ═══════════════════════════════════════════════════════════════════════════
-  describe("KNOWN LIMIT (Q8a, documented) — letrec local-closure mux under-designation", () => {
-    // Q9 finding — builder.ts: "A local closure (letrec-bound lambda)
-    // wrapping a port under-designates a mux whose selector calls it (classify
-    // never expands call sites into callee bodies)". Empirically: the selector
-    // `(positive? (get))` cannot see that `get` resolves to a lambda wrapping
-    // `fetch-item`, so `selectorReachesPort` returns false and the WHOLE if
-    // collapses into ONE pure wire (no `mux` node) instead of a port-coupled one.
-    // W-9 narrowed the SYMPTOM: when the arms hold ports (as here, `src-a`/`src-b`) the mux now
-    // stays lazy on the arms' cuts alone, so the program below designates a mux regardless of
-    // selector visibility. The LIMIT itself (selector reachability through a closure) is
-    // unchanged and still observable with cut-free arms — the ledger row below keeps it honest.
-    it("a letrec-closure selector over port-holding arms still gets a mux (arms-with-cuts rule, W-9)", async () => {
+  describe("CLOSED (Wave 2.1) — letrec local-closure mux designation", () => {
+    // Previously (Q8a/Q9): a local closure (letrec-bound lambda) wrapping a port
+    // under-designated a mux whose selector called it because classify/builder didn't
+    // inline local closure calls. Wave 2.1 added local closure inlining, so both
+    // port-holding and cut-free arms now designate a port-coupled `mux` node.
+    it("a letrec-closure selector over port-holding arms gets a mux (arms-with-cuts rule, W-9)", async () => {
       const program = await wfCorpus(
         `(letrec ((get (lambda () (fetch-item 0)))) (if (positive? (get)) (src-a) (src-b)))`,
       );
       expect(program.main.nodes.some((n) => n.kind === "mux")).toBe(true);
     });
 
-    // @ledger: letrec local-closure mux under-designation
-    it.fails(
-      "a letrec-bound closure wrapping a port, called from a mux selector over cut-free arms, SHOULD designate a port-coupled `mux` node (the selector genuinely reaches fetch-item transitively) — it does not",
-      async () => {
-        const program = await wfCorpus(`(letrec ((get (lambda () (fetch-item 0)))) (if (positive? (get)) 1 2))`);
-        expect(program.main.nodes.some((n) => n.kind === "mux")).toBe(true);
-      },
-    );
+    it("a letrec-bound closure wrapping a port, called from a mux selector over cut-free arms, designates a port-coupled `mux` node", async () => {
+      const program = await wfCorpus(`(letrec ((get (lambda () (fetch-item 0)))) (if (positive? (get)) 1 2))`);
+      expect(program.main.nodes.some((n) => n.kind === "mux")).toBe(true);
+    });
 
     // The limit is BENIGN at W1's op-NAME cone granularity specifically: the
     // pure-mux collapse's OWN "both arms + selector in one wire" shape happens to
@@ -264,49 +254,41 @@ describe("W1 agreement (§7: eager-oracle cone == wireframe cone, SCOPED per the
     });
   });
 
-  describe("KNOWN LIMIT (Q8a, documented) — non-tail begin sink sequencing", () => {
-    // Q9 finding — builder.ts: "A sink cut in non-tail begin position
-    // leaves the wire a sequencing reference to the sink node (D6 territory) —
-    // tolerated, not modeled." Empirically: `(begin (emit! (src-a)) (src-b))`'s
-    // egress wire is `(begin in0 in1)` where `in0` is a NODE reference to the
-    // sink — reachableNodes cannot distinguish "value consumed" from "value
-    // dropped after a port fired", so it walks INTO the sink's own ingress
-    // (src-a), over-including it. Real `begin` semantics discard the non-tail
-    // value entirely — eager's deep-collapsed result never carries src-a's id.
-    // @ledger: non-tail begin sink sequencing over-includes source
-    it.fails(
-      "(begin (emit! (src-a)) (src-b)): wireframe cone SHOULD equal eager's {src-b} — it over-includes src-a via the dropped sink's ingress",
-      async () => {
-        const ROLES_SINK: Record<string, DeclaredRole> = { ...CORPUS_ROLES, "emit!": "sink" };
-        const classifierWithSink: Classifier = { roleOf: (op) => ROLES_SINK[op] };
-        const forms = await parse(`(begin (emit! (src-a)) (src-b))`);
-        const program = buildWireframe(forms, { classifier: classifierWithSink, isBaseName: corpusIsBaseName });
-        const wireframe = prospectiveSourceCone(program);
+  describe("CLOSED (Wave 2.2) — non-tail begin sink sequencing", () => {
+    // Previously (Q8a/Q9): `(begin (emit! (src-a)) (src-b))` left `(begin in0 in1)` on
+    // the egress wire, dragging `src-a` into the egress cone through the dropped sink.
+    // Wave 2.2 peels `begin` and strips non-tail dropped expressions from value wires,
+    // so `emit!` keeps its `src-a` ingress while the egress wire depends only on `src-b`.
+    it("(begin (emit! (src-a)) (src-b)): wireframe cone equals eager's {src-b} — dropped non-tail sink does not leak into egress", async () => {
+      const ROLES_SINK: Record<string, DeclaredRole> = { ...CORPUS_ROLES, "emit!": "sink" };
+      const classifierWithSink: Classifier = { roleOf: (op) => ROLES_SINK[op] };
+      const forms = await parse(`(begin (emit! (src-a)) (src-b))`);
+      const program = buildWireframe(forms, { classifier: classifierWithSink, isBaseName: corpusIsBaseName });
+      const wireframe = prospectiveSourceCone(program);
 
-        const env = inferenceEnv.child("w1-begin-finding");
-        // Test-local EnvCapability: identity passthrough, `z.dynamic` on both sides (no
-        // transform, matching the historical `fn: (x) => x` shape exactly).
-        await applyCapability(env, [
-          EnvCapability.define("test/w1-begin-finding", {
-            symbols: (symbol, z) => ({
-              "emit!": symbol.rosetta`emit!: identity passthrough (sink echo)`(
-                { input: [z.dynamic], output: [z.dynamic] },
-                function (this: CallCtx, x: import("../../values/types.js").SchemeValue) {
-                  return x;
-                },
-              ),
-            }),
+      const env = inferenceEnv.child("w1-begin-finding");
+      // Test-local EnvCapability: identity passthrough, `z.dynamic` on both sides (no
+      // transform, matching the historical `fn: (x) => x` shape exactly).
+      await applyCapability(env, [
+        EnvCapability.define("test/w1-begin-finding", {
+          symbols: (symbol, z) => ({
+            "emit!": symbol.native`emit!: void sink`(
+              { input: [z.schemeValue], output: [], provenance: "sink" },
+              function (this: CallCtx): [] {
+                return [];
+              },
+            ),
           }),
-        ]);
-        const registry = new SourceRegistry();
-        await registry.register(env, "src-a", num);
-        await registry.register(env, "src-b", num);
-        const { values } = await execStateOverFrame(`(begin (emit! (src-a)) (src-b))`, { env });
-        const eager = registry.opsOf(collapseProvenance(values[values.length - 1]));
+        }),
+      ]);
+      const registry = new SourceRegistry();
+      await registry.register(env, "src-a", num);
+      await registry.register(env, "src-b", num);
+      const { values } = await execStateOverFrame(`(begin (emit! (src-a)) (src-b))`, { env });
+      const eager = registry.opsOf(collapseProvenance(values[values.length - 1]));
 
-        expect([...wireframe].sort()).toEqual([...eager].sort()); // fails: wireframe = {src-a, src-b}, eager = {src-b}
-      },
-    );
+      expect([...wireframe].sort()).toEqual([...eager].sort()); // both {src-b}
+    });
   });
 
   describe("cond => receiver — FLIPPED (W-6 follow-through)", () => {
@@ -396,18 +378,18 @@ describe("W1 agreement (§7: eager-oracle cone == wireframe cone, SCOPED per the
     // without materializing") — it is the ordinary FULL/flat cone over-including
     // a sibling the runtime's OWN accessor semantics provably never touches,
     // present today because no `field` node exists yet to route the projection.
-    // @ledger: field-shaped pure ops not projection-aware (car/cons sibling leak)
-    it.fails(
-      "(car (cons (fetch-item 0) (src-a))): wireframe cone SHOULD equal eager's {fetch-item} (car projects the head only) — it over-includes src-a, the pruned cdr side",
-      async () => {
-        const code = `(car (cons (fetch-item 0) (src-a)))`;
-        const registry = new SourceRegistry();
-        const eager = await runEagerCone(inferenceEnv, code, { "fetch-item": num, "src-a": num }, registry);
-        const program = await wfCorpus(code);
-        const wireframe = prospectiveSourceCone(program);
-        expect([...wireframe].sort()).toEqual([...eager].sort()); // fails: wireframe = {fetch-item, src-a}, eager = {fetch-item}
-      },
-    );
+    // RESOLVED by `field` projection node (Step 5 of Wave 1): static structural
+    // projections (`car`/`cdr`/`c[ad]+r`/`list-ref`/`vector-ref`/`:key`/`dict-ref`/`@`)
+    // over port-reaching constructors now emit a `field` node whose single `"value"` wire
+    // projects only the demanded element while inline discarded siblings are walked as dropped.
+    it("(car (cons (fetch-item 0) (src-a))): wireframe cone equals eager's {fetch-item} (car projects the head only, excluding the pruned cdr side src-a)", async () => {
+      const code = `(car (cons (fetch-item 0) (src-a)))`;
+      const registry = new SourceRegistry();
+      const eager = await runEagerCone(inferenceEnv, code, { "fetch-item": num, "src-a": num }, registry);
+      const program = await wfCorpus(code);
+      const wireframe = prospectiveSourceCone(program);
+      expect([...wireframe].sort()).toEqual([...eager].sort());
+    });
   });
 
   // ═══════════════════════════════════════════════════════════════════════════

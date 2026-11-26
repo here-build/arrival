@@ -230,32 +230,35 @@ describe("Q8a builder core — fans are region hosts (§3 I5)", () => {
 });
 
 describe("Q8a′ builder core — loop-shaped binders get REAL backedge-wired interiors", () => {
-  it("named let → binder{cycles} node with a real interior — no interior deferred", async () => {
-    const p = await wf("(emit! (let loop ((i 0)) (if (> i 3) i (loop (+ i 1)))))");
+  it("named let with interior port → binder{cycles} node with a real interior; pure named let collapses into wire lens", async () => {
+    const pureP = await wf("(emit! (let loop ((i 0)) (if (> i 3) i (loop (+ i 1)))))");
+    expect(pureP.main.nodes.some((n) => n.kind === "binder")).toBe(false);
+
+    const p = await wf("(emit! (let loop ((i 0)) (if (> i 3) (fetch-item i) (loop (+ i 1)))))");
     const binder = p.main.nodes.find((n) => n.kind === "binder");
     if (binder?.kind !== "binder") throw new Error("expected a binder node");
     expect(binder.cycles).toBe(true);
     expect(binder.op).toBe("named-let");
     expect(binder.params).toEqual(["i"]);
-    // selector `(> i 3)` is pure → collapses (§1 A2, no mux node); the interior
-    // holds exactly the backedge (`recur`, the `(loop (+ i 1))` arm) and the
-    // terminal out-port (the `i` arm) — no half-wired/deferred placeholder.
-    expect(binder.interior.nodes.map((n) => n.kind).sort()).toEqual(["port", "recur"]);
+    expect(binder.interior.nodes.map((n) => n.kind).sort()).toEqual(["mux", "port", "recur", "source"]);
     expect(binder.interior.egress).not.toBeNull();
   });
 
-  it("do → binder{cycles} node with a real interior — the step expression is the backedge", async () => {
-    const p = await wf("(do ((i 0 (+ i 1))) ((> i 3) i))");
+  it("do with interior port → binder{cycles} node with a real interior; pure do collapses into wire lens", async () => {
+    const pureDo = await wf("(do ((i 0 (+ i 1))) ((> i 3) i))");
+    expect(pureDo.main.nodes.some((n) => n.kind === "binder")).toBe(false);
+
+    const p = await wf("(do ((i 0 (+ i 1))) ((> i 3) i) (emit! i))");
     const binder = p.main.nodes.find((n) => n.kind === "binder");
     if (binder?.kind !== "binder") throw new Error("expected a binder node");
     expect(binder.op).toBe("do");
     expect(binder.params).toEqual(["i"]);
-    expect(binder.interior.nodes.map((n) => n.kind).sort()).toEqual(["port", "recur"]);
+    expect(binder.interior.nodes.map((n) => n.kind).sort()).toEqual(["port", "recur", "sink"]);
     expect(binder.interior.egress).not.toBeNull();
   });
 
   it("Q8a′: binder backedge wiring — loop interiors wireframe with per-iteration template referents", async () => {
-    const p = await wf("(emit! (let loop ((i 0)) (if (> i 3) i (loop (+ i 1)))))");
+    const p = await wf("(emit! (let loop ((i 0)) (if (> i 3) (fetch-item i) (loop (+ i 1)))))");
     const binder = p.main.nodes.find((n) => n.kind === "binder");
     if (binder?.kind !== "binder") throw new Error("expected a binder node");
 
@@ -326,7 +329,7 @@ describe("Q8a′ builder core — loop-shaped binders get REAL backedge-wired in
   });
 
   it("Q8a′: V4 cone-traversal termination rows exercise over real backedge topology", async () => {
-    const p = await wf("(emit! (let loop ((i 0)) (if (> i 3) i (loop (+ i 1)))))");
+    const p = await wf("(emit! (let loop ((i 0)) (if (> i 3) (fetch-item i) (loop (+ i 1)))))");
     const binder = p.main.nodes.find((n) => n.kind === "binder");
     if (binder?.kind !== "binder") throw new Error("expected a binder node");
 
@@ -538,7 +541,8 @@ describe("W-P2 — value defines of port results", () => {
 describe("W-A1 — bracket bindings and [..]/{..} literals", () => {
   it("(let* ([a (src-a 1)] [b (+ a 1)]) (emit! b)) cuts the source", async () => {
     const p = await wf("(let* ([a (src-a 1)] [b (+ a 1)]) (emit! b))");
-    expect(kinds(p.main).sort()).toEqual(["port", "sink", "source"]);
+    expect(kinds(p.main).sort()).toEqual(["sink", "source"]);
+    expect(p.main.egress).toBeNull();
     const sink = p.main.nodes.findIndex((n) => n.kind === "sink");
     const w = p.main.wires.find((x) => x.consumer.node === sink)!;
     expect(w.source).not.toContain("src-a");
@@ -548,7 +552,8 @@ describe("W-A1 — bracket bindings and [..]/{..} literals", () => {
   it("whole-list bracket bindings (let [a (src-a 1)] …) and paren-list-of-bracket-entries", async () => {
     for (const code of ["(let [a (src-a 1)] (emit! a))", "(let ([a (src-a 1)]) (emit! a))"]) {
       const p = await wf(code);
-      expect(kinds(p.main).sort(), code).toEqual(["port", "sink", "source"]);
+      expect(kinds(p.main).sort(), code).toEqual(["sink", "source"]);
+      expect(p.main.egress).toBeNull();
     }
   });
 
@@ -669,7 +674,7 @@ describe("W-A2 — do result wire", () => {
   });
 
   it("a bare-symbol result form takes the do form's span", async () => {
-    const p = await wf("(do ((i 0 (+ i 1))) ((= i 2) i))");
+    const p = await wf("(do ((i 0 (+ i 1))) ((= i 2) i) (emit! i))");
     const binder = p.main.nodes.find((n) => n.kind === "binder");
     if (binder?.kind !== "binder") throw new Error("no binder");
     expect(binder.interior.wires.find((w) => w.consumer.slot === "out")!.span).toMatch(/^do@/);
