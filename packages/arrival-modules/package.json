@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-modules",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "(require …) for Arrival — the loader capability, path jail, and builtin .scm/.json/.ndjson/.txt resolvers. File-type extension packs export from ./yaml, ./toml, and ./handlebars (plus ./handlebars/runtime); their parsers are optional peerDependencies.",
   "keywords": [
     "arrival",
@@ -51,9 +51,9 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
-    "!**/*.test.*"
+    "!**/*.test.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -71,7 +71,6 @@
     "tiny-invariant": "1.3.3"
   },
   "peerDependencies": {
-    "@here.build/arrival": "workspace:^",
     "handlebars": "^4.7.9",
     "smol-toml": "^1.6.1",
     "yaml": "^2.8.0"
@@ -97,5 +96,8 @@
     "typescript": "6.0.3",
     "vitest": "4.1.11",
     "yaml": "2.9.0"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

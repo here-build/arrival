@@ -155,7 +155,7 @@ interface Ctx {
   nameOf: NameOf;
   setVars: Set<string>;
   /**
-   * Host-injected ambient members (sift's rosetta tools). A head in this set
+   * Host-injected ambient members (host rosetta tools). A head in this set
    * lowers to a bare `encodeSchemeIdent(name)(…)` call exactly like a builtin —
    * so `typeof <encoded>` resolves against the host's ambient `declare function`
    * and `Parameters<…>` of the call narrows the argument slot. Empty by default.
@@ -452,7 +452,19 @@ function emitBuiltinCall(name: string, n: ListNode, ctx: Ctx): void {
     }
   }
   ctx.buf.raw(encodeSchemeIdent(name)).raw("(");
-  emitArgs(n.list.slice(1), ctx, headTakesKwargs(name, ctx));
+  if (name === "@?") {
+    const args = n.list.slice(1);
+    for (const [idx, a] of args.entries()) {
+      if (idx > 0) ctx.buf.raw(", ");
+      if (idx === 1 && isKeyword(a)) {
+        ctx.buf.spanned(JSON.stringify(keywordName(a)), a);
+      } else {
+        emitExpr(a, ctx);
+      }
+    }
+  } else {
+    emitArgs(n.list.slice(1), ctx, headTakesKwargs(name, ctx));
+  }
   ctx.buf.raw(")");
   recordSpan(ctx, start, n);
 }
@@ -1415,6 +1427,7 @@ function emitAnnotatedParams(params: { atom: Atom; rest: boolean }[], demands: M
     if (idx > 0) ctx.buf.raw(", ");
     if (p.rest) ctx.buf.raw("...");
     const name = emitName(p.atom, ctx);
+    if (!p.atom.str) ctx.declaredNames.set(name, p.atom.atom);
     ctx.buf.raw(name);
     // Rest formals: leave bare (polymorphic domain; see rest inference law).
     if (!p.rest) {
@@ -1445,6 +1458,7 @@ function emitLambda(n: ListNode, ctx: Ctx): void {
     if (steps !== null) {
       const { constraint, result } = pipelineGenericTypes(steps);
       const pname = emitName(params[0]!.atom, ctx);
+      if (!params[0]!.atom.str) ctx.declaredNames.set(pname, params[0]!.atom.atom);
       const hasElem = steps.some((s) => s.kind === "elem");
       if (hasElem) {
         ctx.buf.raw(`<A extends ${constraint}>(${pname}: A): ${result} => `);
@@ -1550,6 +1564,7 @@ function emitLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
     for (const b of bindings.list) {
       if (isList(b) && isAtom(b.list[0])) {
         const name = emitName(b.list[0], ctx);
+        if (!b.list[0].str) ctx.declaredNames.set(name, b.list[0].atom);
         const kw = ctx.setVars.has(name) ? "let" : "const";
         ctx.buf.raw(`${kw} ${name} = `);
         if (b.list[1]) emitExpr(b.list[1], ctx);
@@ -1566,6 +1581,7 @@ function emitLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
 function emitNamedLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
   const nameAtom = n.list[1] as Atom;
   const name = emitName(nameAtom, ctx);
+  if (!nameAtom.str) ctx.declaredNames.set(name, nameAtom.atom);
   const bindings = n.list[2];
   const varAtoms: Atom[] = [];
   const inits: Node[] = [];
@@ -1591,6 +1607,7 @@ function emitNamedLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
   for (const [idx, v] of varAtoms.entries()) {
     if (idx > 0) ctx.buf.raw(", ");
     const pn = emitName(v, ctx);
+    if (!v.str) ctx.declaredNames.set(pn, v.atom);
     ctx.buf.raw(pn);
     const ann = demands.get(v.atom);
     if (ann !== undefined) ctx.buf.raw(`: ${ann}`);
@@ -1879,7 +1896,7 @@ function paramAtoms(node: Node | undefined): { atom: Atom; rest: boolean }[] {
  * are module-scoped and never collide across files in a shared program.
  */
 export interface EmitTypesOptions {
-  /** Host-injected ambient function names (sift rosetta tools) — heads lowered via
+  /** Host-injected ambient function names (host rosetta tools) — heads lowered via
    *  bare `encodeSchemeIdent(name)(…)` so the type-lens resolves their signatures.
    *  See `Ctx.hostMembers`. */
   hostMembers?: ReadonlySet<string>;

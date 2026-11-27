@@ -341,7 +341,7 @@ export function referencedSymbols(form: unknown): Set<string> {
 
 /** Evidence-read id join space. Under FORWARD field projection, `(:field x)` forwards the
  *  producer's point (no separate field-point id), so every provenance id is already an
- *  evidence-read id — this is identity. `_trace` is accepted for sift-seal call-site symmetry
+ *  evidence-read id — this is identity. `_trace` is accepted for grounding-seal call-site symmetry
  *  and is unused. */
 export function resolveReadIds(_trace: EvalTrace | undefined, ids: Iterable<number>): number[] {
   return [...ids];

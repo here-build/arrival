@@ -8,11 +8,13 @@ import invariant from "tiny-invariant";
 
 import { analyzeTemplate, coerceShape, hbs, type TemplateInfo, validateShape } from "./template-analyze.js";
 
+export type TemplateRenderFn = (context: unknown) => string;
+
 /** Opaque handle wrapping a compiled Handlebars template and its analyzed shape.
  *  Stamped as an interop boundary so Scheme cannot inspect `:info` or `:render`. */
 export class CompiledTemplate {
   constructor(
-    readonly render: HandlebarsTemplateDelegate,
+    readonly render: TemplateRenderFn,
     readonly info: TemplateInfo,
   ) {}
 }

@@ -129,15 +129,15 @@ export function scoreProgram(program: string, invite: Invite[], inviteAny: boole
 
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
-  if (a == null || b == null) return a === b;
   // nil / null / undefined collapse for agent oracles
-  if ((a === null || a === undefined) && (b === null || b === undefined)) return true;
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
   if (typeof a !== typeof b) {
     // number vs string coercion never — fail
     return false;
   }
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     return a.every((v, i) => deepEqual(v, b[i]));
   }
   if (typeof a === "object" && typeof b === "object") {

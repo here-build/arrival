@@ -7,9 +7,8 @@
 // Σ∩T narrow drops the provably ill-typed candidates.
 //
 // Harvests from the AEntity defs directly (schema-to-ts.signatureOf) rather than through
-// `OracleEnv.signatureOf`: that method is a contract shared with sift (type-identical,
-// agreement-corpus-proven), so re-typing it to a TS string would invert the cross-package
-// arrow. The harvest stays one-directional (defs → prelude text), entirely in this package.
+// `OracleEnv.signatureOf`: that method is part of the structural `OracleEnv` contract (`oracle/contract.ts`),
+// so re-typing it to a TS string would couple the oracle boundary to TypeScript syntax. The harvest stays one-directional (defs → prelude text), entirely in this package.
 
 import { escapeName, isTsIdentifier } from "./name-escape.js";
 import type { SymbolDeclaration } from "../common/capability.js";

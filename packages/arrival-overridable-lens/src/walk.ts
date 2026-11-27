@@ -17,7 +17,7 @@
  */
 import { parse, type SchemeValue } from "@here.build/arrival";
 
-import { isPair, isSymbol, symName, locationOf, type SourceLocation } from "./schema-fold.js";
+import { isNil, isPair, isSymbol, symName, locationOf, type SourceLocation } from "./schema-fold.js";
 
 /** The `define/overridable` authoring head — arrival's `arrival/overridable` capability's
  *  macro (`env/overridable/overridable.ts`). It survives into the parse tree verbatim because
@@ -47,7 +47,7 @@ function overridableFormOf(form: unknown): OverridableForm | null {
   const a2 = a1.cdr;
   if (!isPair(a2)) return null; // needs a `type` argument
   const a3 = a2.cdr;
-  if (!isPair(a3)) return null; // needs a `default` argument (fixed 3-arity macro)
+  if (!isPair(a3) || !isNil(a3.cdr)) return null; // fixed 3-arity proper list
   // `car`s narrow to `unknown` off the structural `isPair` guard, but every form here came out
   // of `parse` — they are SchemeValues, cast once at this boundary so consumers needn't.
   const typeNode = a2.car as SchemeValue;

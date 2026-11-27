@@ -4,7 +4,8 @@
 >
 > - **Волна 0** (зачистка подтверждённого мёртвого кода) выполнена и верифицирована.
 > - **8 параллельных субагентов** обследовали все подсистемы монорепо.
-> - **14 audit-наборов тестов** (`*.audit.test.ts*`) кросс-валидировали находки: **`39/39` `positive:`** зелёные (ложных срабатываний нет) и **`72/72` `negative:`** стабильно красные (каждый подтверждённый баг воспроизведён); **`14` гипотез опровергнуты или уточнены** и выведены в отдельный раздел.
+> - **Исходный срез (`14` наборов)**: `39/39` `positive:` зелёные, `72/72` `negative:` красные, `14` гипотез опровергнуты или уточнены.
+> - **Текущий статус (`22` audit-файла в `13` пакетах, `246` тестов)**: **`246/246` зелёные (`0` RED)** — все подтверждённые баги из `P0` и `P1`–`P3` с audit-индикаторами закрыты; оставшиеся задачи в разделе 4 носят структурный / инфраструктурный характер (`PARTIAL` / `OPEN`).
 
 ---
 
@@ -68,31 +69,28 @@
 
 ---
 
-## 2. Матрица кросс-валидации (8 субагентов × 14 наборов `*.audit.test.ts*`)
+## 2. Матрица кросс-валидации (13 пакетов × 22 файла `*.audit.test.ts*`)
 
-Все `negative:` тесты в `*.audit.test.ts*` написаны **специально красными** как живые индикаторы подтверждённых дефектов, а парные `positive:` тесты выступают контролем корректности формулировки (по мере закрытия задач переделок соответствующие `negative:` тесты должны становиться зелёными и мигрировать в постоянные регрессионные наборы).
+Изначально `negative:` тесты в `*.audit.test.ts*` были написаны красными как живые индикаторы подтверждённых дефектов. После закрытия всех `72` исходных дефектов и добавленных регрессионных наборов все **`22` audit-файла (`246` тестов)** полностью зелёные.
 
-> **Как запускать базовые тесты в пакетах до исправления багов**: используйте `--exclude '**/*.audit.test.*'` (например, `pnpm --filter @here.build/arrival-syntax exec vitest run --exclude '**/*.audit.test.*'`).
+### Сводная таблица всех 22 audit-файлов (актуальный прогон)
 
-### Сводная таблица всех 14 наборов (актуальный JSON-прогон)
-
-| Audit-файл                                                                                                                                                              | Области аудита                                                                                                                             | `positive:` | `negative:` (RED) | `neg_green` / `skip` |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | :---------: | :---------------: | :------------------: |
-| [`cli-repl.audit.test.tsx`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-cli/src/__tests__/audit/cli-repl.audit.test.tsx)                             | Ink REPL (`,lens`, `?`), CLI exit codes, `check (require)` bypass, `highlightScheme`, `language-guide` `score.mts`                         |    `4/4`    |        `6`        |      `0` / `0`       |
-| [`editor.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-codemirror/src/__tests__/audit/editor.audit.test.ts)                            | `structural.ts` (`#\a`, `{:a\|}`), `FORM_COMPLETIONS`                                                                                      |    `1/1`    |        `3`        |      `0` / `0`       |
-| [`execution-graph.audit.test.tsx`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-execution-graph/src/__tests__/audit/execution-graph.audit.test.tsx)   | Поддержка `define/overridable` в `buildPlan`                                                                                               |    `1/1`    |        `1`        |      `0` / `0`       |
-| [`prelude-drift.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-internals-types-prelude/src/__tests__/audit/prelude-drift.audit.test.ts) | Устаревший `_TEMPLATE.d.ts` (`ArrShape`), сигнатура `sort.d.ts`                                                                            |    `1/1`    |        `2`        |      `0` / `0`       |
-| [`lsp.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-lsp/src/__tests__/audit/lsp.audit.test.ts)                                         | Prelude↔runtime drift (`@?`, `eqv?`, `cddr`, фантомы), `(not (string? v))`, kwargs slot, `$dash$`, `CALLABLE_SIG`, HOF tail                |    `1/1`    |        `9`        |      `0` / `0`       |
-| [`modules.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-modules/src/__tests__/audit/modules.audit.test.ts)                             | `.yaml`/`.toml` vs `.json` require parity, `TomlDate`, Handlebars `#each`/`#with`, запечатывание `:info`                                   |    `2/2`    |        `5`        |      `0` / `0`       |
-| [`overridable-lens.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-overridable-lens/src/__tests__/audit/overridable-lens.audit.test.ts)  | Статика vs рантайм: 4-arg `define/overridable`, числовые теги, dotted tails, `s/object`                                                    |    `1/1`    |        `4`        |      `0` / `0`       |
-| [`provenance.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-provenance/src/__tests__/audit/provenance.audit.test.ts)                    | `:at` forwarding в `arrivalReflectCapability`, реактивность `ObservableEvalTrace`, `groundingVerdict` & `AJSArray`, изоляция `buildUneval` |    `4/4`    |        `6`        |      `0` / `0`       |
-| [`serializer.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-serializer/src/__tests__/audit/serializer.audit.test.ts)                    | `context.symbol` (`:kw`), `context.string` escape, `maxTotalChars` hard-cut, `"'hello'"` эвристика                                         |    `4/4`    |        `4`        |      `0` / `0`       |
-| [`sugarcoat-char.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-sugarcoat/src/__tests__/audit/sugarcoat-char.audit.test.ts)             | Падения сканеров при символьных литералах `#\;`, `#\"`, `#\(`                                                                              |    `1/1`    |        `3`        |      `0` / `0`       |
-| [`parse.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-syntax/src/__tests__/audit/parse.audit.test.ts)                                  | R7RS `#\|...\|#`, `#;`, `\|...\|`, `#(...)`, непарные скобки `(]`                                                                          |    `1/1`    |        `5`        |      `0` / `0`       |
-| [`emit-drift.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-types-bridge/src/__tests__/audit/emit-drift.audit.test.ts)                  | Векторы `[1 2 3]`, словари `{:a 1 :b 2}`, `let [a 1 b 2]`, порядок `get-in`, `quasiquote`                                                  |    `1/1`    |        `5`        |      `0` / `0`       |
-| [`contracts-stdlib-oracle.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/__tests__/audit/contracts-stdlib-oracle.audit.test.ts)     | Контракты `common/symbols/*`, `SYNTH_NAMES`, async `member`, `memq`, `guard`, `substring`, SRFI-128/189, `oracle`                          |    `9/9`    |       `12`        |      `0` / `0`       |
-| [`core-reader-eval.audit.test.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/__tests__/audit/core-reader-eval.audit.test.ts)                   | `AString[tf("map")]`, `syntax-rules` `{...}`, `AKernelKeyword` shadowing, `cond =>`, `\a` / `\<nl>`, `#e1e-7`, `a array`                   |    `8/8`    |        `7`        |      `0` / `0`       |
-| **ИТОГО**                                                                                                                                                               | **14 файлов** (`111` тестов)                                                                                                               | **`39/39`** |     **`72`**      |    **`0` / `0`**     |
+| Пакет                                                                                                                                                                       | Audit-файлы                                                                                                                                         |    Статус     |   Пройдено    |   RED   |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | :-----------: | :-----------: | :-----: |
+| [`arrival`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/__tests__/audit)                                                                             | `contracts-stdlib-oracle`, `core-reader-eval`, `lexer-r7rs-core`, `lexical-forms-macros`, `p0-34-red-regression`, `polyglot-llm-doors` (`6` файлов) |     GREEN     |   `126/126`   |   `0`   |
+| [`arrival-provenance`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-provenance/src/__tests__/audit)                                                       | `provenance`, `forest-regions-brackets` + `audit-regressions` (`3` файла)                                                                           |     GREEN     |    `16/16`    |   `0`   |
+| [`arrival-serializer`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-serializer/src/__tests__/audit/serializer.audit.test.ts)                              | `serializer.audit.test.ts`                                                                                                                          |     GREEN     |    `14/14`    |   `0`   |
+| [`arrival-modules`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-modules/src/__tests__/audit/modules.audit.test.ts)                                       | `modules.audit.test.ts`                                                                                                                             |     GREEN     |    `14/14`    |   `0`   |
+| [`arrival-cli`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-cli/src/__tests__/audit/cli-repl.audit.test.tsx)                                             | `cli-repl.audit.test.tsx`                                                                                                                           |     GREEN     |    `13/13`    |   `0`   |
+| [`arrival-lsp`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-lsp/src/__tests__/audit/lsp.audit.test.ts)                                                   | `lsp.audit.test.ts`                                                                                                                                 |     GREEN     |    `12/12`    |   `0`   |
+| [`arrival-syntax`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-syntax/src/__tests__/audit)                                                               | `parse`, `macro-normalize` (`2` файла)                                                                                                              |     GREEN     |    `12/12`    |   `0`   |
+| [`arrival-sugarcoat`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-sugarcoat/src/__tests__/audit/sugarcoat-char.audit.test.ts)                            | `sugarcoat-char.audit.test.ts`                                                                                                                      |     GREEN     |     `9/9`     |   `0`   |
+| [`arrival-types-bridge`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-types-bridge/src/__tests__/audit)                                                   | `emit-drift`, `shadowing-cond-macros` (`2` файла)                                                                                                   |     GREEN     |     `9/9`     |   `0`   |
+| [`arrival-execution-graph`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-execution-graph/src/__tests__/audit)                                             | `execution-graph`, `arrow-dataflow` + `audit-regressions` (`3` файла)                                                                               |     GREEN     |     `8/8`     |   `0`   |
+| [`arrival-overridable-lens`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-overridable-lens/src/__tests__/audit/overridable-lens.audit.test.ts)            | `overridable-lens.audit.test.ts`                                                                                                                    |     GREEN     |     `5/5`     |   `0`   |
+| [`arrival-codemirror`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-codemirror/src/__tests__/audit/editor.audit.test.ts)                                  | `editor.audit.test.ts`                                                                                                                              |     GREEN     |     `5/5`     |   `0`   |
+| [`arrival-internals-types-prelude`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-internals-types-prelude/src/__tests__/audit/prelude-drift.audit.test.ts) | `prelude-drift.audit.test.ts`                                                                                                                       |     GREEN     |     `3/3`     |   `0`   |
+| **ИТОГО**                                                                                                                                                                   | **13 пакетов (`22` audit-файла + `2` regression)**                                                                                                  | **ALL GREEN** | **`246/246`** | **`0`** |
 
 ### Карта покрытия по 8 направлениям аудита
 
@@ -132,7 +130,7 @@
 
 ### Приоритет P0 — Корректность ядра, парсинга, контрактов и провенанса
 
-#### P0-1. Единый лексер и полный R7RS-совместимый синтаксис в `arrival-syntax`
+#### P0-1. Единый лексер и полный R7RS-совместимый синтаксис в `arrival-syntax` — `[DONE]`
 
 - **Файлы и символы**:
   - [`parse.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-syntax/src/parse.ts)
@@ -151,7 +149,7 @@
   3. Прогнать `parse.audit.test.ts` + `sugarcoat-char.audit.test.ts` -> все `8` тестов (и все пакетные тесты) должны стать зелёными.
 - **Оценка**: `L`
 
-#### P0-2. Ядро `packages/arrival`: Reader, Evaluator, Macro, Values и Async Parser
+#### P0-2. Ядро `packages/arrival`: Reader, Evaluator, Macro, Values и Async Parser — `[DONE]`
 
 - **Файлы и символы**:
   - [`AString.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/values/primitives/AString.ts) (строки 78–80 `tf("map")` vs `ACallable`; `freeze()` V8 dict-deopt; IIFE на `String.prototype`), [`APair.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/values/primitives/APair.ts) (`mark_cycles` O(N^2)), [`ASymbol.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/values/primitives/ASymbol.ts), `values/primitives/AInexact.ts`.
@@ -172,7 +170,7 @@
   4. Прогнать `core-reader-eval.audit.test.ts` + полный `packages/arrival` test suite.
 - **Оценка**: `L`
 
-#### P0-3. Исключения (`guard`), асинхронные компараторы, R7RS/SRFI stdlib и провенанс-хвосты
+#### P0-3. Исключения (`guard`), асинхронные компараторы, R7RS/SRFI stdlib и провенанс-хвосты — `[DONE]`
 
 - **Файлы и символы**:
   - [`exceptions.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/env/r7rs/exceptions.ts) (`guard` компиляция в `try/catch` и дубль `(else (raise var))`), [`lists.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/env/r7rs/lists.ts) (sync `member`/`assoc`; `memq` `inputRest: z.pair`), [`strings.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/env/r7rs/strings.ts) (`string->list`, `list->string`, `string-map`, `substring`), `chars.ts`, `vectors.ts:211` (`vector->list`).
@@ -188,7 +186,7 @@
   4. Прогнать `contracts-stdlib-oracle.audit.test.ts` и `chibi` compliance tests.
 - **Оценка**: `L`
 
-#### P0-4. Потеря полей в `common/symbols/*` и загрязнение `SYNTH_NAMES` / фантомных подсказок
+#### P0-4. Потеря полей в `common/symbols/*` и загрязнение `SYNTH_NAMES` / фантомных подсказок — `[DONE]`
 
 - **Файлы и символы**:
   - `packages/arrival/src/common/symbols/{define,keyword,macro,sequence}.ts`, [`_bake.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/common/symbols/_bake.ts), `vocabulary.ts:204-229`, `rosetta.ts` (`validate`).
@@ -203,7 +201,7 @@
   2. Исключить `SYNTH_NAMES = ["car", "cdr"]` из кандидатов `kwargs-rejection.ts` и убрать фантомные подсказки `parse-json`/`detect-parse`.
 - **Оценка**: `S`
 
-#### P0-5. Провенанс, Reflect Capability, Реактивность Trace и выгрузка ~3184 LOC мёртвого Replay/Store
+#### P0-5. Провенанс, Reflect Capability, Реактивность Trace и выгрузка ~3184 LOC мёртвого Replay/Store — `[PARTIAL — все 16 provenance audit-тестов зелёные; `packages/arrival/src/provenance/replay.ts`(~1563 LOC) и`store/\*` ещё остаются в дереве]`
 
 - **Файлы и символы**:
   - [`reflect/capability.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-provenance/src/reflect/capability.ts) (строки 99–134 проглатывают `:at` и extra args через `z.dynamic`), `result-handle.ts:135,148,219,240` (теряется `AbortSignal`).
@@ -223,7 +221,7 @@
   4. Проверить `resolveReadIds` и выбрать путь для `replay`/`store` (~3184 LOC).
 - **Оценка**: `L`
 
-#### P0-6. Модули: паритет `.yaml`/`.toml` с `.json`, `TomlDate`, Handlebars nested validation & sealing
+#### P0-6. Модули: паритет `.yaml`/`.toml` с `.json`, `TomlDate`, Handlebars nested validation & sealing — `[DONE]`
 
 - **Файлы и символы**:
   - [`arrival-modules`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-modules/src): `ext-yaml.ts`, `ext-toml.ts` (нет `normalizeToJson`, `AJSArray`/`AJSObject` вместо `APair`/`ADict`), `loader-capability.ts` (гонка на `session.dirStack` при конкурентном `map require`), [`template-analyze.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-modules/src/handlebars/template-analyze.ts) (мёртвые `root`/`cursor` на строках 70–75, 187 и глобальный `Handlebars`), `handlebars/compile.ts` (утечка `:info`/`:render` на `CompiledTemplate` `TODO(@arrival.private)`), `parse-jsonc.ts` (111 LOC).
@@ -238,7 +236,7 @@
   3. Выгрузить `parse-jsonc.ts` -> `jsonc-parser` и LRU -> `lru-cache`; обучить LSP `resolveRequireType` распознавать `.yaml`/`.toml`.
 - **Оценка**: `M`
 
-#### P0-7. Критичные контракты `arrival-serializer`
+#### P0-7. Критичные контракты `arrival-serializer` — `[DONE]`
 
 - **Файлы и символы**:
   - [`serializer.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-serializer/src/serializer.ts): строки 507–510 и 673–676 (`context.symbol` -> `:keyword`), 924–934 (`FORCE_QUOTED_STRING_MARKER`/`TAGGED_MARKER` без `escapeSchemeString`), 945 (`"10n"`), 949 (бэктики), 952 (`"'hello'"`), 1191–1194 (`maxTotalChars` жёсткий `.slice()` по строке), обработка `ADict`/`AVector`/`ABytevector`/`ACallable`.
@@ -256,7 +254,7 @@
 
 ### Приоритет P1 — Type Lens, LSP, CodeMirror, Overridable Lens & Execution Graph
 
-#### P1-1. Единая типовая модель: Prelude ↔ Runtime Drift и выгрузка `arrival/src/type-layer`
+#### P1-1. Единая типовая модель: Prelude ↔ Runtime Drift и выгрузка `arrival/src/type-layer` — `[PARTIAL — `\_TEMPLATE.d.ts`, `sort.d.ts`, `eqv?`, `cxr.d.ts`и удаление 12 фантомных builtins выполнены;`packages/arrival/src/type-layer/` ещё не удалён]`
 
 - **Файлы и символы**:
   - `packages/arrival/src/type-layer/` (**1608 prod LOC**, `0` продакшен-вызовов в репо; тянет `typescript` и `zod-to-ts` вопреки контракту `emit/index.ts`; несовместимая модель `Cons<T>|null` против `T[]` в прелюде и LSP; падает `printType(z.listAlike)` на `z.custom`; неверный маппинг `z.symbol -> string`, `z.bigint -> number`; пустой `rosettaTypesOf(env)` в `env-registries.ts`).
@@ -271,7 +269,7 @@
   2. Добавить TypeScript type guards (`is ...`) для `null?`, `empty?`, `just?`, `left?` и выровнять `type-layer` / `env/` overrides.
 - **Оценка**: `L`
 
-#### P1-2. Эмиттер `arrival-types-bridge` и удаление лишнего прохода `@here.build/lexical-namer`
+#### P1-2. Эмиттер `arrival-types-bridge` и удаление лишнего прохода `@here.build/lexical-namer` — `[DONE (все audit-тесты `emit-drift`, `shadowing-cond-macros`, `(@? ...)`и`(not (string? v))` зелёные)]`
 
 - **Файлы и символы**:
   - `packages/arrival-types-bridge/src/emit.ts`, `names.ts`, `scheme-scope.ts`, `packages/arrival-internals-types-prelude/src/builtins/*` (маппинг спецформ).
@@ -285,7 +283,7 @@
   2. Удалить 8 фантомных Ramda-имён и убрать возможность `set!` через `let` мутацию.
 - **Оценка**: `L`
 
-#### P1-3. Баги `arrival-lsp`, удаление дубликатов Sugarcoat и RPC offload
+#### P1-3. Баги `arrival-lsp`, удаление дубликатов Sugarcoat и RPC offload — `[PARTIAL — все 12 LSP audit-тестов зелёные, `CALLABLE_SIG`заменён на Checker API;`ls-client.ts`/`ls-server.ts`и`arrival-sugarcoat/src/names.ts` ещё не выгружены]`
 
 - **Файлы и символы**:
   - [`service-core.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-lsp/src/service-core.ts) (`narrowsMembers`, `findCursorRole` на `CallExpression`, `ctx.declaredNames` только для `define`, `CALLABLE_SIG = /=>/`, `getHeadReturnsArray`/`getSlotIsStringTyped` uncalled, `getDefinitionAtPosition` без `balancePrefix`), [`host-prelude.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-lsp/src/host-prelude.ts) (`isFunctionTailSignature`), `require-path.ts:95`, `ls-client.ts`/`ls-server.ts` (~333 SLOC ручного RPC).
@@ -301,7 +299,7 @@
   2. Выгрузить RPC и удалить мёртвые 660 LOC из `arrival-sugarcoat`.
 - **Оценка**: `M`
 
-#### P1-4. `arrival-overridable-lens`: Статико-рантайм паритет и перенос на общие интерфейсы
+#### P1-4. `arrival-overridable-lens`: Статико-рантайм паритет и перенос на общие интерфейсы — `[DONE]`
 
 - **Файлы и символы**:
   - [`packages/arrival-overridable-lens`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-overridable-lens/src): `schema-fold.ts`, `extract.ts`, интеграция с CLI argv mapper.
@@ -313,7 +311,7 @@
   3. Дореализовать CLI argv mapper по контракту схем.
 - **Оценка**: `M`
 
-#### P1-5. `arrival-execution-graph`: Поддержка `define/overridable` и выгрузка ручной ELK-обвязки
+#### P1-5. `arrival-execution-graph`: Поддержка `define/overridable` и выгрузка ручной ELK-обвязки — `[PARTIAL — `define/overridable`и все 8 audit-тестов зелёные;`layout.ts`(1556 LOC с`permutations()`) ещё не выгружен на ELK]`
 
 - **Файлы и символы**:
   - [`build-plan.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-execution-graph/src/build-plan.ts), `dataflow.ts` (async `parse`), `progress.ts` & `capture.ts` (идентичность `ask` по имени строки ломается при `(define (ask x) x)`), `GraphView.tsx:108-183` (ручной preview вместо `arrival-serializer`), CSS `[data-unplanned]`, `layout.ts` (1556 LOC: `elk.layered.* = INTERACTIVE`, ручной `(n!)^3` `permutations()` на 690–698 и ~370 LOC ручного bus routing).
@@ -328,7 +326,7 @@
   3. Заменить самописный роутинг и `permutations()` в `layout.ts` на опции `elkjs@0.11.1` + проверить визуальные снэпшоты графа.
 - **Оценка**: `L`
 
-#### P1-6. `arrival-codemirror`: Переход с legacy `StreamLanguage` на `@lezer/lr` и починка `structural.ts` / IDE-хука
+#### P1-6. `arrival-codemirror`: Переход с legacy `StreamLanguage` на `@lezer/lr` и починка `structural.ts` / IDE-хука — `[PARTIAL — все 5 `editor.audit.test.ts`зелёные;`scheme-sugarcoat.ts`всё ещё использует`StreamLanguage`]`
 
 - **Файлы и символы**:
   - [`structural.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-codemirror/src/structural.ts) (блокировка команд при `/#[\\|]/`, `barfForward`/`spliceForm` regex `/[([]/` без `{}`, `strictDeleteFilter` без `{`/`}`), `FORM_COMPLETIONS` (предлагает 11 забаненных/нереализованных форм вроде `call/cc`, `set!`), `SchemeEditor.tsx:104-111` (сбрасывает `setSchemeIdeOpenPath(null)` без проверки владельца, игнорирует внешний `value` в режиме `"sugarcoat"`), `sugarcoatSurfaceLints = []`, `use-scheme-ide.ts` (8000ms зависание без хоста, 18 sync canaries на старте, 6 `console.info`, утечка `Worker`/`MessagePort`).
@@ -346,7 +344,7 @@
 
 ### Приоритет P2 — CLI UX, Выгрузка терминального стека, Oracle Layer T и гигиена ядра `arrival`
 
-#### P2-1. Баги `arrival-cli`: `check (require)` bypass, `,lens`, `?` help, Exit Code `2`, Delete & Markdown
+#### P2-1. Баги `arrival-cli`: `check (require)` bypass, `,lens`, `?` help, Exit Code `2`, Delete & Markdown — `[DONE (все CLI audit-тесты зелёные)]`
 
 - **Файлы и символы**:
   - [`cli.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-cli/src/cli.ts) (строки 199–203: пропускает проверку любого файла с токеном `require`; неизвестный флаг -> exit `1` вместо `2`; нет `--version` при готовом `readOwnVersion()`), [`repl-ink.tsx`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-cli/src/repl-ink.tsx) (строка 495 `,lens` не перерисовывает `<Static>`, строка 416 `key.delete` стирает назад; нет двустороннего Sugarcoat-ввода), [`greeting.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-cli/src/greeting.ts) (`? for help` vs `Unbound symbol ?`), `repl-fold.ts:112` (`ReplValidationEvent` мёртв), `markdown.ts:42-44` (пишет OSC 8 при `mode === "none"`).
@@ -358,7 +356,7 @@
   3. Исправить `highlightScheme` через `SchemeLexer` (P0-1) и убрать OSC 8 при `mode === "none"`.
 - **Оценка**: `M`
 
-#### P2-2. Выгрузка терминальной инфраструктуры в `arrival-cli`
+#### P2-2. Выгрузка терминальной инфраструктуры в `arrival-cli` — `[OPEN]`
 
 - **Файлы и символы**: `packages/arrival-cli/src/{config,markdown,ansi,wrap,repl-ink,painter,demo.tape,__visual__}` и `repl-interactive`.
 - **Тест-индикатор**: Уменьшение поддерживаемого кода + визуальные/snapshot-тесты CLI без регрессий.
@@ -371,7 +369,7 @@
   - Удалить legacy `ARRIVAL_REPL=classic` (`replInteractive` + `painter.ts`), неиспользуемый `curlyUnderline` + `@alcalzone/ansi-tokenize@0.3.0` (ломает colon-SGR `\x1b[4:3m` в `<Text>`), обновить `demo.tape` и рассмотреть **`ansi-to-svg`** для CI `__visual__`.
 - **Оценка**: `M`
 
-#### P2-3. `arrival/oracle` Layer T, Quoted Scope Leak и `static-validation`
+#### P2-3. `arrival/oracle` Layer T, Quoted Scope Leak и `static-validation` — `[DONE]`
 
 - **Файлы и символы**:
   - [`scanner.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/oracle/scanner.ts) (O(N^2) prefix rescan, пропуск `(]` mismatch), [`sigma.ts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/oracle/sigma.ts) (не обходит `'quote`, поэтому `'(define fake-sym 1)` попадает в `validSymbols`), `oracle/env.ts:102` + `Layer T` stubs (`expectedType`/`produces`/`signatureOf`).
@@ -383,7 +381,7 @@
   2. Подключить реальный `arity-mismatch` и `Layer T`, отнаследовать `StaticValidationError` от `ArrivalError`, экспортировать `buildReferenceGraph` в `/lsp-internals`.
 - **Оценка**: `M`
 
-#### P2-4. Внутренняя гигиена `packages/arrival` и точечная выгрузка мелких модулей
+#### P2-4. Внутренняя гигиена `packages/arrival` и точечная выгрузка мелких модулей — `[PARTIAL — `resources.ts`удалён;`ASymbol`WeakRef и разметка`ErrorClass` не проводились]`
 
 - **Файлы и символы**:
   - `@here.build/arrival/resources` (`0` импортов по репо -> заменить на стандартный TC39 **`Symbol.asyncDispose`** / `await using`).
@@ -399,7 +397,7 @@
 
 ### Приоритет P3 — Документация, Language Guide и CI/Workspace Hygiene
 
-#### P3-1. `docs/site` и `docs/site-draft`: Переезд подсветки на SSR Expressive Code и актуализация контента
+#### P3-1. `docs/site` и `docs/site-draft`: Переезд подсветки на SSR Expressive Code и актуализация контента — `[OPEN]`
 
 - **Файлы и символы**:
   - [`docs/site`](file:///Users/jabher/WebstormProjects/arrival/docs/site): `astro.config.mjs`, [`mount.mjs`](file:///Users/jabher/WebstormProjects/arrival/docs/site/scripts/mount.mjs), [`mounts.mjs`](file:///Users/jabher/WebstormProjects/arrival/docs/site/mounts.mjs), [`fix-ec-css.mjs`](file:///Users/jabher/WebstormProjects/arrival/docs/site/scripts/fix-ec-css.mjs), `src/scripts/scheme-samples.ts` (~349 KB client CM6 JS + 985 KB Monaspace, FOUC, хардкод `dark-plus` ломает `:root[data-theme="light"]`).
@@ -413,7 +411,7 @@
   2. Перенести подсветку сниппетов на Expressive Code, удалить client CM6 + `fix-ec-css.mjs`.
 - **Оценка**: `M`
 
-#### P3-2. `arrival-language-guide`: Баг `score.mts`, сканер комментариев и гигиена пакета
+#### P3-2. `arrival-language-guide`: Баг `score.mts`, сканер комментариев и гигиена пакета — `[PARTIAL — `deepEqual(null, undefined)`/ array-vs-object и`stripComments` (`lexScheme`) починены; `README.md`/`LICENSE.md`/локальный `vitest` suite ещё не добавлены]`
 
 - **Файлы и символы**:
   - [`score.mts`](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-language-guide/src/score.mts) (`deepEqual(null, undefined)` на строке 122 недостижим из-за ветки 120; `[1]` сравнивается равным `{"0": 1}`), `stripComments` (ломает `"Name=…;Age=…"` и не знает `#|...|#`), `@ts-expect-error TS5097` в `.mts`, отсутствие `README.md`, `LICENSE.md` и Vitest-набора.
@@ -424,7 +422,7 @@
   2. Перевести `stripComments` на `SchemeLexer` / токен-сканер, включить `allowImportingTsExtensions: true` (снять `@ts-expect-error TS5097`), добавить `README.md`, `LICENSE.md` и локальный `vitest` suite.
 - **Оценка**: `S`
 
-#### P3-3. CI/CD и Workspace-гигиена
+#### P3-3. CI/CD и Workspace-гигиена — `[OPEN]`
 
 - **Файлы и символы**:
   - [`ci.yml`](file:///Users/jabher/WebstormProjects/arrival/.github/workflows/ci.yml) (пропущены `workerd` gate, `check:doc-anchors`, `docs:build` / `astro check`, матрица Node 22 для `--experimental-strip-types`).

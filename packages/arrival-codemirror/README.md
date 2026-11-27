@@ -7,11 +7,11 @@ Two mounts — vanilla CM6 extensions, or `<SchemeEditor>` from `./react`.
 ## Install
 
 ```bash
-npm i @here.build/arrival-codemirror
+npm i @here.build/arrival-codemirror @codemirror/state@^6.0.0 @codemirror/view@^6.0.0 @codemirror/language@^6.0.0 @codemirror/autocomplete@^6.0.0 @codemirror/lint@^6.0.0 @lezer/highlight@^1.2.0
 ```
 
-- **Vanilla:** align `@codemirror/*` with this package's pins.
-- **React mount:** peer **react@19.2.0 and react-dom@19.2.0 exact**.
+- **CodeMirror peers:** `@codemirror/*` (`^6.0.0`) and `@lezer/highlight` (`^1.2.0`) are `peerDependencies` so your bundler/package manager keeps a single `@codemirror/state` instance.
+- **React mount:** add `react@^19.2.0` and `react-dom@^19.2.0`. (Note for `pnpm` users mounting `<SchemeEditor>`: until `@here.build/editor-theme` moves `@codemirror/*` to `peerDependencies`, add a `pnpm.overrides` pin for `@codemirror/state` if transitive ranges resolve differently.)
 
 ## Quick start
 

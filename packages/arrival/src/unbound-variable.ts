@@ -65,23 +65,28 @@ function byCodeUnit(a: string, b: string): number {
   return 0;
 }
 
-/** Levenshtein edit distance, capped: returns as soon as it's provably > `max`,
- *  since the suggester only ever asks "is this ≤ 1 away". */
+/** Optimal String Alignment (Damerau-Levenshtein) edit distance, capped: returns as soon as
+ *  it's provably > `max`, so adjacent transpositions (`fliter` → `filter`) count as distance 1. */
 function editDistanceAtMost(a: string, b: string, max: number): number {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   const m = a.length;
   const n = b.length;
+  let prevPrev: number[] | undefined;
   let prev = Array.from({ length: n + 1 }, (_, j) => j);
   for (let i = 1; i <= m; i++) {
     const cur = [i];
     let rowMin = i;
     for (let j = 1; j <= n; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && prevPrev !== undefined && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        v = Math.min(v, prevPrev[j - 2] + 1);
+      }
       cur.push(v);
       if (v < rowMin) rowMin = v;
     }
     if (rowMin > max) return max + 1;
+    prevPrev = prev;
     prev = cur;
   }
   return prev[n];

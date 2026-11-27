@@ -187,7 +187,7 @@ describe("v0.1 FINALIZATION GATES (G1–G7)", () => {
 
   // G4 — no stranded consumer: every downstream reader works off the new rep.
   it.todo(
-    "G4: handle-provenance (why/where/dag), the sift attestation seal, and the live studio trace-to-regions visualization all produce correct output read off the lineage-tree representation",
+    "G4: handle-provenance (why/where/dag), the grounding seal (`groundingVerdict`), and the live studio trace-to-regions visualization all produce correct output read off the lineage-tree representation",
   );
 
   // G5 — confluence guard: the purity invariant is ENFORCED at runtime, not

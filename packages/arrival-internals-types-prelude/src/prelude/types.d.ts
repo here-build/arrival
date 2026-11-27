@@ -40,7 +40,7 @@ type SStr = string;
 type SBool = boolean;
 
 // ── Keyword accessor types (`@` / `@?` / `:k`) ───────────────────────────────
-// The sift moat over ordinary JS records (no `Dict<>` wrapper).
+// Precise field access over ordinary JS records (no `Dict<>` wrapper).
 //
 // Field<O, K>          — `(@ obj key)` / `(:key obj)` → the value at K, precise.
 // HasField<O, K>       — `(@? obj key)` → a boolean presence check (open key).

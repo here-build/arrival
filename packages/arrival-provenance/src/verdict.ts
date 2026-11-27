@@ -40,10 +40,6 @@
  * legitimately DERIVED findings (computation drops the brand by design), so the
  * two tiers answer different questions — "does it trace to a read?" (default)
  * versus "is it a source read verbatim, never recomputed?" (required).
- *
- * Behavioral reference: sift-submission's `sealVerdict` (proof-of-concept; its
- * per-leaf walk, laundering gate, and trichotomy are the spec — the code is not).
- * Deliberate divergences from sift are noted inline where they occur.
  */
 
 import { decodeSchemeStringTolerant, parseSyntax, type Node as SyntaxNode } from "@here.build/arrival-syntax";
@@ -162,12 +158,11 @@ export interface GroundingVerdictOptions {
    *  `buildUneval`): the last form anchors the reverse chain; falls back to the
    *  trace's last top-level form or parsing `source`. */
   forms?: readonly unknown[];
-  /** Focus gate (explicit opt, generalized from sift's hardwired arg): a grounded
+  /** Focus gate (explicit opt): a grounded
    *  result with more leaves than this degrades to `scoped` — never to `signable`,
    *  never to `unsigned`. Omitted ⇒ the focus gate is off (`n/a`). */
   focusLimit?: number;
-  /** Extra atomic-leaf cut (generalized from sift's hardwired "row object = atomic
-   *  leaf"): return `true` to treat a value as ONE leaf, grounded as a unit by its
+  /** Extra atomic-leaf cut: return `true` to treat a value as ONE leaf, grounded as a unit by its
    *  own provenance, instead of descending it. Membrane row objects (`AObject`) are
    *  always atomic — they crossed the membrane as a unit and legitimately carry
    *  empty fields (bulk data, not a hollow claim). */
@@ -187,9 +182,9 @@ export interface GroundingVerdictOptions {
  * (row objects) or at a caller's `leafCut`. The spine cells and containers are
  * scaffolding; the leaves are the claim. Cycle-guarded.
  *
- * Divergences from the sift reference, both closing laundering holes:
- *   - an IMPROPER tail (`(cons grounded "lie")`) is a leaf — sift's spine loop
- *     silently dropped non-nil tails, so a dotted fabrication rode a grounded car;
+ * Laundering-hole closures in the walk:
+ *   - an IMPROPER tail (`(cons grounded "lie")`) is a leaf — a naive spine loop
+ *     silently drops non-nil tails, letting a dotted fabrication ride a grounded car;
  *   - vectors and dicts are descended — arrival results legitimately arrive as
  *     `[…]` / `{…}`, and treating the container as one leaf would ground fabricated
  *     elements by the container's (empty) own provenance. A dict entry still

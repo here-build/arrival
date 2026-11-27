@@ -1,8 +1,8 @@
 // scanner.ts — Layer S: the structural validity oracle.
 // The oracle S reader in the static plane: docs/static-plane.md §4.2 ORACLE S/Σ.
 //
-// Implementation of the constraint-kernel oracle's STATIC/STRUCTURAL half
-// (mirroring the external sift sampler oracle contract). Reports the parse state at the end of an ACCEPTED
+// Implementation of the constraint-kernel oracle's STATIC/STRUCTURAL half.
+// Reports the parse state at the end of an ACCEPTED
 // PREFIX — paren depth, string/comment, operator-vs-argument position, form kind, whether the
 // program is COMPLETE-ABLE here — and the structural next-token classes. Every method is a PURE
 // FUNCTION OF THE PREFIX: no lookahead, no backtracking, aligning the constraint with
@@ -17,13 +17,14 @@
 //   "#| open"      → Lexer throws; oracle must report { inComment: true }
 //
 // A bare paren inside an unterminated string is data, not structure — the oracle must KNOW that,
-// and the Lexer can't tell us because it crashes before yielding the state. So Layer S ports the
-// single-pass semantics of the external sift S-only reference oracle (`prefix-oracle`) directly. Shared,
-// non-crashing machinery from arrival is `specials.names()` — the reader-macro set
-// ('  ` ,@ , #( …) — which the scanner consults to classify quote/quasiquote prefixes.
+// and the Lexer can't tell us because it crashes before yielding the state. So Layer S implements
+// single-pass prefix semantics verified against an independent minimal S-only reference reader in
+// `src/__tests__/oracle-contract.spec.ts`. Shared, non-crashing machinery from arrival is
+// `specials.names()` — the reader-macro set ('  ` ,@ , #( …) — which the scanner consults to
+// classify quote/quasiquote prefixes.
 //
-// This scanner AGREES with `prefix-oracle.ts` on every shared structural field for every prefix
-// (docs/static-plane.md §AGREEMENT GATES; mirror-contract drift alarm is oracle/contract.ts).
+// This scanner AGREES with that independent S-only reference reader on every shared structural field
+// for every prefix (docs/static-plane.md §AGREEMENT GATES; contract boundary is `oracle/contract.ts`).
 // The contract adds `formKind`/`strict` (strict-vs-lazy axis) and the Σ/T hooks
 // (`validSymbols`/`expectedType`/`produces`) — for Layer S those degrade gracefully: Σ/T return
 // null/true; formKind/strict derive structurally from the enclosing form's head where cheaply

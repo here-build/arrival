@@ -18,7 +18,6 @@
  * token equal to an operator string (so `config/min-for-boundary` is one atom).
  */
 import { parseSyntax } from "@here.build/arrival-syntax";
-import invariant from "tiny-invariant";
 
 import {
   normalizePolyglot,
@@ -31,6 +30,17 @@ import {
   type Node,
   type PairStep,
 } from "./sugarcoat-render.js";
+
+export class SugarcoatSyntaxError extends SyntaxError {
+  constructor(message: string) {
+    super(message);
+    this.name = "SugarcoatSyntaxError";
+  }
+}
+
+function syntaxAssert(cond: unknown, message: string | (() => string)): asserts cond {
+  if (!cond) throw new SugarcoatSyntaxError(typeof message === "function" ? message() : message);
+}
 
 // glyph → canonical op (inverse of INFIX_GLYPH). INJECTIVE for equal?: only ==←equal?
 // is remapped in the default ASCII skin; `and`/`or` surface as themselves. Math-skin
@@ -298,7 +308,7 @@ function parseSubscript(t: Extract<Tok, { t: "word" }>): Subscript {
   if (/^\d+$/.test(idx)) return { pull: Number(idx) }; // [k]  → take element k
   if (/^\d+:$/.test(idx)) {
     const k = Number(idx.slice(0, -1));
-    invariant(k >= 1, () => `bad subscript '[${idx}]'`); // [k:] → drop first k (k ≥ 1)
+    syntaxAssert(k >= 1, () => `bad subscript '[${idx}]'`); // [k:] → drop first k (k ≥ 1)
     return { drop: k };
   }
   if (idx.startsWith(":") && idx.length > 1) return { key: idx }; // :verdict → static key
@@ -825,7 +835,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
         // exactly as a subscript does. A method breaks the c[ad]+r run (flush first).
         next(); // .
         const opTok = next();
-        invariant(!!opTok && opTok.t === "word" && !opTok.str, "expected method name after '.'");
+        syntaxAssert(!!opTok && opTok.t === "word" && !opTok.str, "expected method name after '.'");
         flush();
         const op = atom(opTok.v);
         const args: Node[] = []; // optional positional group: seed for fold/reduce (§7.3)
@@ -835,7 +845,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
         if (argParen?.t === "(" && argParen.tight) {
           next();
           while (peek() && peek()!.t !== ")") args.push(datum());
-          invariant(peek()?.t === ")", "unbalanced '(' in method args");
+          syntaxAssert(peek()?.t === ")", "unbalanced '(' in method args");
           next();
         }
         // Only a TIGHT brace is THIS step's trailing lambda (`map{…}`, `fold(knil){…}`).
@@ -854,9 +864,9 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
       }
       next(); // [
       const t = next();
-      invariant(!!t && t.t === "word", "expected index inside '[ ]'");
+      syntaxAssert(!!t && t.t === "word", "expected index inside '[ ]'");
       const close = next();
-      invariant(!!close && close.t === "]", "unbalanced '['");
+      syntaxAssert(!!close && close.t === "]", "unbalanced '['");
       const sub = parseSubscript(t);
       if ("pull" in sub || "drop" in sub) {
         const cost = accessorStepLetters(sub);
@@ -914,7 +924,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
   function schemeList(): Node {
     const items: Node[] = [];
     while (peek() && peek()!.t !== ")") items.push(datum());
-    invariant(!!peek(), "unbalanced (");
+    syntaxAssert(!!peek(), "unbalanced (");
     next();
     return { list: items };
   }
@@ -924,7 +934,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
   function freeList(): Node {
     const items: Node[] = [];
     while (peek() && peek()!.t !== "]") items.push(datum());
-    invariant(peek()?.t === "]", "unbalanced [");
+    syntaxAssert(peek()?.t === "]", "unbalanced [");
     next();
     return { list: [atom("vector"), ...items] };
   }
@@ -935,12 +945,12 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
     if (t.t === "{") return curly();
     if (t.t === "at") return t.node;
     if (t.t === "word") return wordNode(t.v, t.str);
-    invariant(false, () => `unexpected '${t.t}'`);
+    syntaxAssert(false, () => `unexpected '${t.t}'`);
   }
 
   function curlyAtomic(): Node {
     const t = peek();
-    invariant(!!t, "unexpected end in curly");
+    syntaxAssert(!!t, "unexpected end in curly");
     if (t.t === "(") {
       next();
       return schemeList();
@@ -961,7 +971,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
       next();
       return wordNode(t.v, t.str);
     }
-    invariant(false, () => `expected operand in curly, got '${t.t === "word" ? t.v : t.t}'`);
+    syntaxAssert(false, () => `expected operand in curly, got '${t.t === "word" ? t.v : t.t}'`);
   }
   /** Flat curly item: same as an operand, but operator words are allowed as atoms
    *  so classification can see the operand·op·operand skeleton. */
@@ -971,7 +981,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
         spanned(() =>
           quoted(() => {
             const t = peek();
-            invariant(!!t, "unexpected end in curly");
+            syntaxAssert(!!t, "unexpected end in curly");
             if (t.t === "(") {
               next();
               return schemeList();
@@ -992,7 +1002,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
               next();
               return wordNode(t.v, t.str);
             }
-            invariant(false, () => `unexpected '${t.t}' in curly`);
+            syntaxAssert(false, () => `unexpected '${t.t}' in curly`);
           }),
         ),
       ),
@@ -1033,12 +1043,12 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
     const t = peek();
     if (t?.t === "}") return;
     if (t?.t === "word")
-      invariant(
+      syntaxAssert(
         false,
         () =>
           `expected '}' or an infix operator, got '${t.v}'${context} — operators: ${Object.keys(GLYPH_PREC).join(" ")}`,
       );
-    invariant(false, () => `unbalanced {${context}`);
+    syntaxAssert(false, () => `unbalanced {${context}`);
   }
   /**
    * `{…}` is shared by dicts and n-exprs. Classify by flat shape first:
@@ -1069,12 +1079,12 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
     }
     const kind = classifyCurly(compact);
     if (kind === "dict") {
-      invariant(peek()?.t === "}", "unbalanced {");
+      syntaxAssert(peek()?.t === "}", "unbalanced {");
       next();
       return { list: [atom("dict"), ...normalizeDictKeys(compact)] };
     }
     if (kind === "unwrap") {
-      invariant(peek()?.t === "}", "unbalanced {");
+      syntaxAssert(peek()?.t === "}", "unbalanced {");
       next();
       return compact[0]!;
     }
@@ -1084,7 +1094,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
       // defined. Render always containerizes (`{{a and b} or c}`); read doors the
       // unbraced mix so the exit is "brace the groups".
       if (hasBareMixedLogicals(compact)) {
-        invariant(
+        syntaxAssert(
           false,
           () =>
             "mixed 'and'/'or' in one '{…}' without braces — boolean mixing is licenseless; " +
@@ -1102,13 +1112,13 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
     // (`{a ?? b}`), so mid-edit typos still point at the operator vocabulary.
     const oddSlot = compact.find((it, i) => i % 2 === 1 && isAtomNode(it) && !it.str && !isOp(it.atom));
     if (oddSlot && isAtomNode(oddSlot)) {
-      invariant(
+      syntaxAssert(
         false,
         () =>
           `expected '}' or an infix operator, got '${oddSlot.atom}' — operators: ${Object.keys(GLYPH_PREC).join(" ")}`,
       );
     }
-    invariant(
+    syntaxAssert(
       false,
       () =>
         `ambiguous or broken '{…}' — even forms are a dict (kv pairs); odd operand·op·operand is an n-expr; ` +
@@ -1149,7 +1159,7 @@ function parseElements(toks: Tok[], accessorDepth: number = R7RS_ACCESSOR_DEPTH)
  *  round-trip tests). For multi-element input it returns the first element. */
 export function readSugarcoatExpr(src: string, opts: ReadOpts = {}): Node {
   const elems = parseElements(tokenize(stripComments(src)), opts.accessorDepth);
-  invariant(elems.length === 1, () => `expected one expression, got ${elems.length}`);
+  syntaxAssert(elems.length === 1, () => `expected one expression, got ${elems.length}`);
   return elems[0];
 }
 
@@ -1318,7 +1328,7 @@ function parseNode(lines: LogLine[], idx: number, accessorDepth?: number): { ele
     const key = atom(`:${head0.v.slice(0, -1)}`);
     const valueElems = parseElements(toks.slice(1), accessorDepth);
     const all = [...valueElems, ...childElems];
-    invariant(all.length > 0, () => `colon key '${head0.v}' has no value`);
+    syntaxAssert(all.length > 0, () => `colon key '${head0.v}' has no value`);
     return { elems: [key, all.length === 1 ? all[0] : { list: all }], next: j };
   }
 

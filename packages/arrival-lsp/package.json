@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-lsp",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Scheme language service (type lens over TypeScript LS) — browser worker + node. PRE prelude, virtual-TS emit host, diagnostics/completions/hover lifted to Scheme spans.",
   "homepage": "https://github.com/here-build/arrival#readme",
   "bugs": {
@@ -59,14 +59,14 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
     "!**/__research__",
     "!**/__benchmarks__",
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "npm run generate:bundles && tsc -p tsconfig.build.json && vite build",
@@ -95,5 +95,11 @@
     "eslint": "9.39.5",
     "vite": "7.3.6",
     "vitest": "4.1.11"
-  }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": [
+    "./dist/worker.js"
+  ]
 }

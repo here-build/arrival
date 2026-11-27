@@ -46,7 +46,7 @@ import type { CallbackRole, FrameKind, Plan, PlanFrame, PlanItem, PlanKey, PlanS
 
 export interface BuildPlanInput {
   readonly forms: readonly SchemeValue[];
-  readonly symbols: ReadonlySet<string>;
+  readonly symbols: ReadonlySet<string> | readonly string[];
   readonly vocabulary: Vocabulary;
   readonly scope?: LexicalScope;
 }
@@ -271,6 +271,15 @@ class Walker {
           this.globals.set(def.name, list);
           break;
         }
+        case "define/overridable": {
+          const target = isPair(form.cdr) ? form.cdr.car : undefined;
+          if (!isSymbol(target)) return;
+          const name = symName(target);
+          const list = this.globals.get(name) ?? [];
+          list.push({ index, slot: VALUE });
+          this.globals.set(name, list);
+          break;
+        }
       }
     };
     for (const [i, f] of forms.entries()) visit(f, i);
@@ -459,6 +468,8 @@ class Walker {
       else if (nameIs(f.car, "define")) {
         const def = this.defineSlot(f, env);
         if (def) env.vars.set(def.name, def.slot);
+      } else if (nameIs(f.car, "define/overridable") && isPair(f.cdr) && isSymbol(f.cdr.car)) {
+        env.vars.set(symName(f.cdr.car), VALUE);
       }
     }
   }
@@ -1283,6 +1294,12 @@ const SPECIAL: Readonly<Partial<Record<string, Special>>> = {
     const init = isPair(form.cdr.cdr) ? form.cdr.cdr.car : undefined;
     this.walk(init, nonTail(ctx));
   },
+  "define/overridable"(this: Walker, form, ctx) {
+    const [target, typeExpr, defaultExpr] = elements(form.cdr);
+    if (!isSymbol(target)) return;
+    if (typeExpr !== undefined) this.walk(typeExpr, nonTail(ctx));
+    if (defaultExpr !== undefined) this.walk(defaultExpr, nonTail(ctx));
+  },
   "set!"(this: Walker, form, ctx) {
     const [, value] = elements(form.cdr);
     this.walk(value, nonTail(ctx));
@@ -1389,7 +1406,8 @@ function freeze(frame: Frame): PlanFrame {
 /** The control skeleton of `forms` over `symbols`. Pure; `edges` is always empty. */
 export function buildPlan(input: BuildPlanInput): Plan {
   const { forms, symbols, vocabulary, scope } = input;
-  const w = new Walker(symbols, vocabulary, scope);
+  const symbolSet: ReadonlySet<string> = symbols instanceof Set ? symbols : new Set(symbols);
+  const w = new Walker(symbolSet, vocabulary, scope);
   w.collectGlobals(forms);
   const root = newFrame("seq", "", PROGRAM_KEY, "program", { bodyRoots: rootsOf(forms) });
   for (const [top, form] of forms.entries())

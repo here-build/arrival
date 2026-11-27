@@ -4,7 +4,7 @@
 // `@here.build/arrival-syntax` (re-exported here). The Scheme↔sugarcoat view:
 // `schemeToSugarcoat` renders stored canonical scheme as a readable "sugarcoat" form (curly-infix, `=>`
 // lambda, colon kwargs); `sugarcoatToScheme`/`readSugarcoat` fold an edited sugarcoat view back.
-// Consumed by the studio editor toggle, codemirror, the chain-view compiler, sift's lowering, and
+// Consumed by the studio editor toggle, codemirror, the chain-view compiler, and
 // provenance region-label rendering — none of which need (or pull) the eval engine.
 
 // The curated lens surface (schemeToSugarcoat/sugarcoatToScheme/readSugarcoat/parseSexprs/printScheme/
@@ -32,6 +32,7 @@ export { decodeAccessor, encodeAccessor, accessorStepLetters, type PairStep } fr
 // Lower-level sugarcoat reader utilities (single-expr read; top-form span scan) — used by the
 // Scheme↔sugarcoat round-trip integration tests over the program corpus.
 export {
+  SugarcoatSyntaxError,
   readSugarcoatExpr,
   topFormSpans,
   splitFormsWithBase,

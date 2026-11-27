@@ -53,6 +53,7 @@ type signal.
 arrival run <file.scm>       validate, then execute — exactly one file; prints each top-level form's value
 arrival check <file.scm> […] static diagnostics only, every listed file — no Scheme is evaluated
 arrival repl                 interactive session — persistent defines, Ctrl-D exits
+arrival --version            print the installed CLI version (`-v` short flag)
 ```
 
 ## Static validation — the whole program, before the first form runs
@@ -92,9 +93,8 @@ $ arrival run --json hello.scm
 Three more `run` flags tap the same execution trace to answer "what actually happened" — all to
 **stderr**, never stdout, so they compose with piped values:
 
-- `--outline` — after the run, a source-ordered outline of every form that executed, each with its
-  state and its invocation `×count` (the dynamic multiplicity behind that form — `(fib 10)` reports
-  hundreds of invocations across a handful of forms).
+- `--outline` — after the run, a source-ordered outline of every top-level form (and any
+  capability crossings) that executed, each with its state and invocation `×count`.
 - `--form <scope>` — drill into one form by its `scopeId` (the `head@line:col` shown in
   `--outline`): its invocation aggregate, callers, sampled values.
 - `--export` — emit the run introspection as one versioned JSON object on stdout (forms + counts +
@@ -118,14 +118,15 @@ becomes visible. There is **no `provide`/`export`** — all top-level defines sp
 
 ```
 $ arrival run main.scm
-note: static validation skipped — (require …) bindings are invisible to the pass; runtime doors remain the backstop.
 "hi from lib"
 ```
 
-That note is load-bearing: **a require-using program skips static validation entirely** (the pass can't
-see require-spilled names, and would false-fail on every one), and `check` reports it `skipped` rather
-than pretending coverage. Runtime doors remain the backstop. For full static coverage, keep programs
-single-file or gate the require-free ones in CI.
+Both `arrival check` and `arrival run` statically expand `.scm` `(require …)` chains inside the
+entry file's directory (splicing required `.scm` forms inline in load order, catching missing files,
+jail escapes, cycles, syntax errors, and unbound symbols/doors inside required modules as well as
+the entry file). Static validation falls back to `skipped` (with runtime doors as the backstop) only
+when a `(require …)` specifier is dynamic or `(require/extension …)` is used. For full static
+coverage without loader assumptions, keep programs single-file or avoid dynamic `(require …)` in CI.
 
 ## Capabilities — arming tools with `--with` and `arrival.config`
 
@@ -244,8 +245,8 @@ A breach is a plain error (exit 1), e.g. `execution budget exceeded (49.97ms)`.
 arrival check --with ./caps.mjs src/*.scm     # every file checked, per-file report, exit 1 on any error
 ```
 
-Remember the two coverage holes named above: require-using files are `skipped` (not validated), and the
-capability module itself executes during `check`.
+Remember the two coverage holes named above: dynamic `(require …)` / `(require/extension …)`
+files are `skipped` (not validated), and the capability module itself executes during `check`.
 
 ## License
 

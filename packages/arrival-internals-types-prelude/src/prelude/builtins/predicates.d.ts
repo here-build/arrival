@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// `zero?`, `even?`, `odd?`, `null?`, `empty?`, `not`, `equal?`, `eq?`
+// `zero?`, `even?`, `odd?`, `null?`, `empty?`, `not`, `equal?`, `eqv?`, `eq?`
 //   — predicate family.
 //
 // Scheme semantics:
@@ -10,6 +10,7 @@
 //   (empty? xs)   → #t iff xs is the empty list / nil
 //   (not v)       → #t iff v is #f (R7RS: only #f is falsy)
 //   (equal? a b)  → #t iff a and b are structurally equal
+//   (eqv? a b)    → #t iff a and b are operationally equivalent
 //   (eq? a b)     → #t iff a and b are identical (reference equal)
 //
 // // ─────────────────────────────────────────────────────────────────────────────
@@ -21,4 +22,5 @@ declare function null$qmark$(xs: List<unknown>): boolean;
 declare function empty$qmark$(xs: List<unknown>): boolean;
 declare function not(v: unknown): boolean;
 declare function equal$qmark$(a: unknown, b: unknown): boolean;
+declare function eqv$qmark$(a: unknown, b: unknown): boolean;
 declare function eq$qmark$(a: unknown, b: unknown): boolean;

@@ -45,7 +45,10 @@ export async function readOwnVersion(): Promise<string> {
   }
 }
 
-export function resolveBanner(env: NodeJS.ProcessEnv = process.env, flag?: string): BannerKind {
+export function resolveBanner(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  flag?: string,
+): BannerKind {
   const raw = flag ?? env.ARRIVAL_BANNER;
   if (raw === undefined || raw === "") return "quote";
   const v = raw.toLowerCase();

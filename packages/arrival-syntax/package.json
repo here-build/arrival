@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-syntax",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Span-preserving Scheme s-expression forest for Arrival — parseSexprs, not the evaluator reader",
   "keywords": [
     "arrival",
@@ -35,14 +35,14 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
     "!**/__research__",
     "!**/__benchmarks__",
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -61,5 +61,8 @@
     "eslint": "9.39.5",
     "typescript": "6.0.3",
     "vitest": "4.1.11"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

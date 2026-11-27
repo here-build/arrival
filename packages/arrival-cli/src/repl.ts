@@ -43,6 +43,12 @@ import { attuneTerminal } from "./tints.js";
 
 const PROMPT = "arrival> ";
 const CONTINUE = "     ... ";
+const REPL_HELP = [
+  "arrival repl help:",
+  "  ,lens   flip display between sugarcoat and canonical scheme (TTY only)",
+  "  ,help   show this help",
+  "  Ctrl-D  exit",
+].join("\n");
 
 function closeable(src: string): boolean {
   try {
@@ -67,8 +73,19 @@ async function replPlain(session: LoaderSession): Promise<number> {
   });
   for await (const line of rl) {
     buffer = buffer === "" ? line : `${buffer}\n${line}`;
-    if (buffer.trim() === "") {
+    const trimmed = buffer.trim();
+    if (trimmed === "") {
       buffer = "";
+      continue;
+    }
+    if (trimmed === ",lens") {
+      buffer = "";
+      process.stderr.write("note: ,lens is only available in interactive TTY sessions.\n");
+      continue;
+    }
+    if (trimmed === ",help") {
+      buffer = "";
+      process.stderr.write(`${REPL_HELP}\n`);
       continue;
     }
     if (!closeable(buffer)) continue;
@@ -139,6 +156,12 @@ async function replInteractive(
       buffer = "";
       lens = lens === "sugarcoat" ? "scheme" : "sugarcoat";
       await replay(history, lens, capabilityCount);
+      prompt();
+      continue;
+    }
+    if (buffer.trim() === ",help") {
+      buffer = "";
+      process.stdout.write(`${REPL_HELP}\n`);
       prompt();
       continue;
     }

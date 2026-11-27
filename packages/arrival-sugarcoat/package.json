@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-sugarcoat",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Sugarcoat lens for Arrival — Scheme↔sugarcoat source rendering (indentation I-expressions, curly-infix, => lambda, method-dot, accessor subscripts, colon kwargs, at-expressions). Leaf relative to the interpreter; parseSexprs lives in @here.build/arrival-syntax. Consumed by the studio editor, codemirror, the chain-view compiler, and provenance rendering.",
   "keywords": [
     "arrival",
@@ -40,7 +40,6 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
     "LEARN.md",
     "GRAMMAR.md",
     "editors",
@@ -50,7 +49,8 @@
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -76,5 +76,8 @@
     "eslint": "9.39.5",
     "typescript": "6.0.3",
     "vitest": "4.1.11"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

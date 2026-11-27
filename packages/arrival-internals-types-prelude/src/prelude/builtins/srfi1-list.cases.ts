@@ -14,15 +14,6 @@ import { expectTypeOf } from "vitest";
 expectTypeOf(take(2, [1, 2, 3, 4])).toEqualTypeOf<List<number>>();
 expectTypeOf(drop(1, ["a", "b", "c"])).toEqualTypeOf<List<string>>();
 
-// flatten — argument is a list; element type is unknown
-// (`concat` is not bound — string concat is R7RS string-append / SRFI-13 string-join.)
-expectTypeOf(
-  flatten([
-    [1, 2],
-    [3, [4]],
-  ]),
-).toEqualTypeOf<List<unknown>>();
-
 // fold — Scheme callback (element, acc); B threads from seed through body
 expectTypeOf(fold((x: number, acc: number): number => acc + x, 0, [1, 2, 3])).toEqualTypeOf<number>();
 expectTypeOf(fold((x: number, a: List<number>): List<number> => a, [], [1, 2, 3])).toEqualTypeOf<List<number>>();
@@ -43,8 +34,6 @@ expectTypeOf(remove((x: number): boolean => x > 1, [1, 2, 3])).toEqualTypeOf<Lis
 take([1, 2, 3], 2);
 // @ts-expect-error drop — wrong-typing the threaded result (string list cannot be number list)
 const x: List<number> = drop(1, ["a", "b"]);
-// @ts-expect-error flatten — argument is not a list
-flatten(5);
 // @ts-expect-error fold — callback acc type disagrees with the seed type (string acc vs number seed)
 fold((x: number, acc: string): string => acc, 0, [1, 2, 3]);
 // @ts-expect-error fold — element type mismatches the callback's x param (string x over number list)

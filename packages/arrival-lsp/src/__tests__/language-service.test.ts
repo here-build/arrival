@@ -157,7 +157,7 @@ describe("getCompletionsAtPosition — completions in Scheme coordinates", () =>
     const scheme = `(car xs)`;
     const carAt = scheme.indexOf("car") + 1;
     const names = new Set(ls.getCompletionsAtPosition(scheme, carAt).map((e) => e.name));
-    for (const builtin of ["car", "map", "+", "odd?", "string-append", "max-by"]) {
+    for (const builtin of ["car", "map", "+", "odd?", "string-append", "cddr"]) {
       expect(names.has(builtin), builtin).toBe(true);
     }
   });

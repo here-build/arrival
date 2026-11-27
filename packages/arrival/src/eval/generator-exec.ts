@@ -15,7 +15,7 @@ import { HYGIENE_BINDINGS_KEY, Resolver } from "./Resolver.js";
 import { Capabilities } from "./Capabilities.js";
 import { LexicalScope } from "./LexicalScope.js";
 import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledResolutionChain.js";
-import { StaticValidationError } from "../static-validation/validate-program.js";
+import { StaticValidationError, type Diagnostic } from "../static-validation/validate-program.js";
 import type { EnvCapability } from "../common/capability.js";
 import type { EvalPreludeInto, EvalSchemeInto, SchemeEnv } from "../common/scheme-env.js";
 import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
@@ -410,6 +410,33 @@ function sealedVocabularyChain(vocabulary: Vocabulary): {
 function runRootedScope(runCtx: RunContext): LexicalScope {
   const defines = preludeDefinesOf(runCtx);
   return defines === undefined ? LexicalScope.fresh() : LexicalScope.for(defines.child("session"));
+}
+
+export interface ValidateSourceOptions {
+  readonly capabilities?: readonly EnvCapability[];
+  readonly config?: object;
+  readonly scope?: LexicalScope;
+  readonly program?: ParsedProgram;
+  readonly strict?: boolean;
+}
+
+/**
+ * Pure static validation against the assembled, memoized `Vocabulary` — parses (unless
+ * `program` is provided), folds `[...capabilities, ...BASE_ROSTER]`, seals the chain, and
+ * runs `validateAgainstResolution`. Never calls `assembleRun`, never mints capability
+ * resources, never executes preludes or user forms, and returns ALL diagnostics (including
+ * warnings).
+ */
+export async function validateSource(
+  code: string | SchemeValue,
+  options: ValidateSourceOptions = {},
+): Promise<readonly Diagnostic[]> {
+  const { capabilities, config, scope, program: passedProgram, strict } = options;
+  const program = passedProgram ?? (await parseProgram(code, { strict }));
+  const effectiveCapabilities = [...(capabilities ?? []), ...BASE_ROSTER];
+  const vocabulary = await buildVocabulary(effectiveCapabilities, config, capabilityEvalScheme);
+  const { chain } = sealedVocabularyChain(vocabulary);
+  return validateAgainstResolution(program, chain, vocabulary.degraded, scope ?? LexicalScope.fresh());
 }
 
 /**

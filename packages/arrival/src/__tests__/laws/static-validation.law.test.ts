@@ -53,7 +53,9 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import * as sz from "../../common/scheme-zod/index.js";
 import { EnvCapability } from "../../common/capability.js";
-import { exec, parse } from "../../eval/generator-exec.js";
+import { exec, parse, validateSource } from "../../eval/generator-exec.js";
+import { parseProgram } from "../../eval/exec-phases.js";
+import { overridableCapability } from "../../env/overridable/overridable.js";
 import { CompiledResolutionChain } from "../../eval/CompiledResolutionChain.js";
 import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { AKernelKeyword } from "../../values/AKernelKeyword.js";
@@ -446,5 +448,56 @@ describe("LAW 8 — Stage 3: `requiresConfig` auto-mints a cause-carrying door, 
     });
     expect(results[results.length - 1]).toBe("HI");
     expect(hits).toBe(1);
+  });
+});
+
+describe("validateSource, define/overridable bindings, and source-attributed spans", () => {
+  it("validateSource validates without minting resources or running preludes/forms", async () => {
+    let resourceMints = 0;
+    let preludeRuns = 0;
+    const cap = EnvCapability.define("test/sv-validate-source-no-run", {
+      resources: () => {
+        resourceMints++;
+        return {};
+      },
+      prelude: `(define prelude-only-check 1)`,
+      symbols: (symbol) => ({
+        "touch!": symbol.native`touch!: counter`({ input: [], output: [sz.schemeValue] }, function (this: CallCtx) {
+          preludeRuns++;
+          return nil;
+        }),
+      }),
+    });
+    const diags = await validateSource(`(touch!) (unknown-sym 1)`, { capabilities: [cap] });
+    expect(resourceMints).toBe(0);
+    expect(preludeRuns).toBe(0);
+    expect(diags).toHaveLength(1);
+    expect(diags[0]?.sites.map((s) => s.symbol)).toEqual(["unknown-sym"]);
+  });
+
+  it("define/overridable binds its name for subsequent references when armed", async () => {
+    const src = `
+      (define/overridable threshold (s/number) 10)
+      (+ threshold 1)
+    `;
+    const clean = await validateSource(src, { capabilities: [overridableCapability] });
+    expect(clean).toEqual([]);
+
+    const unarmed = await validateSource(src);
+    expect(unarmed.some((d) => d.sites.some((s) => s.symbol === "define/overridable"))).toBe(true);
+    expect(unarmed.some((d) => d.sites.some((s) => s.symbol === "threshold"))).toBe(false);
+  });
+
+  it("formatLocation includes program source name when parsed with source option", async () => {
+    const prog = await parseProgram(`(missing-fn 1)`, { source: "lib.scm" });
+    const diags = await validateSource("", { program: prog });
+    expect(diags).toHaveLength(1);
+    expect(diags[0]?.message).toContain("lib.scm:1:0");
+
+    const anon = await parseProgram(`(missing-fn 1)`);
+    const anonDiags = await validateSource("", { program: anon });
+    expect(anonDiags).toHaveLength(1);
+    expect(anonDiags[0]?.message).toContain("1:0");
+    expect(anonDiags[0]?.message).not.toContain("lib.scm:");
   });
 });

@@ -4,9 +4,11 @@
  * argv, stdin, stdout/stderr split, exit codes.
  */
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { RunExport } from "../run-export.js";
 
 const CLI = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
@@ -94,6 +96,151 @@ describe("arrival check", () => {
     expect(code).toBe(1);
     expect(stdout).toContain("frobnicate");
     expect(stdout).toContain("ok.scm: ok");
+  });
+});
+
+describe("arrival check & run with (require …)", () => {
+  const tempDirs: string[] = [];
+
+  function makeTempDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "arrival-cli-req-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it('clean (require "lib.scm") passes arrival check with exit 0', () => {
+    const { code, stdout } = arrival(["check", fixture("with-require/main.scm")]);
+    expect(code).toBe(0);
+    expect(stdout).toContain("ok");
+  });
+
+  it("unbound symbol inside required lib.scm fails arrival check with lib.scm location", () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(path.join(dir, "lib.scm"), `(define (helper x) (missing-helper x))\n`);
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "lib.scm")\n(helper 1)\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(1);
+    expect(stdout).toContain("missing-helper");
+    expect(stdout).toContain("lib.scm:1:");
+  });
+
+  it("bound-to-door inside required lib.scm fails arrival check with lib.scm location", () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(path.join(dir, "lib.scm"), `(define (chat x) (display x))\n`);
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "lib.scm")\n(chat "hi")\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(1);
+    expect(stdout).toContain("display");
+    expect(stdout).toContain("lib.scm:1:");
+  });
+
+  it("nested relative require (sub/a.scm -> b.scm) and diamond require pass arrival check", () => {
+    const dir = makeTempDir();
+    fs.mkdirSync(path.join(dir, "sub"));
+    fs.writeFileSync(path.join(dir, "common.scm"), `(define base 40)\n`);
+    fs.writeFileSync(path.join(dir, "sub", "b.scm"), `(require "../common.scm")\n(define (add-b x) (+ base x))\n`);
+    fs.writeFileSync(path.join(dir, "sub", "a.scm"), `(require "b.scm")\n(define (add-a x) (add-b x))\n`);
+    fs.writeFileSync(path.join(dir, "other.scm"), `(require "common.scm")\n(define two 2)\n`);
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "sub/a.scm")\n(require "other.scm")\n(add-a two)\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(0);
+    expect(stdout).toContain("ok");
+  });
+
+  it("missing required .scm or .json file fails arrival check with exit 1 (not skipped)", () => {
+    const dir = makeTempDir();
+    const mainScm = path.join(dir, "main-scm.scm");
+    fs.writeFileSync(mainScm, `(require "missing.scm")\n(+ 1 2)\n`);
+    const scmRes = arrival(["check", mainScm]);
+    expect(scmRes.code).toBe(1);
+    expect(scmRes.stdout).toContain("cannot read");
+    expect(scmRes.stdout).not.toContain("skipped");
+
+    const mainJson = path.join(dir, "main-json.scm");
+    fs.writeFileSync(mainJson, `(define cfg (require "missing.json"))\ncfg\n`);
+    const jsonRes = arrival(["check", mainJson]);
+    expect(jsonRes.code).toBe(1);
+    expect(jsonRes.stdout).toContain("cannot read");
+  });
+
+  it('path jail escape (require "../outside.scm") fails arrival check with exit 1', () => {
+    const dir = makeTempDir();
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "../outside.scm")\n(+ 1 2)\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(1);
+    expect(stdout).toContain("error:");
+    expect(stdout).not.toContain("skipped");
+  });
+
+  it("require cycle fails arrival check with exit 1", () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(path.join(dir, "a.scm"), `(require "b.scm")\n(define a 1)\n`);
+    fs.writeFileSync(path.join(dir, "b.scm"), `(require "a.scm")\n(define b 2)\n`);
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "a.scm")\na\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(1);
+    expect(stdout).toContain("cycle");
+  });
+
+  it("syntax error inside required lib.scm fails arrival check with exit 1", () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(path.join(dir, "lib.scm"), `(define (broken x\n`);
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "lib.scm")\n(+ 1 2)\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(1);
+    expect(stdout).not.toContain("skipped");
+  });
+
+  it("quoted '(require foo) and shadowed (let ((require 1)) require) still run full validation", () => {
+    const dir = makeTempDir();
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(define q '(require foo))\n(let ((require 1)) (+ require (unbound-after-shadow 2)))\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(1);
+    expect(stdout).toContain("unbound-after-shadow");
+    expect(stdout).not.toContain("skipped");
+  });
+
+  it("dynamic (require mod-name) skips static validation honestly", () => {
+    const dir = makeTempDir();
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(define p "lib.scm")\n(require p)\n`);
+
+    const { code, stdout } = arrival(["check", main]);
+    expect(code).toBe(0);
+    expect(stdout).toContain("skipped");
+  });
+
+  it('arrival run validates static (require "lib.scm") chains before executing anything', () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(path.join(dir, "lib.scm"), `(define (bad) (unknown-in-lib 1))\n`);
+    const main = path.join(dir, "main.scm");
+    fs.writeFileSync(main, `(require "lib.scm")\n(bad)\n`);
+
+    const { code, stdout, stderr } = arrival(["run", main]);
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("unknown-in-lib");
+    expect(stderr).toContain("lib.scm:1:");
   });
 });
 

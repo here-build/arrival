@@ -225,7 +225,7 @@ describe("V1 — declared provenance role (§2 CHOSEN: one role per symbol decla
     // migration-remnant) arm: "Gone from `foundations/arrival/**` itself, but
     // load-bearing OUTSIDE it: McpEnvCapability's whole inline-annotation design …
     // and every downstream capability (here.build's saas/server/{arrival,mcp}",
-    // inhuman's saas/mcp, the sift-submission forensics catalog) still authors verbs
+    // inhuman's saas/mcp, and other downstream catalogs) still authors verbs
     // this way." `provenance/lineage-classifier-from-env.ts`'s own header independently
     // confirms: "The pure-flag
     // runtime API is a SEPARATE, not-yet-migrated registration path outside Q2/Q3's

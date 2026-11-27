@@ -1,6 +1,6 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Bite cases for `zero?`, `even?`, `odd?`, `null?`, `empty?`, `not`, `equal?`,
-// `eq?` (predicates.d.ts). expect-type assertions over the ambient global functions.
+// `eqv?`, `eq?` (predicates.d.ts). expect-type assertions over the ambient global functions.
 // These are NON-guard predicates — each returns an exact `boolean`, so positives pin
 // with a single `.toEqualTypeOf<boolean>()` (it rejects a return→any rot on its own).
 // Negatives use `// @ts-expect-error`: a wrong-typed arg bites at the call (2345);
@@ -19,8 +19,9 @@ expectTypeOf(null$qmark$([])).toEqualTypeOf<boolean>();
 expectTypeOf(empty$qmark$([])).toEqualTypeOf<boolean>();
 // not accepts any value and returns boolean
 expectTypeOf(not(false)).toEqualTypeOf<boolean>();
-// equal? and eq? accept any two values and return boolean
+// equal?, eqv?, and eq? accept any two values and return boolean
 expectTypeOf(equal$qmark$(1, 1)).toEqualTypeOf<boolean>();
+expectTypeOf(eqv$qmark$(1, 1)).toEqualTypeOf<boolean>();
 expectTypeOf(eq$qmark$("a", "a")).toEqualTypeOf<boolean>();
 
 // @ts-expect-error zero? requires number, not a string

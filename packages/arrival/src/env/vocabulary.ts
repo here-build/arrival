@@ -341,8 +341,8 @@ export async function buildVocabulary(
     onCycle: (path) => {
       throw new AssembleCycleError(path);
     },
-    onInconsistent: (owner) => {
-      throw new AssembleLinearizationError(owner);
+    onInconsistent: (owner, conflicting) => {
+      throw new AssembleLinearizationError(owner, conflicting);
     },
   });
 

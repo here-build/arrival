@@ -26,9 +26,7 @@ document owns only the pre-execution lens FACE of it. `environments.md §CONTRAC
 lens is the harvested-`.d.ts` reader — one of the contract's four codec-readers that must
 agree) and `§AXES` (the provenance role the classifier reads off each bound value, P7).
 `grammar.md` (the reader surface the oracle scans). The constraint-kernel contract the
-oracle implements is a cross-package mirror in `src/oracle/contract.ts` (the sift package
-that owns the canonical copy is out of this repo). This document points at that mirror;
-it does not fork the model.
+oracle implements is defined canonically in `src/oracle/contract.ts`.
 
 ---
 
@@ -177,13 +175,10 @@ bound identifiers: operator position ⇒ callables only; argument ⇒ any bound 
 quote ⇒ unconstrained. Σ is live only when given an env — the grant boundary the sandbox's
 binding set enforces for free.
 
-**The contract is a DRIFT-ALARM mirror of a cross-package canonical, not a local invention
-— SATELLITE POINTER.** `oracle/contract.ts` re-declares the sift sampler contract
-verbatim rather than importing it, because this package is a foundation sift
-depends on; importing sift types would invert the dependency arrow. The two copies must stay
-type-identical, and the **O0 conformance corpus** is the executable proof they do (§5). Do
-not fork the constraint-kernel model here; the canonical spec lives with sift (out of this
-repo).
+**The contract is owned canonically by `src/oracle/contract.ts`.** Downstream samplers
+consume these interfaces without inverting the dependency arrow, and the **O0 conformance
+corpus** (§5) verifies that `oracle/scanner.ts` agrees with the independent minimal S-only
+reference reader across every prefix.
 
 **Enforcement sites:** `oracle/scanner.ts`, `oracle/sigma.ts`, `oracle/contract.ts`,
 `oracle/env.ts`, `oracle/index.ts`.
@@ -255,10 +250,10 @@ between two interpretations, not a point assertion.
 | **static validator**   | the static-validation law suite (`src/__tests__/laws/static-validation.law.test.ts`, `oracle-optout.law.test.ts`) | the six named laws — cascade fusion, suggestion soundness (no door suggested), all-at-once (no crash-on-first), the macro firewall (no false positives), SPECIAL_FORMS no-FP, internal-define letrec\* scoping — plus the dead-branch reachability opt-out knob                                                                                                                              |
 | **type lens**          | the drops-only law (`arrival-lsp` `typed-scanner.test.ts`) + the printer suites (`schema-to-ts.test.ts`)          | across a list / string / number / top slot, NO valid-or-uncertain candidate is ever dropped; the `.d.ts` printer reproduces the contract codec (`§CONTRACT`'s four-reader agreement)                                                                                                                                                                                                         |
 
-**The corpus is the single-sourced bridge, and the drift protocol is explicit.** The oracle
-contract and its reference reader are re-declared, not imported (the dependency arrow
-forbids the import); if the sift reference and the inlined copy ever drift, the fix is to
-re-sync the copy from `prefix-oracle.ts` — the corpus is what makes the drift LOUD. The
+**The corpus is the single-sourced bridge, and any structural drift is loud.** The O0
+conformance corpus compares `oracle/scanner.ts` against the independent minimal S-only
+reference reader inlined in `src/__tests__/oracle-contract.spec.ts` so any behavioral
+divergence fails immediately. The
 lineage classifier's node union is guarded by `assertNever` exhaustiveness, so a new node
 kind without a walker arm is a COMPILE error before it can under-collect a cone silently.
 

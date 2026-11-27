@@ -1,7 +1,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Bite cases for the combinators family (combinators.d.ts) — expect-type
 // assertions over the ambient global functions. Only the LIVE members are covered:
-// `always`, `clone`, `repr`, `when`, `unless` (see the leaf header for what
+// `always`, `repr`, `when`, `unless` (see the leaf header for what
 // was cut and why).
 // Base vocab (`List`/`number`/`string`) is ambient from ../types.d.ts.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -11,9 +11,6 @@ import { expectTypeOf } from "vitest";
 const alwaysThunk = always("x");
 expectTypeOf(alwaysThunk()).toExtend<string>();
 expectTypeOf(alwaysThunk()).not.toBeAny();
-
-// clone preserves element type (exact brand)
-expectTypeOf(clone([1, 2] as const as List<number>)).toEqualTypeOf<List<number>>();
 
 // repr produces a string (exact brand)
 expectTypeOf(repr(42 as unknown)).toEqualTypeOf<string>();

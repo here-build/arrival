@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-execution-graph",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Execution graph for arrival-scheme programs — the potential plan and the actual progress over named symbols, as one React component",
   "keywords": [
     "arrival",
@@ -39,7 +39,6 @@
   ],
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
     "!**/__fixtures__",
     "!**/__research__",
@@ -47,7 +46,8 @@
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && cp src/styles.css dist/styles.css",
@@ -87,5 +87,8 @@
     "typescript": "6.0.3",
     "vite": "7.3.6",
     "vitest": "4.1.11"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

@@ -22,10 +22,6 @@
 declare function take<T>(n: number, xs: List<T>): List<T>;
 declare function drop<T>(n: number, xs: List<T>): List<T>;
 
-// Deep recursive flatten. Depth unbounded → element type collapses to `unknown`;
-// the argument is still pinned to a list so a non-list bites.
-declare function flatten(xs: List<unknown>): List<unknown>;
-
 // Left fold (fn, init, list) with callback (element, acc) — Scheme order.
 // NoInfer on init so empty `[]` seed does not pin B to never[] before the body.
 declare function fold<A, B>(f: (x: A, acc: B) => B, init: NoInfer<B>, xs: List<A>): B;

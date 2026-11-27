@@ -1,6 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// `@` / `@?` / `@keys` / `@values` / `@entries` — the keyword/field accessor family
-// (the sift moat).
+// `@` / `@?` / `@keys` / `@values` / `@entries` — the keyword/field accessor family.
 //
 // Scheme semantics:
 //   (@ obj key)    → the value at `key`, PRECISE (mis-keying bites — A4 keystone).

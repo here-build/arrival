@@ -34,7 +34,7 @@ export interface OutputMode {
 export interface OutputContext {
   /** `process.stdout.isTTY === true` — passed in, never read from a global, so tests pin it. */
   readonly stdoutIsTTY: boolean;
-  readonly env: NodeJS.ProcessEnv;
+  readonly env: Readonly<Record<string, string | undefined>>;
   /** The `--json` flag. */
   readonly json: boolean;
 }

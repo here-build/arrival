@@ -201,8 +201,8 @@ describe("groundingVerdict — the truth-oracle disclaimer is structural", () =>
 describe("verdictLeafValues — the walk's laundering-hole closures", () => {
   it("an improper (dotted) tail is a leaf, not silently dropped", async () => {
     const bag = await run(`(evidence-read "a")`);
-    // (grounded . "lie") — the sift reference's spine loop dropped the tail; here it
-    // is a leaf and refuses.
+    // (grounded . "lie") — a naive spine loop drops non-nil tails; here an improper
+    // tail is a leaf and refuses.
     const dotted = new APair(bag.result, new AString("lie"));
     expect(verdictLeafValues(dotted)).toHaveLength(2);
     expect(groundingVerdict({ ...bag, result: dotted }).verdict).toBe("unsigned");

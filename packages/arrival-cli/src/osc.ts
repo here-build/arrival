@@ -10,7 +10,17 @@
  * garbled screen. So these are safe to emit unconditionally. OSC 10/11 are the exception
  * that wait on a reply: timeout / no-TTY → empty canvas, never a hang.
  */
-import type { Readable, Writable } from "node:stream";
+/** Structural TTY stream shapes so public `.d.ts` files do not require `@types/node`. */
+export interface TtyReadableStream {
+  readonly isTTY?: boolean;
+  on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
+  off(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
+}
+
+export interface TtyWritableStream {
+  readonly isTTY?: boolean;
+  write(chunk: string): unknown;
+}
 
 const ESC = "\u001B";
 const BEL = "\u0007";
@@ -142,8 +152,8 @@ export type CanvasProbe = {
  */
 export async function probeCanvas(
   opts: {
-    stdin?: Readable & { isTTY?: boolean };
-    stdout?: Writable & { isTTY?: boolean };
+    stdin?: TtyReadableStream;
+    stdout?: TtyWritableStream;
     timeoutMs?: number;
   } = {},
 ): Promise<CanvasProbe> {
@@ -152,6 +162,7 @@ export async function probeCanvas(
   const timeoutMs = opts.timeoutMs ?? 80;
   if (stdin.isTTY !== true || stdout.isTTY !== true) return {};
 
+  const decoder = new TextDecoder();
   return new Promise((resolve) => {
     let buf = "";
     let settled = false;
@@ -167,8 +178,8 @@ export async function probeCanvas(
         fg: fgPayload === null ? undefined : (parseOscColorPayload(fgPayload) ?? undefined),
       });
     };
-    const onData = (chunk: string | Buffer): void => {
-      buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const onData = (chunk: string | Uint8Array): void => {
+      buf += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
       if (extractOsc11FromBuffer(buf) !== null && extractOsc10FromBuffer(buf) !== null) finish();
     };
     const timer = setTimeout(finish, timeoutMs);

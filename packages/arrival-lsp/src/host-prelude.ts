@@ -1,6 +1,6 @@
 // host-prelude — assemble a lens `host` option from a host's rosetta type registry.
 //
-// THE SINGLE-SOURCE SEAM. A host (sift) registers each evidence tool with a TS
+// THE SINGLE-SOURCE SEAM. A host registers each tool with a TS
 // signature string and lands it on the env's rosetta-type registry
 // (`rosettaTypesOf(env)` — via `symbol.rosetta` / internal bind). This function
 // turns that registry into the two coupled artifacts the type-lens needs — both
@@ -56,19 +56,76 @@ export interface AssembleHostPreludeOptions {
   kwargsMembers?: readonly string[];
 }
 
+/** Skip a quoted string starting at `i` (returns index after closing quote). */
+function skipQuoted(s: string, i: number): number {
+  const q = s[i]!;
+  let j = i + 1;
+  while (j < s.length) {
+    if (s[j] === "\\") {
+      j += 2;
+      continue;
+    }
+    if (s[j] === q) return j + 1;
+    j += 1;
+  }
+  return j;
+}
+
 /**
- * True when `sig` is a function TAIL (`(args): R`) rather than an arrow or
- * overload object. Callback params may contain inner `=>`; the top-level return
- * is still `: R` after the last `):`.
+ * True when `sig` is a function TAIL (`(args): R` or `<T>(args): R`) rather than
+ * an arrow (`(args) => R`) or overload object (`{ ... }`). Scans balanced
+ * `<...>` and `(...)` at the top level so both callback parameters and
+ * higher-order return types (`(x: number): (y: number) => string`) are handled
+ * accurately.
  */
 export function isFunctionTailSignature(sig: string): boolean {
   const s = sig.trim();
   if (s.startsWith("{")) return false;
-  const lastArrow = s.lastIndexOf("=>");
-  const lastColonParen = s.lastIndexOf("):");
-  if (lastArrow === -1) return true;
-  if (lastColonParen === -1) return false;
-  return lastColonParen > lastArrow;
+  let i = 0;
+  // Optional leading generic parameter list `<...>`
+  if (s[i] === "<") {
+    let depth = 1;
+    i += 1;
+    while (i < s.length && depth > 0) {
+      const ch = s[i]!;
+      if (ch === "'" || ch === '"' || ch === "`") {
+        i = skipQuoted(s, i);
+      } else if (ch === "=" && s[i + 1] === ">") {
+        i += 2;
+      } else if (ch === "<") {
+        depth += 1;
+        i += 1;
+      } else if (ch === ">") {
+        depth -= 1;
+        i += 1;
+      } else {
+        i += 1;
+      }
+    }
+    while (i < s.length && /\s/.test(s[i]!)) i += 1;
+  }
+  if (s[i] !== "(") return !s.includes("=>");
+  let parenDepth = 1;
+  i += 1;
+  while (i < s.length && parenDepth > 0) {
+    const ch = s[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i = skipQuoted(s, i);
+    } else if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      i += 1;
+    } else {
+      i += 1;
+    }
+  }
+  if (parenDepth !== 0) return !s.includes("=>");
+  while (i < s.length && /\s/.test(s[i]!)) i += 1;
+  if (s[i] === ":") return true;
+  if (s.startsWith("=>", i)) return false;
+  return !s.includes("=>");
 }
 
 function hostDeclare(name: string, type: string): string {

@@ -67,6 +67,69 @@ function describeExport(v: unknown): string {
   return typeof v;
 }
 
+function splitPackageSpecifier(specifier: string): { pkgName: string; subpath: string } {
+  if (specifier.startsWith("@")) {
+    const [scope, name, ...rest] = specifier.split("/");
+    return { pkgName: `${scope}/${name ?? ""}`, subpath: rest.length > 0 ? `./${rest.join("/")}` : "." };
+  }
+  const [name, ...rest] = specifier.split("/");
+  return { pkgName: name ?? specifier, subpath: rest.length > 0 ? `./${rest.join("/")}` : "." };
+}
+
+function pickExportTarget(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry;
+  if (typeof entry !== "object" || entry === null) return undefined;
+  const rec = entry as Record<string, unknown>;
+  for (const cond of ["import", "node", "default"]) {
+    if (cond in rec) {
+      const hit = pickExportTarget(rec[cond]);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+/** Resolve an ESM-only bare package/subpath from `baseDir`'s `node_modules` tree when
+ *  CJS `createRequire().resolve` cannot match an `"import"`-only `exports` condition. */
+async function resolveEsmFromNodeModules(specifier: string, baseDir: string): Promise<string | undefined> {
+  const { pkgName, subpath } = splitPackageSpecifier(specifier);
+  let dir = path.resolve(baseDir);
+  while (true) {
+    const pkgDir = path.join(dir, "node_modules", ...pkgName.split("/"));
+    const pkgJsonPath = path.join(pkgDir, "package.json");
+    if (await exists(pkgJsonPath)) {
+      try {
+        const pkg = JSON.parse(await readFile(pkgJsonPath, "utf8")) as {
+          exports?: Record<string, unknown> | string;
+          module?: string;
+          main?: string;
+        };
+        let target: string | undefined;
+        if (typeof pkg.exports === "string") {
+          if (subpath === ".") target = pkg.exports;
+        } else if (pkg.exports && typeof pkg.exports === "object") {
+          const exps = pkg.exports as Record<string, unknown>;
+          if (subpath in exps) target = pickExportTarget(exps[subpath]);
+          else if (subpath === "." && ("import" in exps || "default" in exps || "node" in exps)) {
+            target = pickExportTarget(exps);
+          }
+        } else if (subpath === ".") {
+          target = pkg.module ?? pkg.main;
+        }
+        if (target !== undefined) {
+          const resolved = path.resolve(pkgDir, target);
+          if (await exists(resolved)) return resolved;
+        }
+      } catch {
+        // Ignore malformed package.json and continue walking up.
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
 /** A specifier is a PATH iff it says so (`./`, `../`, absolute) — everything else is a
  *  bare npm id resolved from `baseDir` (the user's project), falling back to the CLI's
  *  own module graph (workspace siblings) when the project-local resolution misses. */
@@ -98,6 +161,8 @@ async function importModule(specifier: string, baseDir: string): Promise<Record<
     const projectRequire = createRequire(path.join(baseDir, "package.json"));
     return await load(pathToFileURL(projectRequire.resolve(specifier)).href);
   } catch {
+    const esmTarget = await resolveEsmFromNodeModules(specifier, baseDir);
+    if (esmTarget !== undefined) return load(pathToFileURL(esmTarget).href);
     return load(specifier); // the CLI's own graph — workspace/global installs
   }
 }

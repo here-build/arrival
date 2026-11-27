@@ -43,6 +43,20 @@ export class RequireCycleError extends ArrivalError {
   }
 }
 
+function noResolverHint(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+    return ' — arm arrivalYamlCapability from "@here.build/arrival-modules/yaml" (requires optional peer "yaml")';
+  }
+  if (lower.endsWith(".toml")) {
+    return ' — arm arrivalTomlCapability from "@here.build/arrival-modules/toml" (requires optional peer "smol-toml")';
+  }
+  if (lower.endsWith(".hbs")) {
+    return ' — arm arrivalHandlebarsCapability from "@here.build/arrival-modules/handlebars" (requires optional peer "handlebars")';
+  }
+  return "";
+}
+
 /** No handler for a path, or no armed extension for a requested `:name`. */
 export class RequireResolverError extends ArrivalError {
   public readonly name = "RequireResolverError";
@@ -57,7 +71,7 @@ export class RequireResolverError extends ArrivalError {
   ) {
     super(
       kind === "no-resolver"
-        ? `require: no resolver for ${path}`
+        ? `require: no resolver for ${path}${noResolverHint(path)}`
         : `require/extension: no extension :${path}. Armed extensions: ${
             armedExtensions && armedExtensions.length > 0
               ? armedExtensions.map((k) => `:${k}`).join(", ")

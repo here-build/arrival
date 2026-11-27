@@ -2,12 +2,10 @@
  * Gsec — the per-value GROUNDING invariant (mechanism-1), in PURE arrival.
  *
  * THE CORE SECURITY GATE the provenance migration must not break. Hermetic: no
- * sift, no sift evidence env, no live model — a rosetta fake source mints
- * deterministically. (sift's `leafGrounded`/`checkSignable` seal in
- * sift-submission/ is an APPLIED/downstream consumer being ejected; it is NOT a
- * core gate. But the SUBSTRATE the seal stands on IS a core invariant, and that
- * substrate is pinned here so a future `merge`-barrier corruption or an `AValue`
- * flip is caught in core CI without sift.)
+ * external evidence env, no live model — a rosetta fake source mints deterministically.
+ * (`groundingVerdict` in `@here.build/arrival-provenance/verdict` owns the downstream
+ * seal built over this substrate; the substrate itself is pinned here in core CI so a
+ * future `merge`-barrier corruption or an `AValue` flip is caught hermetically.)
  *
  * THE INVARIANT (mechanism-1 — the per-value `AValue.provenance` Set, the eager
  * stamp read by `provOf`, fed to the serializer's `size===0` cache key, ~64 stamp
@@ -135,7 +133,7 @@ describe("Gsec — scalar grounding (the per-value AValue.provenance substrate)"
 // ─────────────────────────────────────────────────────────────────────────────
 describe("Gsec — partial fabrication is per-leaf distinguishable (the merge-barrier gate)", () => {
   it('(list (source-a …) "literal") — grounded leaf size>0 AND literal leaf size===0', async () => {
-    // Mirrors sift's partial-fabrication probe `(list (:k (source)) "literal")`, in
+    // Partial-fabrication probe `(list (:k (source)) "literal")`, in
     // PURE arrival. The structure's UNION is non-empty (it contains the source), so a
     // top-level / unioned read would call the whole thing grounded — that is exactly
     // the laundering this per-leaf walk refuses.

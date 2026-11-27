@@ -1,15 +1,12 @@
-// contract.ts — arrival's local, type-identical copy of the constraint-kernel oracle boundary.
+// contract.ts — `@here.build/arrival`'s canonical constraint-kernel oracle boundary.
 //
-// DRIFT ALARM. Canonical source: the external sift sampler's oracle contract. Interfaces are
-// re-declared here, NOT imported: arrival-scheme is a FOUNDATION package sift depends on,
-// so importing sift types (even type-only) would invert the dependency arrow. The two
-// copies MUST stay type-identical; the agreement corpus is the executable proof
-// (runs sift's reference S reader and this impl over one shared corpus, asserts agreement).
+// Layer S (`scanner.ts`) supplies the structural half; Σ/T degrade gracefully
+// (`validSymbols`/`expectedType` → null, `produces` → true) until attached.
+// Downstream samplers/validators consume these interfaces to compile per-cursor verdicts
+// into a token mask / validator / repair pass without knowing how the verdict is computed.
 //
-// This package IMPLEMENTS these: Layer S (scanner.ts) supplies the structural half; Σ/T
-// degrade gracefully (validSymbols/expectedType → null, produces → true) until those
-// layers land. sift CONSUMES them, compiling per-cursor verdicts into a token mask /
-// validator / repair pass without knowing how the verdict is computed.
+// The agreement corpus (`src/__tests__/oracle-contract.spec.ts`) runs an independent minimal
+// S-only reference reader alongside `scanner.ts` over a shared corpus to assert agreement.
 //
 // DESIGN INVARIANT: every method is a pure function of the ACCEPTED PREFIX — no lookahead,
 // no backtracking — so the constraint aligns with autoregressive generation.

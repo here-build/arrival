@@ -135,7 +135,7 @@ const REF_IGNORE = new Set(["SHOUT.md", "kebab-case.md"]);
 const docBasenames = new Set(walk(DOCS, ".md").map((p) => path.basename(p)));
 
 // Collect .md references: markdown-link targets and bare/prefixed path mentions.
-// The lookbehind stops a cross-package suffix (`sift/docs/x.md`) from matching its
+// The lookbehind stops a cross-package suffix (`other-pkg/docs/x.md`) from matching its
 // `docs/x.md` tail — only a full, package-rooted path or a bare name is captured.
 function mdRefsIn(text) {
   const refs = new Set();
@@ -181,7 +181,7 @@ for (const f of allDocs) {
 
 // Package-rooted `docs/….md` citations in code: src/**/*.ts comments plus the lint/test
 // configs (whose rule messages are user-facing). The lookbehind skips cross-package
-// prefixes (`sift/docs/x.md`); a doc cited only by bare name stays a docs-prose concern.
+// prefixes (`other-pkg/docs/x.md`); a doc cited only by bare name stays a docs-prose concern.
 const CODE_DOC_REF = /(?<![\w/.-])(docs\/[\w./-]+?\.md)\b/g;
 function checkCodeRefs(label, text) {
   for (const m of text.matchAll(CODE_DOC_REF)) {

@@ -17,9 +17,15 @@
  */
 import Handlebars from "handlebars";
 
+/** Structural slice of a Handlebars runtime so `.d.ts` consumers don't require `@types`/module `handlebars` when optional peer is absent. */
+export interface HandlebarsRuntime {
+  parse(input: string): unknown;
+  compile(input: string, options?: { noEscape?: boolean }): (context: unknown) => string;
+}
+
 /** Isolated Handlebars environment shared across analyze + compile — prevents user code
  *  or host mutations on the global `Handlebars` singleton from leaking into Arrival templates. */
-export const hbs = Handlebars.create();
+export const hbs: HandlebarsRuntime = Handlebars.create();
 
 export type Shape =
   | { kind: "any"; optional?: boolean }

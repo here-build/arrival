@@ -2,47 +2,35 @@
 /**
  * The `arrival` command — three verbs over the public exec surface:
  *
- *   arrival run <file.scm>    parse → whole-program static validation (the eslint-style
- *                             pass, staticValidation:"on") → execute with the loader
- *                             capability rooted at the file's dir, budgets bounded;
- *                             one printed value per top-level form.
+ *   arrival run <file.scm>    parse + expand static `(require …)` → whole-program
+ *                             static validation (`validateSource` / `staticValidation: "on"`)
+ *                             → execute with the loader capability rooted at the file's dir,
+ *                             budgets bounded; one printed value per top-level form.
  *   arrival repl              persistent-scope readline session (see repl.ts).
- *   arrival check <file.scm>  the validation pass ALONE — the complete Diagnostic list,
+ *   arrival check <file.scm>  the validation pass ALONE — statically expands `.scm`
+ *                             `(require …)` chains, emits the complete Diagnostic list,
  *                             exit 1 iff any error-tier diagnostic; NOTHING evaluates.
- *
- * `check` needs validate-without-execute, and the public surface deliberately keeps
- * vocabulary assembly inside `execState` (the sealed chain isn't exported). The honest
- * public-API cut: run `execState({ staticValidation: "on" })` with an ALREADY-ABORTED
- * signal whose reason is our sentinel — the trampoline fast-fails BEFORE the first
- * form's first step (evaluator.ts run(): "if the caller passed an already-aborted
- * signal, refuse"), so validation completes and zero evaluation happens, by the
- * evaluator's own contract rather than a re-implementation of its assembly.
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { disposeRunContext, exec, execState, LexicalScope } from "@here.build/arrival";
-import { StaticValidationError } from "@here.build/arrival/lsp-internals";
+import { disposeRunContext, exec, type EnvCapability } from "@here.build/arrival";
+import { StaticValidationError, validateSource } from "@here.build/arrival/lsp-internals";
 import { flushEmission, parseProgram, SigmaStore } from "@here.build/arrival/provenance";
+import { arrivalLoaderCapability } from "@here.build/arrival-modules";
 
 import { armCapabilities, type ArmedCapabilities } from "./capabilities.js";
+import { readOwnVersion } from "./greeting.js";
 import { resolveOutputMode, type OutputMode } from "./output-mode.js";
 import { repl } from "./repl.js";
 import { formDetailFromSigma, renderFormDetail } from "./form-detail.js";
 import { exportRunFromSigma } from "./run-export.js";
 import { renderRunOutline } from "./run-outline.js";
 import { runViewFromSigma, type SigmaRunViewInput } from "./run-view.js";
+import { expandStaticRequires } from "./static-require.js";
 import { attuneTerminal, paint, streamColorMode, type ColorMode } from "./tints.js";
-import {
-  budgets,
-  loaderSession,
-  paintDiagnostic,
-  printError,
-  printValue,
-  REQUIRE_SKIP_NOTE,
-  usesRequire,
-} from "./session.js";
+import { budgets, loaderSession, paintDiagnostic, printError, printValue } from "./session.js";
 
 const USAGE = `usage: arrival <command>
 
@@ -75,6 +63,8 @@ options:
                             (repl) splash at session start. Default: quote
                             (a shibboleth line, not a wordmark). ARRIVAL_BANNER
                             is the env equivalent.
+  -h, --help                print this help and exit
+  -v, --version             print the installed version and exit
 
 environment:
   ARRIVAL_RUN_BUDGET_MS     wall-clock budget in ms   (default 300000)
@@ -142,13 +132,33 @@ async function runFile(file: string, mode: OutputMode, inspect: Inspect, armed?:
   const parsed = inspecting ? await parseProgram(source) : undefined;
   try {
     let values: unknown[];
-    if (usesRequire(source)) {
-      // The loader-armed ambient, jailed to the file's dir. Static validation still
-      // can't see require-spilled bindings (see session.ts header) — runtime doors
-      // remain the backstop, stated out loud.
-      process.stderr.write(`${paint(REQUIRE_SKIP_NOTE, "gutter", stderrMode())}\n`);
+    const expansion = await expandStaticRequires(source, file);
+    if (expansion.kind === "error") {
+      throw new Error(expansion.message);
+    }
+    const useLoader = expansion.kind === "dynamic" || expansion.hasRequire;
+    if (useLoader) {
+      const rootDir = path.dirname(absFile);
+      if (expansion.kind === "dynamic") {
+        process.stderr.write(
+          `${paint(`note: static validation skipped — ${expansion.reason}; runtime doors remain the backstop.`, "gutter", stderrMode())}\n`,
+        );
+      } else {
+        const diagnostics = await validateSource(source, {
+          program: expansion.program,
+          capabilities: [arrivalLoaderCapability, ...(armed?.capabilities ?? [])],
+          config: {
+            ...armed?.config,
+            fs: { readFile: (p: string) => readFile(path.resolve(rootDir, p), "utf8") },
+            dirname: "",
+          },
+        });
+        if (diagnostics.some((d) => d.severity === "error")) {
+          throw new StaticValidationError(diagnostics);
+        }
+      }
       const { capabilities, config, runCtx, scope } = await loaderSession(
-        path.dirname(path.resolve(file)),
+        rootDir,
         `arrival-file:${path.basename(file)}`,
         armed,
         emission,
@@ -217,62 +227,93 @@ function emitInspection(input: SigmaRunViewInput, inspect: Inspect, absFile: str
 async function checkFile(file: string, armed?: ArmedCapabilities): Promise<number> {
   const source = await readSource(file);
   const mode = stdoutMode();
-  if (usesRequire(source)) {
-    // The pass would false-report every require-spilled name; it makes no claims here.
-    console.log(`${paint(REQUIRE_SKIP_NOTE, "gutter", mode)}\n${file}: ${paint("skipped", "gutter", mode)}`);
-    return 0;
-  }
-  const sentinel = new Error("arrival check: validation-only — evaluation refused by design");
-  const controller = new AbortController();
-  controller.abort(sentinel);
   try {
-    await execState(source, {
-      ...budgets(),
-      staticValidation: "on",
-      scope: LexicalScope.fresh("arrival-check"),
-      signal: controller.signal,
-      // Same arming as `run`'s validated path: declared symbols join the vocabulary,
-      // doors degradation reports absent optional config as its causal diagnostic.
-      ...(armed === undefined ? {} : { capabilities: armed.capabilities, config: armed.config }),
+    const expansion = await expandStaticRequires(source, file);
+    if (expansion.kind === "error") {
+      console.log(`${file}:`);
+      const errText = `error: ${expansion.message}`;
+      console.log(mode === "none" ? errText : paint(errText, "error", mode));
+      console.log(paint("1 problem (1 error)", "gutter", mode));
+      return 1;
+    }
+    if (expansion.kind === "dynamic") {
+      const note = `note: static validation skipped — ${expansion.reason}; runtime doors remain the backstop.`;
+      console.log(`${paint(note, "gutter", mode)}\n${file}: ${paint("skipped", "gutter", mode)}`);
+      return 0;
+    }
+
+    const rootDir = path.dirname(path.resolve(file));
+    const capabilities: readonly EnvCapability[] | undefined = expansion.hasRequire
+      ? [...(armed?.capabilities ?? []), arrivalLoaderCapability]
+      : armed?.capabilities;
+    const config: Record<string, unknown> | undefined = expansion.hasRequire
+      ? {
+          ...armed?.config,
+          fs: { readFile: (p: string) => readFile(path.resolve(rootDir, p), "utf8") },
+          dirname: "",
+        }
+      : armed?.config;
+
+    const diagnostics = await validateSource(source, {
+      program: expansion.program,
+      ...(capabilities === undefined ? {} : { capabilities }),
+      ...(config === undefined ? {} : { config }),
     });
-    // Only an EMPTY program reaches here (no form ever touched the aborted signal).
-    console.log(`${file}: ${paint("ok", "done", mode)}`);
-    return 0;
-  } catch (error) {
-    if (error === sentinel) {
+    if (diagnostics.length === 0) {
       console.log(`${file}: ${paint("ok", "done", mode)}`);
       return 0;
     }
-    if (error instanceof StaticValidationError) {
-      console.log(`${file}:`); // per-file attribution — `check` accepts many files
-      for (const d of error.diagnostics) console.log(paintDiagnostic(d, mode));
-      const errors = error.diagnostics.filter((d) => d.severity === "error").length;
-      const summary = `${error.diagnostics.length} problem${error.diagnostics.length === 1 ? "" : "s"} (${errors} error${errors === 1 ? "" : "s"})`;
-      console.log(paint(summary, "gutter", mode));
-      return errors > 0 ? 1 : 0;
-    }
+    console.log(`${file}:`); // per-file attribution — `check` accepts many files
+    for (const d of diagnostics) console.log(paintDiagnostic(d, mode));
+    const errors = diagnostics.filter((d) => d.severity === "error").length;
+    const summary = `${diagnostics.length} problem${diagnostics.length === 1 ? "" : "s"} (${errors} error${errors === 1 ? "" : "s"})`;
+    console.log(paint(summary, "gutter", mode));
+    return errors > 0 ? 1 : 0;
+  } catch (error) {
     printError(error); // reader/parse error — still a diagnostic outcome
     return 1;
   }
 }
 
 async function main(argv: string[]): Promise<number> {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      help: { type: "boolean", short: "h" },
-      with: { type: "string", multiple: true },
-      config: { type: "string" },
-      json: { type: "boolean" },
-      outline: { type: "boolean" },
-      form: { type: "string" },
-      export: { type: "boolean" },
-      banner: { type: "string" },
-    },
-  });
+  let values: {
+    help?: boolean;
+    version?: boolean;
+    with?: string[];
+    config?: string;
+    json?: boolean;
+    outline?: boolean;
+    form?: string;
+    export?: boolean;
+    banner?: string;
+  };
+  let positionals: string[];
+  try {
+    ({ values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        help: { type: "boolean", short: "h" },
+        version: { type: "boolean", short: "v" },
+        with: { type: "string", multiple: true },
+        config: { type: "string" },
+        json: { type: "boolean" },
+        outline: { type: "boolean" },
+        form: { type: "string" },
+        export: { type: "boolean" },
+        banner: { type: "string" },
+      },
+    }));
+  } catch (error) {
+    process.stderr.write(`arrival: ${error instanceof Error ? error.message : String(error)}\n${USAGE}`);
+    return 2;
+  }
   if (values.help === true) {
     process.stdout.write(USAGE);
+    return 0;
+  }
+  if (values.version === true) {
+    process.stdout.write(`${await readOwnVersion()}\n`);
     return 0;
   }
   const [command, ...files] = positionals;

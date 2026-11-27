@@ -508,10 +508,15 @@ export class AssembleConfigConflictError extends Error {
   }
 }
 export class AssembleLinearizationError extends Error {
-  constructor(public readonly packName: string) {
+  constructor(
+    public readonly packName: string,
+    public readonly conflicting: readonly string[] = [],
+  ) {
+    const who = packName === "<dag-root>" ? "capability assembly (root list)" : `env-pack "${packName}"`;
+    const conflictNote = conflicting.length > 0 ? ` (conflicting: ${conflicting.join(", ")})` : "";
     super(
-      `env-pack "${packName}" has an inconsistent dependency precedence (C3 merge failed): a dep ` +
-        `ordering contradicts another. Reorder the conflicting deps so a single linearization exists.`,
+      `${who} has an inconsistent dependency precedence (C3 merge failed)${conflictNote}: a dep ` +
+        `ordering contradicts another. Reorder the conflicting deps or capabilities so a single linearization exists.`,
     );
     this.name = "AssembleLinearizationError";
   }

@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival",
-  "version": "0.10.4",
+  "version": "0.11.0",
   "description": "R7RS-subset Scheme interpreter for AI-agent constraint-based execution — transparent provenance, capability sandbox, JS membrane",
   "keywords": [
     "scheme",
@@ -92,7 +92,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
+    "src/reader/grammar.ebnf",
     "docs",
     "!**/__tests__",
     "!**/__research__",
@@ -105,7 +105,7 @@
     "!**/*.map"
   ],
   "scripts": {
-    "build": "node scripts/gen-carriers-text.mjs && node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "build": "node scripts/gen-carriers-text.mjs && node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"for (const f of ['dist/common/resources.d.ts', 'dist/run/RunContext.d.ts']) fs.writeFileSync(f, '/// <reference lib=\\\"esnext.disposable\\\" />\\n' + fs.readFileSync(f, 'utf8'))\"",
     "dev": "tsc -p tsconfig.build.json --watch",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -139,5 +139,8 @@
     "fast-check": "4.9.0",
     "typescript": "6.0.3",
     "vitest": "4.1.11"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

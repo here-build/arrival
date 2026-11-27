@@ -2,7 +2,7 @@
 //
 // Layer S (scanner.ts) reports the STRUCTURAL parse state at the end of an accepted prefix. Σ
 // refines the `atom` class into the SET OF BOUND IDENTIFIERS legal at the cursor — the contract's
-// "validSymbols, position-filtered" (the external sift sampler contract's OracleState.validSymbols).
+// "validSymbols, position-filtered" (`OracleState.validSymbols`).
 //
 // Σ = boundSymbols() ∪ scope-locals, position-filtered:
 //   - operator position ⇒ CALLABLES only (a non-callable head is a guaranteed apply-error);

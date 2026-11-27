@@ -22,6 +22,8 @@ export const LOCATION_KEY = Symbol.for("__location__");
 export const isPair = (v: unknown): v is { car: unknown; cdr: unknown } =>
   v !== null && typeof v === "object" && "car" in v && "cdr" in v;
 
+export const isNil = (v: unknown): boolean => kindOf(v) === "nil";
+
 export const isSymbol = (v: unknown): v is { __name__: string | symbol } =>
   v !== null && typeof v === "object" && "__name__" in v;
 
@@ -50,8 +52,15 @@ export const locationOf = (form: unknown): SourceLocation | undefined =>
 
 const kindOf = (v: unknown): unknown => (v !== null && typeof v === "object" && "kind" in v ? v.kind : undefined);
 
-/** A parse-time self-evaluating atom (string/number/boolean) — no evaluation needed, the
- *  reader already tags these literally at `kind`. */
+/** A parse-time string literal atom. */
+function literalString(node: unknown): { ok: true; value: string } | { ok: false } {
+  if (kindOf(node) === "string") {
+    return { ok: true, value: toJS(node as SchemeValue) as string };
+  }
+  return { ok: false };
+}
+
+/** A parse-time self-evaluating atom (string/number/boolean) — valid for `s/enum` values. */
 function literalAtom(node: unknown): { ok: true; value: string | number | boolean } | { ok: false } {
   const kind = kindOf(node);
   if (kind === "string" || kind === "number" || kind === "boolean") {
@@ -60,19 +69,27 @@ function literalAtom(node: unknown): { ok: true; value: string | number | boolea
   return { ok: false };
 }
 
-/** Every element of a parse-tree list, as a JS array — walks `car`/`cdr` until the
- *  terminating `nil` (a non-Pair, per `isPair`'s structural check). */
-function listOf(node: unknown): unknown[] {
+/** Every element of a proper parse-tree list, as a JS array — returns `null` if the
+ *  spine ends in an improper dotted tail (not `nil`). */
+function properListOf(node: unknown): unknown[] | null {
   const out: unknown[] = [];
   let cur = node;
   while (isPair(cur)) {
     out.push(cur.car);
     cur = cur.cdr;
   }
-  return out;
+  return isNil(cur) ? out : null;
 }
 
 const SCHEMA_OPTIONAL_SUFFIX = "/optional";
+
+function isOptionalTag(tag: unknown): boolean {
+  if (typeof tag === "string") return tag.endsWith(SCHEMA_OPTIONAL_SUFFIX);
+  if (Array.isArray(tag) && typeof tag[0] === "string") {
+    return tag[0].endsWith(SCHEMA_OPTIONAL_SUFFIX);
+  }
+  return false;
+}
 
 /** Suffix an already-folded tag's HEAD with `/optional` — mirrors `s/optional`'s own scheme
  *  body (`env/schema.ts`), operating on the FOLDED JS value instead of a live scheme pair. */
@@ -95,10 +112,10 @@ function fieldWithType(
   typeValue: unknown,
   descNode?: unknown,
 ): { ok: true; value: unknown[] } | { ok: false } {
-  const name = literalAtom(nameNode);
-  if (!name.ok || typeof name.value !== "string") return { ok: false };
+  const name = literalString(nameNode);
+  if (!name.ok) return { ok: false };
   if (descNode === undefined) return { ok: true, value: [name.value, typeValue] };
-  const desc = literalAtom(descNode);
+  const desc = literalString(descNode);
   return desc.ok ? { ok: true, value: [name.value, typeValue, desc.value] } : { ok: false };
 }
 
@@ -113,17 +130,67 @@ function fieldFromTypeNode(
   return type.ok ? fieldWithType(nameNode, type.value, descNode) : { ok: false };
 }
 
+/** Fold an `s/object` field entry (`s/field`, `s/field/<type>`, or quoted field tuple). */
+function foldFieldSpec(node: unknown): { ok: true; value: unknown[] } | { ok: false } {
+  if (!isPair(node)) return { ok: false };
+  const head = node.car;
+  if (isSymbol(head) && symName(head) === "quote") {
+    const quoted = properListOf(node.cdr);
+    if (!quoted || quoted.length !== 1) return { ok: false };
+    try {
+      const v = toJS(quoted[0] as SchemeValue);
+      if (
+        Array.isArray(v) &&
+        (v.length === 2 || v.length === 3) &&
+        typeof v[0] === "string" &&
+        (v.length === 2 || typeof v[2] === "string")
+      ) {
+        return { ok: true, value: v };
+      }
+    } catch {
+      /* fall through */
+    }
+    return { ok: false };
+  }
+  if (!isSymbol(head)) return { ok: false };
+  const args = properListOf(node.cdr);
+  if (args === null) return { ok: false };
+
+  switch (symName(head)) {
+    case "s/field":
+      if (args.length === 2) return fieldFromTypeNode(args[0], args[1]);
+      if (args.length === 3) return fieldFromTypeNode(args[0], args[1], args[2]);
+      return { ok: false };
+    case "s/field/string":
+    case "s/field/number":
+    case "s/field/integer":
+    case "s/field/boolean": {
+      const bare = symName(head).slice("s/field/".length);
+      if (args.length === 1) return fieldWithType(args[0], bare);
+      if (args.length === 2) return fieldWithType(args[0], bare, args[1]);
+      return { ok: false };
+    }
+    case "s/field/object":
+    case "s/field/array":
+    case "s/field/enum":
+      if (args.length === 2) return fieldFromTypeNode(args[0], args[1]);
+      if (args.length === 3) return fieldFromTypeNode(args[0], args[2], args[1]);
+      return { ok: false };
+    default:
+      return { ok: false };
+  }
+}
+
 /**
- * Fold a parsed schema-DSL node — a type tag, an object field spec, an array element, an enum
- * value — into its canonical tagged-list JSON form, with NO evaluation: the four pure `s/*`
- * constructors and the `s/field`/`s/field/*` sugars are recognized purely by CALL SHAPE
- * (symbol head + arity), exactly mirroring their scheme bodies in `env/schema.ts`. `{ok:false}`
- * for anything else (a bare symbol reference, a compound expression that isn't one of these
- * calls, a malformed arity) — the caller treats an unfoldable tag as "no static type", the
- * same posture an unrecognized literal already had before s/* existed.
+ * Fold a parsed schema-DSL node — a type tag, an array element, an enum
+ * value — into its canonical tagged-list JSON form, with NO evaluation: the pure `s/*`
+ * constructors are recognized purely by CALL SHAPE (symbol head + proper list + arity),
+ * mirroring their scheme bodies in `env/schema.ts` and `lowerTag` in `env/overridable.ts`.
+ * `{ok:false}` for anything else (bare non-string literals, improper dotted tails,
+ * double `s/optional`, non-field inside `s/object`, unbound references).
  */
 export function foldSchemaTag(node: unknown): { ok: true; value: unknown } | { ok: false } {
-  const atom = literalAtom(node);
+  const atom = literalString(node);
   if (atom.ok) return atom;
   if (!isPair(node)) return { ok: false };
 
@@ -133,23 +200,28 @@ export function foldSchemaTag(node: unknown): { ok: true; value: unknown } | { o
   // by quote's own semantics (never evaluated), so `toJS` unboxes the Pair-chain of
   // literals into a JS array/scalar directly.
   if (isSymbol(head) && symName(head) === "quote") {
-    const quoted = listOf(node.cdr);
-    if (quoted.length !== 1) return { ok: false };
+    const quoted = properListOf(node.cdr);
+    if (!quoted || quoted.length !== 1) return { ok: false };
     try {
-      return { ok: true, value: toJS(quoted[0] as SchemeValue) };
+      const value = toJS(quoted[0] as SchemeValue);
+      if (typeof value === "string" || (Array.isArray(value) && value.length > 0 && typeof value[0] === "string")) {
+        return { ok: true, value };
+      }
+      return { ok: false };
     } catch {
       return { ok: false };
     }
   }
 
   if (!isSymbol(head)) return { ok: false };
-  const args = listOf(node.cdr);
+  const args = properListOf(node.cdr);
+  if (args === null) return { ok: false };
 
   switch (symName(head)) {
     case "s/object": {
       const fields: unknown[] = [];
       for (const f of args) {
-        const folded = foldSchemaTag(f);
+        const folded = foldFieldSpec(f);
         if (!folded.ok) return { ok: false };
         fields.push(folded.value);
       }
@@ -172,44 +244,18 @@ export function foldSchemaTag(node: unknown): { ok: true; value: unknown } | { o
     case "s/optional": {
       if (args.length !== 1) return { ok: false };
       const inner = foldSchemaTag(args[0]);
-      return inner.ok ? { ok: true, value: suffixOptional(inner.value) } : { ok: false };
+      if (!inner.ok || isOptionalTag(inner.value)) return { ok: false };
+      return { ok: true, value: suffixOptional(inner.value) };
     }
-    case "s/field":
-      // (name type) or (name type desc) — the scheme body's own arg order; type folds
-      // recursively (a field's type may itself be any s/* form).
-      if (args.length === 2) return fieldFromTypeNode(args[0], args[1]);
-      if (args.length === 3) return fieldFromTypeNode(args[0], args[1], args[2]);
-      return { ok: false };
     case "s/string":
     case "s/number":
     case "s/integer":
     case "s/boolean": {
       // Zero-arg top-level scalar — the base type is HARDCODED by the constructor itself,
-      // never parsed, same posture as the `s/field/<type>` sugars below.
+      // never parsed, same posture as the `s/field/<type>` sugars.
       if (args.length > 0) return { ok: false };
       return { ok: true, value: symName(head).slice("s/".length) };
     }
-    case "s/field/string":
-    case "s/field/number":
-    case "s/field/integer":
-    case "s/field/boolean": {
-      // The base type is HARDCODED by the constructor itself (never parsed) — a fixed
-      // literal, not a node to fold.
-      const bare = symName(head).slice("s/field/".length);
-      if (args.length === 1) return fieldWithType(args[0], bare);
-      if (args.length === 2) return fieldWithType(args[0], bare, args[1]);
-      return { ok: false };
-    }
-    case "s/field/object":
-    case "s/field/array":
-    case "s/field/enum":
-      // s/field/_composite: (name config) — no desc; (name desc config) — desc BEFORE
-      // config (the authoring order the composite sugars use, e.g.
-      // `(s/field/enum "bucket" "audience classification" (s/enum "A" "B"))`). `config`
-      // folds recursively either way.
-      if (args.length === 2) return fieldFromTypeNode(args[0], args[1]);
-      if (args.length === 3) return fieldFromTypeNode(args[0], args[2], args[1]);
-      return { ok: false };
     default:
       return { ok: false };
   }

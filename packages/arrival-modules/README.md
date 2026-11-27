@@ -21,7 +21,7 @@ Yaml, toml, and handlebars are **not** on this barrel.
 | `./yaml`               | `arrivalYamlCapability`                                            | `yaml`        |
 | `./toml`               | `arrivalTomlCapability`                                            | `smol-toml`   |
 | `./handlebars`         | `arrivalHandlebarsCapability`                                      | `handlebars`  |
-| `./handlebars/runtime` | pure JS (`templateHandlebars`, `handlebarsParse`, `handlebarsRun`) | —             |
+| `./handlebars/runtime` | pure JS (`templateHandlebars`, `handlebarsParse`, `handlebarsRun`) | `handlebars`  |
 
 `./handlebars/runtime` is the surface mercury emit imports. It is not re-exported from `.`.
 

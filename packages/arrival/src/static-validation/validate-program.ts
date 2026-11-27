@@ -35,7 +35,7 @@
 // before the first form evaluates (see the preamble's opening paragraph). `docs/strata.md` §3 names this the
 // declared exception to "static-validation is one-directional above the knot."
 
-import type { SourceLocation } from "../errors.js";
+import { formatLocation, type SourceLocation } from "../errors.js";
 import type { SchemeValue } from "../values/types.js";
 import type { DoorCause } from "../common/symbols/_bake.js";
 import { ANil } from "../values/primitives/ANil.js";
@@ -99,7 +99,7 @@ export class StaticValidationError extends Error {
 const ZERO_LOCATION: SourceLocation = { line: 0, col: 0, offset: 0 };
 
 const siteOf = (name: string, ref: ReferenceNode): SiteRef => ({ symbol: name, span: ref.span ?? ZERO_LOCATION });
-const at = (s: SiteRef): string => `${s.span.line}:${s.span.col}`;
+const at = (s: SiteRef): string => formatLocation(s.span);
 const siteList = (sites: readonly SiteRef[]): string => sites.map(at).join(", ");
 
 /** The macro-aware FIRST SWEEP: the program's own top-level definition names —
@@ -129,7 +129,7 @@ function collectProgramDefinitions(
     }
     const def = definitionOf(form);
     if (def === null) return;
-    (def.head === "define" ? values : macros).add(def.name);
+    (def.head === "define" || def.head === "define/overridable" ? values : macros).add(def.name);
     if (
       def.head === "define" &&
       form instanceof APair &&

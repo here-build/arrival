@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-cli",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "The arrival command — run programs, REPL, and static-check from the terminal. `arrival run file.scm` (whole-program diagnostics, then execute with (require …) rooted at the file's dir), `arrival repl` (persistent-scope session, teaching-door errors), `arrival check file.scm` (the eslint-style pass, no execution).",
   "keywords": [
     "arrival",
@@ -34,14 +34,14 @@
   },
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
     "!**/__research__",
     "!**/__benchmarks__",
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -78,5 +78,9 @@
     "typescript": "6.0.3",
     "vitest": "4.1.11",
     "zod": "^4.5.4"
-  }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false
 }

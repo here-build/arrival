@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-env",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "description": "Type definitions and protocol for Arrival S-expression serialization",
   "keywords": [
     "arrival",
@@ -35,10 +35,10 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -53,5 +53,8 @@
     "@types/node": "24.0.0",
     "eslint": "9.39.5",
     "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

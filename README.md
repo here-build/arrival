@@ -88,6 +88,7 @@ All names are `@here.build/<dir>`.
 **Analysis**
 
 - [`arrival-provenance`](./packages/arrival-provenance/README.md) — forest, slicer, grounding seal over a finished `EvalTrace`. MIT
+- [`arrival-execution-graph`](./packages/arrival-execution-graph/README.md) — React execution graph component (potential plan and live trace progress). MIT
 
 ## Status
 

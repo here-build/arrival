@@ -105,7 +105,7 @@ export interface SchemeLanguageServiceOptions {
    */
   resolveModule?: (path: string) => string | null;
   /**
-   * Host-injected rosetta tools (sift's evidence tools), the seam that makes the type
+   * Host-injected rosetta tools, the seam that makes the type
    * mask narrow on injected symbols — not just the builtins. Two coupled parts, both
    * derived from ONE source (the env's rosetta-type registry, `rosettaTypesOf` —
    * host tools register via `symbol.rosetta` / internal bind), via `assembleHostPrelude`:
@@ -686,7 +686,7 @@ export function createSchemeLanguageServiceCore(
   const options: ts.CompilerOptions = { ...DEFAULT_OPTIONS, ...opts?.compilerOptions };
   const preludeFiles = env.rootFiles;
   const supportFiles = env.supportFiles ?? new Map<string, string>();
-  // Host-injected ambient declare functions (sift's tool declarations).
+  // Host-injected ambient declare functions (host tool declarations).
   if (opts?.host !== undefined) preludeFiles.set("__host.d.ts", opts.host.prelude);
   // The emitter's member roster — a head in this set lowers to a bare encoded
   // global call so its signature bites and its slots narrow. DERIVED from the
@@ -696,6 +696,28 @@ export function createSchemeLanguageServiceCore(
   const emitterMembers = (): ReadonlySet<string> => {
     memberRoster ??= new Set([...builtinCompletions().map((e) => e.name), ...(opts?.host?.members ?? [])]);
     return memberRoster;
+  };
+  let narrowsRoster: ReadonlySet<string> | null = null;
+  const emitterNarrowsMembers = (): ReadonlySet<string> => {
+    if (narrowsRoster === null) {
+      const names = new Set<string>();
+      const harvestNarrows = (text: string): void => {
+        for (const m of text.matchAll(
+          /\bdeclare\s+function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>\s*)?\([^)]*\)\s*:\s*[A-Za-z_$][\w$]*\s+is\b/g,
+        )) {
+          const enc = m[1]!;
+          try {
+            names.add(decodeSchemeIdent(enc));
+          } catch {
+            names.add(enc);
+          }
+        }
+      };
+      for (const text of preludeFiles.values()) harvestNarrows(text);
+      if (opts?.host !== undefined) harvestNarrows(opts.host.prelude);
+      narrowsRoster = names;
+    }
+    return narrowsRoster;
   };
   /** Record-shaped inputRest heads (kwargs channel) — host harvest only; emit also
    *  discovers local kwargs-requires for `opts.kwargsRequireSuffixes`. */
@@ -715,6 +737,7 @@ export function createSchemeLanguageServiceCore(
           ? ""
           : emitTypes(opts.schemePrelude, {
               hostMembers: emitterMembers(),
+              narrowsMembers: emitterNarrowsMembers(),
               kwargsMembers: emitterKwargsMembers(),
               kwargsRequireSuffixes: emitterKwargsRequireSuffixes(),
             }).ts.replace(/export \{\};\n$/, "");
@@ -828,7 +851,7 @@ export function createSchemeLanguageServiceCore(
   // all depend only on the prelude + host, never on the program).
   let baselineNames: Set<string> | null = null;
   let builtinEntries: SchemeCompletionEntry[] | null = null;
-  let builtinSigs: Map<string, string> | null = null;
+  let builtinSigs: Map<string, { detail: string; callable: boolean }> | null = null;
 
   /** One emitted unit of the require closure: a required file's TS segment in
    *  the concatenated module, with its OWN mapper (its scheme coordinates). */
@@ -921,6 +944,7 @@ export function createSchemeLanguageServiceCore(
         virt,
         emitRequireFaceModule(path, content, reqType, {
           hostMembers: emitterMembers(),
+          narrowsMembers: emitterNarrowsMembers(),
           kwargsMembers: emitterKwargsMembers(),
           kwargsRequireSuffixes: emitterKwargsRequireSuffixes(),
         }),
@@ -947,6 +971,7 @@ export function createSchemeLanguageServiceCore(
         for (const nested of scanRequires(source)) emitDep(nested.path);
         const dep = emitTypes(source, {
           hostMembers: emitterMembers(),
+          narrowsMembers: emitterNarrowsMembers(),
           kwargsMembers: emitterKwargsMembers(),
           kwargsRequireSuffixes: emitterKwargsRequireSuffixes(),
           requireBindings,
@@ -966,6 +991,7 @@ export function createSchemeLanguageServiceCore(
       declaredNames,
     } = emitTypes(scheme, {
       hostMembers: emitterMembers(),
+      narrowsMembers: emitterNarrowsMembers(),
       kwargsMembers: emitterKwargsMembers(),
       kwargsRequireSuffixes: emitterKwargsRequireSuffixes(),
       requireBindings,
@@ -1200,7 +1226,7 @@ export function createSchemeLanguageServiceCore(
       // never in that map, so this is the identity for them).
       const emittedNameOf = (name: string): string => {
         for (const [emitted, original] of programDeclaredNames) if (original === name) return emitted;
-        return name;
+        return encodeSchemeIdent(name);
       };
       // Locals' signatures resolve against the program's own emitted consts.
       const localEntries = entries.filter((e) => !builtinSigs.has(e.name));
@@ -1216,22 +1242,21 @@ export function createSchemeLanguageServiceCore(
           scheme,
           role.calleeText,
           role.argIndex,
-          entries.map((e) => emittedNameOf(e.name)),
+          entries.map((e) => e.name),
+          role.kwargProp,
         );
         verdicts = probed.verdicts;
         paramType = probed.paramType;
       }
       const rich: SchemeRichCompletion[] = entries.map((e, i) => {
-        const rawDetail = builtinSigs.get(e.name) ?? localSigs.get(e.name);
-        // Detail may already be schemeified (builtin cache) or still encoded (locals).
-        const detail = rawDetail === undefined ? undefined : schemeifyTsText(rawDetail);
+        const sigInfo = builtinSigs.get(e.name) ?? localSigs.get(e.name);
+        const detail = sigInfo === undefined ? undefined : schemeifyTsText(sigInfo.detail);
         const fits = verdicts?.[i];
         return {
           ...e,
           ...(detail === undefined ? {} : { detail }),
           ...(fits === null || fits === undefined ? {} : { fits }),
-          // CALLABLE_SIG matches encoded or scheme "function …" prefixes.
-          ...(detail === undefined ? {} : { callable: CALLABLE_SIG.test(detail) || CALLABLE_SIG.test(rawDetail!) }),
+          ...(sigInfo === undefined ? {} : { callable: sigInfo.callable }),
         };
       });
       return {
@@ -1325,7 +1350,7 @@ export function createSchemeLanguageServiceCore(
       const role = findCursorRole(sentinelScheme);
       if (role.kind !== "argument") return cands; // not a typed-call argument slot → no T narrowing
       // 2. Batched conditional-type probe → per-candidate verdict in one checker read.
-      const { verdicts } = probeTypes(scheme, role.calleeText, role.argIndex, cands);
+      const { verdicts } = probeTypes(scheme, role.calleeText, role.argIndex, cands, role.kwargProp);
       // 3. Keep iff PROVEN valid (true) OR unresolved (null) — never drop on uncertainty.
       return cands.filter((_, i) => verdicts[i] !== false);
     },
@@ -1337,7 +1362,7 @@ export function createSchemeLanguageServiceCore(
       );
       const role = findCursorRole(sentinelScheme);
       if (role.kind !== "argument") return null; // not a typed-call argument slot → no structure verdict
-      return probeSlotIsArray(scheme, role.calleeText, role.argIndex);
+      return probeSlotIsArray(scheme, role.calleeText, role.argIndex, role.kwargProp);
     },
 
     getSlotAcceptsBareWord(scheme, schemeOffset): boolean | null {
@@ -1347,7 +1372,7 @@ export function createSchemeLanguageServiceCore(
       );
       const role = findCursorRole(sentinelScheme);
       if (role.kind !== "argument") return null; // not a typed-call argument slot → no exemption
-      return probeSlotAcceptsBareWord(scheme, role.calleeText, role.argIndex);
+      return probeSlotAcceptsBareWord(scheme, role.calleeText, role.argIndex, role.kwargProp);
     },
 
     getSlotElementType(scheme, schemeOffset): { isStringy: boolean | null; enum: string[] | null } {
@@ -1374,7 +1399,7 @@ export function createSchemeLanguageServiceCore(
       );
       const role = findCursorRole(sentinelScheme);
       if (role.kind !== "argument") return null; // not a typed-call argument slot → no string-typed verdict
-      return probeSlotIsStringTyped(scheme, role.calleeText, role.argIndex);
+      return probeSlotIsStringTyped(scheme, role.calleeText, role.argIndex, role.kwargProp);
     },
 
     getTypelevelProgram(scheme): string {
@@ -1387,18 +1412,23 @@ export function createSchemeLanguageServiceCore(
     },
   };
 
+  function slotTypeExpr(calleeText: string, argIndex: number, kwargProp?: string): string {
+    const base = `Parameters<typeof ${calleeText}>[${argIndex}]`;
+    return kwargProp === undefined ? base : `NonNullable<${base}>[${JSON.stringify(kwargProp)}]`;
+  }
+
   /** Resolve the call slot's expected type `__E = Parameters<typeof <callee>>[<arg>]` and read back
    *  whether it extends `readonly unknown[]` (a list/array materializer slot). `true` / `false` /
    *  `null` (unresolved — an error-any `__E` distributes the conditional to a non-`true`/`false`
    *  type, kept as `null`). Rides ON TOP of the emitted program (locals + require closure in scope),
    *  ONE program load — the same construction as {@link probeTypes}, with a single `__isArr` alias
    *  instead of the per-candidate tuple. `[__E]`-tuple wrapping defeats union distribution. */
-  function probeSlotIsArray(scheme: string, calleeText: string, argIndex: number): boolean | null {
+  function probeSlotIsArray(scheme: string, calleeText: string, argIndex: number, kwargProp?: string): boolean | null {
     loadSource(balancePrefix(scheme));
     const emitted = programText;
     const probeProgram = [
       emitted,
-      `type __E = Parameters<typeof ${calleeText}>[${argIndex}];`,
+      `type __E = ${slotTypeExpr(calleeText, argIndex, kwargProp)};`,
       `type __isArr = [__E] extends [readonly unknown[]] ? true : false;`,
       `declare const __probe: [__isArr];`,
     ].join("\n");
@@ -1421,12 +1451,17 @@ export function createSchemeLanguageServiceCore(
    *    else → false (number / boolean / object — a bare word is genuinely wrong; an enum union is `false`
    *           too, correctly: its members are already bound value-symbols that pass Σ unaided).
    *  `[__E]`-tuple wrapping defeats union distribution (a `string | undefined` optional slot stays stringy). */
-  function probeSlotAcceptsBareWord(scheme: string, calleeText: string, argIndex: number): boolean | null {
+  function probeSlotAcceptsBareWord(
+    scheme: string,
+    calleeText: string,
+    argIndex: number,
+    kwargProp?: string,
+  ): boolean | null {
     loadSource(balancePrefix(scheme));
     const emitted = programText;
     const probeProgram = [
       emitted,
-      `type __E = Parameters<typeof ${calleeText}>[${argIndex}];`,
+      `type __E = ${slotTypeExpr(calleeText, argIndex, kwargProp)};`,
       `type __stringy = [__E] extends [readonly unknown[]] ? false : ([string] extends [__E] ? true : false);`,
       `declare const __probe: [__stringy];`,
     ].join("\n");
@@ -1479,12 +1514,17 @@ export function createSchemeLanguageServiceCore(
    *  separation the gate needs: a string-literal enum and a free-form string both resolve `true` here (mask
    *  non-string literals), while number/boolean/object resolve `false`. ONE program load, one alias;
    *  `[__E]`-tuple wrapping defeats union distribution (a `string | undefined` optional slot stays string). */
-  function probeSlotIsStringTyped(scheme: string, calleeText: string, argIndex: number): boolean | null {
+  function probeSlotIsStringTyped(
+    scheme: string,
+    calleeText: string,
+    argIndex: number,
+    kwargProp?: string,
+  ): boolean | null {
     loadSource(balancePrefix(scheme));
     const emitted = programText;
     const probeProgram = [
       emitted,
-      `type __E = Parameters<typeof ${calleeText}>[${argIndex}];`,
+      `type __E = ${slotTypeExpr(calleeText, argIndex, kwargProp)};`,
       `type __strTyped = [__E] extends [readonly unknown[]] ? false : ([__E] extends [string] ? true : false);`,
       `declare const __probe: [__strTyped];`,
     ].join("\n");
@@ -1634,11 +1674,9 @@ export function createSchemeLanguageServiceCore(
       if (baseline.has(`${e.name} ${e.kind}`) || e.name.startsWith("__") || e.name === "sexpr" || seen.has(e.name)) {
         continue;
       }
-      seen.add(e.name);
-      // Backport: tsc answers in EMITTED terms (`cleanName` may have renamed a program
-      // local — `config/audience` → `configAudience`); a completion the user selects must
-      // read/insert what they'd actually TYPE in scheme, not the TS-shadow spelling.
-      const name = programDeclaredNames.get(e.name) ?? e.name;
+      const name = programDeclaredNames.get(e.name) ?? safeDecodeSchemeIdent(e.name);
+      if (seen.has(name)) continue;
+      seen.add(name);
       out.push({
         name,
         kind: e.kind,
@@ -1732,7 +1770,10 @@ export function createSchemeLanguageServiceCore(
    *    • anywhere else → `top`. */
   function findCursorRole(
     sentinelScheme: string,
-  ): { kind: "argument"; calleeText: string; argIndex: number } | { kind: "operator" } | { kind: "top" } {
+  ):
+    | { kind: "argument"; calleeText: string; argIndex: number; kwargProp?: string }
+    | { kind: "operator" }
+    | { kind: "top" } {
     loadSource(sentinelScheme);
     const program = service.getProgram();
     const sf = program?.getSourceFile(PROGRAM_FILE);
@@ -1747,7 +1788,28 @@ export function createSchemeLanguageServiceCore(
           if (ts.isCallExpression(p)) {
             const argIndex = p.arguments.findIndex((a) => a.getStart(sf) <= s && e <= a.end);
             if (argIndex !== -1) {
-              found = { kind: "argument", calleeText: p.expression.getText(sf), argIndex };
+              const argNode = p.arguments[argIndex]!;
+              let kwargProp: string | undefined;
+              if (ts.isObjectLiteralExpression(argNode)) {
+                for (const prop of argNode.properties) {
+                  if (
+                    ts.isPropertyAssignment(prop) &&
+                    prop.initializer.getStart(sf) <= s &&
+                    e <= prop.initializer.end
+                  ) {
+                    if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) {
+                      kwargProp = prop.name.text;
+                    }
+                    break;
+                  }
+                }
+              }
+              found = {
+                kind: "argument",
+                calleeText: p.expression.getText(sf),
+                argIndex,
+                ...(kwargProp === undefined ? {} : { kwargProp }),
+              };
               return;
             }
             if (p.expression.getStart(sf) <= s && e <= p.expression.end) {
@@ -1792,13 +1854,17 @@ export function createSchemeLanguageServiceCore(
     return service.getProgram()?.getTypeChecker() ?? null;
   }
 
-  /** The TYPE EXPRESSION a candidate contributes to `__ok<…>`. TWO cases:
+  /** The TYPE EXPRESSION a candidate contributes to `__ok<…>`. THREE cases:
    *   • a STRING-LITERAL candidate (`"thai"`) → the literal type ITSELF.
+   *   • a NUMERIC-LITERAL candidate (`42`, `-3.5`) → the numeric literal type ITSELF.
    *   • everything else (locals, builtins, host tools) → `typeof <encodeSchemeIdent(name)>`
    *     — typelevel names are always the lossless encoding (no `__arr` bag). */
   function typeofRef(name: string, _builtinNames: ReadonlySet<string>): string {
     const lit = stringLiteralType(name);
     if (lit !== null) return lit;
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(name)) {
+      return name.startsWith("+") ? name.slice(1) : name;
+    }
     return `typeof ${encodeSchemeIdent(name)}`;
   }
 
@@ -1812,6 +1878,7 @@ export function createSchemeLanguageServiceCore(
     calleeText: string,
     argIndex: number,
     candidates: string[],
+    kwargProp?: string,
   ): { verdicts: (boolean | null)[]; paramType?: string } {
     // `__ok<T>`: T fits the slot iff it IS the param type, OR it is a function whose RETURN type is
     // (the next token at an arg slot is usually a sub-call's operator). `[x]`-tuple wrapping defeats
@@ -1826,7 +1893,7 @@ export function createSchemeLanguageServiceCore(
     const emitted = programText;
     const probeProgram = [
       emitted,
-      `type __E = Parameters<typeof ${calleeText}>[${argIndex}];`,
+      `type __E = ${slotTypeExpr(calleeText, argIndex, kwargProp)};`,
       okT,
       `declare const __probe: [${candidates.map((n) => `__ok<${typeofRef(n, builtinNames)}>`).join(", ")}];`,
       `declare const __param: [__E];`,
@@ -1864,7 +1931,7 @@ export function createSchemeLanguageServiceCore(
 
   /** Builtin signatures, rendered once per service (the roster is constant):
    *  ONE ambient probe tuple `[typeof car, typeof string$dash$append, …]`. */
-  function builtinSignatures(): Map<string, string> {
+  function builtinSignatures(): Map<string, { detail: string; callable: boolean }> {
     if (builtinSigs === null) {
       const names = builtinCompletions().map((e) => e.name);
       const probeProgram = [
@@ -1878,7 +1945,12 @@ export function createSchemeLanguageServiceCore(
         for (const [i, n] of names.entries()) {
           const el = elements[i];
           // Cache scheme-spelled signatures — completion detail is user-facing.
-          if (el !== undefined) builtinSigs!.set(n, schemeifyTsText(checker.typeToString(el)));
+          if (el !== undefined) {
+            builtinSigs!.set(n, {
+              detail: schemeifyTsText(checker.typeToString(el)),
+              callable: checker.getSignaturesOfType(el, ts.SignatureKind.Call).length > 0,
+            });
+          }
         }
       }
     }
@@ -1888,8 +1960,11 @@ export function createSchemeLanguageServiceCore(
   /** Render the locals' types by probing `typeof <name>` against the emitted
    *  program (they are its top-level consts). Unresolvable names render "any"
    *  and are omitted. */
-  function probeLocalSignatures(scheme: string, names: readonly string[]): Map<string, string> {
-    const out = new Map<string, string>();
+  function probeLocalSignatures(
+    scheme: string,
+    names: readonly string[],
+  ): Map<string, { detail: string; callable: boolean }> {
+    const out = new Map<string, { detail: string; callable: boolean }>();
     const idNames = names.filter((n) => /^[A-Z_$][\w$]*$/i.test(n));
     if (idNames.length === 0) return out;
     // Ride the FULL require closure (loadSource concatenates it), so required
@@ -1907,12 +1982,22 @@ export function createSchemeLanguageServiceCore(
       if (el === undefined) continue;
       const text = checker.typeToString(el);
       // User-facing local signatures — scheme spellings (same as builtinSigs).
-      if (text !== "any") out.set(n, schemeifyTsText(text));
+      if (text !== "any") {
+        out.set(n, {
+          detail: schemeifyTsText(text),
+          callable: checker.getSignaturesOfType(el, ts.SignatureKind.Call).length > 0,
+        });
+      }
     }
     return out;
   }
 }
 
-/** A rendered signature that denotes a callable value (drives Σ's
- *  operator-position ranking client-side). */
-const CALLABLE_SIG = /=>/;
+function safeDecodeSchemeIdent(name: string): string {
+  if (!name.includes("$")) return name;
+  try {
+    return decodeSchemeIdent(name);
+  } catch {
+    return name;
+  }
+}

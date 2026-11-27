@@ -65,7 +65,12 @@ export interface CollectReferencesOptions {
   readonly keywordAliases?: ReadonlyMap<string, string>;
 }
 
-const DEFINE_HEADS: ReadonlySet<string> = new Set(["define", "define-syntax", "define-syntax-rule"]);
+const DEFINE_HEADS: ReadonlySet<string> = new Set([
+  "define",
+  "define/overridable",
+  "define-syntax",
+  "define-syntax-rule",
+]);
 
 /** Interned symbol's string name; null for a gensym (never a lexical variable). */
 function nameOf(s: ASymbol): string | null {
@@ -149,7 +154,7 @@ function formalNames(formals: unknown): string[] {
   return out;
 }
 
-/** The name a top-level-shaped `define`/`define-syntax`/`define-syntax-rule` form binds. Null for anything else. */
+/** The name a top-level-shaped `define`/`define/overridable`/`define-syntax`/`define-syntax-rule` form binds. Null for anything else. */
 export function definitionOf(form: unknown): { readonly name: string; readonly head: string } | null {
   if (!(form instanceof APair) || !(form.car instanceof ASymbol)) return null;
   const head = nameOf(form.car);
@@ -203,7 +208,7 @@ export function collectReferences(form: SchemeValue, opts: CollectReferencesOpti
       for (const f of fs) {
         const def = definitionOf(f);
         if (def !== null && !bound.has(def.head)) {
-          if (def.head === "define") names.push(def.name);
+          if (def.head === "define" || def.head === "define/overridable") names.push(def.name);
           else mNames.push(def.name);
         } else if (f instanceof APair && f.car instanceof ASymbol && nameOf(f.car) === "begin" && !bound.has("begin")) {
           // `(begin (define …))` splices into the enclosing body (R7RS §5.3.2).

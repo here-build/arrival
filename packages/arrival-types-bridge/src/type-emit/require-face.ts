@@ -8,11 +8,16 @@
  * every other path is a typed default-export stub from the host `reqType`.
  * Domain filetypes (`.prompt`) synthesize that string outside mercury.
  */
-import { hbsContentsToSchemeSource } from "@here.build/arrival-modules/handlebars";
-
 import { emitTypes, type EmitTypesOptions } from "./emit.js";
 
 const HBS_HOST = new Set(["template/handlebars", "cons"]);
+
+/** Keep in sync with `@here.build/arrival-modules/handlebars`'s `hbsContentsToSchemeSource`
+ *  without pulling `arrival-modules` (and its optional `handlebars` peer) into the type lens. */
+function hbsContentsToSchemeSource(contents: string): string {
+  const src = JSON.stringify(String(contents));
+  return `(lambda (arg . rest) (template/handlebars ${src} (cons arg rest)))`;
+}
 
 /** Data face (json/yaml/…): typed default export from the registry type string. */
 export function emitDataRequireFace(reqType: string): string {

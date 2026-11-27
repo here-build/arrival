@@ -33,7 +33,7 @@ export interface DagLinearizeHooks<N> {
   onCycle(path: readonly string[]): never;
   /** The C3 merge produced no "good head" for `owner` — an inconsistent precedence
    *  hierarchy (Python's own C3 would raise here too). Must throw. */
-  onInconsistent(owner: string): never;
+  onInconsistent(owner: string, conflicting?: readonly string[]): never;
 }
 
 /** DFS the dep DAG from `roots`: collect nodes by name (3-color cycle detection), calling
@@ -79,12 +79,19 @@ function findGoodHead(work: string[][]): string | undefined {
   return undefined;
 }
 
-function merge(lists: string[][], owner: string, onInconsistent: (owner: string) => never): string[] {
+function merge(
+  lists: string[][],
+  owner: string,
+  onInconsistent: (owner: string, conflicting?: readonly string[]) => never,
+): string[] {
   const out: string[] = [];
   const work = lists.map((l) => [...l]).filter((l) => l.length > 0);
   while (work.length > 0) {
     const head = findGoodHead(work);
-    if (head === undefined) onInconsistent(owner);
+    if (head === undefined) {
+      const blocked = [...new Set(work.map((l) => l[0]).filter((x): x is string => x !== undefined))];
+      onInconsistent(owner, blocked);
+    }
     out.push(head);
     for (let i = work.length - 1; i >= 0; i--) {
       if (work[i][0] === head) work[i].shift();
@@ -111,7 +118,7 @@ function dedupeStable(names: string[]): string[] {
 export function c3Order<N extends DagNode<N>>(
   roots: readonly N[],
   byName: Map<string, N>,
-  onInconsistent: (owner: string) => never,
+  onInconsistent: (owner: string, conflicting?: readonly string[]) => never,
 ): string[] {
   const memo = new Map<string, string[]>();
 
@@ -132,8 +139,16 @@ export function c3Order<N extends DagNode<N>>(
   };
 
   // A synthetic top depending on all roots gives the total order; drop the synthetic head.
+  // Exclude roots that are already strict transitive dependencies of another root so passing
+  // `[base, ext]` (where `ext` depends on `base`) does not contradict `ext`'s own MRO.
   const rootNames = [...new Set(roots.map((r) => r.name))];
-  const top = merge([...rootNames.map((n) => lin(n)), [...rootNames]], "<dag-root>", onInconsistent);
+  const strictDeps = new Set<string>();
+  for (const name of rootNames) {
+    for (const dep of lin(name).slice(1)) strictDeps.add(dep);
+  }
+  const filteredRoots = rootNames.filter((name) => !strictDeps.has(name));
+  const effectiveRoots = filteredRoots.length > 0 ? filteredRoots : rootNames;
+  const top = merge([...effectiveRoots.map((n) => lin(n)), [...effectiveRoots]], "<dag-root>", onInconsistent);
   return dedupeStable(top);
 }
 

@@ -24,7 +24,7 @@ import {
 } from "./repl-model/repl-fold.js";
 import { Box, render, Static, Text, useApp, useInput, useStdout } from "ink";
 
-import { DISABLE_AUTOWRAP, ENABLE_AUTOWRAP } from "./ansi.js";
+import { CLEAR_SCREEN, CURSOR_HOME, DISABLE_AUTOWRAP, ENABLE_AUTOWRAP } from "./ansi.js";
 import { emitForms } from "./form-emitter.js";
 import { highlightScheme, highlightSchemeWithCursor } from "./highlight.js";
 import { pushHistory, recallNext, recallPrev, type NavState } from "./history-nav.js";
@@ -182,6 +182,16 @@ interface InputBuffer {
   pending: string;
 }
 
+type HistoryItem = { kind: "turn"; blocks: ReplBlock[] } | { kind: "help"; text: string };
+
+const REPL_HELP = [
+  "arrival repl help:",
+  "  ,lens          flip display between sugarcoat and canonical scheme",
+  "  ,copy          copy last result to clipboard (OSC 52)",
+  "  ?  or  ,help   show this help",
+  "  Ctrl-D         exit",
+].join("\n");
+
 export interface ReplAppProps {
   readonly session: LoaderSession;
   readonly budgetMs: number;
@@ -214,9 +224,12 @@ function ReplApp({
   // mark renders as empty). So the marks go out via `write`, not the render tree.
   const { write: writeStdout, stdout } = useStdout();
   const width = stdout.columns ?? 80;
-  const [history, setHistory] = useState<ReplBlock[][]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
   const [running, setRunning] = useState<ReplFoldModel | null>(null);
   const [lens, setLens] = useState<Lens>("sugarcoat");
+  const [lensEpoch, setLensEpoch] = useState(0);
+  const historyLenRef = useRef(0);
+  historyLenRef.current = history.length;
   const input = useRef<InputBuffer>({ line: "", cursor: 0, pending: "" });
   const cmdHistory = useRef<string[]>([]);
   const nav = useRef<NavState | null>(null);
@@ -272,7 +285,7 @@ function ReplApp({
       // render), so `commandDone` lands strictly AFTER the turn's own text — never inside
       // the live/re-rendered region, which never receives marks at all.
       writeStdout(COMMAND_START);
-      setHistory((h) => [...h, [...model.blocks]]);
+      setHistory((h) => [...h, { kind: "turn", blocks: [...model.blocks] }]);
       setRunning(null);
       await waitUntilRenderFlush();
       writeStdout(commandDone(turnExitCode(model.blocks)));
@@ -289,6 +302,16 @@ function ReplApp({
       }
       if (full.trim() === ",lens") {
         setLens((l) => (l === "sugarcoat" ? "scheme" : "sugarcoat"));
+        setLensEpoch((e) => e + 1);
+        if (historyLenRef.current > 0 && stdout.isTTY) {
+          writeStdout(CLEAR_SCREEN + CURSOR_HOME);
+        }
+        reset();
+        redraw();
+        return;
+      }
+      if (full.trim() === "?" || full.trim() === ",help") {
+        setHistory((h) => [...h, { kind: "help", text: REPL_HELP }]);
         reset();
         redraw();
         return;
@@ -490,8 +513,14 @@ function ReplApp({
 
   return (
     <Box flexDirection="column">
-      <Static items={history}>
-        {(turn, i) => <TurnView key={i} blocks={turn} lens={lens} mode={mode} width={width} />}
+      <Static key={lensEpoch} items={history}>
+        {(item, i) =>
+          item.kind === "turn" ? (
+            <TurnView key={i} blocks={item.blocks} lens={lens} mode={mode} width={width} />
+          ) : (
+            <Text key={i}>{paint(item.text, "gutter", mode)}</Text>
+          )
+        }
       </Static>
       {running !== null && <TurnView blocks={running.blocks} lens={lens} mode={mode} width={width} />}
       {pendingLines.map((l, i) => (

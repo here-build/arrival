@@ -24,28 +24,12 @@ expectTypeOf(string$dash$ref("hello", 0)).toEqualTypeOf<string | null>();
 // substring with optional end → string
 expectTypeOf(substring("hello", 1)).toEqualTypeOf<string>();
 expectTypeOf(substring("hello", 1, 3)).toEqualTypeOf<string>();
-// split → list of strings (sep first)
-expectTypeOf(split(",", "a,b,c")).toEqualTypeOf<List<string>>();
 // join collapses a list to one string
 expectTypeOf(join(", ", ["a", "b"])).toEqualTypeOf<string>();
-// replace pattern/replacement/string → string
-expectTypeOf(replace("a", "b", "banana")).toEqualTypeOf<string>();
-// search → an index (number)
-expectTypeOf(search("an", "banana")).toEqualTypeOf<number>();
-// match → list of groups OR #f
-expectTypeOf(match("a", "banana")).toEqualTypeOf<List<string> | boolean>();
-// escape-regex → string
-expectTypeOf(escape$dash$regex("a.b")).toEqualTypeOf<string>();
 
 // @ts-expect-error substring needs numeric start, not a string
 substring("hello", "x");
-// @ts-expect-error split separator/string both strings — number as string arg bites
-split(",", 42);
-// @ts-expect-error search returns number, not string
-const x: string = search("an", "banana");
 // @ts-expect-error string-ref index must be number
 string$dash$ref("hello", "x");
-// @ts-expect-error match may return #f — not silently a precise list
-const y: List<string> = match("a", "banana");
 // @ts-expect-error join wants a string separator, not a number
 join(42, ["a", "b"]);

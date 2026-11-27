@@ -21,7 +21,7 @@ Two payoffs:
    / privileged data while provably never having read it. Not "we trust it didn't memorize" — "it
    structurally couldn't."
 
-This generalises the sift L0/L2 membrane: L0 (the scout/orchestrator) already writes queries blind;
+This generalises an L0/L2 blind-query membrane: L0 (the scout/orchestrator) already writes queries blind;
 today L2 leaks the **rows** back. The full version returns only handles + structural verdicts, and
 only _diluted_ results materialise.
 
@@ -131,7 +131,7 @@ distinction we already stamp for the slicer**, now carrying a bit-count. Same pl
 Per-reveal cost = `ℓ` of what crossed (declassified output) + selection leakage of queries that ran.
 Interaction-wide budget = **composition** of these (inherit DP's sequential / advanced composition).
 Membrane rule: _refuse to declassify a value (or run a query) that pushes running `Σ ℓ` over the
-source budget._ **The sift focus-gate ("≤N leaves signs, a whole table doesn't") is already a crude
+source budget._ **The `focusLimit` gate in `groundingVerdict` ("≤N leaves signs, a whole table doesn't") is already a crude
 scalar instance** — `N` is a bit-budget in disguise.
 
 ### Honest hard edges (all err toward over-charging = safe for a budget)

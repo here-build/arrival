@@ -365,7 +365,10 @@ export function solveRgb(
  * Under-claim: missing COLORTERM is NOT a 256 promise; `TERM=*256color*` is.
  * `force` pins a mode for tests / tape-recording regardless of the host TTY.
  */
-export function colorMode(env: NodeJS.ProcessEnv = process.env, force?: ColorMode): ColorMode {
+export function colorMode(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  force?: ColorMode,
+): ColorMode {
   if (force !== undefined) return force;
   if (env.NO_COLOR !== undefined) return "none";
   if (env.TERM === "dumb") return "none";
@@ -387,7 +390,7 @@ export function colorMode(env: NodeJS.ProcessEnv = process.env, force?: ColorMod
 }
 
 /** `CLICOLOR_FORCE` present and not `"0"` — the "color through a pipe anyway" override. */
-function colorForced(env: NodeJS.ProcessEnv): boolean {
+function colorForced(env: Readonly<Record<string, string | undefined>>): boolean {
   const v = env.CLICOLOR_FORCE;
   return v !== undefined && v !== "" && v !== "0";
 }
@@ -398,7 +401,10 @@ function colorForced(env: NodeJS.ProcessEnv): boolean {
  * {@link colorMode}. CLICOLOR_FORCE on a dumb TERM emits the 16-color rung rather
  * than inventing truecolor.
  */
-export function streamColorMode(isTTY: boolean, env: NodeJS.ProcessEnv = process.env): ColorMode {
+export function streamColorMode(
+  isTTY: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ColorMode {
   if (env.NO_COLOR !== undefined) return "none";
   const forced = colorForced(env);
   if (!isTTY && !forced) return "none";
@@ -428,7 +434,10 @@ const ANSI16_RGB: readonly OscRgb[] = [
 ];
 
 /** `COLORFGBG=fg;bg` as ANSI 0–15 indices. Missing/out-of-range → empty. */
-export function canvasFromColorFgBg(env: NodeJS.ProcessEnv = process.env): { bg?: OscRgb; fg?: OscRgb } {
+export function canvasFromColorFgBg(env: Readonly<Record<string, string | undefined>> = process.env): {
+  bg?: OscRgb;
+  fg?: OscRgb;
+} {
   const raw = env.COLORFGBG;
   if (raw === undefined || raw === "") return {};
   const m = /^(\d{1,2});(\d{1,2})$/.exec(raw);
@@ -442,7 +451,7 @@ export function canvasFromColorFgBg(env: NodeJS.ProcessEnv = process.env): { bg?
 }
 
 /** Probe OSC 10+11 when this stream can color; COLORFGBG fills any silent side. */
-export async function attuneTerminal(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function attuneTerminal(env: Readonly<Record<string, string | undefined>> = process.env): Promise<void> {
   if (streamColorMode(process.stdout.isTTY === true, env) === "none") return;
   const probed = await probeCanvas();
   const fallback = canvasFromColorFgBg(env);

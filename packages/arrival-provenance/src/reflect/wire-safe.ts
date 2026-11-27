@@ -285,8 +285,9 @@ export class WireUnsafeError extends Error {
     reason?: string,
   ) {
     const kind = reason ?? describeKind(value);
+    const loc = where || "root";
     super(
-      `wire-unsafe value at ${where}: ${kind} cannot cross the run/discovery boundary. ` +
+      `wire-unsafe value at ${loc}: ${kind} cannot cross the run/discovery boundary. ` +
         `Only acyclic plain data may cross — numbers, strings, booleans, nil, bytevectors, and lists/dicts of those. ` +
         `Closures, symbols, bigints, ports, cycles, egress proxies, and provenance handles stay on their own plane.`,
     );
@@ -295,7 +296,7 @@ export class WireUnsafeError extends Error {
 }
 
 /** Throw a teaching door if `value` may not cross the choke. */
-export function assertWireSafe(value: unknown, where: string): void {
+export function assertWireSafe(value: unknown, where = "root"): void {
   const hit = findWireUnsafe(value, where, new Set(), new Set());
   if (hit !== undefined) throw new WireUnsafeError(hit.path, hit.value, hit.reason);
 }

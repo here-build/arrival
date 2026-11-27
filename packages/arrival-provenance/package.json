@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-provenance",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "The trace-capture substrate (re-exported from @here.build/arrival's `/provenance` subpath) plus the full render-model analysis stack — forest, statechart, region tree, flow graph, reverse-chain slicer — owned natively here (provenance analysis-stack relocation; core keeps only the capture spine + static wireframe plane). `./reflect` is the query layer over a finished run (ResultHandle + why/where/how/dag/blast + arrival/reflect capability).",
   "keywords": [
     "arrival",
@@ -46,14 +46,14 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
     "!**/__tests__",
     "!**/__research__",
     "!**/__benchmarks__",
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*"
+    "!**/*.stories.*",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -77,5 +77,9 @@
     "eslint": "9.39.5",
     "typescript": "6.0.3",
     "vitest": "4.1.11"
-  }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false
 }

@@ -16,7 +16,7 @@
 import { trailingAtomRange } from "@here.build/arrival-syntax";
 
 /** The structural OracleScanner surface this adapter consumes/produces — a subset of arrival's
- *  (and sift's) OracleScanner, kept structural so any real scanner satisfies it. */
+ *  OracleScanner, kept structural so any real scanner satisfies it. */
 export interface ScannerState {
   readonly midToken: boolean;
   readonly position: "top" | "operator" | "argument";

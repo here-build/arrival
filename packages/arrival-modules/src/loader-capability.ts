@@ -235,7 +235,19 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
             }
 
             const load = (async (): Promise<SchemeValue> => {
-              const contents = await loader.read(path);
+              let contents: string | Uint8Array;
+              try {
+                contents = await loader.read(path);
+              } catch (error) {
+                const code =
+                  error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
+                    ? error.code
+                    : undefined;
+                if (code === "ENOENT" || code === "EISDIR" || code === "EACCES" || code === "ENOTDIR") {
+                  throw new Error(`require: cannot read "${path}" (${code})`);
+                }
+                throw error;
+              }
               // Capability-registered suffix wins over builtin table. Registry stores NAME —
               // late-bound against THIS env (resource-armed resolver sees THIS env's resource).
               // Registered but unbound verb ⇒ fall through to builtin; missing handler IS the

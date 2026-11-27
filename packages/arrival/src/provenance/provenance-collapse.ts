@@ -8,7 +8,7 @@
 // inference-stamped values down to ONE flat string, destroying the members the
 // trace would otherwise walk. Without re-stamping, a prompt hole fed by
 // `(join "\n" (map :reaction personas))` shows NO edge back to any persona —
-// field-to-field wiring silently breaks, and the provenance graph sift/MCP stand
+// field-to-field wiring silently breaks, and the provenance graph downstream hosts/MCP stand
 // on loses granularity it cannot recover.
 //
 // `collapseProvenance` is the sound fix: DEEP-walk the inputs and union the

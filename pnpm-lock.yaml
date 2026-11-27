@@ -166,21 +166,6 @@ importers:
 
   packages/arrival-codemirror:
     dependencies:
-      '@codemirror/autocomplete':
-        specifier: 6.20.3
-        version: 6.20.3
-      '@codemirror/language':
-        specifier: 6.12.4
-        version: 6.12.4
-      '@codemirror/lint':
-        specifier: 6.9.7
-        version: 6.9.7
-      '@codemirror/state':
-        specifier: 6.7.2
-        version: 6.7.2
-      '@codemirror/view':
-        specifier: 6.43.10
-        version: 6.43.10
       '@here.build/arrival-lsp':
         specifier: workspace:^
         version: link:../arrival-lsp
@@ -196,19 +181,34 @@ importers:
       '@here.build/editor-theme':
         specifier: 0.9.0
         version: 0.9.0
-      '@lezer/highlight':
-        specifier: 1.2.3
-        version: 1.2.3
       '@uiw/react-codemirror':
         specifier: 4.25.11
         version: 4.25.11(@codemirror/autocomplete@6.20.3)(@codemirror/language@6.12.4)(@codemirror/lint@6.9.7)(@codemirror/state@6.7.2)(@codemirror/view@6.43.10)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
     devDependencies:
+      '@codemirror/autocomplete':
+        specifier: 6.20.3
+        version: 6.20.3
+      '@codemirror/language':
+        specifier: 6.12.4
+        version: 6.12.4
+      '@codemirror/lint':
+        specifier: 6.9.7
+        version: 6.9.7
+      '@codemirror/state':
+        specifier: 6.7.2
+        version: 6.7.2
+      '@codemirror/view':
+        specifier: 6.43.10
+        version: 6.43.10
       '@here.build/eslint-configs':
         specifier: 0.9.0
         version: 0.9.0(@typescript-eslint/eslint-plugin@8.55.0(@typescript-eslint/parser@8.55.0(eslint@9.39.5)(typescript@6.0.3))(eslint@9.39.5)(typescript@6.0.3))(@typescript-eslint/utils@8.68.0(eslint@9.39.5)(typescript@6.0.3))(eslint@9.39.5)(typescript@6.0.3)
       '@here.build/tsconfig':
         specifier: 0.9.0
         version: 0.9.0
+      '@lezer/highlight':
+        specifier: 1.2.3
+        version: 1.2.3
       '@storybook/react':
         specifier: 10.5.10
         version: 10.5.10(@types/react-dom@19.2.7(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(storybook@10.5.10(@types/react@19.2.18)(prettier@3.8.1)(react@19.2.8))(typescript@6.0.3)
@@ -595,9 +595,6 @@ importers:
 
   packages/arrival-types-bridge:
     dependencies:
-      '@here.build/arrival-modules':
-        specifier: workspace:^
-        version: link:../arrival-modules
       '@here.build/arrival-syntax':
         specifier: workspace:^
         version: link:../arrival-syntax

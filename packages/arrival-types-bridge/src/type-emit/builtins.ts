@@ -37,7 +37,6 @@ const STDLIB_NAMES = [
   "min",
   "max",
   "apply",
-  "max-by",
   "+",
   "-",
   "*",

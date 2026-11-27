@@ -32,7 +32,7 @@ migration.**
   sources automatically). Nothing left to build before consumers migrate.
 
 **The reframe (the one canonical statement).** Keep `AValue.provenance` (the eager per-value Set — the
-per-leaf grounding the sift seal, the trace tap, the serializer cache key, and ~64 stamp sites all
+per-leaf grounding the `groundingVerdict` seal, the trace tap, the serializer cache key, and ~64 stamp sites all
 depend on); **retire only the field-point _mint_**, replacing `computeProvenance`'s field-point half with
 the carrier's `fieldResolve` for the (base, key) edge queries. **The `AValue` flip and the eager-Set
 "memory win" are OFF THE TABLE** — the Stage-B pre-mortem (§7) found the flip a security regression (it
@@ -95,7 +95,7 @@ stays.
 
 - **P1 — core grounding invariant** ✅ LANDED: `arrival/src/__tests__/lineage-grounding.test.ts`
   (`a6039bcf05`) — 8 tests, hermetic, partial-fab per-leaf in both orders (two-sided falsifier), default
-  CI. (The reason to keep `AValue.provenance` is **core**, not a sift concern — the tap reads it at
+  CI. (The reason to keep `AValue.provenance` is **core**, not just a downstream seal concern — the tap reads it at
   `trace.ts:105`, the serializer's `size===0` gate feeds the content-addressed cache key, ~64 stamp sites.)
 - **P2 — corpus gap-closers** ✅ LANDED (`a75b0e15a1`): MULTI-FIELD (a consumer-infer two-key edge) + the
   `:loopback` field-pin shadow. (lower-priority residue — whereOf-per-shape, regions mux-arm,
@@ -108,26 +108,26 @@ stays.
 Every gate is a falsifiable contract: a **named green test** over a **defined corpus**, a **falsifier**
 that _can_ fail, the **invariant** it guards, **reversibility**.
 
-> ★ **`sift` is an APPLIED consumer — a real-world proof of the architecture (the DFIR seal + its
-> tools), to be EJECTED, NOT core arrival.** The seal is validated **downstream in sift's own lane**,
-> never wired into core arrival CI. The migration's **core consumers** are `dagOf` / `regions` /
+> ★ **Downstream seal consumers are APPLIED consumers — real-world proofs of the architecture,
+> NOT core arrival.** The grounding seal (`groundingVerdict` in `@here.build/arrival-provenance/verdict`)
+> is validated in its own package lane, never wired into core arrival CI. The migration's **core consumers** are `dagOf` / `regions` /
 > `trace-to-chain` / the incremental fold (all in `arrival-provenance`/`arrival-chain`) — those gate the
-> core migration. The seal is the marquee downstream proof that the kept-Set invariant matters in the
+> core migration. The seal is the marquee proof that the kept-Set invariant matters in the
 > real world, not a core PR gate.
 
 ### Gsec — the grounding invariant [continuous, criterion #0 — re-run after EVERY L1/L2 change]
 
 - **Green (CORE, hermetic — the actual gate):** a core-arrival test that per-value grounding holds — a
-  partial-fabrication value `(list (:k (some-source)) "literal")` built in **pure arrival** (no sift) has
+  partial-fabrication value `(list (:k (some-source)) "literal")` built in **pure arrival** has
   a detectably-ungrounded leaf; mechanism-1 (`AValue.provenance` per-value Set) stays intact (the tap
   reads it at `trace.ts:105`; the serializer `size===0` feeds the content-addressed cache key; ~64 stamp
   sites). Runs in default CI.
-- **Green (APPLIED, downstream proof):** sift's seal suite (`provenance.test.ts:54` partial-fab →
-  unsignable + pinpoints the literal; `red-team-laundering.test.ts`) stays green in sift's **ejected
-  lane** — the real-world demonstration that the invariant matters, NOT a core PR gate.
+- **Green (APPLIED, seal proof):** `verdict.test.ts` (partial-fab → unsignable + pinpoints the literal;
+  laundering-hole closures) stays green in `@here.build/arrival-provenance`'s lane — the real-world
+  demonstration that the invariant matters, NOT a core PR gate.
 - **Falsifier:** a core change that empties/flips per-value grounding (the `merge` barrier corrupting a
   leaf's `.provenance`, or an `AValue` flip) — caught hermetically in core. The laundered-verdict signing
-  is its _downstream consequence_ (caught in sift's lane, after the fact).
+  is its _downstream consequence_ (caught in `arrival-provenance`'s seal lane, after the fact).
 - **Invariant:** per-value grounding stays on `AValue.provenance` (the Set); the `merge` barrier never
   reaches the per-value grounding path. **Reversibility:** mechanism-1 is never retired in this arc; the
   seal (applied) never migrates to the carrier.
@@ -208,17 +208,17 @@ live.) **✅ MET.** Next: L2.
 
 - **Precondition green (core):** the enumerated golden `it.todo`/`c` rows (`golden-handle-provenance`
   whyOf/whereOf/dagOf static===eager on multi-source-noise + map-infer-fan; `golden-prov-*`) flip to `it`
-  and pass on the **live mint** — the diff baseline. (Sift's `seal-lineage-golden:200-208` is the
-  downstream-lane twin, not a core gate.)
+  and pass on the **live mint** — the diff baseline. (The `groundingVerdict` golden seal tests are the
+  downstream twin, not a core gate.)
 - **Per consumer** — all **core** (`arrival-provenance`/`arrival-chain`): dag `:fields` → slice base
-  (`resolveReadIds`) → [regions: E3 non-perturbation] → `trace-to-chain` → incremental fold. (Sift's seal
-  _signing_ rides on `resolveReadIds` and is re-validated DOWNSTREAM in its ejected lane, not here.) Each:
+  (`resolveReadIds`) → [regions: E3 non-perturbation] → `trace-to-chain` → incremental fold. (The
+  grounding seal _signing_ rides on `resolveReadIds` and is re-validated in `@here.build/arrival-provenance/verdict`, not here.) Each:
   (a) reads the carrier behind `--ir-lineage`; (b) **dual-run diff empty on the corpus**; (c) its golden
   green off the carrier; (d) flag flips. **Falsifier:** any corpus input where carrier ≠ live for that
   consumer.
 - **L2 done / MINT DEATH:** all core consumers carrier-primary + dual-run-clean + `computeProvenance`'s
-  field-point half deleted with **ZERO core tests red** + the **core Gsec test** green + **sift's
-  downstream suite re-validated** (the applied proof) — the one irreversible act. Strength caveat:
+  field-point half deleted with **ZERO core tests red** + the **core Gsec test** green + **the
+  `arrival-provenance` seal suite re-validated** (the applied proof) — the one irreversible act. Strength caveat:
   byte-identity is only as strong as the corpus; strict only after P2's MULTI-FIELD + `:loopback`.
 
 ---
@@ -283,7 +283,7 @@ _cone_ uses one unified path with positional transparent.
 
 The field-node walk serves EXACTLY the two queries the JOIN consumers run today:
 
-- **`basePoint(carrier)`** = producer invocation id, **key discarded** — the sift seal's `resolveReadIds`
+- **`basePoint(carrier)`** = producer invocation id, **key discarded** — the grounding seal's `resolveReadIds`
   (`slice.ts:169-181`).
 - **`(basePoint, key)`** = producer + innermost-projected key, **key kept** as edge `:fields` — the dag's
   `resolvePoint` (`statechart.ts:126-138`) + `FlowGraphEdge.fields`.
@@ -551,7 +551,7 @@ v0.2-gated") — and sharpens it with concrete witnesses. This produced §1's re
 **Why it's not a 3-consumer migration — the three core findings:**
 
 1. **The security gap (sharpest).** Stage A's `merge` demand-barrier — _correct_ for the cone query —
-   **breaks the sift seal's per-leaf grounding**, and the seal is a SECURITY gate. `leafGrounded`
+   **breaks the grounding seal's per-leaf grounding**, and the seal is a SECURITY gate. `leafGrounded`
    (`discovery.ts:114`) walks the _runtime value tree_ and checks `l.provenance.size > 0` **per leaf**;
    the carrier answers _whole-output over the AST_ and, at a `merge`, unions all children with the demand
    dropped. So `(list (:PID (car (psscan))) "model-typed-literal")` — today rejected as a partial

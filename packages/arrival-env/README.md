@@ -74,7 +74,7 @@ const btn = new Button("Click me", false);
 toSExprString(btn);
 // => (Button
 //      :label "Click me"
-//      :disabled false)
+//      :disabled #f)
 ```
 
 ### In environments that don't (browser):

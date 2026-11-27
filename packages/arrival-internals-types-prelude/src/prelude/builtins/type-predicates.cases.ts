@@ -12,7 +12,6 @@ import { expectTypeOf } from "vitest";
 // guard predicates narrow to their target type
 expectTypeOf(string$qmark$).guards.toEqualTypeOf<string>();
 expectTypeOf(number$qmark$).guards.toEqualTypeOf<number>();
-expectTypeOf(array$qmark$).guards.toEqualTypeOf<List<unknown>>();
 expectTypeOf(list$qmark$).guards.toEqualTypeOf<List<unknown>>();
 expectTypeOf(pair$qmark$).guards.toEqualTypeOf<NonEmptyList<unknown>>();
 
@@ -28,9 +27,6 @@ expectTypeOf(pair$qmark$).guards.toEqualTypeOf<NonEmptyList<unknown>>();
 
 // non-guard predicates return boolean
 expectTypeOf(symbol$qmark$("x" as unknown)).toEqualTypeOf<boolean>();
-expectTypeOf(function$qmark$(0 as unknown)).toEqualTypeOf<boolean>();
-expectTypeOf(object$qmark$(0 as unknown)).toEqualTypeOf<boolean>();
-expectTypeOf(regex$qmark$(0 as unknown)).toEqualTypeOf<boolean>();
 expectTypeOf(real$qmark$(0 as unknown)).toEqualTypeOf<boolean>();
 expectTypeOf(boolean$qmark$(0 as unknown)).toEqualTypeOf<boolean>();
 

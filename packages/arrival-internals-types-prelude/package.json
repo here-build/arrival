@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-internals-types-prelude",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "The TypeScript type vocabulary for arrival builtins — the PRE prelude plus per-builtin ambient `declare function` leaves (encodeSchemeIdent names: `car`, `string$dash$append`, `null$qmark$`, …) over `sexpr`, `List`/`Tuple`, and list/string/math ops. The shared type surface both the interactive LSP and the batch typefacts extractor stand on; loaded via fs (Node) or a vite-inlined `?raw` glob (browser).",
   "homepage": "https://github.com/here-build/arrival#readme",
   "bugs": {
@@ -35,10 +35,11 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
+    "src/prelude",
     "!**/__tests__",
     "!**/*.test.*",
-    "!**/*.cases.ts"
+    "!**/*.cases.ts",
+    "!**/*.map"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && vite build",
@@ -58,5 +59,9 @@
     "typescript": "6.0.3",
     "vite": "7.3.6",
     "vitest": "4.1.11"
-  }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false
 }
