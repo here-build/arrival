@@ -24,21 +24,21 @@ Every value is boxed because an unboxed value is a term the provenance reading c
 Run identity is `RunContext` on the call, not a field on the value.
 _(owner: PRINCIPLES.md P0/P1)_
 
-**burst** — the deferred-effect arm: when `effects` is armed, a `sink` verb enqueues
-`{verbName, decodedArgs}` instead of firing; `burst` later drains the ordered,
-non-deduplicating log through a host executor in strict index order, one pass, no retry
-(the caller owns rollback). _(owner: execution.md §BURST)_
+**burst** — the deferred-effect arm: when `effects` is armed, a `sink` verb (`symbol.rosetta` with
+`output: []` and `effectful !== false`) enqueues `{verbName, decodedArgs}` instead of firing;
+`burst` later drains the ordered, non-deduplicating log through a host executor in strict index
+order, one pass, no retry (the caller owns rollback). _(owner: execution.md §BURST)_
 
 **C3** — C3 linearization (Barrett et al., OOPSLA 1996), the method-resolution-order algorithm
 the kernel runs over the capability dependency DAG to a single total apply order: dependents
 lead, dependencies trail; the apply loop walks it in reverse so the nearest capability wins a
 doubly-bound name (last-write-wins), and disposal is LIFO. _(owner: environments.md §ASSEMBLY)_
 
-**cache class** — a symbol's serialization/replay axis, declared explicitly and never derived
-from the provenance role: `view` (a persisted, cacheable boundary snapshot; demands a
+**cache class** — a symbol's serialization/replay axis (`CacheClass`), declared explicitly and never
+derived from `SymbolProvenanceMeta`: `view` (a persisted, cacheable boundary snapshot; demands a
 serializable contract), `pure` (regenerateable from decoded args, recovery is re-call), or
-absent (re-runs on replay). Orthogonal to the provenance role — `infer` is a `source` with
-`cacheClass: "pure"`. _(owner: environments.md §AXES; mechanism execution.md §MODE-LAW)_
+absent (re-runs on replay). Orthogonal to provenance — e.g. `infer` has non-piped source output
+with `cacheClass: "pure"`. _(owner: environments.md §AXES; mechanism execution.md §MODE-LAW)_
 
 **capability** — an `EnvCapability`: a named, inheritance-free module singleton contributing five
 things — `symbols`, `configuration`, `resources`, `prelude`, `deps`. Everything an arrival env
@@ -58,14 +58,22 @@ degrade-to-warning, classifier over-attribute). _(owner: static-plane.md §CONSE
 
 **contract seal** — the freeze a contract undergoes the moment it enters its symbol instance
 (the `ANativeProcedure`/`ARosettaProcedure` ctor, RULINGS.md R11): post-construction stamping is
-impossible; the declaration channels (`withContractFields`/`withCallbackRoles`) RE-MINT a new
-instance with a new frozen contract under runtime whitelists (`ContractSealError`). _(owner:
+impossible; the sole post-factory declaration channel (`withContractFields`) RE-MINTS a new
+instance with a new frozen contract under its runtime whitelist (`ContractSealError`). _(owner:
 environments.md §SYMBOL-KINDS; doors in common/symbols/\_bake.ts)_
 
 **door** — a boundary rejection that refuses a violation at the moment of crossing and teaches
 instead of merely failing (errors-as-doors): an omitted verb is a `notImplemented` door, a bad
 grammar shape a coded reader door, an absent-config verb a degradation door. _(owner:
 PRINCIPLES.md P5)_
+
+**effectful** — `Contract.effectful` (default `true` — conservative/fail-safe): marks whether
+invoking a symbol executes side effects. `effectful: false` + `z.pipe(...)` marks a pure pipe;
+`effectful: false` + `output: []` is a pure void (e.g. `for-each`, not skipped in gather);
+`rosetta` + `output: []` + `effectful !== false` derives a deferred `sink`. On `z.lambda` /
+`z.procedure` slots, `effectful` constrains callback bodies (`undefined` = effect-polymorphic,
+`false` = pure callback required, `true` = effectful callback required; enforced by
+`ContractPurityError`). _(owner: common/symbols/\_bake.ts; RULINGS.md R14)_
 
 **egress** — two unrelated senses, fenced explicitly. (1) _Membrane egress_ — a boxed value
 leaving the interpreter's world Scheme→JS, projected total and observationally-plain (bare /
@@ -107,7 +115,7 @@ upsert): impl fires (never void-sink skip), E rides the effect log, the return i
 auto-cached (interpreter cache is `cacheClass: "view"`, opt-in), and the Q≺E record makes it
 touch its domain ONCE per run — a second identical call is its own Q→E→Q door with the hybrid
 teaching clause. The hybrid shape is what LICENSES an effectful verb's return
-(upsert-with-return): effects-only must be void-family by bake door. _(owner:
+(upsert-with-return): effects-only must declare `output: []` (`outputOrigin === "void"`) by bake door. _(owner:
 execution.md §RESOURCE-PATHS)_
 
 **ingress** — a wire's inputs: the parameters of the lambda-lifted closed arrival lambda
@@ -120,15 +128,18 @@ a boxed `AValue` both interpreters can execute; outside it only plain, observati
 exist and the provenance reading stays behind in the run's trace. Conversion is total and uniform
 in both directions, only there. _(owner: membrane.md; PRINCIPLES.md P4)_
 
-**mint vs forward** — the load-bearing provenance choice at a crossing: a `source` MINTS a fresh
-provenance point off the invocation (external data enters), a `pipe` FORWARDS the input-provenance
-union and mints nothing. A `pipe` that minted would fabricate an origin — the seal-laundering bug
-class. _(owner: membrane.md §SPINES; environments.md §AXES)_
+**mint vs forward** — the load-bearing provenance choice at a crossing: a non-piped output
+(`outputOrigin: "all-source"` / `"mixed"`) MINTS a fresh provenance point off the invocation
+(external data enters), while a `z.pipe(...)`-annotated output with `effectful: false`
+(`outputOrigin: "all-pipe"`) FORWARDS the input-provenance union and mints nothing. A pipe that
+minted would fabricate an origin — the seal-laundering bug class. _(owner: membrane.md §SPINES;
+environments.md §AXES)_
 
 **mode law** — the record × replay × cache-class table governing the membrane: in `record` mode
 the impl fires and its result is written; in `replay` mode a hit answers WITHOUT firing. Behavior
-per cache class (`view`/`pure`/undeclared) plus the `sink` provenance role is fixed here — the single home for the
-record/replay table. _(owner: execution.md §MODE-LAW)_
+per cache class (`view`/`pure`/undeclared) plus derived `sink` (`rosetta` + `output: []` +
+`effectful !== false`) is fixed here — the single home for the record/replay table.
+_(owner: execution.md §MODE-LAW)_
 
 **prelude-define frame** — the per-run frame holding every prelude `(define …)` (bootstrap pass
 AND mid-run `require/extension` packs), rooted between the user's session scope and the shared
@@ -164,17 +175,26 @@ TYPE-VALID at the slot). Both halves are drops-only, so the intersection is a so
 over-approximation — a token is forbidden only when both readers would. _(owner: static-plane.md
 §THE Σ∩T NARROW)_
 
-**source / pipe / sink** — three of the seven provenance roles a symbol declares (one per symbol,
-data in string-key space): `source` mints a fresh origin (external data crosses in), `pipe`
-forwards its inputs' lineage and mints nothing, `sink` has no egress at all (an effect, void by
-law). The full vocabulary adds `fan`/`transparent`/`loop`/`opaque`. _(owner: PROVENANCE.md §2; live
-meanings environments.md §AXES)_
+**source / pipe / sink** — schema-derived provenance behaviors computed at bake into
+`SymbolProvenanceMeta` (replacing the retired hand-authored `ProvenanceRole` enum, RULINGS.md R14):
+non-piped outputs default to `source` (`outputOrigin: "all-source"` / `"mixed"`, minting a fresh
+origin); `z.pipe(...)`-wrapped output slots with `effectful: false` form a `pipe`
+(`outputOrigin: "all-pipe"`, forwarding inputs' lineage); `rosetta` + `output: []` +
+`effectful !== false` derives a `sink` (no egress wire, deferred under gather). Higher-order
+parallelism/escape/purity ride on `z.lambda`/`z.procedure` `{ parallelizing, outOfTime, effectful }`.
+_(owner: PROVENANCE.md §2; derivation common/symbols/\_bake.ts)_
 
 **spine** — the cons-cell backbone of a list/pair value (the car/cdr chain). _Spine adoption_
 projects a borrowed JS array onto an `AJSArrayList` — an `APair` view over the same store, O(1),
 same provenance — before an impl that field-reads `.car`/`.cdr` runs; it is a chart choice, not a
 crossing. (Distinct: the _rosetta spine_ is the `toJS → fn → jsToScheme` crossing skeleton.)
 _(owner: membrane.md §NOT-A-CROSSING; rosetta-spine sense §SPINES)_
+
+**SymbolProvenanceMeta** — the unified, bake-derived provenance & callable summary stamped onto
+baked procedures (`{ effectful, outputOrigin, sink, callables, parallelizing, outOfTime }`),
+computed once from `(kind, contract.effectful, inSchema, outSchema)` by `deriveSymbolProvenanceMeta`
+via `assertContractAxes`. Replaces hand-authored `ProvenanceRole` declarations. _(owner:
+common/symbols/\_bake.ts; RULINGS.md R14)_
 
 **tagless term** — an `arrival/tagless-final/*` method on a value class: one instruction of the
 tagless-final algebra implementing BOTH readings (value + box) in one place. Tagless-final is the
@@ -203,3 +223,8 @@ R10). _(owner: membrane.md; door in common/symbols/rosetta.ts)_
 arrival lambda (parameters = ingress, `FV(body) ⊆ params ∪ prelude-names`). Ports break wires by
 definition, so a wire body contains no source/sink/gensym/port-coupled mux — purity by
 construction. Replayed by γ. _(owner: PROVENANCE.md §1)_
+
+**z.pipe** — `common/scheme-zod/index.ts`'s provenance schema wrapper marking an output slot (or
+`z.dict` field / tuple element) as piped so it forwards input lineage instead of minting a fresh
+source origin (`analyzeOutputProvenance` → `"all-pipe"` or `"mixed"`, vs default `"all-source"`).
+_(owner: common/scheme-zod/index.ts; RULINGS.md R14)_

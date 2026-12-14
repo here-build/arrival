@@ -1,4 +1,4 @@
-# RULINGS — design rules R1–R12 + key taxonomy
+# RULINGS — design rules R1–R14 + key taxonomy
 
 Numbered design rules for arrival's value, provenance, and membrane layers. Code and
 tests cite them by ID ("RULINGS.md R2"); the IDs are stable anchors.
@@ -161,7 +161,8 @@ site the impl author's problem instead of the membrane's.
 A contract is the declaration of record; it freezes
 the moment it gets inside the symbol instance (`ANativeProcedure`/`ARosettaProcedure`
 ctors). The only post-factory declaration channels — `withContractFields`
-(type/emit/narrows/refPolicy) and `withCallbackRoles` (role vocabulary) — RE-MINT a new
+(type/emit/narrows/refPolicy) and `withCallbackRoles` (role vocabulary) _[withCallbackRoles
+superseded by R14: retired; only `withContractFields` remains]_ — RE-MINT a new
 instance around the same impl with a new frozen contract, with runtime whitelists
 (`ContractSealError`). The slot-kind walls also gained their runtime twin
 (`assertSlotKinds`/`ContractSlotKindError` in every factory): rosetta refuses
@@ -185,6 +186,42 @@ enclosing graph). This FLIPS the Q8a door ("a port-reaching define captured as a
 `closure{ref:define}` node, `(list src-a src-a)` two `closure{ref:port}` nodes; the builder never
 throws for a program that runs. Alias chasing (`(let ((g src-a)) (g 1))`) is a graph edge, no
 longer a LIMIT. Full contract: docs/PROVENANCE.md §1; laws: `provenance/__tests__/closure-nodes.law.test.ts`.
+
+## R14 — Schema-first provenance: `Contract.effectful`, `z.pipe(...)`, and derived `SymbolProvenanceMeta`
+
+Provenance and effect behavior are derived once at bake into `SymbolProvenanceMeta`
+(`deriveSymbolProvenanceMeta` via `assertContractAxes` in `common/symbols/_bake.ts`) directly from
+`(kind, contract.effectful, inSchema, outSchema)`, retiring the hand-authored role layer:
+
+- **Retired:** `ProvenanceRole`, `withCallbackRoles`, `declaresAccChain`,
+  `ProvenanceRoleShapeError`, and the `"transparent"` / `"loop"` symbol role values.
+- **`Contract.effectful` (default `true`):** conservative/fail-safe — every contract-bearing verb
+  is treated as effectful unless explicitly marked `effectful: false`.
+- **Output origin (`analyzeOutputProvenance` in `common/scheme-zod/index.ts`):** unannotated outputs
+  default to `"all-source"` (minting a fresh origin); wrapping an output slot (or `z.dict` field /
+  tuple element) in `z.pipe(...)` forwards input lineage instead of minting (`"all-pipe"` or
+  `"mixed"`); `output: []` yields `"void"` — and on `symbol.rosetta` with `effectful !== false`
+  derives `sink: true` (deferred under gather, whereas `effectful: false` + `output: []` is a pure
+  void verb such as `for-each`).
+- **Callable slots (`z.lambda(opts?)` / `z.procedure(..., opts?)`):** `CallableSchemaOptions` carries
+  `{ parallelizing?: boolean; outOfTime?: boolean; effectful?: boolean }` (`parallelizing` drives
+  `fan` classification, P18 tracks, and `par` framing; `outOfTime` permits post-return callback
+  invocation bounded by `RunContext` disposal; `effectful` constrains callback bodies with
+  `undefined` effect-polymorphic by default).
+- **Purity & template gates:** `ContractPurityError` (`errors.ts`) rejects bake-time
+  `effectful: false` / `z.pipe(...)` contradictions on `symbol.define` (`define-bake.ts`) and
+  callback `effectful` constraint violations (`validateCallbackEffects` in `provenance/lineage.ts`).
+  Non-pure capability `symbol.define` bodies lower via `defineFormOf` into `DefineTemplate` +
+  `template-ref` nodes (`provenance/wireframe/builder.ts`).
+- **Visualization render roles:** UI-only callback render roles (`"element-transformer"` /
+  `"control"` / `"effect"` / `"accumulator"`) are decoupled from core provenance into
+  `@here.build/arrival-execution-graph` (`packages/arrival-execution-graph/src/render-roles.ts` —
+  `EXECUTION_GRAPH_ROLE_KEY`, `executionGraphCallbackRoles`, `resolveRenderCallbackRole`).
+
+Rejected alternative: keeping a separate hand-authored `ProvenanceRole` enum + `withCallbackRoles`
+channel alongside the Zod contract — two sources of truth required `ProvenanceRoleShapeError`
+consistency checks at bake and tempted authors to under-declare effects or muddle execution
+semantics with graph-rendering roles.
 
 ## Key taxonomy — PRINCIPLES P7 corollary
 

@@ -17,7 +17,7 @@ which before writing a line.
 
 Constitutional ground: PRINCIPLES.md (P0 two-layer coherence, P11 mint-at-the-edge),
 environments.md (§HERMETIC the runtime/storage split, §MEMBRANE-SEAM the bake-side crossing this
-model's chokepoint spins, §AXES provenance-role ⊥ cache-class), membrane.md (§REGION the
+model's chokepoint spins, §AXES contract axes ⊥ cache-class), membrane.md (§REGION the
 reverse-crossing discipline that closes the burst-bypass hole), PROVENANCE.md (§4, which owns
 the SECOND meaning of "replay" — γ over frozen ingress).
 
@@ -127,15 +127,15 @@ _Enforcement sites: `run/RunContext.ts`._
 seam; `undefined` means that facility is off. A run may carry any subset — they are siblings,
 none a field of another. Six default off; **`resourcePaths` alone defaults ON** (see below).
 
-| Channel         | Facility when armed                                                    | Off (`undefined`)        |
-| --------------- | ---------------------------------------------------------------------- | ------------------------ |
-| `cache`         | membrane record/replay interception, per the mode law (§6)             | no interception          |
-| `effects`       | effect-burst gather arm — a `sink` enqueues instead of firing (§7)     | a sink fires immediately |
-| `reads`         | read-tracking + the read∩write deferral guard (§8)                     | no tracking, no guard    |
-| `notes`         | model-facing bookkeeping sink (§9)                                     | notes dropped            |
-| `display`       | host `(display …)` affordance sink (§9)                                | no display verb bound    |
-| `resourcePaths` | per-run Q/E journal + the temporal-immutability door (§12)             | no journal, no door      |
-| `emission`      | provenance records land in `{ store, payloads, regionId, coordinate }` | emission facility off    |
+| Channel         | Facility when armed                                                                                                   | Off (`undefined`)        |
+| --------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| `cache`         | membrane record/replay interception, per the mode law (§6)                                                            | no interception          |
+| `effects`       | effect-burst gather arm — a `sink` (`rosetta` + `output: []` + `effectful !== false`) enqueues instead of firing (§7) | a sink fires immediately |
+| `reads`         | read-tracking + the read∩write deferral guard (§8)                                                                    | no tracking, no guard    |
+| `notes`         | model-facing bookkeeping sink (§9)                                                                                    | notes dropped            |
+| `display`       | host `(display …)` affordance sink (§9)                                                                               | no display verb bound    |
+| `resourcePaths` | per-run Q/E journal + the temporal-immutability door (§12)                                                            | no journal, no door      |
+| `emission`      | provenance records land in `{ store, payloads, regionId, coordinate }`                                                | emission facility off    |
 
 **Run flags and the ambient holder (not channels).** `silent` (default `false`) marks a
 region-silent run — hermetic γ replay (`provenance/hermetic-env.ts`) mints with
@@ -310,20 +310,20 @@ _Enforcement sites: `run/RunContext.ts` (`RunBound`), `eval/evaluator.ts` (TICK 
 **THE single home for the record/replay table.** The mode law governs the membrane, not
 storage: `mode: "record"` is a live run (the impl fires, its result is written);
 `mode: "replay"` is a fold (a hit answers WITHOUT firing). Rows mix the two orthogonal
-axes: `cacheClass` (`view` / `pure` / undeclared) and the `sink` **provenance role**
-(there is no `cacheClass: "sink"`).
+axes: `cacheClass` (`view` / `pure` / undeclared) and a derived **`sink`** (`rosetta` +
+`output: []` + `effectful !== false` — there is no `cacheClass: "sink"`).
 
-| declaration              | record mode                                                                                  | replay mode                                                                           |
-| ------------------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `view` (cache class)     | fire, write/OVERWRITE `{value}` (a settled entry never suppresses a live fire — fresh truth) | hit → serve, never re-fire; miss → fire + write (a NEW program's novel call is fresh) |
-| `sink` (provenance role) | fire, write `{effect}` tombstone (two identical live sinks = TWO effects, always)            | tombstone hit → skip (void); miss → fire (new intent, not a repeat)                   |
-| `pure` (cache class)     | fire                                                                                         | fire — determinism from args is the CONTRACT; recovery = re-call, never stored        |
-| undeclared               | fire                                                                                         | fire — regenerateable, the SAFE default                                               |
+| declaration                                     | record mode                                                                                  | replay mode                                                                           |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `view` (cache class)                            | fire, write/OVERWRITE `{value}` (a settled entry never suppresses a live fire — fresh truth) | hit → serve, never re-fire; miss → fire + write (a NEW program's novel call is fresh) |
+| `sink` (`rosetta` + `output: []` + `effectful`) | fire, write `{effect}` tombstone (two identical live sinks = TWO effects, always)            | tombstone hit → skip (void); miss → fire (new intent, not a repeat)                   |
+| `pure` (cache class)                            | fire                                                                                         | fire — determinism from args is the CONTRACT; recovery = re-call, never stored        |
+| undeclared                                      | fire                                                                                         | fire — regenerateable, the SAFE default                                               |
 
-The cache class is an EXPLICIT declaration on the contract, never derived from the lineage role
-(environments.md §AXES: the two axes are orthogonal — `infer` is a provenance SOURCE declaring
-`cacheClass "pure"`, the standing proof). An undeclared, non-`sink` def never touches the
-serialized cache.
+The cache class is an EXPLICIT declaration on the contract, never derived from `effectful` or
+output origin (`environments.md` §AXES: the axes are orthogonal — `infer` is an
+`effectful: false` source declaring `cacheClass: "pure"`, the standing proof). An undeclared,
+non-`sink` def never touches the serialized cache.
 
 **SINGLE-FLIGHT — `view`/`pure` only, rejection evicts.** Concurrent identical penetrations
 WITHIN one run share ONE rosetta call (each invocation lives in an immutable world, so the
@@ -352,7 +352,8 @@ what read-clock; it does not judge whether replaying against a moved world is sa
 read guard, §8).
 
 **The gather condition, named ONCE here** (three files repeat the predicate): a `sink`
-penetration gathers instead of firing when it is a PRIME run —
+penetration (`rosetta` + `output: []` + `effectful !== false`) gathers instead of firing when it
+is a PRIME run —
 
 ```
 sink && effects !== undefined && cache?.mode !== "replay"
@@ -365,7 +366,7 @@ args for a confirmation manifest) and **returns `undefined`** — a third interc
 alongside plain-fire and record/replay-tombstone.
 
 **Sound because the program structurally cannot observe the deferral.** The sink's return is
-`undefined`; the void-family bake gate guarantees a `sink` verb's contract yields nothing a
+`undefined`; declaring `output: []` guarantees a `sink` verb's contract yields nothing a
 program can read, so deferring the fire past the statement changes no observable value. That is
 the bake-time proof the runtime law stands on (§10).
 
@@ -385,8 +386,10 @@ JS) that calls a sink verb must hit the burst arm, not fire inline — otherwise
 escapes gathering. This is closed by REGION SCOPE: the callable's arguments box under
 `scope.runCtx` (the invocation's LIVE context carrying `effects`), so a lambda calling a sink
 re-enters through `this.runCtx.effects` and gathers. The hazard shape and the bake-side gate
-that steers `z.value` slots to `z.procedure` (so no callable marshals under a stale scope after
-an `await`) live in membrane.md §REGION — cross-linked, not duplicated.
+that steers `z.dynamic` slots to `z.procedure` (so no callable marshals under a stale scope after
+an `await`) live in membrane.md §REGION — cross-linked, not duplicated. (If a host legitimately
+needs to invoke a callback after returning, the slot declares `z.procedure(..., { outOfTime: true })`,
+which leaves `scope.open` open until `disposeRunContext` instead of throwing `RegionEscapeError`.)
 
 _Enforcement sites: `run/effect-log.ts` (the log, `burst`, `BurstDrainError`), `run/run-cache.ts`
 (`penetrateThroughCache` — the gather condition), `common/symbols/rosetta.ts` (the chokepoint +
@@ -480,18 +483,18 @@ on BOTH being absent, not just the cache.
 **The bake-time gates the runtime law stands on.** Two properties the wrapper's runtime behavior
 assumes are PROVEN at bake, once, off the same normalized schemas:
 
-- **Sink-void** — a `sink` verb's contract yields nothing a program can read, so deferring its
-  fire (§7) is unobservable. The void-family bake gate makes the unreadable-return shape a
-  declaration fact, not a runtime hope.
+- **Sink-void** — a `sink` verb (`rosetta` + `output: []` + `effectful !== false`) yields nothing
+  a program can read, so deferring its fire (§7) is unobservable. Declaring `output: []` makes
+  the unreadable-return shape a structural contract fact, not a runtime hope.
 - **View serializability** — a `view` cache entry MUST serialize, so `assertCacheClassShape`
-  rejects at bake any `view` contract carrying a `z.lambda` arm (a callable is not a boundary
-  snapshot) or a `z.value` slot (the raw escape hatch, by definition not serializable) — on
-  BOTH vectors, because an input escape hatch breaks the cache KEY (`canonicalJson` over decoded
-  args) and an output one breaks the ENTRY. The author's way out is declaring `pure` (recovery =
-  re-call, nothing persists) or nothing.
+  rejects at bake any `view` contract carrying a `z.lambda` / `z.procedure` arm (a callable is
+  not a boundary snapshot) or a `z.schemeValue` / `z.dynamic` / `z.instance` slot (raw/opaque
+  crossings do not serialize) — on BOTH vectors, because an input slot breaks the cache KEY
+  (`canonicalJson` over decoded args) and an output one breaks the ENTRY. The author's way out
+  is declaring `pure` (recovery = re-call, nothing persists) or nothing.
 
 _Enforcement sites: `common/symbols/rosetta.ts` (the `run` wrapper), `common/symbols/_bake.ts`
-(`assertCacheClassShape`, the void-family / callable gates), `run/run-cache.ts`
+(`assertCacheClassShape`, the `output: []` (`outputOrigin === "void"`) / callable gates), `run/run-cache.ts`
 (`penetrateThroughCache`)._
 
 ## 11. TWO-REPLAYS — one word, two mechanisms
@@ -563,14 +566,15 @@ assert. Producer SHAPE (array of segment-arrays) is always enforced
 mutated later never corrupts the journal or effect-log stamps.
 
 **Three bake doors on the axis pairing (2026-08-13):** a **queries-declaring contract must
-serialize on both vectors** (`ResourcePathShapeError` — no `z.lambda`/`z.schemeValue`/
-`z.dynamic` slots; resources are pointed at by serializable id, and path producers read
-decoded args); **sink ∧ queries is a contradiction** (`ResourcePathRoleConflictError`,
-type-level twin on `CrossingContract`) — under gather a sink's impl is skipped, so a declared
-Q would journal a read for a body that never ran (sink+effects stays legal — a sink IS an
-effect); and **effects-only must be void-family** — the return of an effectful verb is
-licensed by its Q half (upsert-with-return is the hybrid shape), so a returning writer
-declares the query path or voids its output (`"effects-only-return"`, type-level twin).
+serialize on both vectors** (`ResourcePathShapeError` — no `z.lambda`/`z.procedure`/
+`z.schemeValue`/`z.dynamic`/`z.instance` slots; resources are pointed at by serializable id, and
+path producers read decoded args); **sink ∧ queries is a contradiction**
+(`ResourcePathRoleConflictError`, type-level twin on `CrossingContract`) — under gather a sink's
+impl is skipped, so a declared Q would journal a read for a body that never ran (sink+effects
+stays legal — a sink IS an effect); and **effects-only must use `output: []`** — the return of an
+effectful verb is licensed by its Q half (upsert-with-return is the hybrid shape), so a
+returning writer declares the query path or voids its output (`"effects-only-return"`,
+type-level twin).
 
 _Enforcement sites: `run/resource-paths.ts` (algebra, journal, door, `applyResourcePathCqs`),
 `common/symbols/rosetta.ts` (the chokepoint call), `run/run-cache.ts` (storage arms),
@@ -639,18 +643,22 @@ scope/capability surface — one `LexicalScope` per session, budgets per call, c
 call. It is this library API's first consumer, not a different model.
 
 **Fans: `map`/`filter`/`for-each` and their vector/string siblings are dataflow fans (P18).**
-`map`, `vector-map`, `filter` and the for-each family (`for-each`, `vector-for-each`,
-`string-for-each`) are declared `provenance: "fan"`; the callback role is `element-transformer`
-(map family), `control` (filter's predicate) or `effect` (for-each — void egress, a terminal track
-with no product wire). `string-map` runs its tracks concurrently too but is still declared `pipe`
-with an explicit `element-transformer` role. Each element's callback application is its own
-track and the tracks run concurrently (`mapImpl` / `promise_all`), so **order among a fan's tracks
-is not observable** — the text order of the elements is a serialization, not meaning. Only
-`map`/`vector-map` are length-preserving (the count-cone prune); `for-each` returns void, so it
-never is. **A failing track aborts the call (crash-stop):** the first rejection fails the call and
-`RunBound.abortCall` cancels sibling tracks still in flight, so no port is called after the run is
-already lost (law: `__tests__/evaluator-run-axis.test.ts`, "W-R1: a rejected fan track cancels its
-siblings"). Concurrent runs are checked end to end by `run/__tests__/concurrent-runs.law.test.ts`.
+`map`, `vector-map`, `string-map`, `filter`, and the for-each family (`for-each`,
+`vector-for-each`, `string-for-each`) declare `z.lambda({ parallelizing: true })` (with
+`effectful: false`, `output: [z.pipe(...)]` for the transforming maps, and `output: []` for the
+void for-each family). That `parallelizing: true` slot option drives dataflow fan classification
+(`provenanceMeta.parallelizing`); render-only callback roles (`element-transformer` for maps,
+`control` for `filter`, `effect` for `for-each`, `accumulator` for folds) are metadata/display
+concerns in `@here.build/arrival-execution-graph` (`src/render-roles.ts` via
+`executionGraphCallbackRoles` or stdlib/meta derivation), not runtime contract fields. Each
+element's callback application is its own track and the tracks run concurrently (`mapImpl` /
+`promise_all`), so **order among a fan's tracks is not observable** — the text order of the
+elements is a serialization, not meaning. Only `map`/`vector-map` are length-preserving (the
+count-cone prune); `for-each` returns void, so it never is. **A failing track aborts the call
+(crash-stop):** the first rejection fails the call and `RunBound.abortCall` cancels sibling
+tracks still in flight, so no port is called after the run is already lost (law:
+`__tests__/evaluator-run-axis.test.ts`, "W-R1: a rejected fan track cancels its siblings").
+Concurrent runs are checked end to end by `run/__tests__/concurrent-runs.law.test.ts`.
 
 **Disposal is capability-owned, deliberately unexported.** `onRunContextDispose`
 (`run/run-lifecycle.ts`) registers a teardown to fire when a `RunContext` disposes; it sits

@@ -21,10 +21,11 @@ interpreters of the same terms that must AGREE with the runtime pair), **P3** (t
 the truth — the type lens's charter), **P14** (staging done right: the lineage classifier
 is a whole future interpreter, present in the tree, gated), **P15** (the agreement law —
 the strongest suites are interpretation-agreement laws). `PROVENANCE.md` OWNS runtime
-lineage (§2 the declaration-role vocabulary the classifier reads, §7 the laws); this
-document owns only the pre-execution lens FACE of it. `environments.md §CONTRACT` (the type
-lens is the harvested-`.d.ts` reader — one of the contract's four codec-readers that must
-agree) and `§AXES` (the provenance role the classifier reads off each bound value, P7).
+lineage (§2 the schema-first provenance axes and `SymbolProvenanceMeta` the classifier reads,
+§7 the laws); this document owns only the pre-execution lens FACE of it. `environments.md §CONTRACT`
+(the type lens is the harvested-`.d.ts` reader — one of the contract's four codec-readers that must
+agree) and `§AXES` (the `effectful` and `outputOrigin` / `z.pipe` provenance axes summarized in
+`SymbolProvenanceMeta`, P7).
 `grammar.md` (the reader surface the oracle scans). The constraint-kernel contract the
 oracle implements is defined canonically in `src/oracle/contract.ts`.
 
@@ -90,8 +91,9 @@ answer is "the safe side" is fixed by what the reader would break if it tightene
    exists). A false error would abort a program that would have run.
 4. **Static lineage classifier — OVER-ATTRIBUTE THE CONE.** The `mux` cone is the
    conservative `selector ∪ arms` (the taken arm is a runtime fact); a `fan` over-attributes
-   cardinality; an undeclared op falls to `pipe`; a body that reaches a port collapses to
-   `opaque`. Every widening keeps the reported origin a SUPERSET of the true one — the
+   cardinality; an undeclared op falls to `pipe`; an unauditable black box stays `opaque`
+   (while non-pure capability `symbol.define` procedures attach `defineTemplateForm` and lower
+   to `DefineTemplate` / `template-ref` via `WireframeBuildOptions.defineFormOf`). Every widening keeps the reported origin a SUPERSET of the true one — the
    precondition `uneval`'s Galois slicing rests on. A cone that UNDER-attributed would omit
    the form that produced a value, and the re-run could not reproduce it.
 
@@ -210,16 +212,28 @@ machinery.
 ### 4.4 STATIC LINEAGE CLASSIFIER — the pre-execution cone
 
 **`classify()` reads a lineage SKELETON off surface reader Pairs BEFORE execution
-(operand-arity over non-literal operands); runtime only stamps Rosetta leaf-ids into the
+(operand-arity over non-literal operands); runtime only stamps non-piped source leaf-ids into the
 skeleton's slots.** One tree answers both the teleological `fullCone` (walk to every leaf —
 the seal's "provenance everything") and the minimal demand cones (`countCone`, `fieldCone`).
-The op's role is READ FROM THE DECLARATION — `roleOf` reads `.provenanceRole` off the
+The op's provenance metadata is READ FROM THE DECLARATION — `classifierFromEnv` reads
+`.provenanceMeta` (`SymbolProvenanceMeta`, derived from `Contract.effectful`, `z.pipe(...)`
+output schemas, and `CallableSchemaOptions` at bake in `common/symbols/_bake.ts`) off the
 env-bound callable (`provenance/lineage-classifier-from-env.ts`), never guessed from the name
-or duck-read off an ad-hoc property (P7). Special forms `classify` models by shape
-(`if`/`cond`/`let`/`begin`/`and`/`or`/`lambda`/`do`) are kept in lock-step with
-`CLASSIFIED_SPECIAL_FORMS`; forms it does not model fall through and are safe only because
-the shadow skips them as macro-heads. A `lambda` classifies to a `closure` node (shape
-visible, cone ∅ at the definition site, body reaches ports when applied) — never a `literal`.
+or duck-read off an ad-hoc property (P7). `SymbolProvenanceMeta` lowers directly to
+`LineageNode` shapes (`parallelizing` → `fan`; `sink` or `effectful && outputOrigin === "void"`
+→ `sink`; `"all-source"` or `"mixed"` → `source`; otherwise `combine()` → `pipe` / `merge`;
+recursive forms `named-let`/`do`/`while` → `binder{cycles: true}`). The retired core
+`ProvenanceRole` enum (`"transparent"`, `ProvenanceRoleShapeError`, `withCallbackRoles`,
+`declaresAccChain`) is gone; callback-slot purity constraints (`z.lambda({ effectful })`,
+`z.procedure(..., { effectful })`) are checked statically by `validateCallbackEffects` (using
+contagious `isCallableEffectful` / `isEffectfulExpr` when `effectful` is omitted) at wireframe
+build (`buildWireframe`) and replay, throwing `ContractPurityError` on mismatch, while
+capability `symbol.define` contracts are checked at bake (`bindCapabilityDefines`). Special
+forms `classify` models by shape (`if`/`cond`/`let`/`begin`/`and`/`or`/`lambda`/`do`) are
+kept in lock-step with `CLASSIFIED_SPECIAL_FORMS`; forms it does not model fall through and are
+safe only because the shadow skips them as macro-heads. A `lambda` classifies to a `closure`
+node (shape visible, cone ∅ at the definition site, body reaches ports when applied) — never a
+`literal`.
 
 **This section owns only the pre-execution LENS FACE. `PROVENANCE.md` owns runtime
 lineage** — the eager stamp, the trace-tap, the region/track/wire graph, γ-replay. The
@@ -227,11 +241,11 @@ classifier is a whole future interpreter, present in the tree and gated (P14) by
 ledger: its `fullCone` is proven directly against the eager stamp (the old shadow-mode
 `irLineage` flag and `provenance/lineage-shadow.ts` are retired — `provOf`
 now lives in `provenance/lineage.ts` itself and the golden-prov/checkpoint/conservation law
-suites read it straight), the graph-layer node kinds (`sink`, `transparent`, `binder`) are
-reachable by `classify` but wired to no live declaration yet. Cross-link, don't
-duplicate: the runtime provenance machinery is `PROVENANCE.md`'s.
+suites read it straight). Cross-link, don't duplicate: the runtime provenance machinery is
+`PROVENANCE.md`'s.
 
 **Enforcement sites:** `provenance/lineage.ts`, `provenance/lineage-classifier-from-env.ts`,
+`provenance/wireframe/builder.ts`, `common/symbols/_bake.ts`, `common/symbols/define-bake.ts`,
 `provenance/__tests__/lineage-checkpoint.test.ts`.
 
 ---

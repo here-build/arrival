@@ -23,8 +23,9 @@ representation authority), **P9** (conversions are one-way unless a round-trip i
 promised), **P11** (mint at the edge). This document is the _map of the machine that
 implements those laws_; it links each and elaborates the mechanism, never restating
 the law text. Also `RULINGS.md` **R1** (uniform plain-JS exit, two-tier API) and
-**R9** (lazy egress proxies); `PROVENANCE.md` (the provenance-role vocabulary a
-crossing stamps with); and `environments.md §MEMBRANE-SEAM`, whose pointer-level summary
+**R9** (lazy egress proxies); `PROVENANCE.md` (the schema-first provenance axes —
+`effectful`, `z.pipe(...)`, and `output: []` — a crossing stamps with); and
+`environments.md §MEMBRANE-SEAM`, whose pointer-level summary
 of the bake-side seam this document is the destination for — the bake contract
 (§CONTRACT) and the provenance/cache axes (§AXES) stay there; the membrane internals
 they defer to (proxies, region discipline, egress projection) are here.
@@ -185,14 +186,14 @@ at the boundary.
 symbol and a host `bigint` have no lens at all and door (§INBOUND).
 
 **The freeze contract, stated once.** A borrowed source is frozen
-(`Object.freeze`) on the _first Scheme read_ of its wrapper, so a `pure` rosetta — one
-that declares it only transforms its inputs and forwards their provenance — _physically
-cannot_ mutate what it borrowed: prevention by construction. The freeze is idempotent
-and lazy (a borrowed array's whole contract is that `.length` and `toJS` never
-touch elements, so an eager scan would pay the cost the class exists to avoid), and
-unconditional — there is no per-run opt-out. The contract has one home here; its code
-sites are pointers: `AJSArray.freezeSource`, `AJSObject.freezeSource`, and
-the baked `symbol.rosetta` provenance-role gate (`provenance === "pipe"`).
+(`Object.freeze`) on the _first Scheme read_ of its wrapper, so a pure pipe rosetta —
+one that declares `effectful: false` and `z.pipe(...)` on its outputs (`outputOrigin ===
+"all-pipe" && !effectful`) — _physically cannot_ mutate what it borrowed: prevention by
+construction. The freeze is idempotent and lazy (a borrowed array's whole contract is that
+`.length` and `toJS` never touch elements, so an eager scan would pay the cost the class
+exists to avoid), and unconditional — there is no per-run opt-out. The contract has one
+home here; its code sites are pointers: `AJSArray.freezeSource`, `AJSObject.freezeSource`,
+and the baked `symbol.rosetta` purity/piping contract (`effectful: false` + `z.pipe(...)`).
 
 **Enforcement sites:** `membrane/boxing.ts`, `membrane/rosetta.ts`,
 `membrane/AJSArray.ts`, `membrane/AJSObject.ts`.
@@ -376,7 +377,7 @@ no reader hunts them:
 - `membrane/rosetta.ts` **hands the pinned scope's cache in** (`egressAValue`) and keys
   the callable wrapper (`callableToHostFn`, by `EgressMode`);
 - `common/scheme-zod/` keys the _typed_ callable wrapper (`z.procedure`, by
-  `"typed"`) into the same scope cache.
+  `"typed"`, or `"typed:oot"` when `{ outOfTime: true }` is set) into the same scope cache.
 
 Why scope-bound and not (box, mode)-forever: a forever cache would resurrect a proxy
 pinned to a CLOSED (or DETACHED) scope for a _later_ invocation — a spurious escape door
@@ -468,14 +469,21 @@ scope it was minted against). Four functions operate it:
   wrappers are minted;
 - `closeRegionScope` — called when the exporting invocation settles (rule 2).
 
-They enforce **two teaching doors** and two non-door rules: `RegionEscapeError` (rule 1
-— a call _after_ the exporting invocation returned; the wrapper closed over a scope now
-flagged `open: false`), `RegionIncompleteError` (rule 2 — the invocation returns with
-reverse calls still in flight), plus in-flight `pending` tracking (rule 3) and an
-abort-signal race derived from the run (rule 4). `reconstructRegionScope` is the
-recovery twin: on a DO wake it re-derives `pending` and the next track ordinal by
-folding the durable stream, so a crash that left a track open honestly throws the
-incomplete door rather than reporting a clean close.
+They enforce **two teaching doors** and two non-door rules, plus `outOfTime` relaxation
+and disposal bounds: `RegionEscapeError` (rule 1 — a call _after_ the exporting
+invocation returned when the slot did not declare `CallableSchemaOptions.outOfTime: true`;
+the wrapper closed over a scope now flagged `open: false`), `RegionIncompleteError` (rule 2
+— the invocation returns with non-`outOfTime` reverse calls still in flight, tracked by
+`scopedPending > 0`), plus total in-flight `pending` tracking (rule 3) and an abort-signal
+race derived from the run (rule 4). When a callable slot declares `CallableSchemaOptions.outOfTime: true`
+(passed via `z.lambda({ outOfTime: true })` / `z.procedure(..., { outOfTime: true })` or
+`openRegionScope` / `reconstructRegionScope`), `withRegionCall` increments `pending` without
+incrementing `scopedPending` and permits post-return callback calls after `scope.open` flips
+`false`, while remaining enclosed by `RunContext` and failing with `RunDisposedError` once
+`disposeRunContext(runCtx)` runs. `reconstructRegionScope` is the recovery twin: on a DO wake
+it re-derives `pending` (and `scopedPending` when `outOfTime !== true`) and the next track
+ordinal by folding the durable stream, so a crash that left a non-`outOfTime` track open
+honestly throws the incomplete door rather than reporting a clean close.
 
 **Args mint under the enclosing runCtx, never `CONSTANT_CTX`.** A reverse call's
 arguments box under `scope.runCtx` — the invocation's LIVE context, the same handle
@@ -503,7 +511,8 @@ through the same scope under the same family gets back the same host function
 symbol never share a wrapper. The cache is two-level (`WrapperKey`): two independent
 factories build over it — `callableToHostFn` (the untyped passthrough, keyed by
 `EgressMode` since its projection varies with `RosettaOptions`) and `z.procedure`'s
-typed decode (keyed `"typed"`). The pre-split single key let whichever family crossed a
+typed decode (keyed `"typed"` or `"typed:oot"` when `{ outOfTime: true }` is set on the slot).
+The pre-split single key let whichever family crossed a
 callable _first_ serve its wrapper to the other — the same defect class the
 (box, mode, scope) container law fixes, one level down.
 
@@ -522,14 +531,13 @@ vector every other bake gate reads; a lambda-free verb — the overwhelming majo
 mints no scope, touches no wrapper cache, pays zero cost. (`environments.md §MEMBRANE-SEAM`
 carries the bake-side framing; the runtime discipline is here.)
 
-**The shallow-container gap.** `buildDynamicSlotCheck`'s slot scan
-(`common/symbols/rosetta.ts`'s `dynamicSlotPositions`) is SHALLOW ONLY: a bare `z.dynamic`
-nested inside a container schema (`z.list(z.dynamic)`) is not slot-checked, because a
-container carrying a REAL element codec unwraps at its OWN decode and a bare
-`z.dynamic`-of-container never reaches this scan at all. This is a known gap, not a silent
-one — the scan's own comment names it — pending recursion into `dynamicSlotPositions` to
-walk container element schemas; until then, a `z.dynamic` callable arriving inside a
-container is undetected by this door (audit D2).
+**Recursive `z.dynamic` slot inspection.** `buildDynamicSlotCheck`'s slot scan
+(`common/symbols/rosetta.ts`'s `dynamicSlotPositions` via `hasDynSchema` /
+`findNestedNamed`) recurses through containers (`z.list`, `z.vector`, `z.dict`,
+`z.tuple`, etc.), unions, optionals, and codecs — not just top-level slots — and
+`checkAtSchema` walks decoded runtime values along matching sub-schemas (skipping sibling
+`z.procedure` arms in unions), so a bare callable nested inside a container or optional
+`z.dynamic` slot is caught by the same teaching door.
 
 **Enforcement sites:** `membrane/region-scope.ts`, `membrane/rosetta.ts`,
 `common/scheme-zod/`, `common/symbols/rosetta.ts`.
@@ -542,15 +550,15 @@ Every membrane door refuses a violation at the moment of crossing (P5), with a m
 that teaches — never tolerated inward to fail three calls later as a weird problem. The
 doors, by crossing:
 
-| Door                                            | Fires when                                                                                                                                                                                         | Class                                         |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| Redundant crossing (strict one-way)             | a raw JS value reaches `toJS` — the caller is confused about which side it stands on                                                                                                               | `RedundantCrossingError`                      |
-| Unrecognized (P5 terminal)                      | `toJS` reaches a boxed shape with no `arrival/toJS` branch — a silent return would leak internal representation                                                                                    | `UnrecognizedCrossingError`                   |
-| Async                                           | a _bare_ `Promise` reaches `jsToScheme` directly (every sanctioned path settles first; a Promise inside a structure settles lazily)                                                                | `AsyncCrossingError`                          |
-| No lens (the binary membrane, §INBOUND phase 3) | a unique JS symbol, or an unbranded/exotic class instance, has no defined crossing into the algebra — names its cure (register the symbol; brand the class `@arrival.private`, or hand plain data) | `NoLensError`                                 |
-| Region escape / incomplete                      | a reverse lambda outlives its invocation, or an invocation returns with calls in flight (§REGION)                                                                                                  | `RegionEscapeError` / `RegionIncompleteError` |
-| Raw crossing                                    | a raw JS scalar surfaces on an env read — a writer bypassed the storage membrane (`environments.md §HERMETIC`)                                                                                     | `RawCrossingError`                            |
-| `z.dynamic` callable                            | a callable crosses a `z.dynamic` slot (§REGION)                                                                                                                                                    | teaching throw                                |
+| Door                                            | Fires when                                                                                                                                                                                             | Class                                                              |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Redundant crossing (strict one-way)             | a raw JS value reaches `toJS` — the caller is confused about which side it stands on                                                                                                                   | `RedundantCrossingError`                                           |
+| Unrecognized (P5 terminal)                      | `toJS` reaches a boxed shape with no `arrival/toJS` branch — a silent return would leak internal representation                                                                                        | `UnrecognizedCrossingError`                                        |
+| Async                                           | a _bare_ `Promise` reaches `jsToScheme` directly (every sanctioned path settles first; a Promise inside a structure settles lazily)                                                                    | `AsyncCrossingError`                                               |
+| No lens (the binary membrane, §INBOUND phase 3) | a unique JS symbol, or an unbranded/exotic class instance, has no defined crossing into the algebra — names its cure (register the symbol; brand the class `@arrival.private`, or hand plain data)     | `NoLensError`                                                      |
+| Region escape / incomplete / disposed           | a reverse lambda outlives its invocation (without `outOfTime: true`), an invocation returns with non-`outOfTime` calls in flight, or an `outOfTime` callback fires after `disposeRunContext` (§REGION) | `RegionEscapeError` / `RegionIncompleteError` / `RunDisposedError` |
+| Raw crossing                                    | a raw JS scalar surfaces on an env read — a writer bypassed the storage membrane (`environments.md §HERMETIC`)                                                                                         | `RawCrossingError`                                                 |
+| `z.dynamic` callable                            | a callable crosses a `z.dynamic` slot (§REGION)                                                                                                                                                        | teaching throw                                                     |
 
 **Error-to-host is a crossing, not a door.** An `R7RSError` produced _as a value_
 (a guard's `else` returning it, `raise-continuable` resuming with it) exits as a
@@ -601,25 +609,32 @@ than growing a second boxing path; and replay's `boxPayload` (`provenance/replay
 boxes a frozen payload with the SAME `jsToScheme`, so a value materialized at replay is
 built by the identical membrane, not a divergent one. One idiom, not a second.
 
-**Source mints, pipe forwards — at the crossing** (P11, elaborated in
-`environments.md §MEMBRANE-SEAM` for the bake side): a `source`-role rosetta mints a fresh
-provenance point off the invocation; a `pipe`-role rosetta forwards the input-provenance
-union and mints nothing. With no invocation in ctx (a direct-JS call, no evaluator
-frame) a source falls back to the input union. The forward-vs-mint choice is the
-load-bearing one — a `pipe` that minted would fabricate an origin (the seal-laundering
-class of bug).
+**Non-piped outputs mint, `z.pipe(...)` with `effectful: false` forwards — at the crossing**
+(P11, elaborated in `environments.md §MEMBRANE-SEAM` for the bake side): when a rosetta
+contract produces non-piped output (`outputOrigin === "all-source"` or `"mixed"`, or
+`effectful: true`), the crossing mints a fresh provenance point off the invocation (under
+`"mixed"`, `z.pipe(...)`-wrapped slots or `z.dict` fields forward input provenance while
+unpiped ones receive the minted origin; `output: []` returns `#void`). When
+`outputOrigin === "all-pipe" && !effectful` (`forwards: true`), it forwards the
+input-provenance union and mints nothing. With no invocation in ctx (a direct-JS call, no
+evaluator frame) a source falls back to the input union. The forward-vs-mint choice is the
+load-bearing one — a pure pipe (`effectful: false` + `z.pipe(...)`) that minted would
+fabricate an origin (the seal-laundering class of bug).
 
 **Enforcement sites:** `membrane/rosetta.ts`, `common/symbols/rosetta.ts`,
 `provenance/replay.ts`.
 
 ---
 
-## NOT-A-CROSSING — three things that look like the membrane but are not
+## NOT-A-CROSSING — two things that look like the membrane but are not
 
-Three mechanisms sit near the membrane and must be kept off it:
+Two mechanisms sit near the membrane and must be kept off it (and note that container
+transparency — `APair`, `AVector`, and `AJSArray` threading element provenance without
+creating a symbol-level crossing role — belongs to containers, not a retired `"transparent"`
+symbol role):
 
-1. **Spine adoption is an in-plane representation choice.** Projecting a borrowed
-   `AJSArray` onto its list spine (`AJSArrayList` via `adoptSpine`) is `AValue` in,
+1. **Spine adoption is an in-plane representation choice.** Projecting a borrowed JS array
+   onto its list spine (`AJSArrayList` via `adoptSpine`) is `AValue` in,
    `AValue` out — the SAME backing store, the SAME provenance, O(1). A boxed `AVector`
    on the same slot is a shallow pair copy of already-boxed elements (empty → `nil`) —
    not an `AJSArrayList` view, whose owner protocol boxes raw JS and would trip
@@ -631,14 +646,7 @@ Three mechanisms sit near the membrane and must be kept off it:
    copy on every call and discarded it while the raw array sailed through and hung
    the body. Adoption is a chart choice on the Scheme plane, not a crossing.
 
-2. **`transparent` is a provenance-transparent role, not a stamped crossing.** In the
-   provenance-role vocabulary (`PROVENANCE.md §2`), `transparent` names a membrane
-   crossing that neither MINTS nor STAMPS — cone-identical to `pipe`, "dedented" so the
-   box layer treats it as pass-through. No declaration marks it today (a graph-layer
-   target, unreachable in the live classifier); it is listed here so a reader does not
-   mistake the _word_ "crossing" in its definition for a provenance-bearing event.
-
-3. **The terminology fence: "egress" means two unrelated things.** In _this_ document
+2. **The terminology fence: "egress" means two unrelated things.** In _this_ document
    "egress" is the membrane's Scheme → JS exit. In `provenance/*` "egress" is the
    provenance-GRAPH concept — a region/track/wire's _output port_ (`egress(Tᵢ)`,
    `graph.egress`, "a sink is a port with no egress wire", `cone(egress)`). They are
@@ -647,5 +655,4 @@ Three mechanisms sit near the membrane and must be kept off it:
    membrane exit with a region port.
 
 **Enforcement sites:** `membrane/adopt-spine.ts`, `values/primitives/APair.ts`
-(`AJSArrayList`), `provenance/lineage.ts` / `provenance/prelude.ts` (the `transparent`
-role), `provenance/gamma.ts` / `provenance/replay.ts` (the graph-`egress` concept).
+(`AJSArrayList`), `provenance/gamma.ts` / `provenance/replay.ts` (the graph-`egress` concept).

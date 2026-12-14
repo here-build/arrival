@@ -17,8 +17,8 @@ sidebar:
 ## План содержания
 
 - Входные и выходные кодеки — исполняемый контракт.
-- source, pipe и sink; остальные роли вынести в reference.
-- Независимость provenance role и cacheClass.
+- Вывод provenance из осей контракта: `effectful` (по умолчанию `true`), `z.pipe(...)` и `output: []` (`source` / `pipe` / `mixed` / `void`-`sink`); опции коллбэков на `z.lambda` / `z.procedure` (`parallelizing`, `outOfTime`, `effectful`).
+- Независимость осей provenance (`SymbolProvenanceMeta`) и `cacheClass`.
 - queries/effects и требования к сериализуемости.
 - Возвращающий значение эффект не объявлять void sink.
 - Типы и метаданные для tooling выводятся из деклараций там, где поддержаны.

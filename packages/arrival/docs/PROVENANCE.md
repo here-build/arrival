@@ -133,44 +133,29 @@ decisions.
 
 ## 2. Declaration vocabulary
 
-**CHOSEN — one declared `provenance` role per symbol declaration**, data in string key
-space (P7): `pipe` (default for native/sequence/tagless kinds) · `fan` · `source`
-(default for rosetta) · `sink` · `transparent` · `loop` · `opaque`.
+**CHOSEN — schema-first provenance derived from two orthogonal contract axes** (`common/symbols/_bake.ts`, `common/scheme-zod/index.ts`), superseding the retired 7-role `ProvenanceRole` enum:
 
-- EXCLUDED: the two ad-hoc booleans `fanout?`/`pure?` (degenerate two-word fragment of
-  this vocabulary; each had exactly two readers).
-- EXCLUDED: heuristic classification (`isRosettaIn`, `.fanout` stamped on bound
-  functions for duck-reading) — the key-taxonomy violation the P7 corollary exists to
-  kill; every static interpreter reads the declared field.
-- EXCLUDED: `opaque` as a citizen — it is a quarantined escape hatch; corpus count is a
-  shrink-only drift alarm baselined after span propagation (span propagation changes what
-  counts as opaque).
+1. **`Contract.effectful?: boolean`** — defaults to `true` (conservative/fail-safe: every verb is treated as effectful unless explicitly marked `effectful: false`, as pure/read-only verbs do).
+2. **Output origin (`OutputOrigin`)** — outputs default to `source` (genesis) across `rosetta`, `native`, `sequence`, and callable `define` contracts; the `z.pipe(schema)` combinator marks an output slot or `z.dict(shape)` field as piped (`analyzeOutputProvenance` produces `OutputProvenanceAnalysis` with `origin: "all-source" | "all-pipe" | "mixed" | "void"`). `output: []` is `"void"`; `rosetta` + `output: []` + `effectful !== false` is a deferred `sink` (`EffectLog`), whereas `effectful: false` + `output: []` is a pure void (e.g. `for-each`, not skipped in gather).
 
-**CHOSEN — declaration kinds LOWER 1:1 to graph node kinds** (one vocabulary, two
-layers): `loop` lowers to `binder{cycles}`; `sink`/`transparent` are declaration-layer
-facts lowering to graph shapes (a sink is a port with no egress wire; a transparent is a
-membrane crossing that neither mints nor stamps — dedent).
+At bake (`assertContractAxes` / `deriveSymbolProvenanceMeta` in `common/symbols/_bake.ts`), every contract-bearing symbol stamps **`SymbolProvenanceMeta`**: `{ effectful, outputOrigin, sink, callables, parallelizing, outOfTime }` onto the bound procedure (`ANativeProcedure.provenanceMeta` / `ARosettaProcedure.provenanceMeta`); contract-less `tagless` / `taglessGuard` symbols and constant `define`s stamp `PURE_PIPE_META`. Contour procedures (`symbol.native` / `symbol.sequence`) with `effectful` or non-piped (`"all-source"` / `"mixed"`) output share `wrapContourImpl` (`common/symbols/native-source.ts`) for playback, minting, and emission.
 
-- EXCLUDED: two parallel vocabularies (vocabulary-v2 kinds vs wireframe node kinds were
-  two design passes over one graph).
+- EXCLUDED (retired from core `@here.build/arrival`): the 7-role `ProvenanceRole` enum (`pipe` · `fan` · `source` · `sink` · `transparent` · `loop` · `opaque`), `ProvenanceRoleShapeError`, `"transparent"` kind/role, `"loop"` on `closure.ref.role`, and the earlier ad-hoc `fanout?`/`pure?` booleans — hand-authored role enums drifted from contracts and duplicated facts already encoded by `effectful` and output schemas.
+- EXCLUDED: heuristic classification (`isRosettaIn`, `.fanout` stamped on bound functions for duck-reading) — the key-taxonomy violation P7 forbids; static interpreters (`provenance/lineage-classifier-from-env.ts` `classifierFromEnv`) read `.provenanceMeta` off env-bound callables only.
+- EXCLUDED: `opaque` as a declaration citizen — it remains only as a quarantined classifier/wireframe escape hatch (`countOpaqueNodes` corpus count is a shrink-only drift alarm). Capability `symbol.define` procedures must declare honest contracts (checked at capability bake in `common/symbols/define-bake.ts` `bindCapabilityDefines`, throwing `ContractPurityError` when `effectful: false` reaches an effectful symbol or `all-pipe` reaches a port/effectful symbol); effectful or port-reaching capability defines attach `defineTemplateForm` on `ANativeProcedure` and compile to `DefineTemplate` / `template-ref` (via `WireframeBuildOptions.defineFormOf` in `provenance/wireframe/builder.ts`) instead of `"opaque"`.
 
-**CHOSEN — callback roles extracted from the contract** (z.lambda position + return
-shape), with declaration override only where the contract underdetermines:
-**element-transformer** · **control** · **effect** · **accumulator**.
+**CHOSEN — `SymbolProvenanceMeta` LOWERS directly to wireframe and classifier node shapes:** `parallelizing: true` (when any callable slot sets it) lowers to `fan`; `sink` (or `effectful && outputOrigin === "void"`) lowers to `sink`; `"all-source"` or `"mixed"` lowers to `source`; `!effectful && outputOrigin === "all-pipe"` without callable flags stays `pipe` / wire material; recursive forms (`named-let`/`do`/`while`) lower to `binder{cycles: true}`.
 
-- EXCLUDED (for now): the selector/decision split inside `control` and the second cone
-  color it implies — one control role and ONE cone color until a product query needs
-  "why sorted this way" separately from "where did element k come from". DEFERRED, not
-  dead: the wires are distinct in the graph; splitting later is additive. Scope bound
-  when it lands: a runtime trace only has the taken path, so any second cone color is
-  typed edges on the taken path — the full semiring `how` (the branch NOT taken, the
-  `+` alternatives) is unrecoverable in principle, an approximation by construction.
-- Clarification: struct-fact wires are value wires carrying a fact TAG, not a second
-  edge species; "color" names the query traversal, of which there is one.
-- LIMIT — the drift alarm catches CONTRADICTIONS, not lies: a JS body that fans while
-  declared `pipe` is consistent-but-wrong; contract shape cannot see JS bodies, and
-  arrange-vs-membership is semantic. Mitigation is the agreement law (§7) plus the
-  extended generator corpus, not the alarm.
+**CHOSEN — callable slot options (`CallableSchemaOptions` on `z.lambda(opts?)` and `z.procedure(..., opts?)`) replace core `CallbackRole` / `CallbackRoles` / `withCallbackRoles` / `declaresAccChain`:**
+
+- `CallableSchemaOptions` (`{ parallelizing?: boolean; outOfTime?: boolean; effectful?: boolean }`, extracted into `CallableSlotMeta` by `extractCallableSlots` in `common/scheme-zod/index.ts`).
+- Absent `effectful` gives contagious effect polymorphism (`isCallableEffectful` / `isEffectfulExpr` in `provenance/lineage.ts`). Explicit `effectful: false | true` is validated statically at wireframe build and replay (`validateCallbackEffects` in `provenance/lineage.ts`, invoked by `buildWireframe` in `provenance/wireframe/builder.ts` and `replayProgramWithPlayback` / `resumeExec` in `provenance/replay.ts`), throwing `ContractPurityError` on mismatch (e.g. an effectful callback passed to `sort`'s `z.lambda({ effectful: false })` comparator).
+- `outOfTime: true` permits callback invocation after the host symbol returns, relaxing I4 region-exit enforcement (`closeRegionScope` in `membrane/region-scope.ts`) while still bounded by `RunContext` disposal (`isRunContextDisposed` / `RunDisposedError` in `withRegionCall`).
+- **Render-only callback roles** (`CallbackRole = "element-transformer" | "control" | "effect" | "accumulator"`) live exclusively in `@here.build/arrival-execution-graph/src/render-roles.ts` (`EXECUTION_GRAPH_ROLE_KEY`, `executionGraphCallbackRoles`, `resolveRenderCallbackRole`), derived from `SymbolProvenanceMeta` with optional `contract.metadata` override and stdlib defaults — retired from core `@here.build/arrival`.
+
+- EXCLUDED (for now): the selector/decision split inside render `control` callbacks and the second cone color it implies — one control role and ONE cone color until a product query needs "why sorted this way" separately from "where did element k come from". DEFERRED, not dead: the wires are distinct in the graph; splitting later is additive. Scope bound when it lands: a runtime trace only has the taken path, so any second cone color is typed edges on the taken path — the full semiring `how` (the branch NOT taken, the `+` alternatives) is unrecoverable in principle, an approximation by construction.
+- Clarification: struct-fact wires are value wires carrying a fact TAG, not a second edge species; "color" names the query traversal, of which there is one.
+- LIMIT — the schema contract checks contradictions, not arbitrary JS lies: a JS body that fans or performs hidden effects while declared `effectful: false` + `z.pipe` is consistent-but-wrong at the schema layer (capability `symbol.define` bodies _are_ checked statically against `ContractPurityError` at bake). Mitigation for JS bodies is the agreement law (§7) plus the extended generator corpus.
 
 **CHOSEN — container structural facts**: per TERM, once (P8 — a per-carrier matrix
 would re-legalize divergence): `{groupingFact, lengthFact}` with verbs **PROXIED**
@@ -207,9 +192,8 @@ re-raises it (a scheme `guard` — in-γ, or the driver around a guard body's in
 EXCLUDED: dropping rejections ("a rejected crossing mints nothing") — a guard clause taken because
 a port threw would be unreplayable. Validation/abort errors are not crossings and mint nothing.
 
-**CHOSEN — composition operator comes from the host role:**
-parallel (element/control) · chained (accumulator — `egress(Tᵢ) → ingress(Tᵢ₊₁)` is the
-ONLY sanctioned inter-track edge) · terminal (effect — no egress).
+**CHOSEN — composition operator comes from the host semantics:**
+parallel (`parallelizing: true` fans) · chained (sequential accumulators such as `reduce` — `egress(Tᵢ) → ingress(Tᵢ₊₁)` is the ONLY sanctioned inter-track edge) · terminal (`output: []` / effect — no egress). Render-only callback role labels (`"element-transformer" | "control" | "effect" | "accumulator"`) live in `@here.build/arrival-execution-graph/src/render-roles.ts`.
 
 **Invariants (normative statements):**
 
@@ -226,7 +210,9 @@ ONLY sanctioned inter-track edge) · terminal (effect — no egress).
   without which drill-in on a sort is honestly non-replayable-in-order.
 - **I4 — completion**: started = completed at region close, throwing door. A promise
   egress keeps its track PENDING until settled; region close with unsettled egress
-  throws the incomplete door.
+  throws the incomplete door (`RegionIncompleteError`), unless the callable slot declared
+  `CallableSchemaOptions.outOfTime: true` (relaxes I4 exit enforcement in `closeRegionScope`
+  while remaining bounded by `RunContext` disposal via `RunDisposedError`).
 - **I5 — exterior collapse**: a region is ONE node from `G`. LIMIT: structured egress
   (one value, several interior cones) — field-demand at a region boundary answers by
   replay, not by records; region field-ports DEFERRED until a workload demands them.
@@ -502,7 +488,7 @@ stratum-1 question with stratum-3 material; that is why they go unused.
 | port completeness                   | every mint/decision/instantiation/ingress exactly once PER RECORD ID, idempotent under request retry/re-emission                                                                                                         |
 | track containment (stamp)           | I1 over stamp sets vs oracle                                                                                                                                                                                             |
 | track containment (replay)          | I1 under replay                                                                                                                                                                                                          |
-| track separation                    | zero inter-track edges except declared acc chain                                                                                                                                                                         |
+| track separation                    | zero inter-track edges except sequential accumulator chaining (e.g. `reduce`)                                                                                                                                            |
 | stream fold + monotonicity          | fold(events) = final region state; completed ≤ started monotone, over emission orders; the SAME fold reconstructs region state on DO wake — the law is the recovery mechanism                                            |
 | pure-mux derivation                 | γ over frozen ingress rederives every collapsed mux decision; ground truth = the eager oracle's recorded arm choices on the agreement corpus (the mux-collapse rule's soundness, §1)                                     |
 | effect-track replay-between-records | pure stretches applied, recorded port events interleaved verbatim (§4 CHOSEN)                                                                                                                                            |
@@ -526,6 +512,127 @@ explanation; their Galois framing imported, scoped per §1). Novelty claim: the 
 purity-licensed collapse + demand-lattice value cones + construction-enforced track
 isolation + progress as a pure monotone fold over the same minimal stream that answers
 post-hoc "why" — no single line has the compound.
+
+## 9. Host recipes (zero-trace pipeline, durable resume, stdlib deps)
+
+### Zero-trace pipeline (`SigmaStore` + `ResultHandle.fromSigma` + `groundingVerdictFromSigma`)
+
+Production runs omit `EvalTrace` and emit coordinate records directly into `SigmaStore`:
+
+```ts
+import { disposeRunContext, execState, toJS } from "@here.build/arrival";
+import {
+  buildWireframe,
+  defaultWireframeBuildOptions,
+  flushEmission,
+  parseProgram,
+  SigmaStore,
+} from "@here.build/arrival/provenance";
+import { ResultHandle } from "@here.build/arrival-provenance/reflect";
+import { groundingVerdictFromSigma } from "@here.build/arrival-provenance/verdict";
+
+const sourceName = "main.scm";
+const program = await parseProgram(source, { source: sourceName });
+const wfOpts = await defaultWireframeBuildOptions({ basePacks });
+const wf = buildWireframe(program.forms, wfOpts);
+
+const sigma = new SigmaStore();
+const emission = sigma.emissionFor(
+  regionId,
+  { templateHash: "run-v1", ordinalPath: [0], regionEpoch: "e0" },
+  wf.closureSites,
+);
+
+const state = await execState(source, {
+  program,
+  capabilities: basePacks,
+  emission,
+  eagerStamps: true,
+});
+await flushEmission(emission);
+await disposeRunContext(state.runCtx);
+
+const boxed = state.values.at(-1);
+// For pre-run static topology without Sigma records, use `buildPlan` + `attachDataflow` from `@here.build/arrival-execution-graph`;
+// post-run `wireframeToFlowGraph(wf, mints)` materializes fired nodes/edges from `SigmaMintEntry[]`.
+const handle = ResultHandle.fromSigma({
+  value: toJS(boxed),
+  sigma,
+  regionId,
+  source,
+  sourceName,
+  basePacks,
+  eagerStamps: true,
+  capabilities: { boxedValue: boxed },
+});
+const verdict = await groundingVerdictFromSigma({
+  result: boxed,
+  sigma,
+  regionId,
+  source,
+  forms: program.forms,
+});
+```
+
+### Durable resume & deferred sinks
+
+- **Resume (`resumeExec`) & deferred sinks (`MemoryEffectLog` + `burst`):**
+
+  ```ts
+  import { ReplayDivergenceError } from "@here.build/arrival";
+  import { burst, foldRegionStream, MemoryEffectLog, resumeExec, SigmaStore } from "@here.build/arrival/provenance";
+
+  const effectLog = new MemoryEffectLog();
+  try {
+    // Without `cache`, recorded deferred sinks re-enqueue into `effects` for `burst` (re-drain after crash).
+    // Passing `cache: sigma.asRunCache("replay")` suppresses sinks that already left an "effect" tombstone in `argsIndex`.
+    const res = await resumeExec({
+      source,
+      sourceName,
+      sigma,
+      regionId,
+      capabilities,
+      retryRaised: true, // re-run previously raised crossings; false replays stored errors
+      effects: effectLog,
+    });
+    await burst(effectLog, async (entry) => {
+      // execute deferred void sink entry.verbName with entry.decodedArgs
+    });
+  } catch (err) {
+    if (err instanceof ReplayDivergenceError) {
+      // argsHash or crossing mismatch against recorded history; uncatchable by Scheme `guard`
+    }
+    throw err;
+  }
+  ```
+
+- **Snapshot persistence & stream fold:**
+  ```ts
+  const snapshot = await sigma.exportSnapshot(); // JSON-serializable (regions, payloads, checkpoints, argsIndex)
+  const restored = await SigmaStore.fromSnapshot(snapshot);
+  const regionState = foldRegionStream(await restored.provenance.readStream(regionId));
+  ```
+
+### Stdlib `deps` for `symbol.define`
+
+`symbol.define` bodies are free-variable checked at capability bake (`DefineLocalityError`). Bodies that use Scheme stdlib procedures beyond special forms and `c[ad]+r` must list `stdlibCapabilities` in `deps`:
+
+```ts
+import { EnvCapability } from "@here.build/arrival";
+import { stdlibCapabilities } from "@here.build/arrival/capabilities";
+
+export const domainCap = EnvCapability.define("domain/pack", {
+  deps: [...stdlibCapabilities],
+  symbols: (symbol, z) => ({
+    // Declare pure derived helpers explicitly (`effectful: false`, `z.pipe(...)`);
+    // omitting them defaults `symbol.define` to `effectful: true` / `all-source`.
+    "enrich-item": symbol.define`enrich-item: formats an item`(
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
+      `(lambda (s) (string-append "item:" s))`,
+    ),
+  }),
+});
+```
 
 ## Appendix A — the 1000-SLOC budget (normative numbers for the budget gate)
 

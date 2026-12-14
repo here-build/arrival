@@ -238,11 +238,12 @@ empty" reasoning; fixing a drop by blessing it.
 Provenance points are created ONLY at membrane crossings (a rosetta source, an infer call, a
 borrowed value's entry) — the box layer's inputs are the boundary's events. Pure interior
 computation propagates and unions; it never mints, and a pure op consuming one source twice
-still carries exactly that source. `pure: true` is a provenance CONTRACT, not an optimization
-hint.
+still carries exactly that source. `effectful: false` with `z.pipe(...)` output is a provenance
+CONTRACT, not an optimization hint.
 _Revealed by:_ (the healthy half of the audit — golden-prov enforces this correctly; kept as
 a principle because everything else leans on it.)
-_Forbids:_ interior ops minting "fresh" lineage; sources declared pure to skip stamping cost.
+_Forbids:_ interior ops minting "fresh" lineage; sources marked `effectful: false` / `z.pipe(...)`
+to skip stamping cost.
 
 **P12. Tracing is core, not equipment — the trace is the second interpreter's OUTPUT.**
 An optional trace is an optional interpreter, which is P0 denied outright. The spine

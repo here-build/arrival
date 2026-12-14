@@ -21,7 +21,7 @@ grid ever showing a gap.
 - conservation: for generated pure programs, every input provenance id is reachable in the
   output's deep-collapsed provenance (no drops — append/cdr become rows here);
 - minting: ids appear ONLY at declared source crossings (mint-at-edge);
-- purity: `pure: true` ops never mint (the seal-laundering guard, generalized);
+- purity: `effectful: false` + `z.pipe(...)` ops never mint (the seal-laundering guard, generalized);
 - idempotence/commutativity/associativity of union (absorbs provenance-algebra.property).
   The eager goldens (golden-prov-\*) stay as the oracle side of the static-lineage coherence law.
 

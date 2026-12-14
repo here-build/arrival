@@ -52,6 +52,7 @@ directory name; names survive `git mv`, links rot.
 | Errors / doors          | `grammar.md` §ERRORS         | `src/errors.ts`                                                                       |
 | Numeric tower           | `numbers.md`                 | `src/values/`, `src/reader/parsing.ts`, `src/env/r7rs/numeric.ts`                     |
 | Capability authoring    | `writing-capabilities.md`    | — (how-to over `src/common/`, `src/membrane/`)                                        |
+| 0.12 migration guide    | `migration-0.12.md`          | — (0.11 → 0.12 schema-first provenance upgrade recipes)                               |
 | LLM agent card          | `llm-agent-card.md`          | — (system-prompt surface; custdev-measured)                                           |
 | LLM language inventory  | `llm-language-guide.md`      | — (preferred vs compat; not the prompt)                                               |
 | Test discipline         | `test-suite-architecture.md` | `src/__tests__/`                                                                      |

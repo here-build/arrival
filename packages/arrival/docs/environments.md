@@ -3,7 +3,7 @@
 > The mental model, stated once, ahead of the code. Every environment arrival runs is
 > **assembled** — built from `EnvCapability` contributions linearized over a dependency
 > DAG. This document says what a capability _is_, what it lowers to, and why the laws the
-> code enforces (`preludeOnly` is assembly-time-only; a `pipe` that mints is a bug; `(require …)`
+> code enforces (`preludeOnly` is assembly-time-only; a `z.pipe` output that mints is a bug; `(require …)`
 > lives in `@here.build/arrival-modules` and is a configuration door without a loader) _fall out of_ the machine's shape rather than being
 > bolted onto it. `writing-capabilities.md` is the author's HOW-TO — "here is the law you
 > obey"; this is the ontology under it — "here is what the machine IS, so the law is the
@@ -16,8 +16,8 @@ which before writing a line.
 
 Constitutional ground: PRINCIPLES.md (P0 two-layer coherence, P1 no bare-fn value-space
 terms, P7 the class is the representation authority, P11 mint-at-the-edge), RULINGS.md
-(R2 container facts, R9 projection-keyed proxies), PROVENANCE.md (the provenance role
-vocabulary and the wire/prelude/ingress layering assembly serves).
+(R2 container facts, R9 projection-keyed proxies), PROVENANCE.md (the provenance contract
+model and the wire/prelude/ingress layering assembly serves).
 
 ---
 
@@ -158,15 +158,15 @@ namespace — and one-file-per-kind lets the bundler tree-shake to only the acce
 
 | kind             | authored as                                       | runtime bound value                                                            | notes                                                                                                                                                                                                                                                                                                   |
 | ---------------- | ------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `native`         | impl over SCHEME VALUES, no validation            | first-class `ANativeProcedure`                                                 | contour primitive; contract is type-only (`.d.ts` harvest), zero runtime validation. Adopts `z.listAlike` spine slots before the impl runs (§CONTRACT).                                                                                                                                                 |
+| `native`         | impl over SCHEME VALUES, no validation            | first-class `ANativeProcedure`                                                 | contour primitive; contract is type-only (`.d.ts` harvest), zero runtime validation. Adopts `z.listAlike` spine slots before the impl runs (§CONTRACT); `wrapContourImpl` (`native-source.ts`) handles source mint/playback, `output: []` void normalization, and effect emission.                      |
 | `rosetta`        | impl in JS-land behind a codec membrane           | first-class `ARosettaProcedure`                                                | decode → validate → impl → encode → mint. The one membrane chokepoint (§MEMBRANE-SEAM).                                                                                                                                                                                                                 |
-| `tagless`        | no impl — dispatch to the operand's own term      | `ANativeProcedure` wrapping a term dispatcher                                  | receiver is the last scheme arg; a missing method THROWS.                                                                                                                                                                                                                                               |
-| `tagless-guard`  | tagless dispatch, graceful                        | `ANativeProcedure` wrapping a guard dispatcher                                 | a receiver with no method answers `#f` (predicate form: `vector?`, `pair?`), never an `instanceof` reach-around. Mints its verdict here (R8).                                                                                                                                                           |
-| `sequence`       | ctx-aware op: `(schemeArgs, runCtx)`              | `ANativeProcedure`                                                             | dual of ctx-free native: threads the live run (callback apply / strict / signal), then dispatches to the term algebra — map/filter/reduce.                                                                                                                                                              |
+| `tagless`        | no impl — dispatch to the operand's own term      | `ANativeProcedure` wrapping a term dispatcher                                  | receiver is the last scheme arg; a missing method THROWS. Contract-less; always pure pipe (`effectful: false`, `PURE_PIPE_META`).                                                                                                                                                                       |
+| `tagless-guard`  | tagless dispatch, graceful                        | `ANativeProcedure` wrapping a guard dispatcher                                 | a receiver with no method answers `#f` (predicate form: `vector?`, `pair?`), never an `instanceof` reach-around. Mints its verdict here (R8). Contract-less; always pure pipe (`effectful: false`, `PURE_PIPE_META`).                                                                                   |
+| `sequence`       | ctx-aware op: `(schemeArgs, runCtx)`              | `ANativeProcedure`                                                             | dual of ctx-free native: threads the live run (callback apply / strict / signal), then dispatches to the term algebra — map/filter/reduce. Shares `wrapContourImpl` with `native`.                                                                                                                      |
 | `notImplemented` | a teaching reason, no impl                        | `DoorProcedure`                                                                | errors-as-doors: an OMITTED verb throws a `PurityError` carrying the reason and the alternative bound in _this_ env.                                                                                                                                                                                    |
 | `keyword`        | `name: doc`, no impl                              | an `AKernelKeyword`                                                            | a special form made first-class: the evaluator resolves a call head through the env and dispatches `SPECIAL_FORMS[name]` on the marker — aliasable + lexically shadowable.                                                                                                                              |
 | `macro`          | a raw JS `Macro`/`Syntax` transformer             | the `Macro` itself, bound as-is                                                | not arg-evaluating (native/rosetta) nor evaluator-dispatched (keyword); the generic `is_macro` hook expands it.                                                                                                                                                                                         |
-| `define`         | a scheme-bodied value/procedure + a real contract | a validating `ANativeProcedure` (procedure) or the bare boxed value (constant) | decomposes a prelude blob into individually-declared, contract-bearing, FV-checked defines.                                                                                                                                                                                                             |
+| `define`         | a scheme-bodied value/procedure + a real contract | a validating `ANativeProcedure` (procedure) or the bare boxed value (constant) | decomposes a prelude blob into individually-declared, contract-bearing, FV-checked defines. Port/effect-reaching procedures attach `defineTemplateForm` and compile to `DefineTemplate`.                                                                                                                |
 | `defineSyntax`   | a scheme-bodied macro/expander                    | a `Macro` fexpr transformer                                                    | `define`'s sibling; contract-free, carries a `macroAttribute` walk hint.                                                                                                                                                                                                                                |
 | `value`          | `name: doc`, a host-supplied constant             | the boxed data value itself, never callable                                    | a raw DATA binding made first-class — the discriminated successor of the retired untagged `{ value }` `SymbolDeclaration` arm. Host sentinels (`mcp/break`'s `MCP_BREAK`), pre-marshalled data roots. `require`/`require/extension` are NOT this kind — they bind `symbol.native` procedures (§LOADER). |
 | `alias`          | a template head naming a sibling verb             | _the target's own baked def_, re-bound                                         | dissolution: the alias binds byte-identically under its own name, never a wrapper. A fourth arm, outside `AEntity`'s discriminant, resolved before per-kind dispatch.                                                                                                                                   |
@@ -180,15 +180,19 @@ discriminated successor of the retired untagged `{ value }` `SymbolDeclaration` 
 `require/extension` are NOT this kind — they bind `symbol.native` procedures whose call resolves
 the module payload (§LOADER).
 
-**Bind stamps three static facts onto the bound value** — `instanceof` dispatch in
-`apply()` and the vocabulary bind loop, not a `kind` tag on the live object — \*\*the
-resolved `provenanceRole`, the optional `cacheClass`, and the resolved `callbackRoles`
-(§AXES). Every static interpreter — the lineage classifier, the wireframe builder — reads
-these _off the bound value_ via `env.get(op)`, never a duck-read of an ad-hoc property (P7:
-the declaration is data in string-key space, not a sniffed shape).
+**Factories stamp static provenance and cache metadata directly onto the baked procedure** —
+`instanceof` dispatch in `env/vocabulary.ts`'s bind loop reads the already-baked value,
+carrying its derived `provenanceMeta` (`SymbolProvenanceMeta`: `effectful`, `outputOrigin`,
+`sink`, `callables`, `parallelizing`, `outOfTime`), its optional `cacheClass`, and (for
+port/effect-reaching `symbol.define` procedures) `defineTemplateForm` (§AXES). Every static
+interpreter — the lineage classifier, the wireframe builder — reads `provenanceMeta` _off the
+bound value_ via `env.get(op)`, never a duck-read of an ad-hoc property (P7: the declaration is
+data in string-key space, not a sniffed shape). Post-factory declarations on contract-less kinds
+(`tagless`/`tagless-guard`) go exclusively through `withContractFields` (`type`/`emit`/`narrows`/
+`refPolicy` only).
 
 **Enforcement sites:** `common/symbols/index.ts`, `common/symbols/_bake.ts`,
-`common/symbols/{native,rosetta,tagless,taglessGuard,sequence,notImplemented,keyword,macro,define,value,alias}.ts`,
+`common/symbols/{native,native-source,rosetta,tagless,taglessGuard,sequence,notImplemented,keyword,macro,define,define-bake,value,alias}.ts`,
 `common/capability.ts`.
 
 ---
@@ -265,20 +269,28 @@ and the inbound host-fn lens (`hostFnToCallable`) share `toJS → fn →
 jsToScheme`, with the contract codecs standing in for the generic conversions. A rosetta
 verb's `run` decodes the scheme args to JS (the input codecs), calls the ctx-free impl,
 awaits, encodes the return (the output codecs), then deep-stamps provenance. A _callable_
-argument crosses through one of two families — `z.procedure` (typed, per-argument marshaling)
-or `callableToHostFn` (untyped, honest passthrough) — and the two are **not competing
-mechanisms**: they share one region-scope wrapper cache (keyed `(callable, scope, mode)`), so
-a callable is wrapped exactly once. `jsToScheme` totalizes the inbound crossing through an
+argument crosses through one of two families — `z.procedure` (typed, per-argument marshaling, keyed `"typed"` or `"typed:oot"` for `outOfTime: true` slots)
+or `callableToHostFn` (untyped, honest passthrough, keyed `"mem"`) — and the two are **not competing
+mechanisms**: they share one region-scope wrapper cache (keyed `(callable, scope, WrapperKey)`), so
+a callable is wrapped at most once per `(scope, key)`. `jsToScheme` totalizes the inbound crossing through an
 ordered, law-pinned claim registry: a recognized value boxes, an exotic object borrows
 _loudly_ (never a silent raw pass-through), and a bare promise doors — there is no fall-through
 that leaks internal representation three calls later (P5).
 
-**Source mints, pipe forwards — at the crossing.** A `source`-role rosetta mints a fresh
-provenance point off the invocation (`mintsPoint` when the op is not a pure pipe; historical `pure !== true` path;
-`provenance !== "pipe"` in the baked path); a `pipe`-role rosetta forwards the input-provenance
-union instead and mints nothing. With no invocation in ctx (a direct-JS call, no evaluator
-frame) a source falls back to the input union. This is P11 (mint at the edge) made mechanical:
-the boundary event is where the box layer's inputs are created.
+**Outputs mint by default; `z.pipe` forwards — at the crossing.** An output slot defaults
+to `source` (genesis), so a rosetta verb mints a fresh provenance point off the invocation
+(`!forwards` when `outputOrigin !== "all-pipe" || effectful`) unless every output slot or
+`z.dict(shape)` field is wrapped in `z.pipe(schema)` and `effectful: false`. When `forwards`
+holds (`outputOrigin === "all-pipe" && !effectful`), the crossing mints nothing and forwards the
+input-provenance union instead; when `outputOrigin === "mixed"` (a multi-value output tuple or
+`z.dict(shape)` with both `z.pipe` and unpiped fields), piped slots/fields forward input
+provenance while unpiped ones mint fresh provenance. With no invocation in ctx (a direct-JS
+call, no evaluator frame) a source falls back to the input union (unless `emitActive` or
+`eagerStamps` claims a run stamp). On the contour (`symbol.native` / `symbol.sequence`),
+`wrapContourImpl` (`common/symbols/native-source.ts`) realizes the same mint/playback/emission
+contract for non-pure or source-output verbs while letting pure `all-pipe` contours run
+untouched. This is P11 (mint at the edge) made mechanical: the boundary event is where the box
+layer's inputs are created.
 
 **A declared crossing wraps; an undeclared one voids or doors — reconciled explicitly.** A
 `z.procedure` slot is a _declared_ callable crossing: its decode marshals the scheme callable
@@ -303,127 +315,190 @@ a live callable (`z.procedure` or `z.dynamic` — `contractMayCarryCallable`). A
 (`+`, `string-append`, every plain data-in/data-out rosetta — the overwhelming majority) mints
 no scope, touches no wrapper cache, pays zero cost. The scope's `runCtx` is the invocation's
 live context, so a reverse-lambda minted under it re-enters via `scope.runCtx` — a lambda
-calling a sink verb hits the effect-burst arm instead of firing inline. Binding to the shared
-`detachedScope()` (`CONSTANT_CTX`) is precisely the burst-bypass hole the gate exists to close;
-it is the fallback when _no_ real scope is open, never a target.
+calling a sink verb (`rosetta` + `output: []` + `effectful !== false`) hits the effect-burst
+arm instead of firing inline. Binding to the shared `detachedScope()` (`CONSTANT_CTX`) is
+precisely the burst-bypass hole the gate exists to close; it is the fallback when _no_ real
+scope is open, never a target. When a callable slot sets `{ outOfTime: true }`,
+`openRegionScope` stamps `scope.outOfTime = true` and `withRegionCall(..., { outOfTime: true })`
+exempts only that slot's late invocations (bounded by `RunContext` disposal via `RunDisposedError`)
+instead of throwing `RegionEscapeError`, while `closeRegionScope` still closes `scope.open = false`
+and checks `scope.scopedPending > 0` for scoped sibling slots.
 
 **Enforcement sites:** `membrane/rosetta.ts`, `common/symbols/rosetta.ts`,
-`membrane/region-scope.ts`.
+`common/symbols/native-source.ts`, `membrane/region-scope.ts`.
 
 ---
 
-## 6. AXES — independent declaration channels, bounded by named doors
+## 6. AXES — orthogonal contract channels, bounded by named doors
 
-\*\*A symbol can carry a provenance role (the lineage axis — where results come from), a cache
-class (a serialization/replay axis), and — rosetta only — path producers (the CQS axis: which
-resource domains a penetration reads/writes, `queries`/`effects`). These are independent
-DECLARATION channels, not a single combined enum: declaring one never implies or forbids
-declaring another. What keeps the product of all three from being "anything goes" is that
-every legal REGION is bounded by a named door — six pairwise-axis gates plus the slot-kind
-walls (contour/crossing brand bans), consolidated behind one call site per factory,
-`assertContractAxes` (`common/symbols/_bake.ts`). The
-legal-region table is below, after the axes are introduced individually. The word `pure` is
-also overloaded across axes with different meanings — the standing trap for migrators, named
-explicitly further down (§ "the `pure` naming hazard").
+**A symbol's provenance and replay behavior come from orthogonal schema-first channels, never a
+single combined role enum:**
 
-**The lineage axis — provenance role.** One declared role per symbol, data in string-key
-space (P7), from the vocabulary `pipe · fan · source · sink · transparent · loop · opaque`
-(the full PROVENANCE.md set; `pipe`/`fan`/`source`/`sink` are live declarations;
-`transparent`/`loop`/`opaque` are graph-layer targets with no declaration mark yet). The live meanings:
+1. **Effectfulness (`effectful?: boolean`)** — whether calling the verb performs an effect.
+2. **Output origin (`outputOrigin`, derived from `output` + `z.pipe(...)`)** — whether results
+   mint fresh origins (`"all-source"`), forward input lineage (`"all-pipe"`), do both
+   per-slot/per-field (`"mixed"`), or return nothing (`"void"`).
+3. **Callable slot options (`z.lambda(opts?)` / `z.procedure(..., opts?)`)** — per-callback-slot
+   `{ parallelizing?, outOfTime?, effectful? }`.
+4. **Cache class (`cacheClass?: "view" | "pure"`)** — explicit serialization/replay axis.
+5. **Path producers (`queries?` / `effects?`, rosetta-only)** — the CQS axis (which resource
+   domains a penetration reads/writes).
 
-- **`source`** mints a fresh origin — external data crosses in (a rosetta reading the world).
-- **`pipe`** forwards its inputs' lineage — a pure transform that mints nothing.
-- **`sink`** has no egress at all — an effect (§ below).
+Declaring one never implies or forbids another; what keeps the product bounded is a small set
+of named doors — consolidated per factory behind `assertContractAxes` (`common/symbols/_bake.ts`),
+plus the Pass-2 `define` fixpoint in `common/symbols/define-bake.ts` and the callback-effect
+validator in `provenance/lineage.ts`. The word `pure` is still overloaded across axes — the
+standing trap for migrators, named explicitly below (§ "the `pure` naming hazard").
 
-The declaration is load-bearing, not documentation: a `pipe` that minted would fabricate an
-origin (the seal-laundering class of bug), and the provenance seal and reverse slicer read this
-declaration directly off the bound value.
+**1. Effectfulness (`Contract.effectful`).** `effectful` defaults to `true` — conservative and
+fail-safe: every `rosetta`, `native`, `sequence`, and procedure `define` verb is treated as
+effectful unless it explicitly sets `effectful: false` (pure transforms and read-only queries).
+Contract-less kinds (`tagless` and `tagless-guard`) and `symbol.define` constants (bare
+`ZodType`) are always `effectful: false` with `PURE_PIPE_META`.
 
-**Per-kind default, stated once as a table** (the definition lives at
-`Contract.provenance`, the resolved value on each baked def, the stamp in `capability.ts`):
+**2. Output origin (`OutputOrigin`: `"all-source" | "all-pipe" | "mixed" | "void"`).** Outputs are
+**`source` (genesis) by default** across `rosetta`, `native`, `sequence`, and `define` — an
+unwrapped output schema mints fresh provenance. To forward input lineage instead of minting,
+wrap the output slot (or individual fields of a `z.dict(shape)` output, or tuple elements) in
+`z.pipe(schema)` (`common/scheme-zod/index.ts`). `analyzeOutputProvenance(outSchema)` derives
+one of four origins:
 
-| kind            | default role            | override channel      |
-| --------------- | ----------------------- | --------------------- |
-| `native`        | `pipe`                  | `Contract.provenance` |
-| `sequence`      | `pipe`                  | `Contract.provenance` |
-| `tagless`       | `pipe` (always)         | none — contract-less  |
-| `tagless-guard` | `pipe` (always)         | none — contract-less  |
-| `rosetta`       | `source`                | `Contract.provenance` |
-| `define`        | **derived** (see below) | drift-door only       |
+- **`"all-source"`** (default) — no `z.pipe` on outputs; every result mints a fresh origin.
+- **`"all-pipe"`** — every output slot (or every `z.dict(shape)` field) is wrapped in `z.pipe(...)`;
+  when paired with `effectful: false`, `rosetta` forwards input provenance without minting or
+  emitting a crossing record (`forwards = true`), and `native`/`sequence` bypass `wrapContourImpl`
+  to run `rawImpl` untouched.
+- **`"mixed"`** — some slots of a multi-value tuple or some fields of a `z.dict(shape)` output
+  carry `z.pipe(...)` while others do not; piped slots/fields forward input provenance and unpiped
+  ones mint fresh provenance.
+- **`"void"`** — `output: []` (empty output vector, replacing `[z.undefinedResult]` and
+  `provenance: "sink"`).
 
-**`define`'s role is the one exception: it is DERIVED by a fixpoint, not defaulted.** At
-bake, `classifyProgramPrelude` runs over the capability's _whole_ `symbol.define` set: a body
-that is fixpoint-closed (reaches no port, directly or transitively) resolves `pipe`; one that
-reaches a port resolves `opaque` (the conservative collapse — the full per-body lineage tree
-stays re-derivable from the body for a finer-grained future consumer). An authored
-`Contract.provenance` on a define is legal _only_ as a drift door: a declared role
-contradicting the derived classification throws `ProvenanceRoleShapeError` at bake; it is never
-itself the resolved value.
+**Sinks are derived, and `output: []` is what makes gather-then-burst sound.** `deriveSymbolProvenanceMeta`
+sets `sink: kind === "rosetta" && outputOrigin === "void" && effectful` — i.e., a `rosetta` verb
+with `output: []` and `effectful !== false` is a **deferred sink**:
 
-**The drift alarm catches contradictions, not lies.** Two contradictions are shape-decidable
-and door at bake (`assertProvenanceRoleShape`): a `sink`/`transparent` whose output vector
-carries a real return, and a `fan` whose input vector has no `z.lambda` arm to apply. A JS body
-that fans while declared `pipe` is consistent-but-wrong and invisible to shape — its mitigation
-is the agreement gate plus the generator corpus, never a shape guess bolted on here.
+- **`rosetta` + `output: []` + `effectful !== false`** ⇒ **deferred sink** (`sink: true`): enqueues
+  into `RunContext.effects` under gather-then-burst, writes `{ kind: "effect" }` tombstones in
+  `RunCache`, and returns `theVoid` (`undefined` on JS face) so deferring execution changes no
+  value the program can read.
+- **`effectful: false` + `output: []`** ⇒ **pure void** (`sink: false`, e.g. `for-each`,
+  `vector-for-each`, `string-for-each`): not a deferred sink and never skipped during gather; any
+  effectfulness in a call to `for-each` comes contagiously from its callback.
+- **`rosetta` + non-empty `output` + `effectful !== false`** ⇒ **effectful source** (`sink: false`):
+  an effect that hands a result back into the program cannot be deferred in a gather burst and
+  runs inline.
 
-**Effects are sinks, and void-by-law is what makes gather-then-burst sound.** A `sink` returns
-void by law — the bake gate rejects a sink whose contract carries a real return. Because a
-sink's contract _proves_ it returns nothing, a host running in deferred mode can collect sink
-penetrations instead of firing them without changing any value the program computes; the run
-proceeds identically and the effects fire as one reviewed burst. If an "effect" must hand a
-result back, it is not a sink — it is a source with consequences and must say so.
+**Per-kind defaults, stated once as a table:**
 
-**The cache axis — cache class.** An explicit declaration (Solidity's vocabulary, Ruling A),
-_never_ derived from the lineage role:
+| kind             | `effectful` default | `outputOrigin` default        | override channel                                                |
+| ---------------- | ------------------- | ----------------------------- | --------------------------------------------------------------- |
+| `rosetta`        | `true`              | `all-source`                  | `effectful: false`, `z.pipe(...)`, `output: []`                 |
+| `native`         | `true`              | `all-source`                  | `effectful: false`, `z.pipe(...)`, `output: []`                 |
+| `sequence`       | `true`              | `all-source`                  | `effectful: false`, `z.pipe(...)`, `output: []`                 |
+| `define` (proc)  | `true`              | `all-source`                  | `effectful: false`, `z.pipe(...)`, `output: []` (+ drift check) |
+| `define` (const) | `false` (always)    | `all-pipe` (`PURE_PIPE_META`) | none — bare `ZodType`                                           |
+| `tagless`        | `false` (always)    | `all-pipe` (`PURE_PIPE_META`) | none — contract-less                                            |
+| `tagless-guard`  | `false` (always)    | `all-pipe` (`PURE_PIPE_META`) | none — contract-less                                            |
+
+**Capability `symbol.define` contracts must be honest — drift raises `ContractPurityError`, and
+port-reaching defines compile to `DefineTemplate`.** At Pass-2 bake (`common/symbols/define-bake.ts`),
+`bindCapabilityDefines` runs `classifyProgramPrelude` and a transitive effectfulness fixpoint
+over the capability's `symbol.define` set:
+
+- Declaring `effectful: false` when the body reaches an effectful symbol (directly or
+  transitively) throws `ContractPurityError`.
+- Declaring `z.pipe(...)` (`outputOrigin === "all-pipe"`) when the body reaches a port or
+  effectful symbol throws `ContractPurityError`.
+- Port- or effect-reaching `symbol.define` procedures attach `defineTemplateForm` onto
+  `ANativeProcedure`, so `buildWireframe` (`provenance/wireframe/builder.ts`) compiles them into
+  `DefineTemplate` + `template-ref` instead of collapsing them to `"opaque"`.
+
+**3. Callable slots (`z.lambda(opts?)` and `z.procedure(..., opts?)`) and contagious effect
+polymorphism.** Both callable slot constructors accept `CallableSchemaOptions`:
+
+- **`parallelizing?: boolean`** (default `false`) — marks a slot whose callback applications run
+  as concurrent tracks (`map`, `filter`, `vector-map`, `vector-for-each`, `string-map`,
+  `string-for-each`), driving fan classification (`provenanceMeta.parallelizing`).
+- **`outOfTime?: boolean`** (default `false`) — permits the host to invoke that callback slot after
+  the exporting `rosetta` symbol returns. `openRegionScope` stamps `scope.outOfTime = true` and
+  `withRegionCall(..., { outOfTime: true })` permits late invocations on that slot (bounded by
+  `RunContext` disposal — `RunDisposedError` after `disposeRunContext`) instead of throwing
+  `RegionEscapeError`. `closeRegionScope` still marks `scope.open = false` and enforces
+  `scopedPending === 0` (`RegionIncompleteError`) so non-`outOfTime` sibling callback slots remain
+  strictly scoped.
+- **`effectful?: boolean`** (default `undefined`) — governs **contagious effect polymorphism**
+  (`provenance/lineage.ts`):
+  - `undefined` (default): **effect-polymorphic** — `(op ... cb)` is effectful iff `op` itself is
+    `effectful` OR any argument / callback body (including through a `let`-bound closure) is
+    effectful.
+  - `false`: **pure callback required** (e.g. `sort` comparator) — `validateCallbackEffects` throws
+    `ContractPurityError` if an effectful callback (directly or via a `let`-bound closure) is
+    passed.
+  - `true`: **effectful callback required** — `validateCallbackEffects` throws
+    `ContractPurityError` if a pure callback is passed.
+
+**Contract seal & render-only callback roles.** Baked contracts freeze at symbol instantiation; the
+ONLY post-factory declaration channel is `withContractFields` (`common/symbols/_bake.ts`), used on
+contract-less kinds (`tagless`/`tagless-guard`) and strictly whitelisted to `type`, `emit`,
+`narrows`, and `refPolicy` — passing any gated field (`queries`, `effects`, `cacheClass`,
+`effectful`, …) throws `ContractSealError`. (`withCallbackRoles` and `declaresAccChain` are
+retired.) Render-only callback roles for execution-graph visualization (`"element-transformer"`,
+`"control"`, `"effect"`, `"accumulator"`) are declared in `opts.metadata` via
+`executionGraphCallbackRoles([...])` from `@here.build/arrival-execution-graph` (`src/render-roles.ts`),
+where `resolveRenderCallbackRole` also falls back to built-in stdlib roles and `provenanceMeta`
+(`outputOrigin === "void"` → `"effect"`, `parallelizing` → `"element-transformer"`).
+
+**4. The cache axis — `cacheClass`.** An explicit declaration (Solidity's vocabulary, Ruling A),
+_never_ derived from `effectful` or `outputOrigin`:
 
 - **`view`** — a persisted boundary snapshot, cacheable across runs; demands a serializable
-  contract (the bake gate `assertCacheClassShape` rejects `z.lambda`/`z.schemeValue`/`z.dynamic`
-  slots on either vector — a cache entry must serialize).
+  contract (`assertCacheClassShape` rejects `z.lambda`/`z.procedure`/`z.schemeValue`/`z.dynamic`/
+  `z.instance` slots on either vector — a cache entry must serialize).
 - **`pure`** — regenerateable, deterministic from decoded args; recovery is re-call, nothing
   persisted; no shape gate.
 - **absent** — the safe default: regenerateable, re-runs on replay.
 
-Both `view` and `pure` stay provenance `source` on the lineage axis — a cacheable read still
-introduces external data. `infer` is the standing proof: a `source` declaring
+Both `view` and `pure` default to `outputOrigin: "all-source"` — a cacheable read still
+introduces external data. `infer` is the standing proof: an `effectful: false` source declaring
 `cacheClass: "pure"`.
 
-**The `pure` naming hazard, stated once.** `cacheClass: "pure"` is a cache class **on a
-source** (mint still happens). It is not provenance **pipe** (mints nothing). Different axes,
-same word — do not map "pure" from one axis onto the other. `native`/`sequence` carry a
-`cacheClass` channel but the run-cache interception lives on the rosetta membrane only (a native
-is a contour, not a penetration); the resolved field still rides every def uniformly for
-downstream readers.
-
-**Callback roles ride alongside, one per `z.lambda` arm in lambda order** (`element-transformer`,
-`control`, `effect`, `accumulator`), shape-extracted where shape decides, declared where it
-underdetermines, drift-doored where a declaration contradicts a shape-decided arm. The
-`accumulator` arm declares the acc-chain — the one sanctioned inter-track edge.
+**The `pure` naming hazard, stated once.** `cacheClass: "pure"` is a cache class **on a source**
+(mint still happens unless its output uses `z.pipe`). It does not forward lineage (`z.pipe`) and
+does not replace `effectful: false`. Different axes, same word — do not map "pure" from one axis
+onto another. `native`/`sequence` carry a `cacheClass` channel, but `RunCache` interception lives
+on the rosetta membrane only (a native is a contour, not a penetration); the resolved field still
+rides every def uniformly for downstream readers.
 
 **The legal-region table.** Every named door that bounds the axis product, one row per
-constrained pair, plus the slot-kind walls (the contour/crossing brand runtime twin — not an
-axis pair, but the same enforcement shape):
+constrained pair, plus the slot-kind walls and post-bake purity checks:
 
-| constrained pair                                           | rule                                                                                                                                          | gate function                     | error class                     |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- | ------------------------------- |
-| provenance `sink`/`transparent` × output vector            | output must be void-family (no real return)                                                                                                   | `assertProvenanceRoleShape`       | `ProvenanceRoleShapeError`      |
-| provenance `fan` × input vector                            | input must carry a `z.lambda` arm to apply                                                                                                    | `assertProvenanceRoleShape`       | `ProvenanceRoleShapeError`      |
-| cacheClass `view` × both vectors                           | must serialize — no `z.lambda`/`z.schemeValue`/`z.dynamic` slot                                                                               | `assertCacheClassShape`           | `CacheClassShapeError`          |
-| `queries` × both vectors (rosetta-only)                    | must serialize — same slot rule as `view`                                                                                                     | `assertResourcePathContractShape` | `ResourcePathShapeError`        |
-| provenance `sink` × `queries` (rosetta-only)               | banned together — under gather a sink's impl is SKIPPED, so a declared Q would journal a read for a body that never ran                       | `assertResourcePathRoles`         | `ResourcePathRoleConflictError` |
-| `effects` without `queries` × output vector (rosetta-only) | output must be void-family — an effects-only return is unlicensed (the Q half licenses a real return; upsert-with-return is the hybrid shape) | `assertResourcePathRoles`         | `ResourcePathRoleConflictError` |
-| contour/crossing brand × both vectors (all kinds)          | rosetta bans `z.schemeValue`; native/sequence/define ban `z.dynamic`/`z.instance`                                                             | `assertSlotKinds`                 | `ContractSlotKindError`         |
+| constraint / gate                                                | rule                                                                                                                                              | gate function                     | error class                     |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- | ------------------------------- |
+| `sink` (`rosetta` + `output: []` + `effectful`) × `queries`      | banned together — under gather a sink's impl is SKIPPED, so a declared Q would journal a read for a body that never ran                           | `assertResourcePathRoles`         | `ResourcePathRoleConflictError` |
+| `effects` without `queries` × output vector (rosetta-only)       | output must be `output: []` (`outputOrigin === "void"`) — an effects-only return is unlicensed (Q licenses a real return; upsert is the hybrid)   | `assertResourcePathRoles`         | `ResourcePathRoleConflictError` |
+| `cacheClass: "view"` × both vectors                              | must serialize — no `z.lambda`/`z.procedure`/`z.schemeValue`/`z.dynamic`/`z.instance` slot                                                        | `assertCacheClassShape`           | `CacheClassShapeError`          |
+| `queries` × both vectors (rosetta-only)                          | must serialize — same slot rule as `view`                                                                                                         | `assertResourcePathContractShape` | `ResourcePathShapeError`        |
+| contour/crossing brand × both vectors (all contract-bearing)     | `rosetta` bans `z.schemeValue`; `native`/`sequence`/`define` ban `z.dynamic`/`z.instance`                                                         | `assertSlotKinds`                 | `ContractSlotKindError`         |
+| `define` `effectful: false` / `z.pipe` × body fixpoint           | body reaching an effectful symbol (`effectful: false`) or port/effect (`all-pipe`) contradicts contract                                           | `bindCapabilityDefines`           | `ContractPurityError`           |
+| `z.lambda` / `z.procedure` `effectful: false \| true` × callback | passing an effectful callback to `effectful: false` or a pure callback to `effectful: true` violates slot refine                                  | `validateCallbackEffects`         | `ContractPurityError`           |
+| `withContractFields` × field whitelist                           | only `type`/`emit`/`narrows`/`refPolicy` are permitted post-factory; gated contract fields (`queries`/`effects`/`cacheClass`/`effectful`/…) throw | `withContractFields`              | `ContractSealError`             |
 
 One call site per factory: `assertContractAxes(name, kind, opts)` (`common/symbols/_bake.ts`)
-sequences the gates a `kind` needs — rosetta calls all six pairwise doors plus the slot-kind
-wall; native/sequence call the role-shape, cache-shape, and slot-kind gates (no path axis —
-`queries`/`effects` are rosetta-only fields); define calls the slot-kind wall alone
-(provenance is DERIVED later, by fixpoint over the whole define set, in `define-bake.ts` —
-see above). Each individual gate function stays exported; law tests pin them directly, not
-just the aggregator.
+sequences the gates a `kind` needs — `rosetta` runs `deriveSymbolProvenanceMeta` plus
+`assertCacheClassShape`, `assertResourcePathRoles`, `assertResourcePathContractShape`, and
+`assertSlotKinds`; `native`/`sequence` run `assertSlotKinds`, `assertCacheClassShape`, and
+`deriveSymbolProvenanceMeta` (plus `assertNoResourcePathProducers` in their factories); `define`
+runs `assertSlotKinds` and `deriveSymbolProvenanceMeta` at factory time (plus
+`assertNoResourcePathProducers` for procedures), then `assertCacheClassShape` and the
+`ContractPurityError` fixpoint check in `define-bake.ts`. Each individual gate function stays
+exported; law tests pin them directly, not just the aggregator.
 
-**Enforcement sites:** `common/symbols/_bake.ts`, `common/symbols/rosetta.ts`,
-`common/symbols/native.ts`, `common/symbols/sequence.ts`, `common/symbols/define-bake.ts`,
-`run/run-cache.ts`.
+**Enforcement sites:** `common/scheme-zod/index.ts`, `common/symbols/_bake.ts`,
+`common/symbols/rosetta.ts`, `common/symbols/native.ts`, `common/symbols/sequence.ts`,
+`common/symbols/native-source.ts`, `common/symbols/define.ts`, `common/symbols/define-bake.ts`,
+`provenance/lineage.ts`, `provenance/wireframe/builder.ts`, `membrane/region-scope.ts`,
+`run/run-cache.ts`, `@here.build/arrival-execution-graph` (`src/render-roles.ts`).
 
 ---
 

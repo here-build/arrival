@@ -21,6 +21,12 @@ export const mounts = [
     order: 1,
     label: "Writing capabilities",
   },
+  {
+    source: "packages/arrival/docs/migration-0.12.md",
+    out: "capabilities/migration-0.12.md",
+    order: 2,
+    label: "Migrating to 0.12",
+  },
 
   {
     source: "packages/arrival/docs/reference/r7rs-coverage.md",

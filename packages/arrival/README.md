@@ -41,21 +41,49 @@ import { exec, EnvCapability } from "@here.build/arrival";
 const weather = EnvCapability.define("demo/weather", {
   symbols: (symbol, z) => ({
     "forecast-for": symbol.rosetta`forecast-for: the current forecast for a city`(
-      { input: [z.string], output: [z.string], provenance: "source" },
-      async (city) => `cloudy in ${city}`, // any real fetch goes here
+      { input: [z.string], output: [z.string] },
+      async function (city) {
+        return `cloudy in ${city}`; // any real fetch goes here
+      },
+    ),
+    "normalize-city": symbol.rosetta`normalize-city: canonicalize a city name`(
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
+      function (city) {
+        return city.trim().toLowerCase();
+      },
+    ),
+    "log-forecast": symbol.rosetta`log-forecast: emit a forecast record`(
+      { input: [z.string], output: [] },
+      async function (msg) {
+        /* deferred sink under gather: output: [] with default effectful: true */
+      },
     ),
   }),
 });
 
-const [line] = await exec(`(string-append "today: " (forecast-for "berlin"))`, { capabilities: [weather] });
+const [line] = await exec(`(string-append "today: " (forecast-for (normalize-city " Berlin ")))`, {
+  capabilities: [weather],
+});
 // "today: cloudy in berlin"
 ```
 
-The contract is enforced at the boundary in both directions. `provenance: "source"` declares the
-lineage role: this verb introduces external data, so its results mint a fresh origin (a pure
-transform declares `"pipe"` and forwards its inputs' lineage; `"source"` is the default). Writing
-your own capabilities — the contract discipline, the lineage/cache axes, resources —
-is [`docs/writing-capabilities.md`](./docs/writing-capabilities.md).
+The contract is enforced at the boundary in both directions, and provenance metadata
+(`SymbolProvenanceMeta`) is derived straight from the schema and `effectful` flag:
+
+- **Defaults are conservative**: `effectful` defaults to `true`, and unannotated outputs mint a
+  fresh provenance origin (`all-source`).
+- **Pure lineage forwarding**: set `effectful: false` and wrap forwarded output slots with
+  `z.pipe(...)` (`output: [z.pipe(z.string)]`).
+- **Void & sinks**: `output: []` marks a void return (`sink` on `symbol.rosetta` when
+  `effectful !== false`; pure void HOFs like `for-each` set `effectful: false`).
+- **Higher-order callables**: `z.lambda({ parallelizing, outOfTime, effectful })` and
+  `z.procedure(..., { parallelizing, outOfTime, effectful })` declare callback concurrency,
+  post-return escape, and callback purity constraints. Render-only callback roles for UI graphs
+  live in `@here.build/arrival-execution-graph` (`executionGraphCallbackRoles`).
+
+Writing your own capabilities — the contract discipline, the lineage/cache axes, resources —
+is [`docs/writing-capabilities.md`](./docs/writing-capabilities.md). Upgrading custom capabilities
+from `0.11.x` to `0.12`? See [`docs/migration-0.12.md`](./docs/migration-0.12.md).
 
 ## Data — a declared, typed program parameter
 
@@ -145,8 +173,13 @@ are bugs against that invariant ([Security Status](#security-status)).
 
 Provenance is a second interpretation of the same program. Pass `tap: new EvalTrace()` to observe
 lineage; without a tap every value's provenance reads `[]`. A crossing stamps the value, a container
-threads the stamp, and a collapsing op unions origins. Each declared symbol carries a provenance
-role (`source` / `pipe` / `fan` / `sink` / `transparent` / `loop` / `opaque`).
+threads the stamp, and a collapsing op unions origins. Each declared symbol derives its
+`SymbolProvenanceMeta` from its contract schema and `effectful` flag (`effectful` defaults to
+`true`; unannotated outputs mint fresh origins while `z.pipe(...)` forwards input lineage;
+`output: []` marks void/sink; `z.lambda`/`z.procedure` `{ parallelizing, outOfTime, effectful }`
+options describe callback behavior). Visualization-only callback render roles
+(`"element-transformer"` / `"control"` / `"effect"` / `"accumulator"`) live separately in
+`@here.build/arrival-execution-graph` (`render-roles.ts`).
 [`docs/PROVENANCE.md`](./docs/PROVENANCE.md).
 
 ```typescript
@@ -156,8 +189,10 @@ import { EvalTrace } from "@here.build/arrival/provenance";
 const weather = EnvCapability.define("demo/weather", {
   symbols: (symbol, z) => ({
     "forecast-for": symbol.rosetta`forecast-for: the current forecast for a city`(
-      { input: [z.string], output: [z.string], provenance: "source" },
-      async (city) => `cloudy in ${city}`,
+      { input: [z.string], output: [z.string] },
+      async function (city) {
+        return `cloudy in ${city}`;
+      },
     ),
   }),
 });
@@ -185,14 +220,12 @@ import { buildUneval } from "@here.build/arrival-provenance/analysis";
 
 const scanner = EnvCapability.define("demo/scanner", {
   symbols: (symbol, z) => ({
-    "chatter-feed": symbol.rosetta`chatter-feed: unused chatter`(
-      { input: [], output: [z.string], provenance: "source" },
-      async () => "noise",
-    ),
-    "scan-output": symbol.rosetta`scan-output: a scan result`(
-      { input: [], output: [z.string], provenance: "source" },
-      async () => "evil.exe",
-    ),
+    "chatter-feed": symbol.rosetta`chatter-feed: unused chatter`({ input: [], output: [z.string] }, async function () {
+      return "noise";
+    }),
+    "scan-output": symbol.rosetta`scan-output: a scan result`({ input: [], output: [z.string] }, async function () {
+      return "evil.exe";
+    }),
   }),
 });
 
@@ -262,7 +295,10 @@ Static validation found 1 error — nothing was evaluated:
 For an agent this compounds into **zero-round-trip self-repair**: every diagnostic arrives at once,
 each carrying its alternative, so the crash-read-guess-crash loop collapses into one informed
 retry. One scope limit: the pass cannot see the bindings a `(require …)` spills at runtime, so
-consumers skip the pass for such programs (the runtime doors remain the backstop).
+consumers skip the pass for such programs (the runtime doors remain the backstop). All public
+Arrival error classes (`ArrivalError`, `ContractPurityError`, `ContractSealError`,
+`RegionEscapeError`, `RunDisposedError`, …) are exported from `@here.build/arrival/errors` (and
+re-exported from `@here.build/arrival` root) for `instanceof` matching.
 
 ## API surface
 
@@ -286,7 +322,7 @@ consumers skip the pass for such programs (the runtime doors remain the backstop
 - `EnvCapability`, the `symbol` factory namespace (`symbol.native`, `symbol.rosetta`,
   `symbol.define`, `symbol.defineSyntax`, `symbol.tagless`, `symbol.notImplemented`, …), and the `z`
   scheme-zod codec namespace (`z.string`, `z.number`, `z.dynamic`, `z.schemeValue`, `z.box`,
-  `z.procedure(in?, out?)`, …). Every capability — the R7RS base, each SRFI, each dialect pack,
+  `z.pipe(schema)`, `z.lambda(opts?)`, `z.procedure(in?, out?, opts?)`, …). Every capability — the R7RS base, each SRFI, each dialect pack,
   your tools — is an `EnvCapability`; `exec`/`execState` C3-linearize the capability set's
   dependency DAG (the same monotonic linearization Python uses for MRO) into a self-hosted,
   memoized `Vocabulary`, dedup by identity, detect cycles; a capability's resources wind down LIFO
@@ -309,7 +345,7 @@ consumers skip the pass for such programs (the runtime doors remain the backstop
 authoritative list): `/reflect-internals`, `/lsp-internals`, `/host-internals`, `/capability`,
 `/capabilities`, `/capabilities/overridable`, `/capabilities/schema`,
 `/resources`, `/emit`, `/schema-tag`, `/attestation`, `/provenance`, `/provenance/store`,
-`/type-layer`. `/grammar.ebnf` is the reader eBNF (raw text, not JS). `(require …)` lives in
+`/type-layer`, `/errors`. `/grammar.ebnf` is the reader eBNF (raw text, not JS). `(require …)` lives in
 `@here.build/arrival-modules`.
 
 **Decomposed processing** — for cases the three declared doors (`capabilities` / `config` /
