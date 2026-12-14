@@ -19,9 +19,10 @@
  * all agree → trust stream (`regionId→streamEpoch` cache); any disagree → refuse.
  * Sampling: FNV-seeded (`seed32`) xorshift32 by regionId — reproducible, no Math.random.
  */
+import { EpochRefusalError, ReplayScopeError } from "../errors.js";
 import type { AmbientValue } from "../env/AmbientRuntime.js";
 import type { EnvCapability } from "../common/capability.js";
-import { boxPayload, FrozenMints, replayGraphEgress, ReplayScopeError } from "./replay.js";
+import { boxPayload, FrozenMints, replayGraphEgress } from "./replay.js";
 import { hashGraph } from "./wireframe/hash.js";
 import { seed32 } from "./store/hash.js";
 import type { RegionId, TemplateHash } from "./store/ids.js";
@@ -57,25 +58,6 @@ export interface DrillInResponse {
   readonly evidenceTier: EvidenceTier;
   readonly epoch: string;
   readonly trust: "matched" | "verified";
-}
-
-// ── Epoch refusal (first disjunct) ───────────────────────────────────────────
-
-/** Teaching door for mismatch / verification-disagreed. */
-export class EpochRefusalError extends Error {
-  constructor(
-    readonly requestEpoch: string,
-    readonly executorEpoch: string,
-    readonly regionId: RegionId,
-    readonly reason: "no-verification-offered" | "verification-disabled" | "verification-disagreed",
-    teach: string,
-  ) {
-    super(
-      `offload: stream epoch mismatch (request="${requestEpoch}" executor="${executorEpoch}") ` +
-        `for region "${regionId}" — ${teach}`,
-    );
-    this.name = "EpochRefusalError";
-  }
 }
 
 // ── Sampled verification (second disjunct) ───────────────────────────────────

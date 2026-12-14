@@ -87,7 +87,7 @@ function fixture(tracker: MemoryReadTracker) {
         },
       ),
       "write!": symbol.rosetta`write!: deferred sink`(
-        { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+        { input: [z.string], output: [] },
         async function (this: CallCtx, _key: string) {
           return undefined;
         },

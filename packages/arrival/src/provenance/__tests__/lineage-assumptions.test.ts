@@ -7,6 +7,7 @@
  * Measured first, then locked — snapshots record observed reality.
  */
 import { describe, it, expect } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { parse } from "../../eval/generator-exec.js";
@@ -127,8 +128,16 @@ describe("NEXT-STEP assumptions (designed; unblock as the slices land)", () => {
   // surface special forms by shape; lineage-spike + golden-prov-special-forms
   // carry the full proof). These pin the headline closure here in the ledger.
   it("A4-classifier: classify() handles `let`/`if` (special forms), not just applications", async () => {
+    const FAN_META: SymbolProvenanceMeta = {
+      effectful: false,
+      outputOrigin: "all-pipe",
+      sink: false,
+      callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+      parallelizing: true,
+      outOfTime: false,
+    };
     const C: Classifier = {
-      roleOf: (op) => (["map", "filter"].includes(op) ? "fan" : undefined),
+      metaOf: (op) => (["map", "filter"].includes(op) ? FAN_META : undefined),
     };
     const cone = async (src: string, b: Record<string, readonly number[]>): Promise<number[]> => {
       const [ast] = await parse(src);
@@ -143,7 +152,7 @@ describe("NEXT-STEP assumptions (designed; unblock as the slices land)", () => {
   });
 
   it("A21: classify() runs on the SURFACE ast — this engine dispatches special forms directly (no macro-expansion)", async () => {
-    const C: Classifier = { roleOf: () => undefined };
+    const C: Classifier = { metaOf: () => undefined };
     // The evaluator's SPECIAL_FORMS dispatches `let` directly, so the parsed AST
     // head is still the literal `let` symbol (NOT desugared to a lambda
     // application). classify() handles that surface shape rather than requiring a

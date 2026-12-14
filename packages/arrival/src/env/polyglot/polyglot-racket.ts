@@ -89,7 +89,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     ),
     "%check-syntax-rule":
       symbol.native`%check-syntax-rule: validate (define-syntax-rule (name arg ...) template) form shape`(
-        { input: [z.schemeValue], output: [z.boolean] },
+        { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
         function (rawArgs) {
           if (!(rawArgs instanceof APair) || !(rawArgs.cdr instanceof APair) || !(rawArgs.cdr.cdr instanceof ANil)) {
             throw new EvalError(
@@ -131,7 +131,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     // ═══════════════════════════════════════════════════════════════════════════
     "%dict-guard":
       symbol.native`%dict-guard: the dict? teaching guard shared by the dict-* family — returns d when dict-shaped, else throws the fact+why+action door (private helper)`(
-        { input: [z.string, z.schemeValue], output: [z.dict()] },
+        { input: [z.string, z.schemeValue], output: [z.pipe(z.dict())], effectful: false },
         function (who, d) {
           requireDict(who.valueOf(), d);
           return d;
@@ -140,7 +140,12 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     // Stored nil is a hit (hasMember, not a nil check). Only the first default applies.
     "dict-ref":
       symbol.native`dict-ref: Racket — the value at key in d, or the optional default (nil when absent and no default); keys normalize like @/:key`(
-        { input: [z.schemeValue, z.schemeValue], inputRest: z.schemeValue, output: [z.schemeValue] },
+        {
+          input: [z.schemeValue, z.schemeValue],
+          inputRest: z.schemeValue,
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
+        },
         function (d, key, ...rest) {
           requireDict("dict-ref", d);
           if (!hasMember(this, d, key)) return rest[0] ?? nil;
@@ -148,7 +153,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
         },
       ),
     "dict-has-key?": symbol.native`dict-has-key?: Racket — #t iff key resolves in d; a dict-guarded alias of @?`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       function (d, key) {
         requireDict("dict-has-key?", d);
         return schemeBool(hasMember(this, d, key));
@@ -156,7 +161,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     ),
     // A proper list of AString, in member order. @keys is a vector; map/filter need a list.
     "dict-keys": symbol.native`dict-keys: Racket — d's own keys as a proper scheme list, in member order`(
-      { input: [z.schemeValue], output: [z.list(z.string)] },
+      { input: [z.schemeValue], output: [z.pipe(z.list(z.string))], effectful: false },
       function (d) {
         requireDict("dict-keys", d);
         return APair.fromArray(
@@ -167,7 +172,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
       },
     ),
     "dict-values": symbol.native`dict-values: Racket — the value at each of d's keys, in dict-keys order`(
-      { input: [z.schemeValue], output: [z.list()] },
+      { input: [z.schemeValue], output: [z.pipe(z.list())], effectful: false },
       function (d) {
         requireDict("dict-values", d);
         return maybeThen(memberEntries(this, d), (entries) =>
@@ -180,7 +185,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
       },
     ),
     "dict-count": symbol.native`dict-count: Racket — the number of keys in d`(
-      { input: [z.schemeValue], output: [z.exact] },
+      { input: [z.schemeValue], output: [z.pipe(z.exact)], effectful: false },
       function (d) {
         requireDict("dict-count", d);
         return mintExact(memberNames(this, d).length, 1, undefined, "dict-count");
@@ -188,7 +193,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     ),
     "dict->alist":
       symbol.native`dict->alist: d's entries as an alist of (key . value) pairs, in dict-keys order — the inverse of alist->dict`(
-        { input: [z.schemeValue], output: [z.list(z.pair)] },
+        { input: [z.schemeValue], output: [z.pipe(z.list(z.pair))], effectful: false },
         function (d) {
           requireDict("dict->alist", d);
           return maybeThen(memberEntries(this, d), (entries) =>
@@ -202,7 +207,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
       ),
     "alist->dict":
       symbol.native`alist->dict: build a dict from an alist of (key . value) pairs — the inverse of dict->alist; keys normalize like dict's own`(
-        { input: [z.list(z.pair)], output: [z.dict()] },
+        { input: [z.list(z.pair)], output: [z.pipe(z.dict())], effectful: false },
         function (alist) {
           const byName = new Map<string, [DictKey, SchemeValue]>();
           for (const entry of to_array("alist->dict")(alist)) {
@@ -218,7 +223,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
     // Teaching doors. A native that returned a new dict would read as mutation.
     "dict-set":
       symbol.native`dict-set: a teaching DOOR — dicts are immutable here; build a NEW dict via assoc-in and bind it`(
-        { input: [], inputRest: z.schemeValue, output: [z.schemeValue] },
+        { input: [], inputRest: z.schemeValue, output: [z.pipe(z.schemeValue)], effectful: false },
         function () {
           throw new Error(
             "dict-set is not provided — dicts are immutable here, and a 'set' verb implies in-place mutation, which never happens. Build a NEW dict and bind it: (define d2 (assoc-in d (list :key) value)) — the original d is unchanged.",
@@ -227,7 +232,7 @@ export default EnvCapability.define("scheme/polyglot-racket", {
       ),
     "dict-update":
       symbol.native`dict-update: a teaching DOOR — dicts are immutable here; build a NEW dict via update-in and bind it`(
-        { input: [], inputRest: z.schemeValue, output: [z.schemeValue] },
+        { input: [], inputRest: z.schemeValue, output: [z.pipe(z.schemeValue)], effectful: false },
         function () {
           throw new Error(
             "dict-update is not provided — dicts are immutable here, and an 'update' verb implies in-place mutation, which never happens. Build a NEW dict and bind it: (define d2 (update-in d (list :key) updater)) — the original d is unchanged.",

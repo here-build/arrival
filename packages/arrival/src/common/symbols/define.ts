@@ -11,9 +11,11 @@ import * as z from "../scheme-zod/index.js";
 import {
   assertContractAxes,
   isSingleOutput,
+  isVoidOutput,
   normalizeInputVector,
   normalizeVector,
   parseNameDoc,
+  PURE_PIPE_META,
   type BakeRuntimeOpts,
   type ContourContract,
   type Contract,
@@ -57,8 +59,11 @@ export function define(tpl: TemplateStringsArray, ...sub: unknown[]): DefineFact
     // only `callable` tells the bind arm which runtime shape to build.
     const inSchema = isConstant ? normalizeVector([]) : normalizeInputVector(contract.input, contract.inputRest);
     const outSchema = isConstant ? normalizeVector([contract]) : normalizeVector(contract.output);
-    assertContractAxes(name, "define", { inSchema, outSchema });
     const procedureContract = isConstant ? undefined : (contract as Contract<VectorSpec, VectorSpec, RestSpec>);
+    const effectful = isConstant ? false : (procedureContract!.effectful ?? true);
+    const provenanceMeta = isConstant
+      ? (assertContractAxes(name, "define", { inSchema, outSchema, effectful: false }), PURE_PIPE_META)
+      : assertContractAxes(name, "define", { inSchema, outSchema, effectful });
     return {
       kind: "define",
       name,
@@ -67,19 +72,16 @@ export function define(tpl: TemplateStringsArray, ...sub: unknown[]): DefineFact
       out: outSchema,
       callable: !isConstant,
       singleOut: isConstant ? true : isSingleOutput(procedureContract!.output),
+      voidOut: isConstant ? false : isVoidOutput(procedureContract!.output),
       body,
-      // Placeholder — resolved role derived at bake over the whole define set. define-bake
-      // builds a derived copy; this singleton is never mutated.
-      provenance: "pipe",
+      effectful,
+      provenanceMeta,
       adoptArgs: isConstant ? undefined : buildSlotAdopter(procedureContract!.input, procedureContract!.inputRest),
-      declaredProvenance: procedureContract?.provenance,
       type: procedureContract?.type,
       preludeOnly: procedureContract?.preludeOnly,
       requiresConfig: procedureContract?.requiresConfig,
       validate: opts.validate !== false,
       cacheClass: procedureContract?.cacheClass,
-      callbackRoles: procedureContract?.callbackRoles,
-      declaredCallbackRoles: procedureContract?.callbackRoles,
       emit: procedureContract?.emit,
       narrows: procedureContract?.narrows,
       refPolicy: procedureContract?.refPolicy,

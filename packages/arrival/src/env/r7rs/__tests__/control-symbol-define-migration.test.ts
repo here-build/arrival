@@ -25,8 +25,8 @@
 //   ROW 4 — FV law: N/A structurally, asserted as a negative (mirrors binding's
 //     ROW 2 and srfi-26's ROW 3): `define-bake.ts`'s §2.1 FV check only walks
 //     `kind === "define"` bodies, and this pack has none — `lower({})` cannot
-//     throw `DefineLocalityError`/`DefineForwardReferenceError`/
-//     `ProvenanceRoleShapeError` because nothing here is FV-walked at all.
+//     throw `DefineLocalityError`/`DefineForwardReferenceError` because nothing
+//     here is FV-walked at all.
 //     `exports()` (§2.2) still derives the correct 11-name surface purely from
 //     `spec.symbols` keys (the `macroAwareDefineNames(spec.prelude)` half of the
 //     union is vacuous — no prelude to parse).
@@ -43,12 +43,7 @@
 import { describe, expect, it } from "vitest";
 import controlPack from "../control.js";
 import { EXCLUDED } from "../../../__tests__/scheme-compliance/chibi/registries.js";
-import {
-  PurityError,
-  DefineForwardReferenceError,
-  DefineLocalityError,
-  ProvenanceRoleShapeError,
-} from "../../../errors.js";
+import { PurityError, DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
 import { DoorProcedure } from "../../../values/primitives/ACallable.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
@@ -164,11 +159,7 @@ describe("ROW 4 — FV law: N/A structurally (no symbol.define body exists to wa
     try {
       await buildVocabulary([controlPack], undefined, evalScheme);
     } catch (error) {
-      if (
-        error instanceof DefineLocalityError ||
-        error instanceof DefineForwardReferenceError ||
-        error instanceof ProvenanceRoleShapeError
-      ) {
+      if (error instanceof DefineLocalityError || error instanceof DefineForwardReferenceError) {
         caught = error;
       } else {
         throw error;

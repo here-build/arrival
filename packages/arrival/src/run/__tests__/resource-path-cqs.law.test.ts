@@ -96,7 +96,7 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       write: symbol.rosetta`write: `(
         {
           input: [z.string, z.string],
-          output: [z.undefinedResult],
+          output: [],
           effects: e("write", (d, id) => [["test", d, id]]),
         },
         function (this: CallCtx, _d: string, _id: string) {
@@ -107,7 +107,7 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       "write-all": symbol.rosetta`write-all: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
+          output: [],
           effects: e("write-all", (d) => [["test", d]]),
         },
         function (this: CallCtx, _d: string) {
@@ -118,7 +118,7 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       "write-many": symbol.rosetta`write-many: `(
         {
           input: [z.string, z.string, z.string],
-          output: [z.undefinedResult],
+          output: [],
           effects: e("write-many", (d, id1, id2) => [
             ["test", d, id1],
             ["test", d, id2],
@@ -158,14 +158,14 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       move: symbol.rosetta`move: `(
         {
           input: [z.string, z.string],
-          output: [z.undefinedResult],
+          output: [z.boolean],
           // Q = src tree, E = dst tree (disjoint hybrid)
           queries: q("move", (src) => [["test", src]]),
           effects: e("move", (_src, dst) => [["test", dst]]),
         },
         function (this: CallCtx) {
           track("move");
-          return undefined;
+          return true;
         },
       ),
       noop: symbol.rosetta`noop: `({ input: [z.string], output: [z.string] }, function (this: CallCtx, x: string) {
@@ -175,7 +175,7 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       "fail-impl": symbol.rosetta`fail-impl: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
+          output: [],
           effects: e("fail-impl", (d) => [["test", d]]),
         },
         function (this: CallCtx) {
@@ -187,7 +187,7 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       "impl-only-touch": symbol.rosetta`impl-only-touch: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
+          output: [],
           // empty contribution: declared axis present but no path (R-O6: fn called)
           effects: e("impl-only-touch", () => []),
         },
@@ -212,7 +212,7 @@ function makePathCap(spies: SpyMap, opts?: { pathFnThrow?: "queries" | "effects"
       "write-decoded": symbol.rosetta`write-decoded: `(
         {
           input: [z.string, z.string.transform((s) => (s.startsWith("raw:") ? s.slice(4) : s))],
-          output: [z.undefinedResult],
+          output: [],
           effects: e("write-decoded", (d, id) => [["test", d, id]]),
         },
         function (this: CallCtx) {
@@ -688,7 +688,7 @@ describe("resource-path CQS — producer shape + strictCQSstrings", () => {
         "write-num": symbol.rosetta`write-num: `(
           {
             input: [z.string],
-            output: [z.undefinedResult],
+            output: [],
             effects: ((d: string) => [["test", d, 1 as unknown as string]]) as (
               d: string,
             ) => readonly (readonly string[])[],
@@ -711,7 +711,7 @@ describe("resource-path CQS — producer shape + strictCQSstrings", () => {
         "write-num": symbol.rosetta`write-num: `(
           {
             input: [z.string],
-            output: [z.undefinedResult],
+            output: [],
             effects: ((d: string) => [["test", d, 1 as unknown as string]]) as (
               d: string,
             ) => readonly (readonly string[])[],
@@ -798,7 +798,7 @@ describe("resource-path CQS — seams (cache / burst / CONSTANT_CTX / ExecOption
         "v-write": symbol.rosetta`v-write: `(
           {
             input: [z.string],
-            output: [z.undefinedResult],
+            output: [],
             effects: (id: string) => [["test", "v", id]],
           },
           function (this: CallCtx) {
@@ -827,8 +827,7 @@ describe("resource-path CQS — seams (cache / burst / CONSTANT_CTX / ExecOption
         "b-write": symbol.rosetta`b-write: `(
           {
             input: [z.string],
-            output: [z.undefinedResult],
-            provenance: "sink",
+            output: [],
             effects: (id: string) => [["test", "b", id]],
           },
           function (this: CallCtx) {
@@ -891,7 +890,7 @@ describe("resource-path CQS — seams (cache / burst / CONSTANT_CTX / ExecOption
     const proc = symbol.rosetta`const-write: `(
       {
         input: [z.string],
-        output: [z.undefinedResult],
+        output: [],
         effects: (id: string) => [["test", "c", id]],
       },
       function (this: CallCtx) {
@@ -932,7 +931,7 @@ describe("resource-path CQS — seams (cache / burst / CONSTANT_CTX / ExecOption
 // fires the impl and logs E; the return is not automatically a cache entry.
 
 describe("resource-path CQS — S3 storage / hybrid (I6–I8)", () => {
-  it("P-I6 — E≠[] + effects armed ⇒ effect-log entry carries resource paths (fired)", async () => {
+  it("P-I6 — E≠[] + effects armed ⇒ void-sink defers with resource paths on effect-log entry", async () => {
     const spies: SpyMap = {};
     const { cap, pathLog } = makePathCap(spies);
     const effects = new MemoryEffectLog();
@@ -941,14 +940,14 @@ describe("resource-path CQS — S3 storage / hybrid (I6–I8)", () => {
       effects,
       resourcePaths: pathLog,
     });
-    expect(spies.write).toBe(1); // path-E arm is post-fire, not void-sink skip
+    expect(spies.write ?? 0).toBe(0); // void-sink (output: []) defers on gather with effects armed
     expect(effects.entries).toHaveLength(1);
     expect(effects.entries[0]).toMatchObject({
       verbName: "write",
       decodedArgs: ["a", "1"],
-      fired: true,
       resourcePaths: [["test", "a", "1"]],
     });
+    expect(effects.entries[0]?.fired).toBeUndefined();
     // CQS prior-E still recorded (door fuel) — orthogonal channel
     expect(pathLog.effectPaths).toContainEqual(["test", "a", "1"]);
   });

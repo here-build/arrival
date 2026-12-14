@@ -140,6 +140,7 @@ import {
 // Retrospective-stream emission hook (off unless the run carries `emission`) —
 // see provenance-hooks.ts for the port-site rationale.
 import {
+  markCrossingRaiseHandled,
   notePotentialRosettaExit,
   openClosureCall,
   openParallelBranches,
@@ -2828,6 +2829,7 @@ function* evalTry(rest: SchemeValue, ctx: EvalContext): EvalGenerator {
         // A catch handler running an unbounded computation (e.g. a recovery loop)
         // respects the same call bound.
         result = await run(evalBegin(handlers, { ...ctx, resolver: catchResolver, tail: false }), tryBound);
+        markCrossingRaiseHandled(ctx.runCtx, caughtError);
         caughtError = null;
       } catch (error) {
         caughtError = error instanceof Error ? error : new Error(String(error));
@@ -3074,6 +3076,35 @@ function nonCallableHeadError(first: SchemeValue): Error {
   return notCallableError(first);
 }
 
+function wrapGuardThunk(thunk: ALambda, onReject: (error: unknown) => void): ALambda {
+  const base = thunk.origin;
+  const wrapped = new ALambda({
+    name: thunk.name,
+    arity: thunk.arity,
+    scope: thunk.scope,
+    origin: base,
+    descriptor: base.descriptor,
+    runner: (values, thunkCallCtx, thunkCanBounce) => {
+      try {
+        const res = thunk[tf("apply")](values, thunkCallCtx, thunkCanBounce);
+        if (is_promise(res)) {
+          return res.then(undefined, (error: unknown) => {
+            onReject(error);
+            throw error;
+          });
+        }
+        return res;
+      } catch (error) {
+        onReject(error);
+        throw error;
+      }
+    },
+  });
+  wrapped.__name__ = thunk.__name__;
+  wrapped.__params__ = thunk.__params__;
+  return wrapped;
+}
+
 // `code`'s car/cdr are SchemeValues: every caller narrows via the evaluator's
 // `is_pair` (→ `APair<SchemeValue, SchemeValue>`) before dispatching here, so the
 // form head and tail are boxed scheme values, not the generic `unknown` slots
@@ -3269,6 +3300,19 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
     // it spreads onto (R7RS §3.5: apply in tail position is a tail call).
     const canBounce = is_lambda(fn) || isApplyPrimitive(fn);
     const wrappedArgs = wrapLambdaArgs(args, dynSite, ctx.exceptionHandlers, ctx.closureCall, code);
+    const isGuardEval = fn instanceof ANativeProcedure && fn.name === "%guard-eval";
+    let guardedThunkError: unknown;
+    let hasGuardedThunkError = false;
+    const effectiveArgs =
+      isGuardEval && wrappedArgs[0] instanceof ALambda
+        ? [
+            wrapGuardThunk(wrappedArgs[0], (err) => {
+              guardedThunkError = err;
+              hasGuardedThunkError = true;
+            }),
+            ...wrappedArgs.slice(1),
+          ]
+        : wrappedArgs;
     // A callable VALUE dispatches through its apply term with the computed `canBounce`
     // (the whole `callCtx` threaded explicitly, no `this`-smuggling); an ALambda bounces in
     // tail position, an ANativeProcedure ignores canBounce. NOT `applyCallback`, which forces
@@ -3278,7 +3322,7 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
       dynSite,
       ctx.closureCall,
       code,
-      () => fn[tf("apply")](wrappedArgs, callCtx, canBounce) as SchemeValue,
+      () => fn[tf("apply")](effectiveArgs, callCtx, canBounce) as SchemeValue,
       ctx.exceptionHandlers,
     );
 
@@ -3302,7 +3346,18 @@ function* evaluatePair(code: APair<SchemeValue, SchemeValue>, ctx: EvalContext):
     }
 
     if (is_promise(result)) {
+      if (isGuardEval) {
+        return yield result.then((val) => {
+          if (hasGuardedThunkError) {
+            markCrossingRaiseHandled(ctx.runCtx, guardedThunkError);
+          }
+          return val;
+        });
+      }
       return yield result;
+    }
+    if (isGuardEval && hasGuardedThunkError) {
+      markCrossingRaiseHandled(ctx.runCtx, guardedThunkError);
     }
     return result;
   }

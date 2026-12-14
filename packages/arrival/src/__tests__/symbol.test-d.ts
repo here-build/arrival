@@ -206,28 +206,28 @@ describe("symbol contract — inputRest: a fixed head + a separately-typed varia
 // `typecheck(...,"function")` + narrowing rather than leaning on the schema for shape.
 // ─────────────────────────────────────────────────────────────────────────────
 describe("symbol contract — 2026-07-05 audit: for-each / string-map / string-for-each head+rest precision", () => {
-  const _forEachHead = z.lambda;
+  const _forEachHead = z.lambda();
   const _listRest = z.union([z.pair, z.nil]);
 
   test("NEW for-each shape: [callable, ...list[]] — a Pair|Nil rest, not a flat array", () => {
-    // Mirrors for-each's real migrated contract: { input: [z.custom<...>()], inputRest: z.union([z.pair, z.nil]), output: [z.undefinedResult] }.
+    // Mirrors for-each's real migrated contract: { input: [z.custom<...>()], inputRest: z.union([z.pair, z.nil]), output: [] }.
     // Both members of the rest union are real codecs now: nil's JS face is null (not ANil),
     // and pair's JS face is [SchemeValue, SchemeValue] (cons(value,value), not bare APair) —
     // AList (APair|ANil) is the SCHEME face, this is the JS one.
-    // Head return is `unknown`, not `SchemeValue` — _forEachHead is z.lambda, whose declared
+    // Head return is `unknown`, not `SchemeValue` — _forEachHead is z.lambda(), whose declared
     // return type is (...args: unknown[]) => unknown (matches the sibling string-map/
-    // string-for-each test below, same z.lambda). Pre-existing mismatch here, unrelated to nil.
-    // z.lambda → ACallable (W8: scheme callables only, not bare host fns).
+    // string-for-each test below, same z.lambda()). Pre-existing mismatch here, unrelated to nil.
+    // z.lambda() → ACallable (W8: scheme callables only, not bare host fns).
     // _listRest JS face: pair→tuple, nil→null.
     expectTypeOf<DecodedArgsWithRest<[typeof _forEachHead], typeof _listRest>>().toEqualTypeOf<
       [ACallable, ...([SchemeValue, SchemeValue] | null)[]]
     >();
   });
 
-  const _stringHOFHead = z.lambda;
+  const _stringHOFHead = z.lambda();
 
   test("NEW string-map/string-for-each shape: [callable, ...string[]], not flat unknown[]", () => {
-    // Default (js) face of z.string is bare `string`; z.lambda → ACallable (W8).
+    // Default (js) face of z.string is bare `string`; z.lambda() → ACallable (W8).
     // (Scheme-face rest would be AString[] — native contour; these HOFs use the js face
     // when authored as rosetta-style synthetic mirrors in this proof.)
     expectTypeOf<DecodedArgsWithRest<[typeof _stringHOFHead], typeof z.string>>().toEqualTypeOf<
@@ -238,8 +238,8 @@ describe("symbol contract — 2026-07-05 audit: for-each / string-map / string-f
 
 describe("symbol contract — 2026-07-05 audit: filter's contract narrows to a fixed 2-tuple", () => {
   test("NEW shape: a bare 2-element array literal decodes to a FIXED [pred, seq] tuple", () => {
-    // Mirrors filter's real migrated contract: { input: [z.lambda, z.schemeValue], ... }.
-    const _predSchema = z.lambda;
+    // Mirrors filter's real migrated contract: { input: [z.lambda(), z.schemeValue], ... }.
+    const _predSchema = z.lambda();
     expectTypeOf<DecodedArgs<[typeof _predSchema, typeof z.schemeValue]>>().toEqualTypeOf<[ACallable, SchemeValue]>();
   });
 });
@@ -249,10 +249,11 @@ describe("symbol contract — 2026-07-05 audit: find's predicate + return precis
   // typecheck("find", list, ["pair","nil"]) domain) — untouched here. The two imprecise
   // slots are the predicate (arg1) and the return.
   const listOrNil = z.union([z.pair, z.nil]);
+  const _findPred = z.lambda();
 
-  test("NEW shape: predicate slot is a callable schema — the established z.lambda convention (filter/vector-map/vector-for-each/curry/member's compare)", () => {
-    // Default (js) face of the union: pair→tuple, nil→null. z.lambda → ACallable.
-    expectTypeOf<DecodedArgs<[typeof z.lambda, typeof listOrNil]>>().toEqualTypeOf<
+  test("NEW shape: predicate slot is a callable schema — the established z.lambda() convention (filter/vector-map/vector-for-each/curry/member's compare)", () => {
+    // Default (js) face of the union: pair→tuple, nil→null. z.lambda() → ACallable.
+    expectTypeOf<DecodedArgs<[typeof _findPred, typeof listOrNil]>>().toEqualTypeOf<
       [ACallable, [SchemeValue, SchemeValue] | null]
     >();
   });
@@ -265,7 +266,7 @@ describe("symbol contract — 2026-07-05 audit: find's predicate + return precis
     const RUN = false as boolean;
     if (RUN) {
       symbol.native`find: proof`(
-        { input: [z.lambda, listOrNil], output: [z.schemeValue] },
+        { input: [z.lambda(), listOrNil], output: [z.schemeValue] },
         // @ts-expect-error — output decodes to SchemeValue; a bare string literal is not a member of that union
         function (this: CallCtx, pred, list) {
           void pred;
@@ -294,7 +295,7 @@ describe("symbol contract — 2026-07-05 audit: typecheck's contract narrows to 
     const RUN = false as boolean;
     if (RUN) {
       symbol.native`tc: proof`(
-        { input: [s1, z.schemeValue, s3, s4], output: [z.undefinedResult] },
+        { input: [s1, z.schemeValue, s3, s4], output: [] },
         // @ts-expect-error — the contract is a fixed 4-tuple; a 5th param has no corresponding decoded arg
         function (this: CallCtx, a, b, c, d, e) {
           void a;
@@ -314,7 +315,7 @@ describe("symbol contract — 2026-07-05 audit: negative proofs", () => {
     const RUN = false as boolean;
     if (RUN) {
       symbol.native`sm: proof`(
-        { input: [z.lambda], inputRest: z.string, output: [z.string] },
+        { input: [z.lambda()], inputRest: z.string, output: [z.string] },
         // @ts-expect-error — rest args decode via z.schemeString (AString), annotating them number is wrong
         function (this: CallCtx, proc: (...args: unknown[]) => unknown, ...strings: number[]): string {
           void proc;
@@ -345,7 +346,7 @@ describe("symbol contract — 2026-07-05 audit: negative proofs", () => {
 // synthetic mirror — the two proofs cover what each layer can actually observe.
 // ─────────────────────────────────────────────────────────────────────────────
 describe("symbol contract — 2026-07-05 audit: curry's contract narrows the leading-args tail to SchemeValue (srfi-235.ts)", () => {
-  const curryHead = z.lambda;
+  const curryHead = z.lambda();
 
   test("NEW curry shape: input=[head], inputRest=z.schemeValue — leading args decode as SchemeValue, not unknown", () => {
     // Mirrors curry's real migrated contract: { input: [z.lambda], inputRest: z.schemeValue, ... }.

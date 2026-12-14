@@ -101,7 +101,12 @@ export default EnvCapability.define("scheme/srfi-28", {
         // it statically pins format at ≥1 argument. `inputRest` is `z.schemeValue` — the
         // representation-BLIND scheme-value identity — since a directive-fill arg
         // can be ANY scheme value (rendered via `displayOf`/`writeOf`).
-        { input: [z.union([z.string, z.boolean])], inputRest: z.schemeValue, output: [z.string] },
+        {
+          input: [z.union([z.string, z.boolean])],
+          inputRest: z.schemeValue,
+          output: [z.pipe(z.string)],
+          effectful: false,
+        },
         function (head, ...tail) {
           // ── Resolve destination vs format string ───────────────────────────────
           // SRFI-28: `head` IS the format string. SRFI-48/CL: `head` is a

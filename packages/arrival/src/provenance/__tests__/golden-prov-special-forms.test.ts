@@ -31,14 +31,24 @@
  *   path with the taken arm, NOT a node that discards the predicate.
  */
 import { describe, it, expect } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { parse } from "../../eval/generator-exec.js";
 import { classify, fullCone, type Classifier } from "../../provenance/lineage.js";
 import { sNum, run } from "../../__tests__/_lineage-test-helpers.js";
 
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
 /** STATIC classifier for the gate checks below — the control forms here use only
  *  arithmetic/comparison pures (no Rosetta-in, no fans). */
 const C: Classifier = {
-  roleOf: (op) => (["map", "filter"].includes(op) ? "fan" : undefined),
+  metaOf: (op) => (["map", "filter"].includes(op) ? FAN_META : undefined),
 };
 
 /** fullCone of the STATIC lineage tree for `src` under leaf bindings `b` (no eval). */

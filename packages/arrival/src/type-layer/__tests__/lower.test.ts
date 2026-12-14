@@ -287,10 +287,9 @@ describe("lower — integration: lowered call ∩ harvested prelude", () => {
     },
   );
   const setTimer = symbol.native`set-timer: start a timer`(
-    { input: [z.number], output: [z.undefinedResult] },
-    // `symbol.native` runs in SCHEME space — z.undefinedResult decodes to `AVoid`, so the
-    // impl returns the boxed `theVoid` singleton, never a raw JS `undefined` (matches every
-    // production z.undefinedResult native, e.g. env/r7rs/strings.ts's string-for-each).
+    { input: [z.number], output: [] },
+    // `symbol.native` runs in SCHEME space — empty `output: []` admits `void | AVoid`, so
+    // returning `theVoid` (or `undefined`) works cleanly.
     function () {
       return theVoid;
     },

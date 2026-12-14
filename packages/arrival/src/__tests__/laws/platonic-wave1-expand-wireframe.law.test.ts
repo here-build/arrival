@@ -23,9 +23,11 @@ import { ensureInferenceEnvPopulated, exec, execState } from "../../eval/generat
 import { Resolver } from "../../eval/Resolver.js";
 import { baseNamePredicate } from "../../provenance/base-names.js";
 import { hermeticApply } from "../../provenance/gamma.js";
-import type { Classifier, DeclaredRole } from "../../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../../provenance/lineage.js";
 import { collapseProvenance } from "../../provenance/provenance-collapse.js";
-import { replayGraphEgress, replayProgramWithPlayback, ReplayScopeError } from "../../provenance/replay.js";
+import { ReplayScopeError } from "../../errors.js";
+import { replayGraphEgress, replayProgramWithPlayback } from "../../provenance/replay.js";
 import { walkGraphReplay } from "../../provenance/replay-walk.js";
 import { siteIdOf } from "../../provenance/scope-id.js";
 import { buildWireframe, type WireframeBuildOptions } from "../../provenance/wireframe/builder.js";
@@ -38,16 +40,43 @@ import type { SchemeValue } from "../../values/types.js";
 import { freezeMints, playbackOf, recordRun, replayedCone } from "../provenance/q16-harness.js";
 import { prospectiveSourceCone, runEagerCone, SourceRegistry } from "../provenance/w1-harness.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "fetch-item": "source",
-  "src-a": "source",
-  "src-b": "source",
-  "emit!": "sink",
-  map: "fan",
-  filter: "fan",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
 
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "fetch-item": SOURCE_META,
+  "src-a": SOURCE_META,
+  "src-b": SOURCE_META,
+  "emit!": SINK_META,
+  map: FAN_META,
+  filter: FAN_META,
+};
+
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 
 function wfOpts(extraBase: readonly string[] = []): WireframeBuildOptions {
   const baseCheck = baseNamePredicate(inferenceEnv);

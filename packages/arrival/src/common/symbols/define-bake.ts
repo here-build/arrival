@@ -16,10 +16,11 @@ import * as z from "../scheme-zod/index.js";
 import { formatPositionalRejection } from "./positional-rejection.js";
 import { parse as readerParse } from "../../reader/parse.js";
 import { freeVars } from "../../provenance/wireframe/free-vars.js";
-import type { Classifier, DeclaredRole } from "../../provenance/lineage.js";
+import { isCallableEffectful, validateCallbackEffects, type Classifier } from "../../provenance/lineage.js";
+import { theVoid } from "../../values/primitives/AVoid.js";
 import { classifyProgramPrelude } from "../../provenance/prelude.js";
-import { writeForm } from "../../provenance/slice.js";
-import { DefineForwardReferenceError, DefineLocalityError, ProvenanceRoleShapeError } from "../../errors.js";
+import { referencedSymbols, writeForm } from "../../provenance/slice.js";
+import { ContractPurityError, DefineForwardReferenceError, DefineLocalityError } from "../../errors.js";
 import { APair } from "../../values/primitives/APair.js";
 import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 import { ANil, nil } from "../../values/primitives/ANil.js";
@@ -37,11 +38,10 @@ import type { EvalSchemeInto, SchemeEnv } from "../scheme-env.js";
 import type { PreludeBindTarget } from "../kernel.js";
 import {
   assertCacheClassShape,
-  extractCallbackRoles,
   type AEntity,
   type DefineSymbolDef,
   type DefineSyntaxSymbolDef,
-  type ProvenanceRole,
+  type SymbolProvenanceMeta,
 } from "./_bake.js";
 
 // ── Local structural types (no import of capability.js) ──────────────────────
@@ -221,14 +221,20 @@ interface TempCounter {
   next: number;
 }
 
+function buildDefinePair(tempName: string, bodyForm: SchemeValue): SchemeValue {
+  return new APair(new ASymbol("define"), new APair(new ASymbol(tempName), new APair(bodyForm, nil)));
+}
+
 async function evaluateBody(
   scope: SchemeEnv,
   evalScheme: EvalSchemeInto<SchemeEnv>,
   counter: TempCounter,
   bodyString: string,
+  bodyForm?: SchemeValue,
 ): Promise<unknown> {
   const tempName = `%%arrival-define-tmp%%${counter.next++}`;
-  await evalScheme(scope, `(define ${tempName} ${bodyString})`);
+  const source = `(define ${tempName} ${bodyString})`;
+  await evalScheme(scope, source, bodyForm === undefined ? undefined : [buildDefinePair(tempName, bodyForm)]);
   return scope.get(tempName);
 }
 
@@ -244,11 +250,14 @@ async function evaluateBodies(
   scope: SchemeEnv,
   evalScheme: EvalSchemeInto<SchemeEnv>,
   counter: TempCounter,
-  bodyStrings: readonly string[],
+  entries: readonly { readonly source: string; readonly form?: SchemeValue }[],
 ): Promise<unknown[]> {
-  const tempNames = bodyStrings.map(() => `%%arrival-define-tmp%%${counter.next++}`);
-  const combinedSource = bodyStrings.map((body, i) => `(define ${tempNames[i]} ${body})`).join("\n");
-  await evalScheme(scope, combinedSource);
+  if (entries.length === 0) return [];
+  const tempNames = entries.map(() => `%%arrival-define-tmp%%${counter.next++}`);
+  const combinedSource = entries.map((entry, i) => `(define ${tempNames[i]} ${entry.source})`).join("\n");
+  const allHaveForms = entries.every((entry) => entry.form !== undefined);
+  const forms = allHaveForms ? entries.map((entry, i) => buildDefinePair(tempNames[i]!, entry.form!)) : undefined;
+  await evalScheme(scope, combinedSource, forms);
   return tempNames.map((tempName) => scope.get(tempName));
 }
 
@@ -284,24 +293,18 @@ function buildDefineProcedure(
   verb: string,
   def: DefineSymbolDef,
   closureValue: unknown,
-  provenanceRole: ProvenanceRole,
+  defineTemplateForm?: SchemeValue,
 ): ANativeProcedure {
   const closure = closureValue as ACallable;
   assertCacheClassShape(verb, def.cacheClass, def.in, def.out);
-  const callbackRoles = extractCallbackRoles(verb, provenanceRole, def.in, def.out, def.declaredCallbackRoles);
-  const derivedContract: DefineSymbolDef = Object.freeze({
-    ...def,
-    provenance: provenanceRole,
-    ...(callbackRoles === undefined ? {} : { callbackRoles }),
-  });
   return new ANativeProcedure({
     name: verb,
     // Arity introspection-only (same as other kinds) — tighten from def.in when surface needs it.
     arity: { min: 0, max: null },
-    contract: derivedContract,
-    provenanceRole,
+    contract: def,
+    provenanceMeta: def.provenanceMeta,
     cacheClass: def.cacheClass,
-    callbackRoles,
+    ...(defineTemplateForm === undefined ? {} : { defineTemplateForm }),
     // impl(args, callCtx) — thread callCtx.runCtx to call_function. Necessary but not
     // sufficient alone: evalLambda uses definition-time runCtx (see evaluateBodies).
     impl: (rawArgs, callCtx) => {
@@ -325,6 +328,7 @@ function buildDefineProcedure(
       return (async (): Promise<SchemeValue> => {
         // unknown until validated: multi-value arm reads as array. Promise.resolve for honest Thenable.
         const result: unknown = await Promise.resolve(call_function(closure, args as SchemeValue[], { runCtx }));
+        if (def.voidOut) return theVoid;
         if (def.validate) {
           const resultVector: readonly unknown[] = def.singleOut ? [result] : (result as readonly unknown[]);
           decodeDefineOutput(def, resultVector);
@@ -382,6 +386,11 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
 
   const parsedByDef = new Map<DefineSymbolDef | DefineSyntaxSymbolDef, SchemeValue>();
   for (const [, def] of entries) parsedByDef.set(def, await parseDefineBody(capabilityName, def));
+  const parsedBodyOf = (def: DefineSymbolDef | DefineSyntaxSymbolDef): SchemeValue => {
+    const parsed = parsedByDef.get(def);
+    invariant(parsed !== undefined, `missing parsed AST for ${def.name}`);
+    return parsed;
+  };
 
   const allowlist = new Set<string>(KEYWORD_SYNTAX_BASELINE);
   for (const n of ownNames) allowlist.add(n);
@@ -392,7 +401,7 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
   for (const [verb, def] of entries) {
     remaining.delete(verb); // remaining = names declared strictly AFTER this one
     if (def.kind !== "define") continue;
-    const body = parsedByDef.get(def)!;
+    const body = parsedBodyOf(def);
     const free = freeVars(body);
     for (const name of free) {
       if (allowlist.has(name)) continue;
@@ -406,28 +415,65 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
     }
   }
 
-  // Derived provenance: fixpoint over this capability's define set; env-derived classifier
-  // for everything outside (phase 1 + deps).
+  // Derived provenance/purity drift check: fixpoint over this capability's define set;
+  // env-derived classifier for everything outside (phase 1 + deps).
   const defineEntries = entries.filter((e): e is readonly [string, DefineSymbolDef] => e[1].kind === "define");
   const classifier: Classifier = {
-    roleOf: (op) =>
-      (env.get(op, { throwError: false }) as { provenanceRole?: DeclaredRole } | undefined)?.provenanceRole,
+    metaOf: (op) =>
+      (env.get(op, { throwError: false }) as { provenanceMeta?: SymbolProvenanceMeta } | undefined)?.provenanceMeta,
   };
-  const syntheticForms = defineEntries.map(([verb, def]) => synthesizeDefine(verb, parsedByDef.get(def)!));
-  const membership = classifyProgramPrelude(syntheticForms, classifier);
-  const derivedRoleByVerb = new Map<string, ProvenanceRole>();
-  for (const [verb] of defineEntries) derivedRoleByVerb.set(verb, membership.wireframe.has(verb) ? "opaque" : "pipe");
+  const syntheticForms: SchemeValue[] = [];
+  const syntheticFormByVerb = new Map<string, SchemeValue>();
   for (const [verb, def] of defineEntries) {
-    const derived = derivedRoleByVerb.get(verb)!;
-    if (def.declaredProvenance !== undefined && def.declaredProvenance !== derived) {
-      throw new ProvenanceRoleShapeError(
-        def.name,
-        def.declaredProvenance,
-        `derived (the capability-set fixpoint over "${capabilityName}"'s own symbol.define set) as ` +
-          `"${derived}" — ${membership.reasons.get(verb) ?? "its body is fixpoint-closed (reaches no port, directly or transitively)"}`,
-      );
+    const form = synthesizeDefine(verb, parsedBodyOf(def));
+    syntheticForms.push(form);
+    syntheticFormByVerb.set(verb, form);
+  }
+  const membership = classifyProgramPrelude(syntheticForms, classifier);
+  // Separate transitive effectfulness fixpoint so a read-only `symbol.define` wrapping
+  // a read-only source (`effectful: false`, non-piped output) is allowed to declare `effectful: false`.
+  const effectfulDefines = new Set<string>();
+  const refsByVerb = new Map<string, ReadonlySet<string>>();
+  for (const [verb, def] of defineEntries) {
+    const form = syntheticFormByVerb.get(verb);
+    invariant(form !== undefined, `missing synthesized form for define verb "${verb}"`);
+    const refs = referencedSymbols(form);
+    refsByVerb.set(verb, refs);
+    if (isCallableEffectful(parsedBodyOf(def), classifier)) {
+      effectfulDefines.add(verb);
+      continue;
+    }
+    for (const ref of refs) {
+      if (ref !== verb && classifier.metaOf(ref)?.effectful === true) {
+        effectfulDefines.add(verb);
+        break;
+      }
     }
   }
+  let effChanged = true;
+  while (effChanged) {
+    effChanged = false;
+    for (const [verb] of defineEntries) {
+      if (effectfulDefines.has(verb)) continue;
+      for (const ref of refsByVerb.get(verb) ?? []) {
+        if (ref !== verb && effectfulDefines.has(ref)) {
+          effectfulDefines.add(verb);
+          effChanged = true;
+          break;
+        }
+      }
+    }
+  }
+  for (const [verb, def] of defineEntries) {
+    if (!def.effectful && effectfulDefines.has(verb)) {
+      throw new ContractPurityError(def.name, `declared effectful: false, but its body reaches an effectful symbol`);
+    }
+    if (def.provenanceMeta.outputOrigin === "all-pipe" && membership.wireframe.has(verb)) {
+      const reason = membership.reasons.get(verb) ?? "its body reaches a port or effectful symbol";
+      throw new ContractPurityError(def.name, `declared all-pipe output (z.pipe), but ${reason}`);
+    }
+  }
+  validateCallbackEffects(syntheticForms, classifier);
 
   function rewriteHygienicTemplate(
     node: SchemeValue,
@@ -526,7 +572,7 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
     if (def.kind === "define-syntax" && def.hygienic !== undefined && def.hygienic.length > 0) {
       const hygMap = new Map<string, ASymbol>();
       for (const name of def.hygienic) hygMap.set(name, gensym(name));
-      const rewritten = rewriteHygienicTemplate(parsedByDef.get(def)!, 0, hygMap, hygCounter, hygTempBinds);
+      const rewritten = rewriteHygienicTemplate(parsedBodyOf(def), 0, hygMap, hygCounter, hygTempBinds);
       hygByDef.set(def, { hygMap, source: writeForm(rewritten) });
     }
   }
@@ -541,16 +587,18 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
 
   const bodySourceFor = (def: DefineSymbolDef | DefineSyntaxSymbolDef): string =>
     def.kind === "define-syntax" ? (hygByDef.get(def)?.source ?? def.body) : def.body;
+  const bodyFormFor = (def: DefineSymbolDef | DefineSyntaxSymbolDef): SchemeValue | undefined =>
+    def.kind === "define-syntax" && hygByDef.has(def) ? undefined : parsedBodyOf(def);
 
   const lambdaValueByDef = new Map<DefineSymbolDef | DefineSyntaxSymbolDef, unknown>();
   const counter: TempCounter = { next: 0 };
   {
-    const lambdaEntries = entries.filter(([, def]) => isLambdaForm(parsedByDef.get(def)!));
+    const lambdaEntries = entries.filter(([, def]) => isLambdaForm(parsedBodyOf(def)));
     const lambdaValues = await evaluateBodies(
       evalScope,
       evalScheme,
       counter,
-      lambdaEntries.map(([, def]) => bodySourceFor(def)),
+      lambdaEntries.map(([, def]) => ({ source: bodySourceFor(def), form: bodyFormFor(def) })),
     );
     for (let i = 0; i < lambdaEntries.length; i++) lambdaValueByDef.set(lambdaEntries[i][1], lambdaValues[i]);
   }
@@ -558,7 +606,7 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
   for (const [verb, def] of entries) {
     const value = lambdaValueByDef.has(def)
       ? lambdaValueByDef.get(def)
-      : await evaluateBody(evalScope, evalScheme, counter, bodySourceFor(def));
+      : await evaluateBody(evalScope, evalScheme, counter, bodySourceFor(def), bodyFormFor(def));
     if (def.kind === "define-syntax") {
       if (value instanceof Syntax) {
         value.macroAttribute = def.macroAttribute;
@@ -581,7 +629,8 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
       bindTarget(def).set(verb, value);
       continue;
     }
-    const proc = buildDefineProcedure(verb, def, value, derivedRoleByVerb.get(verb) ?? "pipe");
+    const templateForm = membership.wireframe.has(verb) ? syntheticFormByVerb.get(verb) : undefined;
+    const proc = buildDefineProcedure(verb, def, value, templateForm);
     bindTarget(def).set(verb, proc);
   }
   for (const { verb, macro, hygMap } of deferredHygiene) {

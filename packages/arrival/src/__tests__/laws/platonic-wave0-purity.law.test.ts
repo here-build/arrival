@@ -6,7 +6,7 @@
  *      preventing concurrent `map` fiber corruption in both resolution orders.
  *   3. Provenance Non-Interference Law via `.origin` identity (Ruling 2b) across all 7
  *      composite `AValue`s while keeping distinct allocations `#f` (`r7rs-identity.test.ts`).
- *   4. Unrecorded external channels closed: `gensym` declared `provenance: "source"` (cut
+ *   4. Unrecorded external channels closed: `gensym` declared with `outputOrigin: "all-source"` (cut
  *      in `buildWireframe`) and `AJSObject` raw reads memoized per `.origin`.
  */
 import { describe, expect, it } from "vitest";
@@ -224,12 +224,9 @@ describe("Wave 0.2 — fiber-local exception handler stack (Ruling 3)", () => {
 describe("Wave 0.3 — provenance non-interference law via .origin (Ruling 2b)", () => {
   const srcCap = EnvCapability.define("wave0/src", {
     symbols: (symbol, z) => ({
-      s: symbol.rosetta`s: source number`(
-        { input: [z.number], output: [z.number], provenance: "source" },
-        function (n) {
-          return n;
-        },
-      ),
+      s: symbol.rosetta`s: source number`({ input: [z.number], output: [z.number] }, function (n) {
+        return n;
+      }),
     }),
   });
 
@@ -276,10 +273,11 @@ describe("Wave 0.3 — provenance non-interference law via .origin (Ruling 2b)",
 });
 
 describe("Wave 0.4 — closed unrecorded external channels (gensym & AJSObject getter memoization)", () => {
-  it("gensym carries provenanceRole 'source' and buildWireframe cuts (gensym) as a source node", async () => {
+  it("gensym carries provenanceMeta (all-source, effectful: false) and buildWireframe cuts (gensym) as a source node", async () => {
     await execOverFrame("1", { env: inferenceEnv.child("w0-gensym-seed") });
     const boundGensym = inferenceEnv.get("gensym") as ANativeProcedure;
-    expect(boundGensym.provenanceRole).toBe("source");
+    expect(boundGensym.provenanceMeta?.outputOrigin).toBe("all-source");
+    expect(boundGensym.provenanceMeta?.effectful).toBe(false);
 
     const forms = await parse("(list (gensym) 1)");
     const wf = buildWireframe(forms, {

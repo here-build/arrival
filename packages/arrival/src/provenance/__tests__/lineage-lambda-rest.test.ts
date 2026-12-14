@@ -4,11 +4,30 @@
  * wireframe/builder.ts's parameter collection.
  */
 import { describe, expect, it } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { parse } from "../../eval/generator-exec.js";
 import { classify, type Classifier } from "../lineage.js";
 
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
 const C: Classifier = {
-  roleOf: (op) => (op === "fetch" ? "source" : op === "map" ? "fan" : undefined),
+  metaOf: (op) => (op === "fetch" ? SOURCE_META : op === "map" ? FAN_META : undefined),
 };
 
 async function templateOf(src: string) {

@@ -36,14 +36,14 @@ function makeTestCapability(counter: { calls: number }) {
   return EnvCapability.define("wave4-zero-trace-test/ports", {
     symbols: (symbol, sz) => ({
       port: symbol.rosetta`port: recorded zero-tap test port`(
-        { input: [sz.string], output: [sz.string], provenance: "source", cacheClass: "view" },
+        { input: [sz.string], output: [sz.string], cacheClass: "view" },
         async function (this: CallCtx, s: string) {
           counter.calls += 1;
           return `p:${s}`;
         },
       ),
       boom: symbol.rosetta`boom: failing zero-tap test port`(
-        { input: [sz.string], output: [sz.string], provenance: "source" },
+        { input: [sz.string], output: [sz.string] },
         async function (this: CallCtx, s: string) {
           counter.calls += 1;
           throw new Error(`boom:${s}`);

@@ -31,7 +31,7 @@ describe("resource-path bake (S2)", () => {
       symbol.rosetta`rp-e: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
+          output: [],
           effects: (s) => [["d", s]],
         },
         function (this: CallCtx) {
@@ -83,7 +83,7 @@ describe("resource-path bake (S2)", () => {
     expect(() =>
       symbol.rosetta`rp-q-lam-in: `(
         {
-          input: [z.lambda],
+          input: [z.lambda({})],
           output: [z.string],
           queries: () => [["d"]],
         },
@@ -123,7 +123,7 @@ describe("resource-path bake (S2)", () => {
       symbol.rosetta`rp-e-dyn-in: `(
         {
           input: [z.dynamic],
-          output: [z.undefinedResult],
+          output: [],
           effects: () => [["d"]],
         },
         function (this: CallCtx) {
@@ -145,8 +145,7 @@ describe("resource-path bake (S2)", () => {
       symbol.rosetta`rp-sink-q: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
-          provenance: "sink",
+          output: [],
           queries: (s: string) => [["d", s]],
         } as never,
         function (this: CallCtx) {
@@ -160,8 +159,7 @@ describe("resource-path bake (S2)", () => {
       symbol.rosetta`rp-sink-h: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
-          provenance: "sink",
+          output: [],
           queries: (s: string) => [["d", s]],
           effects: (s: string) => [["d", s]],
         } as never,
@@ -176,8 +174,7 @@ describe("resource-path bake (S2)", () => {
       symbol.rosetta`rp-sink-e: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
-          provenance: "sink",
+          output: [],
           effects: (s: string) => [["d", s]],
         },
         function (this: CallCtx) {
@@ -227,7 +224,7 @@ describe("resource-path bake (S2)", () => {
       symbol.rosetta`rp-e-void: `(
         {
           input: [z.string],
-          output: [z.undefinedResult],
+          output: [],
           effects: (s: string) => [["d", s]],
         },
         function (this: CallCtx) {

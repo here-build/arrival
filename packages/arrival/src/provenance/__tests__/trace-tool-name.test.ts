@@ -18,13 +18,13 @@ import { EvalTrace } from "../trace.js";
 const weather = EnvCapability.define("test/weather", {
   symbols: (symbol, z) => ({
     "forecast-for": symbol.rosetta`forecast-for: the current forecast for a city`(
-      { input: [z.string], output: [z.string], provenance: "source" },
+      { input: [z.string], output: [z.string] },
       async function (this: CallCtx, city) {
         return `cloudy in ${city}`;
       },
     ),
     "scan-output": symbol.rosetta`scan-output: the scanner's verdict line`(
-      { input: [], output: [z.string], provenance: "source" },
+      { input: [], output: [z.string] },
       async function (this: CallCtx) {
         return "evil.exe";
       },

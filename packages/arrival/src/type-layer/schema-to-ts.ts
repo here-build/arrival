@@ -286,6 +286,9 @@ function returnType(output: z.ZodTypeAny): string {
   const def = zodDef(output);
   if (def.type === "tuple") {
     const items = def.items ?? [];
+    if (def.rest == null && items.length === 0) {
+      return "void";
+    }
     if (def.rest == null && items.length === 1) {
       // 1-tuple output = the impl returns a SINGLE value (symbol.ts isSingleOutput).
       return printType(items[0]);

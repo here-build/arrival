@@ -185,7 +185,7 @@ describe("assembleRun — preludeOnly overlay: invisible from user code, visible
         ),
         "store-closure!":
           symbol.native`store-closure!: stash a prelude-minted closure (raw scheme value) into this run's resources`(
-            { input: [sz.lambda], output: [sz.lambda], preludeOnly: true },
+            { input: [sz.lambda({})], output: [sz.lambda({})], preludeOnly: true },
             function (closure) {
               this.resources.closure = closure;
               return closure;

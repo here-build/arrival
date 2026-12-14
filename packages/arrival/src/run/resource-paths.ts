@@ -352,7 +352,7 @@ export class ResourcePathRoleConflictError extends ArrivalError {
       kind === "sink-queries"
         ? `${op}: a sink cannot declare queries — under gather a sink's impl is skipped, so its Q ` +
             `would journal a read and arm a live subscription for a body that never ran; drop queries, ` +
-            `or drop provenance: "sink" if this verb genuinely reads`
+            `or declare a real output / effectful: false if this verb genuinely reads`
         : `${op}: an effects-only contract cannot carry a real return — the return of an effectful ` +
             `verb is licensed by its query half (upsert-with-return is the hybrid shape); declare the ` +
             `query path this return reads, or make the output void`,

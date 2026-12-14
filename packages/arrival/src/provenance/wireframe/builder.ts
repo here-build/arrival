@@ -29,7 +29,7 @@
  *
  * LOOPS (`loops.ts`): binder{cycles} get private GraphBuilder interiors. named-let
  * self-call / do steps / while loop are BACKEDGE `recur` (next-iteration params; binder ingress
- * = initials only). Declared loop-role with no recursive shape → empty interior.
+ * = initials only). Unrecognized recursive shape → empty interior.
  *
  * STRUCT-FACT: `factTagOf` tags whole-body `(length|vector-length|string-length p)`
  * as one term `length` on `Wire.fact` — not a second edge species. Count-demand
@@ -46,6 +46,7 @@
  * Calls stay wire material (γ applies the value); `(helper …)` → template-ref and `(loop …)`
  * → recur are the only syntactic call cuts.
  */
+import { is_promise } from "../../values/value-guards.js";
 import type { SchemeValue } from "../../values/types.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { ADict, foldKeyName, staticDictKey } from "../../values/primitives/ADict.js";
@@ -56,8 +57,8 @@ import { AVector } from "../../values/primitives/AVector.js";
 import { schemeFalse, schemeTrue } from "../../values/primitives/ABool.js";
 import { ANil, nil } from "../../values/primitives/ANil.js";
 import { EMPTY_PROVENANCE } from "../../values/primitives/AValue.js";
-import { classify, type Classifier, type LineageNode, type Subst } from "../lineage.js";
-import type { CallbackRoles } from "../../common/symbols/_bake.js";
+import { classify, type Classifier, type LineageNode, type Subst, validateCallbackEffects } from "../lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { classifyProgramPrelude, buildPreludeSource, reachesPort } from "../prelude.js";
 import { defineNameOf, referencedSymbols } from "../slice.js";
 import { scopeId, siteIdOf } from "../scope-id.js";
@@ -82,21 +83,46 @@ import type {
 /** Structural-fact surface ops → one term `length` (not per-spelling tags). */
 const FACT_VERBS: ReadonlySet<string> = new Set(["length", "vector-length", "string-length"]);
 
+const SYNTHETIC_SOURCE_META: SymbolProvenanceMeta = Object.freeze({
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: Object.freeze([]),
+  parallelizing: false,
+  outOfTime: false,
+});
+
+function isPurePipeMeta(meta: SymbolProvenanceMeta | undefined): boolean {
+  if (meta === undefined) return true;
+  return (
+    !meta.effectful &&
+    !meta.sink &&
+    (meta.outputOrigin === "all-pipe" || meta.outputOrigin === "void") &&
+    !meta.parallelizing &&
+    !meta.outOfTime
+  );
+}
+
 export interface WireframeBuildOptions {
-  /** Declaration-driven role read (`.provenanceRole`). */
+  /** Declaration-driven provenance metadata read (`.provenanceMeta`). */
   readonly classifier: Classifier;
   /** Resolvable in hermetic base env? Production: sealed base chain; tests: a set. */
   readonly isBaseName: (name: string) => boolean;
-  /** Host-verb callback roles — stamped on fan nodes, not used for designation. */
-  readonly callbackRolesOf?: (op: string) => CallbackRoles | undefined;
+  /** Optional lookup for non-pure capability `symbol.define` template ASTs so they
+   *  lower to `DefineTemplate` + `template-ref` instead of `opaque`. */
+  readonly defineFormOf?: (op: string) => SchemeValue | undefined;
 }
 
 interface BuildCtx {
   readonly classifier: Classifier;
-  /** Port-reaching defines → opaque for transitive selector coupling. */
+  /** Port-reaching defines → synthetic source meta for transitive selector coupling. */
   readonly reachClassifier: Classifier;
   readonly preludeNames: ReadonlySet<string>;
   readonly materialNames: ReadonlySet<string>;
+  /** AST forms of top-level material FUNCTION defines (for fan callback closure tracking). */
+  readonly materialDefs: ReadonlyMap<string, APair<SchemeValue, SchemeValue>>;
+  /** Value-define substitutions for top-level material function interiors. */
+  readonly valueDefineSubst: Subst;
   /** Formals of each material FUNCTION define (a `closure{ref:define}` node's `params` / `rest`). */
   readonly defineParams: ReadonlyMap<string, readonly string[]>;
   readonly defineRests: ReadonlyMap<string, string>;
@@ -105,7 +131,6 @@ interface BuildCtx {
   readonly isBaseName: (name: string) => boolean;
   /** Collected across every builder: lambda body list (pair identity) → closure site (emission). */
   readonly closureSites: Map<object, { templateHash: string; rootOrdinal: number }>;
-  readonly callbackRolesOf?: (op: string) => CallbackRoles | undefined;
 }
 
 /** Lexical walk context: subst (let transparency) + frames for unevalWire rewrap. */
@@ -207,9 +232,6 @@ const LEAF = (slot: string): LineageNode => ({ kind: "leaf", slot });
 function hasInteriorPort(graph: WireframeGraph): boolean {
   return graph.nodes.some((n) => n.kind !== "port" && n.kind !== "recur" && n.kind !== "mux" && n.kind !== "field");
 }
-
-/** Empty interior for declared-loop role with no known recursive shape. */
-const EMPTY_GRAPH: WireframeGraph = { nodes: [], wires: [], egress: null };
 
 interface LetEntry {
   readonly name: string;
@@ -546,6 +568,7 @@ class GraphBuilder {
       rewrites: this.rewrites,
       lexicalBound: this.outerBound,
       exprCell: peeled.site.cell,
+      ...(peeled.site.element === undefined ? {} : { exprElement: peeled.site.element }),
       frames: this.pruneRootFrame(targetExpr, peeled.env.frames, peeled.site),
       cuts: this.cuts,
       preludeNames: this.bctx.preludeNames,
@@ -576,7 +599,16 @@ class GraphBuilder {
       elementCuts: this.elementCuts,
       rewrites: this.rewrites,
     };
-    const need = foldFramesFreeVars(freeVars(expr, { ...opts, formCell: site?.cell }), frames, rootIdx + 1, opts);
+    const need = foldFramesFreeVars(
+      freeVars(expr, {
+        ...opts,
+        formCell: site?.cell,
+        ...(site?.element === undefined ? {} : { formElement: site.element }),
+      }),
+      frames,
+      rootIdx + 1,
+      opts,
+    );
     const kept: WireFrameEntry[] = [];
     for (let i = root.entries.length - 1; i >= 0; i--) {
       const en = root.entries[i];
@@ -728,8 +760,13 @@ class GraphBuilder {
         };
         capEnv = this.defineCaptureEnv();
       } else {
-        const role = this.bctx.classifier.roleOf(name);
-        if (role !== undefined && role !== "pipe") {
+        const meta = this.bctx.classifier.metaOf(name);
+        if (meta !== undefined && !isPurePipeMeta(meta)) {
+          const role = meta.parallelizing
+            ? "fan"
+            : meta.sink || (meta.effectful && meta.outputOrigin === "void")
+              ? "sink"
+              : "source";
           node = {
             kind: "closure",
             span,
@@ -1066,45 +1103,22 @@ class GraphBuilder {
         this.cuts.set(expr, id);
         return true;
       }
-      const role = this.bctx.classifier.roleOf(op);
-      switch (role) {
-        case "source":
-        case "sink":
-        case "transparent":
-        case "opaque": {
-          const argSites = sitesOf(expr, expr.cdr);
-          const sid = siteIdOf(expr);
-          const { id } = this.buildArgNode(
-            { kind: role, op, span: this.spanOf(expr), ...(sid === undefined ? {} : { siteId: sid }) },
-            argSites,
-            env,
-          );
-          this.cuts.set(expr, id);
-          return true;
-        }
-        case "fan":
+      const meta = this.bctx.classifier.metaOf(op);
+      if (meta !== undefined && !isPurePipeMeta(meta)) {
+        if (meta.parallelizing) {
           this.cuts.set(expr, this.buildFan(expr, op, env));
           return true;
-        case "loop": {
-          const argSites = sitesOf(expr, expr.cdr);
-          const { id } = this.buildArgNode(
-            {
-              kind: "binder",
-              op,
-              span: this.spanOf(expr),
-              cycles: true,
-              params: [],
-              interior: EMPTY_GRAPH,
-              captures: [],
-            },
-            argSites,
-            env,
-          );
-          this.cuts.set(expr, id);
-          return true;
         }
-        default:
-          break;
+        const kind = meta.sink || (meta.effectful && meta.outputOrigin === "void") ? "sink" : "source";
+        const argSites = sitesOf(expr, expr.cdr);
+        const sid = siteIdOf(expr);
+        const { id } = this.buildArgNode(
+          { kind, op, span: this.spanOf(expr), ...(sid === undefined ? {} : { siteId: sid }) },
+          argSites,
+          env,
+        );
+        this.cuts.set(expr, id);
+        return true;
       }
       if (!env.inGuardBody) {
         const fieldId = this.tryBuildFieldProjection(expr, op, env);
@@ -1121,13 +1135,13 @@ class GraphBuilder {
     return hasCut;
   }
 
-  /** Does `form` NAME anything designated (material define, non-pipe role, the loop name)? */
+  /** Does `form` NAME anything designated (material define, non-pipe meta, the loop name)? */
   private mentionsDesignated(form: unknown, env: WalkEnv): boolean {
     for (const name of referencedSymbols(form)) {
       if (env.subst.has(name)) continue;
       if (this.bctx.materialNames.has(name) || env.recur?.name === name) return true;
-      const role = this.bctx.classifier.roleOf(name);
-      if (role !== undefined && role !== "pipe") return true;
+      const meta = this.bctx.classifier.metaOf(name);
+      if (meta !== undefined && !isPurePipeMeta(meta)) return true;
     }
     return false;
   }
@@ -1781,8 +1795,8 @@ class GraphBuilder {
   private isByName(fn: ASymbol, env: WalkEnv): boolean {
     const name = opName(fn);
     if (env.subst.has(name) || this.bctx.materialNames.has(name)) return false;
-    const role = this.bctx.classifier.roleOf(name);
-    if (role !== undefined && role !== "pipe") return false;
+    const meta = this.bctx.classifier.metaOf(name);
+    if (meta !== undefined && !isPurePipeMeta(meta)) return false;
     return this.bctx.preludeNames.has(name) || this.bctx.isBaseName(name);
   }
 
@@ -1799,6 +1813,7 @@ class GraphBuilder {
     let fnOp: string | undefined;
     let fnWire = false;
     let siteKey: object | undefined;
+    let captureEnv: WalkEnv = env;
     if (fn instanceof APair && fn.car instanceof ASymbol && opName(fn.car) === "lambda" && fn.cdr instanceof APair) {
       const parsed = lambdaFormals(fn.cdr.car);
       const allFormals = parsed.rest === undefined ? parsed.params : [...parsed.params, parsed.rest];
@@ -1816,9 +1831,26 @@ class GraphBuilder {
       fnOp = opName(fn);
     } else if (fn !== undefined) {
       fnWire = true;
+      if (fn instanceof ASymbol && !env.subst.has(opName(fn))) {
+        const defForm = this.bctx.materialDefs.get(opName(fn));
+        if (defForm !== undefined) {
+          const shape = defineShape(defForm);
+          const allFormals = shape.rest === undefined ? shape.params : [...shape.params, shape.rest];
+          const intSubst = new Map<string, LineageNode>(this.bctx.valueDefineSubst);
+          for (const p of allFormals) intSubst.set(p, LEAF(p));
+          const interior = new GraphBuilder(this.bctx, new Set(intSubst.keys()));
+          const intEnv: WalkEnv = { subst: intSubst, frames: [] };
+          interior.walkBody(shape.bodySites, intEnv, "egress");
+          template = interior.finish();
+          elementParams = shape.params;
+          elementRest = shape.rest;
+          formals = allFormals;
+          siteKey = defineBodyKey(defForm);
+          captureEnv = this.defineCaptureEnv();
+        }
+      }
     }
     const captures = template !== undefined && formals !== undefined ? captureNames(template, formals) : [];
-    const roles = this.bctx.callbackRolesOf?.(op);
     const span = this.spanOf(expr);
     const sid = siteIdOf(expr);
     const id = this.addNode({
@@ -1836,8 +1868,6 @@ class GraphBuilder {
       // eslint-disable-next-line unicorn/no-negated-condition -- omit fnOp when the callback is not a named op
       ...(fnOp !== undefined ? { fnOp } : {}),
       captures,
-      // eslint-disable-next-line unicorn/no-negated-condition -- omit callbackRoles when the classifier has none
-      ...(roles !== undefined ? { callbackRoles: roles } : {}),
     });
     if (template !== undefined && siteKey !== undefined) {
       this.bctx.closureSites.set(siteKey, { templateHash: hashGraph(template), rootOrdinal: id });
@@ -1846,7 +1876,7 @@ class GraphBuilder {
       .slice(1)
       .forEach((a, i) => this.emitWire(a.value, { node: id, slot: i === 0 ? "source" : `source${i}` }, env, a));
     if (fnWire && fnSite !== undefined) this.emitWire(fn, { node: id, slot: "fn" }, env, fnSite);
-    if (captures.length > 0) this.pendingCaptures.push({ node: id, names: captures, env, span });
+    if (captures.length > 0) this.pendingCaptures.push({ node: id, names: captures, env: captureEnv, span });
     return id;
   }
 
@@ -2016,6 +2046,18 @@ function defineLambdaExpr(form: APair<SchemeValue, SchemeValue>): APair<SchemeVa
   return undefined;
 }
 
+/** Body pair identity used by `evalLambda` / `openClosureCall` (`closureSites` key) for a function define. */
+function defineBodyKey(form: APair<SchemeValue, SchemeValue>): object | undefined {
+  const rest = form.cdr;
+  if (!(rest instanceof APair)) return undefined;
+  if (rest.car instanceof APair) return rest.cdr;
+  const rhs = rest.cdr instanceof APair ? rest.cdr.car : undefined;
+  if (rhs instanceof APair && rhs.car instanceof ASymbol && opName(rhs.car) === "lambda" && rhs.cdr instanceof APair) {
+    return rhs.cdr.cdr;
+  }
+  return undefined;
+}
+
 /** Formals + body SITES of a wireframe-material FUNCTION define (function form or lambda RHS). */
 function defineShape(form: APair<SchemeValue, SchemeValue>): { params: string[]; rest?: string; bodySites: Site[] } {
   const rest = form.cdr;
@@ -2051,6 +2093,27 @@ function collectTemplateCallees(graph: WireframeGraph, out: Set<string>): void {
  * in main, main forms (last non-define → egress; earlier value-dropped).
  */
 export function buildWireframe(forms: readonly SchemeValue[], opts: WireframeBuildOptions): WireframeProgram {
+  if (is_promise(forms)) {
+    throw new TypeError("buildWireframe(forms, opts): received a Promise for forms — remember `await parse(...)`");
+  }
+  if (!Array.isArray(forms)) {
+    throw new TypeError("buildWireframe(forms, opts): expected parsed forms array for forms");
+  }
+  if (is_promise(opts)) {
+    throw new TypeError(
+      "buildWireframe(forms, opts): received a Promise for opts — remember `await defaultWireframeBuildOptions(...)`",
+    );
+  }
+  if (!opts || typeof opts.classifier?.metaOf !== "function") {
+    throw new TypeError("buildWireframe(forms, opts): opts.classifier.metaOf must be a function");
+  }
+  if (typeof opts.isBaseName !== "function") {
+    throw new TypeError("buildWireframe(forms, opts): opts.isBaseName must be a function");
+  }
+  if (opts.defineFormOf !== undefined && typeof opts.defineFormOf !== "function") {
+    throw new TypeError("buildWireframe(forms, opts): opts.defineFormOf must be a function");
+  }
+  validateCallbackEffects(forms, opts.classifier);
   const membership = classifyProgramPrelude(forms, opts.classifier);
   const preludeSource = buildPreludeSource(forms, membership);
 
@@ -2068,37 +2131,62 @@ export function buildWireframe(forms: readonly SchemeValue[], opts: WireframeBui
     else valueDefineNames.add(name);
   }
 
+  // Pull non-pure capability `symbol.define` templates transitively so they lower to
+  // `DefineTemplate` + `template-ref` instead of degrading to `opaque`.
+  if (opts.defineFormOf !== undefined) {
+    const queue: SchemeValue[] = [...forms];
+    const visitedDefs = new Set<string>();
+    for (let cur = queue.pop(); cur !== undefined; cur = queue.pop()) {
+      for (const sym of referencedSymbols(cur)) {
+        if (visitedDefs.has(sym) || lastDefineForm.has(sym)) continue;
+        const capForm = opts.defineFormOf(sym);
+        if (capForm === undefined) continue;
+        if (!(capForm instanceof APair) || defineNameOf(capForm) === null) {
+          throw new TypeError(
+            `buildWireframe(forms, opts): opts.defineFormOf("${sym}") must return a (define …) form or undefined`,
+          );
+        }
+        visitedDefs.add(sym);
+        lastDefineForm.set(sym, capForm);
+        templateNames.add(sym);
+        queue.push(capForm);
+      }
+    }
+  }
+
   const defineParams = new Map<string, readonly string[]>();
   const defineRests = new Map<string, string>();
   const defineCaptures = new Map<string, readonly string[]>();
+  const materialDefs = new Map<string, APair<SchemeValue, SchemeValue>>();
   for (const name of templateNames) {
     const form = lastDefineForm.get(name);
     if (!(form instanceof APair)) continue;
+    materialDefs.set(name, form);
     const shape = defineShape(form);
     defineParams.set(name, shape.params);
     if (shape.rest !== undefined) defineRests.set(name, shape.rest);
   }
 
+  const valueDefineSubst = new Map<string, LineageNode>();
+  for (const vName of valueDefineNames) {
+    valueDefineSubst.set(vName, { kind: "source", op: vName });
+  }
+
   const bctx: BuildCtx = {
     classifier: opts.classifier,
     reachClassifier: {
-      roleOf: (op) => (membership.wireframe.has(op) ? "opaque" : opts.classifier.roleOf(op)),
+      metaOf: (op) => (membership.wireframe.has(op) ? SYNTHETIC_SOURCE_META : opts.classifier.metaOf(op)),
     },
     preludeNames: membership.pure,
     materialNames: templateNames,
+    materialDefs,
+    valueDefineSubst,
     defineParams,
     defineRests,
     defineCaptures,
     closureSites: new Map(),
     isBaseName: opts.isBaseName,
-    // eslint-disable-next-line unicorn/no-negated-condition -- omit callbackRolesOf when the caller did not supply it
-    ...(opts.callbackRolesOf !== undefined ? { callbackRolesOf: opts.callbackRolesOf } : {}),
   };
-
-  const valueDefineSubst = new Map<string, LineageNode>();
-  for (const vName of valueDefineNames) {
-    valueDefineSubst.set(vName, { kind: "source", op: vName });
-  }
 
   const buildOneTemplate = (
     name: string,

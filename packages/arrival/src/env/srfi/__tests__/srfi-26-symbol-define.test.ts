@@ -17,7 +17,7 @@
 //      `symbol.defineSyntax`).
 //   3. the §2.1 bake FV law passes for this pack — lowering `scheme/srfi-26` alone,
 //      with zero declared deps, never throws `DefineLocalityError`/
-//      `DefineForwardReferenceError`/`ProvenanceRoleShapeError`. (Bake-time: a
+//      `DefineForwardReferenceError`. (Bake-time: a
 //      `symbol.defineSyntax` body is never FV-walked at all — `<>`/`<...>`/`gensym`/
 //      `car`/… inside cut/cute's OWN implementation are expansion-time names, a
 //      different question from §1.1 — so this also stands as the regression pin
@@ -129,7 +129,7 @@ describe("scheme/srfi-26 — the contract-enforcement row: cut/cute are contract
 });
 
 describe("scheme/srfi-26 — the §2.1 bake FV law passes (baked standalone, zero declared deps)", () => {
-  it("bakes cleanly with NO deps declared — never DefineLocalityError/DefineForwardReferenceError/ProvenanceRoleShapeError", async () => {
+  it("bakes cleanly with NO deps declared — never DefineLocalityError/DefineForwardReferenceError", async () => {
     await expect(buildVocabulary([srfi26], undefined, evalScheme)).resolves.not.toThrow();
   });
 });

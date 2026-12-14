@@ -268,7 +268,7 @@ describe("LAW — exported callables from exec preserve RunContext", () => {
       configuration: { prefix: z.string() },
       symbols: (symbol, sz) => ({
         "capture/cb": symbol.rosetta`capture/cb: capture callback`(
-          { input: [sz.procedure()], output: [sz.undefinedResult] },
+          { input: [sz.procedure()], output: [] },
           function (cb: (...args: unknown[]) => unknown) {
             captured = cb as (x: unknown) => Promise<unknown>;
             return undefined;

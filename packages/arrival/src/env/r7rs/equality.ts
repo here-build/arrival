@@ -111,7 +111,7 @@ export default EnvCapability.define("scheme/equality", {
     "boolean=?": symbol.native`boolean=?: typed equivalence over booleans`(
       // z.schemeValue BY DESIGN: unwrap accepts raw JS boolean OR boxed ABool.
       // z.boolean would reject the raw half. Output is always ABool flyweight.
-      { input: [], inputRest: z.schemeValue, output: [z.boolean] },
+      { input: [], inputRest: z.schemeValue, output: [z.pipe(z.boolean)], effectful: false },
       function (...bools) {
         if (bools.length < 2) return mintVerdict(this.runCtx, bools, true);
         // Representation-blind: raw JS boolean OR boxed ABool (rosetta membrane).
@@ -132,7 +132,7 @@ export default EnvCapability.define("scheme/equality", {
 
     // R7RS 6.5 — NOT representation-blind: only ASymbol (no plain-JS symbol codec).
     "symbol=?": symbol.native`symbol=?: typed equivalence over symbols`(
-      { input: [z.symbol, z.symbol], inputRest: z.symbol, output: [z.boolean] },
+      { input: [z.symbol, z.symbol], inputRest: z.symbol, output: [z.pipe(z.boolean)], effectful: false },
       function (...syms) {
         if (syms.length < 2) return mintVerdict(this.runCtx, syms, true);
         const first = syms[0];
@@ -150,7 +150,7 @@ export default EnvCapability.define("scheme/equality", {
     // SchemeSymbol host type directly, so they join symbol=? here.
     // Provenance PLUMBING: forward the input's provenance via withInputProvenance, never mint.
     "symbol->string": symbol.native`symbol->string: the symbol's name as a string`(
-      { input: [z.symbol], output: [z.string] },
+      { input: [z.symbol], output: [z.pipe(z.string)], effectful: false },
       function (s) {
         const name = s.__name__;
         const str = typeof name === "string" ? name : (name as symbol).toString();
@@ -158,7 +158,7 @@ export default EnvCapability.define("scheme/equality", {
       },
     ),
     "string->symbol": symbol.native`string->symbol: a symbol whose name is the string's characters`(
-      { input: [z.string], output: [z.symbol] },
+      { input: [z.string], output: [z.pipe(z.symbol)], effectful: false },
       function (s) {
         // deferred: ASymbol interns into the permanent global table (no per-run ctx on
         // AValue) — `(string->symbol unique)` mint-loops grow unbounded until ambient
@@ -170,7 +170,8 @@ export default EnvCapability.define("scheme/equality", {
     "procedure?": symbol.native`procedure?: callable, excluding macros`(
       {
         input: [z.schemeValue],
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           {
             (x: unknown): x is (...args: unknown[]) => unknown;
@@ -186,7 +187,7 @@ export default EnvCapability.define("scheme/equality", {
 
     // value→string print protocol (values/print.ts). deferred: 2-arg write-mode form.
     repr: symbol.native`repr: render a value to its external representation string`(
-      { input: [z.schemeValue], output: [z.string] },
+      { input: [z.schemeValue], output: [z.pipe(z.string)], effectful: false },
       function (obj) {
         return withInputProvenance(this.runCtx, [obj], new AString(printValue(obj)));
       },
@@ -195,7 +196,7 @@ export default EnvCapability.define("scheme/equality", {
     // R8 mint (RULINGS.md R8): lineage-derived verdict carries stamped operands' union;
     // provenance-free path uses bool's shared flyweight.
     "equal?": symbol.native`equal?: representation-blind structural equality`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.boolean], emit: equalQEmitRule },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false, emit: equalQEmitRule },
       function (a, b) {
         return mintVerdict(this.runCtx, [a, b], structuralEqual(a, b));
       },
@@ -203,14 +204,14 @@ export default EnvCapability.define("scheme/equality", {
 
     // R7RS 6.1 — pointer/scalar identity; both delegate to structural-equal.ts.
     "eq?": symbol.native`eq?: pointer/scalar-grade identity`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       function (x, y) {
         return mintVerdict(this.runCtx, [x, y], eq(x, y));
       },
     ),
 
     "eqv?": symbol.native`eqv?: eq? plus explicit number/char equality`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       function (x, y) {
         return mintVerdict(this.runCtx, [x, y], eqv(x, y));
       },
@@ -218,7 +219,7 @@ export default EnvCapability.define("scheme/equality", {
 
     // R7RS 6.3 — only #f is falsy; is_false (not `!value` — ABool is truthy in JS).
     not: symbol.native`not: #t iff value is #f (the only scheme-falsy)`(
-      { input: [z.schemeValue], output: [z.boolean], emit: notEmitRule },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false, emit: notEmitRule },
       function (value) {
         return mintVerdict(this.runCtx, [value], is_false(value));
       },
@@ -231,7 +232,8 @@ export default EnvCapability.define("scheme/equality", {
     "string?": symbol.native`string?: boxed-or-raw string test`(
       {
         input: [z.schemeValue],
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           {
             (x: unknown): x is string;
@@ -263,7 +265,8 @@ export default EnvCapability.define("scheme/equality", {
     "null?": symbol.native`null?: empty-list test`(
       {
         input: [z.schemeValue],
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           {
             (x: unknown): x is null;
@@ -312,7 +315,8 @@ export default EnvCapability.define("scheme/equality", {
     "boolean?": symbol.native`boolean?: boxed-or-raw boolean test`(
       {
         input: [z.schemeValue],
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           {
             (x: unknown): x is boolean;
@@ -349,7 +353,8 @@ export default EnvCapability.define("scheme/equality", {
       symbol.native`dict?: #t iff obj is a dict — a native open-key record ({…} / (dict …)), not a list, string, vector, or foreign class instance`(
         {
           input: [z.schemeValue],
-          output: [z.boolean],
+          output: [z.pipe(z.boolean)],
+          effectful: false,
           type: dedent`
           {
             (x: unknown): x is Record<string, unknown>;
@@ -365,7 +370,8 @@ export default EnvCapability.define("scheme/equality", {
     "list?": symbol.native`list?: proper-list test (cycle-safe)`(
       {
         input: [z.schemeValue],
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           {
             (x: unknown): x is List<unknown>;

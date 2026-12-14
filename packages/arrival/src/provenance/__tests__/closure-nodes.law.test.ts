@@ -10,7 +10,8 @@
  * Replay-dependent laws (record-then-replay value / cone, FrozenMints) land with step 4.
  */
 import { describe, it, expect } from "vitest";
-import type { Classifier, DeclaredRole } from "../lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../lineage.js";
 import { buildWireframe } from "../wireframe/builder.js";
 import { hashGraph, siteHash } from "../wireframe/hash.js";
 import { reachableNodesForDemand } from "../wireframe/loops.js";
@@ -35,15 +36,40 @@ import { walkGraphReplay } from "../replay-walk.js";
 import { unboundSlots } from "../wireframe/validate.js";
 import type { WireframeGraph, WireframeNode, WireframeProgram } from "../wireframe/types.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "src-a": "source",
-  "src-b": "source",
-  "src-c": "source",
-  "emit!": "sink",
-  map: "fan",
-  filter: "fan",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "src-a": SOURCE_META,
+  "src-b": SOURCE_META,
+  "src-c": SOURCE_META,
+  "emit!": SINK_META,
+  map: FAN_META,
+  filter: FAN_META,
+};
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 const BASE = new Set([
   "+",
   "-",
@@ -328,7 +354,7 @@ async function drained(opts: Parameters<typeof walkGraphReplay>[0]) {
 
 describe("closure nodes — record-then-replay (value AND cone equal the eager run; the world is never consulted)", () => {
   it.each(REPLAY_ROWS)("row $n $name", async ({ code }) => {
-    const run = await recordRun(inferenceEnv, code, SOURCES);
+    const run = await recordRun(inferenceEnv, code, SOURCES, { wireframe: { classifier: CLASSIFIER, isBaseName } });
     const program = await wf(code);
     const callsAfterRecord = new Map(run.registry.calls);
 
@@ -359,7 +385,7 @@ describe("closure nodes — guard / try shapes and fan capture slots", () => {
 
   it("fanCaptureSlots γ's the sealed captures from frozen ingress", async () => {
     const code = CORPUS[21].code; // row 22
-    const run = await recordRun(inferenceEnv, code, SOURCES);
+    const run = await recordRun(inferenceEnv, code, SOURCES, { wireframe: { classifier: CLASSIFIER, isBaseName } });
     const program = await wf(code);
     const fanIdx = program.main.nodes.findIndex((n) => n.kind === "fan");
     const slots = await fanCaptureSlots({ program, fanIdx, frozen: freezeMints(run.mints) });

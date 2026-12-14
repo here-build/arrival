@@ -6,6 +6,7 @@
  * Σ event logs + `resumeExec` delta replay (`EventSourcedSession`).
  */
 import { formatBarSymbol } from "@here.build/arrival-syntax";
+import { SnapshotError } from "../errors.js";
 import type { EnvCapability } from "../common/capability.js";
 import { AmbientRuntime, ResolvingAmbient, type AmbientValue, type EnvWithInternals } from "../env/AmbientRuntime.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
@@ -46,16 +47,6 @@ import { writeForm } from "./slice.js";
 import type { RegionId } from "./store/ids.js";
 import type { SigmaStore } from "./store/sigma.js";
 import type { WireframeBuildOptions } from "./wireframe/builder.js";
-
-export class SnapshotError extends Error {
-  constructor(
-    readonly bindingPath: string,
-    readonly detail: string,
-  ) {
-    super(`session-snapshot (${bindingPath}): ${detail}`);
-    this.name = "SnapshotError";
-  }
-}
 
 export type SnapshotDatum =
   | { readonly kind: "nil"; readonly stamps?: readonly number[] }
@@ -375,7 +366,8 @@ export async function restoreSession(
   }
   const { capabilities = [], config } = opts;
   const effectiveCapabilities = [...capabilities, ...BASE_ROSTER];
-  const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as AmbientRuntime);
+  const evalScheme = (env: unknown, src: unknown, forms?: readonly unknown[]): unknown =>
+    execInFrame((forms ?? src) as string | readonly SchemeValue[], env as AmbientRuntime);
   const vocab = await buildVocabulary(effectiveCapabilities, config, evalScheme);
   const chainFrame = AmbientRuntime.root("restore-vocabulary") as EnvWithInternals;
   for (const [k, v] of vocab.map) chainFrame.bind(k, v);

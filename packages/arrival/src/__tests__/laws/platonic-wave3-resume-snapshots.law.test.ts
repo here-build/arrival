@@ -157,7 +157,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
       return EnvCapability.define("test/wave3-resume", {
         symbols: (symbol, z) => ({
           "fetch-step": symbol.rosetta`fetch-step: resumable source`(
-            { input: [z.number], output: [z.number], provenance: "source" },
+            { input: [z.number], output: [z.number] },
             async function (this: CallCtx, n: number) {
               calls += 1;
               opts.log.push(`fetch:${n}`);
@@ -171,7 +171,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
             },
           ),
           "sink-step!": symbol.rosetta`sink-step!: resumable sink`(
-            { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+            { input: [z.string], output: [] },
             async function (this: CallCtx, tag: string) {
               opts.log.push(`sink:${tag}`);
               if (opts.failOnTag === tag) {
@@ -181,7 +181,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
             },
           ),
           "fmt-step": symbol.rosetta`fmt-step: forwarding pipe`(
-            { input: [z.number], output: [z.string], provenance: "pipe" },
+            { input: [z.number], output: [z.pipe(z.string)], effectful: false },
             async function (this: CallCtx, n: number) {
               opts.log.push(`fmt:${n}`);
               return `v=${n}`;
@@ -275,7 +275,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
       expect(res4.switchedToLive).toBe(false);
       expect(res4.liveCount).toBe(0);
       expect(res4.replayedCount).toBe(6);
-      // Only fmt-step (provenance: "pipe") runs locally over replayed inputs; ZERO sources/sinks fire!
+      // Only fmt-step (pure pipe) runs locally over replayed inputs; ZERO sources/sinks fire!
       expect(log4).toEqual(["fmt:11"]);
       expect(res4.value).toEqual(res3.value);
     });
@@ -421,19 +421,19 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
       const pauseCap = EnvCapability.define("test/wave3-gensym-bug2", {
         symbols: (symbol, z) => ({
           "fetch-step": symbol.rosetta`fetch-step: resumable source`(
-            { input: [z.number], output: [z.number], provenance: "source" },
+            { input: [z.number], output: [z.number] },
             async function (this: CallCtx, n: number) {
               return n * 10;
             },
           ),
           "sink-step!": symbol.rosetta`sink-step!: resumable sink`(
-            { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+            { input: [z.string], output: [] },
             async function (this: CallCtx) {
               return undefined;
             },
           ),
           "pause-before-live": symbol.rosetta`pause-before-live: non-minting pause pipe`(
-            { input: [], output: [z.boolean], provenance: "pipe" },
+            { input: [], output: [z.pipe(z.boolean)], effectful: false },
             function (this: CallCtx) {
               if (shouldPause) throw new Error("pause-now");
               return true;
@@ -484,7 +484,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
       const cap = EnvCapability.define("test/wave3-snap", {
         symbols: (symbol, z) => ({
           "read-x": symbol.rosetta`read-x: source`(
-            { input: [z.number], output: [z.number], provenance: "source" },
+            { input: [z.number], output: [z.number] },
             async function (this: CallCtx, k: number) {
               return k + 50;
             },
@@ -624,7 +624,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
       const liveCap = EnvCapability.define("test/wave3-es-session", {
         symbols: (symbol, z) => ({
           "load-cfg": symbol.rosetta`load-cfg: source`(
-            { input: [z.number], output: [z.number], provenance: "source" },
+            { input: [z.number], output: [z.number] },
             async function (this: CallCtx, id: number) {
               liveCalls += 1;
               return id * 100 + liveCalls;
@@ -655,7 +655,7 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
       const recoverCap = EnvCapability.define("test/wave3-es-session", {
         symbols: (symbol, z) => ({
           "load-cfg": symbol.rosetta`load-cfg: source`(
-            { input: [z.number], output: [z.number], provenance: "source" },
+            { input: [z.number], output: [z.number] },
             async function (this: CallCtx, id: number) {
               recoveryLiveCalls += 1;
               return id * 999;

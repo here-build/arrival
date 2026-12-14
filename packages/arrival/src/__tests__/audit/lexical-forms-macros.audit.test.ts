@@ -6,7 +6,7 @@ import { NotCallableError, PurityError, SpecialFormShapeError, UnboundVariableEr
 import { execExprOverFrame } from "../../eval/generator-exec.js";
 import { EnvCapability, exec, execState, parse } from "../../index.js";
 import { EvalTrace, buildWireframe, classify, type Classifier } from "../../provenance/index.js";
-import type { DeclaredRole } from "../../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { freeVars } from "../../provenance/wireframe/free-vars.js";
 import { StaticValidationError } from "../../static-validation/validate-program.js";
 import { printValue } from "../../values/print.js";
@@ -495,8 +495,17 @@ describe("Wave 0 — Static validation, wireframe & freeVars parity", () => {
     const [lamForm] = await parse(`(lambda [x y] (+ x y))`);
     expect(freeVars(lamForm)).toEqual(new Set(["+"]));
 
-    const ROLES: Record<string, DeclaredRole> = { ask: "source" };
-    const classifier: Classifier = { roleOf: (op) => ROLES[op] };
+    const METAS: Record<string, SymbolProvenanceMeta> = {
+      ask: {
+        effectful: true,
+        outputOrigin: "all-source",
+        sink: false,
+        callables: [],
+        parallelizing: false,
+        outOfTime: false,
+      },
+    };
+    const classifier: Classifier = { metaOf: (op) => METAS[op] };
     const base = new Set(["dict"]);
     const forms = await parse(`(cond ((dict :a 7) => ask))`);
     const wf = buildWireframe(forms, { classifier, isBaseName: (n) => base.has(n) });

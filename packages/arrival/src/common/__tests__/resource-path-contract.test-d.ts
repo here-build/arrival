@@ -48,11 +48,10 @@ describe("resource-path producers — type placement", () => {
     EnvCapability.define("test/cqs-type-sink-q", {
       symbols: (symbol) => ({
         bad: symbol.rosetta`bad-sink-q: `(
-          // @ts-expect-error — sink cannot declare queries (impl skipped under gather)
+          // @ts-expect-error — sink (output: [] + default effectful) cannot declare queries (impl skipped under gather)
           {
             input: [z.string],
-            output: [z.undefinedResult],
-            provenance: "sink",
+            output: [],
             queries: (s: string) => [["d", s]],
           },
           function (this: CallCtx) {
@@ -87,7 +86,7 @@ describe("resource-path producers — type placement", () => {
         writer: symbol.rosetta`ok-e-void: `(
           {
             input: [z.string],
-            output: [z.undefinedResult],
+            output: [],
             effects: (s: string) => [["d", s]],
           },
           function (this: CallCtx) {
@@ -115,8 +114,7 @@ describe("resource-path producers — type placement", () => {
         ok: symbol.rosetta`ok-sink-e: `(
           {
             input: [z.string],
-            output: [z.undefinedResult],
-            provenance: "sink",
+            output: [],
             effects: (s: string) => [["d", s]],
           },
           function (this: CallCtx) {

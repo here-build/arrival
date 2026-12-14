@@ -27,6 +27,10 @@
  * (payloads round-trip value + stamp ids, §5 D2 — the containment laws are WHY).
  */
 import { beforeAll, describe, expect, it } from "vitest";
+import { EnvCapability } from "../../common/capability.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import * as z from "../../common/scheme-zod/index.js";
+import { applyCapability } from "../../__tests__/_fresh-env.js";
 import { parse } from "../../eval/generator-exec.js";
 import { execStateOverFrameEager as execState } from "../../__tests__/_require-eager-oracle.js";
 import { inferenceEnv } from "../../env/inference-env.js";
@@ -37,10 +41,9 @@ import {
   fullCone,
   type Bindings,
   type Classifier,
-  type DeclaredRole,
   type PathStep,
 } from "../../provenance/lineage.js";
-import { buildWireframe } from "../../provenance/wireframe/builder.js";
+import { buildWireframe, type WireframeBuildOptions } from "../../provenance/wireframe/builder.js";
 import { reachableNodesForDemand } from "../../provenance/wireframe/loops.js";
 import { FrozenMints, boxPayload, replayBetweenRecords, replayGraphEgress } from "../../provenance/replay.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
@@ -55,21 +58,61 @@ import {
 import { RunContext } from "../../run/RunContext.js";
 import type { EmittedWire, WireframeGraph } from "../../provenance/wireframe/types.js";
 import type { SchemeValue } from "../../values/types.js";
-import { recordRun, replayedCone, type RecordedRun } from "../../__tests__/provenance/q16-harness.js";
-import { SourceRegistry } from "../../__tests__/provenance/w1-harness.js";
+import {
+  recordRun,
+  replayedCone,
+  type RecordedRun,
+  type RecordingShape,
+} from "../../__tests__/provenance/q16-harness.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "fetch-list": "source",
-  "fetch-item": "source",
-  "src-a": "source",
-  "src-b": "source",
-  "emit!": "sink",
-  map: "fan",
-  filter: "fan",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
-const BASE = new Set(["car", "length", "list", "*", "+", "begin"]);
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "fetch-list": SOURCE_META,
+  "fetch-item": SOURCE_META,
+  "src-a": SOURCE_META,
+  "src-b": SOURCE_META,
+  "emit!": SINK_META,
+  map: FAN_META,
+  filter: FAN_META,
+};
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
+const BASE = new Set(["car", "cdr", "null?", "length", "list", "*", "+", "begin"]);
 const isBaseName = (n: string): boolean => BASE.has(n);
+
+function wfOptsFor(sources: Record<string, RecordingShape>): WireframeBuildOptions {
+  return {
+    classifier: { metaOf: (op) => (op in sources ? SOURCE_META : METAS[op]) },
+    isBaseName,
+  };
+}
+
+function rec(code: string, sources: Record<string, RecordingShape>): Promise<RecordedRun> {
+  return recordRun(inferenceEnv, code, sources, { wireframe: wfOptsFor(sources) });
+}
 
 async function wf(code: string) {
   const forms = await parse(code);
@@ -110,12 +153,22 @@ describe("track containment — STAMP arm (§3 I1 vs the eager oracle)", () => {
   let tracks: { v: number; egress: SchemeValue; portStamp: number }[];
 
   beforeAll(async () => {
-    const registry = new SourceRegistry();
+    const cap = EnvCapability.define("test/i1-stamp-track-src", {
+      symbols: (symbol) => ({
+        "fetch-item": symbol.rosetta`fetch-item: numeric source`(
+          { input: [z.number], output: [z.number] },
+          function (n) {
+            return n;
+          },
+        ),
+      }),
+    });
+    const sharedRunCtx = new RunContext({ eagerStamps: true });
     tracks = [];
     for (const v of elements) {
       const env = inferenceEnv.child(`i1-stamp-track-${v}`);
-      await registry.register(env, "fetch-item", "num");
-      const { values } = await execState(`(* (fetch-item ${v}) 2)`, { env });
+      await applyCapability(env, [cap]);
+      const { values } = await execState(`(* (fetch-item ${v}) 2)`, { env, runCtx: sharedRunCtx });
       const egress = values[values.length - 1];
       const cone = collapseProvenance(egress);
       expect(cone.size).toBe(1); // exactly ONE interior mint per track (fetch-item)
@@ -151,7 +204,7 @@ describe("track containment — REPLAY arm (§3 I1 under γ)", () => {
   let template: WireframeGraph;
 
   beforeAll(async () => {
-    run = await recordRun(inferenceEnv, MAP_CODE, { "fetch-item": "num" });
+    run = await rec(MAP_CODE, { "fetch-item": "num" });
     template = await fanTemplateOf(MAP_CODE);
   });
 
@@ -188,7 +241,7 @@ describe("effect-track empty cone (§3 I1 corollary: = ∅ for effect tracks)", 
   const EFFECT_CODE = `(begin (emit! (src-a)) (src-b))`;
 
   it("for an EFFECT track, cone+(n) ∩ G = ∅ — no interior stamp reaches the replayed value cone", async () => {
-    const run = await recordRun(inferenceEnv, EFFECT_CODE, { "src-a": "num", "emit!": "echo", "src-b": "num" });
+    const run = await rec(EFFECT_CODE, { "src-a": "num", "emit!": "echo", "src-b": "num" });
     // the record run observed all three crossings (sink events are REAL observations
     // — the world-noninterference reading is EXCLUDED, §3 panel C3)…
     expect(run.mints.map((m) => m.op)).toEqual(["src-a", "emit!", "src-b"]);
@@ -208,7 +261,7 @@ describe("effect-track empty cone (§3 I1 corollary: = ∅ for effect tracks)", 
   });
 
   it("the forward cone of a value CAPTURED by an effect track still includes the region port", async () => {
-    const run = await recordRun(inferenceEnv, EFFECT_CODE, { "src-a": "num", "emit!": "echo", "src-b": "num" });
+    const run = await rec(EFFECT_CODE, { "src-a": "num", "emit!": "echo", "src-b": "num" });
     const program = await wf(EFFECT_CODE);
 
     const sinkIdx = program.main.nodes.findIndex((n) => n.kind === "sink");
@@ -236,7 +289,7 @@ describe("effect-track empty cone (§3 I1 corollary: = ∅ for effect tracks)", 
 describe("track separation (§3 I3: no spontaneous inter-track edges)", () => {
   it("zero spontaneous inter-track edges except the sanctioned accumulator chain", async () => {
     // parallel (element role): three tracks, pairwise-disjoint replayed cones
-    const run = await recordRun(inferenceEnv, MAP_CODE, { "fetch-item": "num" });
+    const run = await rec(MAP_CODE, { "fetch-item": "num" });
     const template = await fanTemplateOf(MAP_CODE);
     const cones: Set<number>[] = [];
     for (let i = 0; i < 3; i++) cones.push(replayedCone((await replayTrack(run, template, i)).boxed));
@@ -263,7 +316,7 @@ describe("track separation (§3 I3: no spontaneous inter-track edges)", () => {
     // stretch's ingress is exactly (previous egress, own recorded event); the
     // replayed chain reproduces the recorded fold.
     const foldCode = `(let loop ((xs (list 5 6 7)) (acc 0)) (if (null? xs) acc (loop (cdr xs) (+ acc (emit-step! (car xs))))))`;
-    const foldRun = await recordRun(inferenceEnv, foldCode, { "emit-step!": "echo" });
+    const foldRun = await rec(foldCode, { "emit-step!": "echo" });
     const stretch: EmittedWire = {
       source: "(lambda (acc ev) (+ acc ev))",
       params: ["acc", "ev"],
@@ -327,7 +380,7 @@ describe("track separation (§3 I3: no spontaneous inter-track edges)", () => {
     // …and the schedule record adds NO dataflow: the compared tracks (the MAP_CODE
     // element tracks) replay IDENTICALLY whether or not the schedule exists — their
     // cones and values depend only on their own frozen ingress.
-    const run = await recordRun(inferenceEnv, MAP_CODE, { "fetch-item": "num" });
+    const run = await rec(MAP_CODE, { "fetch-item": "num" });
     const template = await fanTemplateOf(MAP_CODE);
     const t0 = await replayTrack(run, template, 0);
     expect(t0.value).toBe((run.egress as number[])[0]);
@@ -359,7 +412,7 @@ describe("R2 demand monotonicity (§6 demand lattice: value / count / field-k)",
   );
 
   // field-k has no separate wireframe demand grade; this row uses lineage.ts fieldCone/fullCone
-  const FIELD_CLASSIFIER: Classifier = { roleOf: () => undefined };
+  const FIELD_CLASSIFIER: Classifier = { metaOf: () => undefined };
   const FIELD_CORPUS: ReadonlyArray<{ code: string; bindings: Bindings; step: PathStep; note: string }> = [
     { code: "(:foo x)", bindings: { x: [42] }, step: { field: "foo" }, note: "matched field" },
     { code: "(:foo x)", bindings: { x: [42] }, step: { field: "bar" }, note: "pruned sibling — [] ⊆ whole trivially" },

@@ -190,7 +190,7 @@ const TRIM_TYPE = dedent`
 function trimImpl(
   name: string,
   side: "both" | "left" | "right",
-): Impl<[typeof Z.string, ZodOptional<typeof Z.lambda>], [typeof Z.string], undefined, "scheme"> {
+): Impl<[typeof Z.string, ZodOptional<ReturnType<typeof Z.lambda>>], [typeof Z.string], undefined, "scheme"> {
   return function (str, criterion) {
     if (criterion !== undefined) {
       validateCriterion(name, criterion);
@@ -249,10 +249,53 @@ function requireString(name: string, v: unknown, what: string): string {
   throw attachOffendingValue(new TypeError(`${name}: ${what} must be a string, got ${type(v)}`), v);
 }
 
+/** Resolves SRFI-13 optional `[start1 [end1 [start2 [end2]]]]` code-point bounds for substring search. */
+function searchSubstringIndex(
+  name: string,
+  str: unknown,
+  sub: unknown,
+  rawStart1?: unknown,
+  rawEnd1?: unknown,
+  rawStart2?: unknown,
+  rawEnd2?: unknown,
+): number | false {
+  const chars1 = [...stringValue(str)];
+  const chars2 = [...stringValue(sub)];
+  const start1 = rawStart1 === undefined ? 0 : toIndex(rawStart1);
+  const end1 = rawEnd1 === undefined ? chars1.length : toIndex(rawEnd1);
+  const start2 = rawStart2 === undefined ? 0 : toIndex(rawStart2);
+  const end2 = rawEnd2 === undefined ? chars2.length : toIndex(rawEnd2);
+
+  if (!Number.isInteger(start1) || !Number.isInteger(end1) || start1 < 0 || start1 > end1 || end1 > chars1.length) {
+    throw attachOffendingValue(
+      new RangeError(`${name}: bounds [${start1}, ${end1}] out of range for string of length ${chars1.length}`),
+      rawStart1 !== undefined && (!Number.isInteger(start1) || start1 < 0 || start1 > chars1.length)
+        ? rawStart1
+        : rawEnd1,
+    );
+  }
+  if (!Number.isInteger(start2) || !Number.isInteger(end2) || start2 < 0 || start2 > end2 || end2 > chars2.length) {
+    throw attachOffendingValue(
+      new RangeError(`${name}: pattern bounds [${start2}, ${end2}] out of range for string of length ${chars2.length}`),
+      rawStart2 !== undefined && (!Number.isInteger(start2) || start2 < 0 || start2 > chars2.length)
+        ? rawStart2
+        : rawEnd2,
+    );
+  }
+
+  const haystack = start1 === 0 && end1 === chars1.length ? stringValue(str) : chars1.slice(start1, end1).join("");
+  const needle = start2 === 0 && end2 === chars2.length ? stringValue(sub) : chars2.slice(start2, end2).join("");
+  const i = haystack.indexOf(needle);
+  if (i === -1) return false;
+  // `indexOf` counts UTF-16 units; string-length / string-ref / string-index count
+  // code points — convert so the answer indexes the same way they do.
+  return start1 + [...haystack.slice(0, i)].length;
+}
+
 export default EnvCapability.define("scheme/srfi-13", {
   symbols: (symbol, z) => ({
     "string-null?": symbol.native`string-null?: #t iff the string is empty (SRFI-13)`(
-      { input: [z.string], output: [z.boolean] },
+      { input: [z.string], output: [z.pipe(z.boolean)], effectful: false },
       function (str) {
         return withInputProvenance(this.runCtx, [str], schemeBool(stringValue(str).length === 0));
       },
@@ -260,7 +303,7 @@ export default EnvCapability.define("scheme/srfi-13", {
 
     // SRFI-13 argument order: the AFFIX comes first — (string-prefix? prefix s).
     "string-prefix?": symbol.native`string-prefix?: #t iff s starts with prefix — (string-prefix? prefix s) (SRFI-13)`(
-      { input: [z.string, z.string], output: [z.boolean] },
+      { input: [z.string, z.string], output: [z.pipe(z.boolean)], effectful: false },
       function (prefix, str) {
         return withInputProvenance(
           this.runCtx,
@@ -271,7 +314,7 @@ export default EnvCapability.define("scheme/srfi-13", {
     ),
 
     "string-suffix?": symbol.native`string-suffix?: #t iff s ends with suffix — (string-suffix? suffix s) (SRFI-13)`(
-      { input: [z.string, z.string], output: [z.boolean] },
+      { input: [z.string, z.string], output: [z.pipe(z.boolean)], effectful: false },
       function (suffix, str) {
         return withInputProvenance(
           this.runCtx,
@@ -285,8 +328,9 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-index":
       symbol.native`string-index: index of the first char matching a char or one-arg predicate, or #f (SRFI-13; no charsets)`(
         {
-          input: [z.string, z.union([z.char, z.lambda])],
-          output: [z.union([z.exact, z.boolean])],
+          input: [z.string, z.union([z.char, z.lambda({})])],
+          output: [z.pipe(z.union([z.exact, z.boolean]))],
+          effectful: false,
           type: dedent`
           {
             (s: string, criterion: string | ((c: string) => unknown)): number | false;
@@ -323,8 +367,9 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-count":
       symbol.native`string-count: how many chars match a char or one-arg predicate (SRFI-13; no charsets)`(
         {
-          input: [z.string, z.union([z.char, z.lambda])],
-          output: [z.exact],
+          input: [z.string, z.union([z.char, z.lambda({})])],
+          output: [z.pipe(z.exact)],
+          effectful: false,
           type: dedent`
           {
             (s: string, criterion: string | ((c: string) => unknown)): number;
@@ -345,7 +390,8 @@ export default EnvCapability.define("scheme/srfi-13", {
       symbol.native`string-take: the first n characters of the string; n out of range is an error (SRFI-13)`(
         {
           input: [z.string, z.schemeNumber],
-          output: [z.string],
+          output: [z.pipe(z.string)],
+          effectful: false,
           type: dedent`
           {
             (s: string, n: number): string;
@@ -359,7 +405,8 @@ export default EnvCapability.define("scheme/srfi-13", {
       symbol.native`string-drop: the string without its first n characters; n out of range is an error (SRFI-13)`(
         {
           input: [z.string, z.schemeNumber],
-          output: [z.string],
+          output: [z.pipe(z.string)],
+          effectful: false,
           type: dedent`
           {
             (s: string, n: number): string;
@@ -373,7 +420,8 @@ export default EnvCapability.define("scheme/srfi-13", {
       symbol.native`string-take-right: the last n characters of the string; n out of range is an error (SRFI-13)`(
         {
           input: [z.string, z.schemeNumber],
-          output: [z.string],
+          output: [z.pipe(z.string)],
+          effectful: false,
           type: dedent`
           {
             (s: string, n: number): string;
@@ -387,7 +435,8 @@ export default EnvCapability.define("scheme/srfi-13", {
       symbol.native`string-drop-right: the string without its last n characters; n out of range is an error (SRFI-13)`(
         {
           input: [z.string, z.schemeNumber],
-          output: [z.string],
+          output: [z.pipe(z.string)],
+          effectful: false,
           type: dedent`
           {
             (s: string, n: number): string;
@@ -401,13 +450,13 @@ export default EnvCapability.define("scheme/srfi-13", {
     // string-trim-left is a non-index synonym of official left trim (compat).
     "string-trim":
       symbol.native`string-trim: the left end shed of whitespace, or of chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
-        { input: [z.string, z.lambda.optional()], output: [z.string], type: TRIM_TYPE },
+        { input: [z.string, z.lambda({}).optional()], output: [z.pipe(z.string)], effectful: false, type: TRIM_TYPE },
         trimImpl("string-trim", "left"),
       ),
 
     "string-trim-both":
       symbol.native`string-trim-both: both ends shed of whitespace, or of chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
-        { input: [z.string, z.lambda.optional()], output: [z.string], type: TRIM_TYPE },
+        { input: [z.string, z.lambda({}).optional()], output: [z.pipe(z.string)], effectful: false, type: TRIM_TYPE },
         trimImpl("string-trim-both", "both"),
       ),
 
@@ -415,7 +464,7 @@ export default EnvCapability.define("scheme/srfi-13", {
 
     "string-trim-right":
       symbol.native`string-trim-right: the right end shed of whitespace, or of chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
-        { input: [z.string, z.lambda.optional()], output: [z.string], type: TRIM_TYPE },
+        { input: [z.string, z.lambda({}).optional()], output: [z.pipe(z.string)], effectful: false, type: TRIM_TYPE },
         trimImpl("string-trim-right", "right"),
       ),
 
@@ -424,7 +473,7 @@ export default EnvCapability.define("scheme/srfi-13", {
     // `string-pad-right` left-justifies (pads/truncates on the right).
     "string-pad":
       symbol.native`string-pad: right-justified to exactly len — pads on the left with char (default space), truncates from the left when too long (SRFI-13)`(
-        { input: [z.string, z.schemeNumber, z.char.optional()], output: [z.string] },
+        { input: [z.string, z.schemeNumber, z.char.optional()], output: [z.pipe(z.string)], effectful: false },
         function (str, len, char) {
           const chars = [...stringValue(str)];
           const k = padLength("string-pad", len);
@@ -440,7 +489,7 @@ export default EnvCapability.define("scheme/srfi-13", {
 
     "string-pad-right":
       symbol.native`string-pad-right: left-justified to exactly len — pads on the right with char (default space), truncates on the right when too long (SRFI-13)`(
-        { input: [z.string, z.schemeNumber, z.char.optional()], output: [z.string] },
+        { input: [z.string, z.schemeNumber, z.char.optional()], output: [z.pipe(z.string)], effectful: false },
         function (str, len, char) {
           const chars = [...stringValue(str)];
           const k = padLength("string-pad-right", len);
@@ -452,7 +501,7 @@ export default EnvCapability.define("scheme/srfi-13", {
       ),
 
     "string-reverse": symbol.native`string-reverse: a reversed copy of the string (SRFI-13)`(
-      { input: [z.string], output: [z.string] },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
       function (str) {
         return withInputProvenance(this.runCtx, [str], new AString([...stringValue(str)].toReversed().join("")));
       },
@@ -460,35 +509,59 @@ export default EnvCapability.define("scheme/srfi-13", {
 
     // Substring search (SRFI-13). Index-or-#f: #f is the ONLY false value in Scheme,
     // so index 0 is truthy and `(if (string-contains h n) …)` reads naturally.
+    // Supports optional SRFI-13 `[start1 [end1 [start2 [end2]]]]` code-point bounds.
     // `string-contains?` is the boolean-predicate twin. Both stamp the lineage of
     // the strings they searched.
-    "string-contains": symbol.native`string-contains: index of the first occurrence of sub, or #f (SRFI-13)`(
-      { input: [z.string, z.string], output: [z.union([z.exact, z.boolean])] },
-      function (str, sub) {
-        const text = stringValue(str);
-        const i = text.indexOf(stringValue(sub));
-        // `indexOf` counts UTF-16 units; string-length / string-ref / string-index count
-        // code points — convert so the answer indexes the same way they do.
-        return withInputProvenance(
-          this.runCtx,
-          [str, sub],
-          i === -1 ? schemeBool(false) : new AExact([...text.slice(0, i)].length),
-        );
-      },
-    ),
+    "string-contains":
+      symbol.native`string-contains: index of the first occurrence of sub in str (optional start1 end1 start2 end2), or #f (SRFI-13)`(
+        {
+          input: [
+            z.string,
+            z.string,
+            z.schemeNumber.optional(),
+            z.schemeNumber.optional(),
+            z.schemeNumber.optional(),
+            z.schemeNumber.optional(),
+          ],
+          output: [z.pipe(z.union([z.exact, z.boolean]))],
+          effectful: false,
+        },
+        function (str, sub, start1, end1, start2, end2) {
+          const found = searchSubstringIndex("string-contains", str, sub, start1, end1, start2, end2);
+          return withInputProvenance(
+            this.runCtx,
+            [str, sub],
+            found === false ? schemeBool(false) : new AExact(found),
+          );
+        },
+      ),
 
-    "string-contains?": symbol.native`string-contains?: #t iff str contains sub (SRFI-13)`(
-      { input: [z.string, z.string], output: [z.boolean] },
-      function (str, sub) {
-        return withInputProvenance(this.runCtx, [str, sub], schemeBool(stringValue(str).includes(stringValue(sub))));
-      },
-    ),
+    "string-contains?":
+      symbol.native`string-contains?: #t iff str contains sub (optional start1 end1 start2 end2) (SRFI-13)`(
+        {
+          input: [
+            z.string,
+            z.string,
+            z.schemeNumber.optional(),
+            z.schemeNumber.optional(),
+            z.schemeNumber.optional(),
+            z.schemeNumber.optional(),
+          ],
+          output: [z.pipe(z.boolean)],
+          effectful: false,
+        },
+        function (str, sub, start1, end1, start2, end2) {
+          const found = searchSubstringIndex("string-contains?", str, sub, start1, end1, start2, end2);
+          return withInputProvenance(this.runCtx, [str, sub], schemeBool(found !== false));
+        },
+      ),
 
     "string-join":
       symbol.native`string-join: the list of strings folded to one with a delimiter (default single space) (SRFI-13)`(
         {
           input: [z.listAlike, z.string.optional()],
-          output: [z.union([z.string, z.string])],
+          output: [z.pipe(z.union([z.string, z.string]))],
+          effectful: false,
           // scheme-zod has no element-typed list schema, so the list input is `z.schemeValue` (→ `unknown`)
           // and the output union images to the redundant `string | string`. Author-assert what the
           // impl proves by eye: it `to_array`s the input and typechecks each element is a string, and
@@ -510,8 +583,9 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-tokenize":
       symbol.native`string-tokenize: the list of maximal runs of token chars — default non-whitespace, or chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
         {
-          input: [z.string, z.lambda.optional()],
-          output: [z.schemeValue],
+          input: [z.string, z.lambda({}).optional()],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           // Output `z.schemeValue` images to `unknown`, but the impl `APair.fromArray`s the tokens — it
           // returns a proper list of token strings. Author-assert `List<string>`. criterion stays
           // `unknown` (a char OR a one-arg predicate — a char's `string` image would misread as "a
@@ -563,7 +637,8 @@ export default EnvCapability.define("scheme/srfi-13", {
       symbol.native`string-split: the list of the string's pieces around a literal delimiter — a string, or a single character (Gauche/Guile/MIT accept a char delimiter too); empty string yields '() (SRFI-152)`(
         {
           input: [z.string, z.union([z.string, z.char])],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           // Output `z.schemeValue` images to `unknown`, but the impl `APair.fromArray`s the pieces — a proper
           // list of strings (`List<string>`). The `string | char` delimiter images to the redundant
           // `string | string` (string and schemeChar both print `string`); the honest image is a

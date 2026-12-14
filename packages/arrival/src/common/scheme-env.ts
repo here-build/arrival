@@ -96,9 +96,13 @@ export interface SchemeEnv {
   allBoundNames(): (string | symbol)[];
 }
 
-/** Evaluate scheme `source` into `env`. arrival-scheme's `exec(source, { env })`
- *  is the canonical implementation; injected so this package is evaluator-agnostic. */
-export type EvalSchemeInto<E = SchemeEnv> = (env: E, source: string) => MaybePromise<unknown>;
+/** Evaluate scheme `source` (or optional pre-parsed AST `forms` preserving spans) into `env`.
+ *  arrival-scheme's `execInFrame` is the canonical implementation; injected so this package is evaluator-agnostic. */
+export type EvalSchemeInto<E = SchemeEnv> = (
+  env: E,
+  source: string,
+  forms?: readonly unknown[],
+) => MaybePromise<unknown>;
 
 /** Evaluate PER-RUN PRELUDE `source` into `env`, THREADED WITH THIS RUN'S `runCtx`
  *  (`env/assemble-run.ts`'s `assembleRun`). Distinct from {@link EvalSchemeInto} — which stays

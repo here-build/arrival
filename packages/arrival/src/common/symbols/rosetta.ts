@@ -14,24 +14,28 @@ import { markCrossingRaise, isCrossingRaise, raiseMessage } from "../../membrane
 import * as z from "../scheme-zod/index.js";
 import { ZodError, ZodType } from "zod";
 import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
-import { is_callable_value } from "../../values/value-guards.js";
+import { is_callable_value, is_promise } from "../../values/value-guards.js";
 import {
   ARosettaProcedure,
   _installRosettaMembraneApply,
   rosettaDisplayName,
 } from "../../values/primitives/ARosettaProcedure.js";
-import { AValue, pointProvenance, unionProvenance } from "../../values/primitives/AValue.js";
+import { AValue, EMPTY_PROVENANCE, pointProvenance, unionProvenance } from "../../values/primitives/AValue.js";
+import { ADict, type DictKey } from "../../values/primitives/ADict.js";
+import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { theVoid } from "../../values/primitives/AVoid.js";
 import { attestDeep, freshIfSingleton } from "../../values/attestation.js";
-import { jsToScheme } from "../../membrane/rosetta.js";
+import { jsToScheme, toJS } from "../../membrane/rosetta.js";
 import { peelSnapshotValue } from "../../provenance/trace-snapshot.js";
 import { scopeId, siteIdOf } from "../../provenance/scope-id.js";
 import { currentCallNode, currentClosureCall } from "../../eval/dynamic-call-site.js";
 import {
   advanceLogicalStep,
+  bindCrossingRaiseRecord,
   bumpRunStampCounter,
   claimCrossingCoordinate,
   claimRunStampId,
+  claimUntracedStampId,
   emitCrossingMint,
   mintId,
 } from "../../eval/provenance-hooks.js";
@@ -59,6 +63,8 @@ import {
   type CrossingContract,
   type Impl,
   isSingleOutput,
+  isSchemaTuple,
+  isVoidOutput,
   normalizeInputVector,
   normalizeVector,
   parseNameDoc,
@@ -68,7 +74,7 @@ import {
   type RosettaSymbolDef,
   type VectorSpec,
 } from "./_bake.js";
-import { WorldFlipError } from "../../errors.js";
+import { R7RSError, WorldFlipError } from "../../errors.js";
 
 const DYNAMIC_SLOT_NAMES: ReadonlySet<string> = new Set(["dynamic"]);
 
@@ -125,23 +131,11 @@ function unwrapOpaqueDeep(value: unknown, seen = new WeakMap<object, unknown>())
   return value;
 }
 
-interface DecodedSchemaDef {
-  type?: string;
-  innerType?: unknown;
-  out?: unknown;
-  element?: unknown;
-  items?: readonly unknown[];
-  rest?: unknown;
-  shape?: Record<string, unknown>;
-  valueType?: unknown;
-  options?: readonly unknown[];
-}
-
 function checkAtSchema(value: unknown, schema: unknown, seen = new WeakSet<object>()): boolean {
   if (!schema || typeof schema !== "object") return false;
   if (z.lookupName(schema) === "dynamic") return containsBareCallableDeep(value);
 
-  const def = z.defOf(schema) as DecodedSchemaDef | undefined;
+  const def = z.defOf(schema);
   if (!def) return false;
   if (def.out !== undefined) return checkAtSchema(value, def.out, seen);
   if (def.innerType !== undefined) return value !== undefined && checkAtSchema(value, def.innerType, seen);
@@ -158,22 +152,23 @@ function checkAtUnion(value: unknown, options: readonly unknown[], seen: WeakSet
   return options.some((opt) => hasDynSchema(opt) && checkAtSchema(value, opt, seen));
 }
 
-function checkAtArrayOrTuple(value: readonly unknown[], def: DecodedSchemaDef, seen: WeakSet<object>): boolean {
+function checkAtArrayOrTuple(value: readonly unknown[], def: z.ZodDefView, seen: WeakSet<object>): boolean {
   if (seen.has(value)) return false;
   seen.add(value);
   if (def.element !== undefined && hasDynSchema(def.element)) {
     return value.some((el) => checkAtSchema(el, def.element, seen));
   }
-  if (def.items !== undefined) {
+  const items = def.items;
+  if (items !== undefined) {
     return value.some((el, i) => {
-      const sub = i < def.items!.length ? def.items![i] : def.rest;
+      const sub = i < items.length ? items[i] : def.rest;
       return sub !== undefined && hasDynSchema(sub) && checkAtSchema(el, sub, seen);
     });
   }
   return false;
 }
 
-function checkAtObjectOrRecord(value: Record<string, unknown>, def: DecodedSchemaDef, seen: WeakSet<object>): boolean {
+function checkAtObjectOrRecord(value: Record<string, unknown>, def: z.ZodDefView, seen: WeakSet<object>): boolean {
   if (seen.has(value)) return false;
   seen.add(value);
   if (def.shape !== undefined) {
@@ -191,7 +186,7 @@ function unwrapAtSchema(value: unknown, schema: unknown, seen = new WeakMap<obje
   if (!schema || typeof schema !== "object") return value;
   if (z.lookupName(schema) === "dynamic") return unwrapOpaqueDeep(value);
 
-  const def = z.defOf(schema) as DecodedSchemaDef | undefined;
+  const def = z.defOf(schema);
   if (!def) return value;
   if (def.out !== undefined) return unwrapAtSchema(value, def.out, seen);
   if (def.innerType !== undefined) return value === undefined ? value : unwrapAtSchema(value, def.innerType, seen);
@@ -209,15 +204,12 @@ function unwrapAtSchema(value: unknown, schema: unknown, seen = new WeakMap<obje
   return value;
 }
 
-function unwrapAtArrayOrTuple(
-  value: readonly unknown[],
-  def: DecodedSchemaDef,
-  seen: WeakMap<object, unknown>,
-): unknown {
+function unwrapAtArrayOrTuple(value: readonly unknown[], def: z.ZodDefView, seen: WeakMap<object, unknown>): unknown {
   if (seen.has(value)) return seen.get(value);
-  if (def.element === undefined && def.items === undefined) return value;
+  const { element, items, rest } = def;
+  if (element === undefined && items === undefined) return value;
   const subOf = (i: number): unknown =>
-    def.element === undefined ? (i < def.items!.length ? def.items![i] : def.rest) : def.element;
+    element === undefined ? (items !== undefined && i < items.length ? items[i] : rest) : element;
   const out = value.map((el, i) => {
     const sub = subOf(i);
     return sub !== undefined && hasDynSchema(sub) ? unwrapAtSchema(el, sub, seen) : el;
@@ -227,7 +219,7 @@ function unwrapAtArrayOrTuple(
 
 function unwrapAtObjectOrRecord(
   value: Record<string, unknown>,
-  def: DecodedSchemaDef,
+  def: z.ZodDefView,
   seen: WeakMap<object, unknown>,
 ): unknown {
   if (seen.has(value)) return seen.get(value);
@@ -288,9 +280,7 @@ function dynamicSlotPositions(
     const keys = Object.entries(kwargsShape).filter(([, slot]) => hasDynSchema(slot));
     return keys.length === 0 ? undefined : { kind: "kwargs", keys };
   }
-  const def = z.defOf(inSchema) as
-    | { type?: string; items?: readonly z.ZodTypeAny[]; rest?: z.ZodTypeAny | null; element?: z.ZodTypeAny }
-    | undefined;
+  const def = z.defOf(inSchema);
   if (def?.type === "array" && def.element) {
     return hasDynSchema(def.element) ? { kind: "all-positional", schema: def.element } : undefined;
   }
@@ -300,10 +290,11 @@ function dynamicSlotPositions(
     items.forEach((item, i) => {
       if (hasDynSchema(item)) entries.set(i, item);
     });
-    const restFrom = def.rest != null && hasDynSchema(def.rest) ? items.length : undefined;
+    const restSchema = def.rest != null && hasDynSchema(def.rest) ? def.rest : undefined;
+    const restFrom = restSchema === undefined ? undefined : items.length;
     return entries.size === 0 && restFrom === undefined
       ? undefined
-      : { kind: "indices", entries, restFrom, restSchema: restFrom === undefined ? undefined : def.rest! };
+      : { kind: "indices", entries, restFrom, restSchema };
   }
   return hasDynSchema(inSchema) ? { kind: "all-positional", schema: inSchema } : undefined;
 }
@@ -428,30 +419,29 @@ export function rosetta(tpl: TemplateStringsArray, ...sub: (string | number)[]) 
     const inSchema = normalizeInputVector(contract.input, contract.inputRest);
     const outSchema = normalizeVector(contract.output);
     const singleOut = isSingleOutput(contract.output);
+    const voidOut = isVoidOutput(contract.output);
+    const outputSlots = isSchemaTuple(contract.output) ? contract.output : undefined;
     // `dynamic` OUTPUT = no-transform escape hatch: skip z.encode so raw JS returns survive
     // (jsToScheme boxes after). `instance(Ctor)` is a real codec with its own encode — not here.
-    const escapeSlots: readonly boolean[] = Array.isArray(contract.output)
-      ? (contract.output as readonly unknown[]).map((slot) => z.lookupName(slot) === "dynamic")
+    const escapeSlots: readonly boolean[] = outputSlots
+      ? outputSlots.map((slot) => z.lookupName(slot) === "dynamic")
       : [];
-    // Default "source" mints; "pipe" forwards input provenance (step 3 of membrane apply).
-    const provenance = contract.provenance ?? "source";
+    const effectful = contract.effectful ?? true;
     const cacheClass = contract.cacheClass;
     // Path producers (CQS) — rosetta-only; stored on membrane for the apply chokepoint.
     const queries = contract.queries;
     const effects = contract.effects;
-    // One aggregator, six doors (hermeticity audit E1): provenance-shape → cache-shape →
-    // callback-roles → path-role-conflict doors (sink∧queries, effects-only⇒void) →
-    // path-shape → slot-kinds, in that order — docs/environments.md §AXES.
-    const callbackRoles = assertContractAxes(name, "rosetta", {
+    const provenanceMeta = assertContractAxes(name, "rosetta", {
       inSchema,
       outSchema,
-      provenance,
+      effectful,
       cacheClass,
-      declaredCallbackRoles: contract.callbackRoles,
       queries,
       effects,
     });
-    const forwards = provenance === "pipe";
+    const outputPlan = z.analyzeOutputProvenance(outSchema);
+    const forwards =
+      !effectful && (provenanceMeta.outputOrigin === "all-pipe" || provenanceMeta.outputOrigin === "void");
     // Erase DecodedArgsWithRest → unknown[] once (same boundary as native's AnyFn).
     const rawImpl = impl as (...args: unknown[]) => unknown;
 
@@ -476,9 +466,9 @@ export function rosetta(tpl: TemplateStringsArray, ...sub: (string | number)[]) 
         in: inSchema,
         out: outSchema,
         impl,
-        provenance,
+        effectful,
+        provenanceMeta,
         cacheClass,
-        callbackRoles,
         queries,
         effects,
         type: contract.type,
@@ -489,9 +479,8 @@ export function rosetta(tpl: TemplateStringsArray, ...sub: (string | number)[]) 
         refPolicy: contract.refPolicy,
         metadata: opts.metadata,
       } satisfies RosettaSymbolDef,
-      provenanceRole: provenance,
+      provenanceMeta,
       cacheClass,
-      callbackRoles,
       membrane: {
         inSchema,
         outSchema,
@@ -501,10 +490,13 @@ export function rosetta(tpl: TemplateStringsArray, ...sub: (string | number)[]) 
         checkDynamicSlots,
         unwrapOpaqueHandles,
         singleOut,
+        voidOut,
+        outOfTime: provenanceMeta.outOfTime,
         escapeSlots,
         forwards,
-        sink: provenance === "sink",
-        outputSlots: Array.isArray(contract.output) ? (contract.output as readonly unknown[]) : undefined,
+        sink: provenanceMeta.sink,
+        outputPlan,
+        outputSlots,
         queries,
         effects,
       },
@@ -520,18 +512,89 @@ function safeArgsHash(op: string, decodedArgs: readonly unknown[]): string | und
   }
 }
 
+function isOpaqueSnapshotScalar(value: object): boolean {
+  return (
+    value instanceof Uint8Array ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Error ||
+    value instanceof Date ||
+    value instanceof RegExp
+  );
+}
+
+function snapshotRawOf(value: unknown): unknown {
+  if (value instanceof AValue || value instanceof R7RSError) {
+    try {
+      return toJS(value as SchemeValue);
+    } catch {
+      return value;
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((el) => snapshotRawOf(el));
+  }
+  return value;
+}
+
+function hasSnapshotPromise(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (is_promise(value)) return true;
+  if (value === null || typeof value !== "object" || isOpaqueSnapshotScalar(value)) return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((el) => hasSnapshotPromise(el, seen));
+  }
+  if (isPlainRecord(value)) {
+    const rec = value as Record<string, unknown>;
+    return Object.keys(rec).some((k) => hasSnapshotPromise(rec[k], seen));
+  }
+  return false;
+}
+
+async function awaitResolveSnapshotPromises(value: unknown, seen = new Map<object, unknown>()): Promise<unknown> {
+  if (is_promise(value)) {
+    return awaitResolveSnapshotPromises(snapshotRawOf(await value), seen);
+  }
+  if (value === null || typeof value !== "object" || isOpaqueSnapshotScalar(value)) return value;
+  if (value instanceof AValue || value instanceof R7RSError) {
+    return awaitResolveSnapshotPromises(snapshotRawOf(value), seen);
+  }
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    const resolved = await Promise.all(value.map((el) => awaitResolveSnapshotPromises(el, seen)));
+    out.push(...resolved);
+    return out;
+  }
+  if (isPlainRecord(value)) {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    seen.set(value, out);
+    await Promise.all(
+      Object.keys(rec).map(async (key) => {
+        out[key] = await awaitResolveSnapshotPromises(rec[key], seen);
+      }),
+    );
+    return out;
+  }
+  return value;
+}
+
 // Membrane apply body installed onto ARosettaProcedure. Lives here so ARosettaProcedure.ts
 // stays out of the ACallable ↔ scheme-zod ↔ membrane cycle.
 
-_installRosettaMembraneApply(async (proc, args, callCtx) => {
-  const m = proc.membrane!;
+_installRosettaMembraneApply(async (proc, m, args, callCtx) => {
   const name = typeof proc.name === "string" ? proc.name : rosettaDisplayName(proc.name);
 
   const inputAValues = args.filter((a): a is Extract<SchemeValue, AValue> => a instanceof AValue);
   const inputProvenance = unionProvenance(inputAValues);
   const inv = callCtx.invocation.currentInvocation;
 
-  const scope = m.carriesCallable ? openRegionScope({ runCtx: callCtx.runCtx, dynSite: inv }) : undefined;
+  const scope = m.carriesCallable
+    ? openRegionScope({ runCtx: callCtx.runCtx, dynSite: inv, outOfTime: m.outOfTime })
+    : undefined;
   const emission = callCtx.runCtx.emission;
   const emitActive = emission !== undefined && !callCtx.runCtx.silent && !m.forwards;
   const activeWindow = callCtx.closureCall ?? currentClosureCall(callCtx.runCtx);
@@ -584,7 +647,7 @@ _installRosettaMembraneApply(async (proc, args, callCtx) => {
             ? appendOrdinal(callCtx.runCtx.emission?.coordinate.ordinalPath ?? [0], step)
             : appendOrdinal(activeWindow.coordinate.ordinalPath, step);
         if (pathQueryFn !== undefined || pathEffectFn !== undefined) {
-          applyResourcePathCqs({
+          const produced = applyResourcePathCqs({
             verbName: name,
             decodedArgs,
             queries: pathQueryFn,
@@ -593,26 +656,59 @@ _installRosettaMembraneApply(async (proc, args, callCtx) => {
             strictCQSstrings: callCtx.runCtx.strictCQSstrings,
             coordinate: replayCoord,
           });
-        }
-        if (lookedUp.payload.raised === true) {
-          throw markCrossingRaise(new Error(String(lookedUp.payload.value)));
+          producedEffects = produced.effects;
         }
         if (inv && typeof inv.id === "number") {
           if (typeof inv.markProvenancePoint === "function") inv.markProvenancePoint();
           else inv.isProvenancePoint = true;
         }
+        if (lookedUp.payload.raised === true) {
+          throw markCrossingRaise(new Error(String(lookedUp.payload.value)));
+        }
         bumpRunStampCounter(callCtx.runCtx, lookedUp.payload.stampIds);
-        if (m.sink) return theVoid;
+        if (m.sink && callCtx.runCtx.effects !== undefined && callCtx.runCtx.cache?.mode !== "replay") {
+          callCtx.runCtx.effects.enqueue({
+            verbName: name,
+            decodedArgs,
+            ...(callCtx.runCtx.reads === undefined
+              ? {}
+              : { enqueuedAtReadClock: callCtx.runCtx.reads.tracker.log.length }),
+            rawArgs: args,
+            ...(producedEffects.length > 0 ? { resourcePaths: producedEffects } : {}),
+            coordinate: replayCoord,
+          });
+        }
+        if (m.sink || m.voidOut) return theVoid;
         const prov = new Set(lookedUp.payload.stampIds);
+        const plan = m.outputPlan;
+        const pipedAll = plan.origin === "all-pipe";
         if (m.singleOut) {
-          return attestDeep(
-            freshIfSingleton(jsToScheme(callCtx.runCtx, lookedUp.payload.value, {}, prov)),
-          ) as SchemeValue;
+          if (plan.origin === "mixed" && plan.dictFieldPiped !== undefined && isPlainRecord(lookedUp.payload.value)) {
+            const entries: [DictKey, SchemeValue][] = [];
+            for (const [key, rawVal] of Object.entries(lookedUp.payload.value)) {
+              const fieldPiped = plan.dictFieldPiped.get(key) === true;
+              const fieldProv = fieldPiped ? inputProvenance : prov;
+              const boxed = freshIfSingleton(jsToScheme(callCtx.runCtx, rawVal, {}, fieldProv));
+              entries.push([new ASymbol(key), fieldPiped ? boxed : attestDeep(boxed)]);
+            }
+            return new ADict(entries, EMPTY_PROVENANCE);
+          }
+          const resultProv = pipedAll ? inputProvenance : prov;
+          const boxed = freshIfSingleton(jsToScheme(callCtx.runCtx, lookedUp.payload.value, {}, resultProv));
+          return pipedAll ? boxed : attestDeep(boxed);
         }
         const rawList = Array.isArray(lookedUp.payload.value) ? lookedUp.payload.value : [lookedUp.payload.value];
-        return rawList.map((el) =>
-          attestDeep(freshIfSingleton(jsToScheme(callCtx.runCtx, el, {}, prov))),
-        ) as unknown as SchemeValue;
+        const mixedTuple = plan.origin === "mixed" && plan.slotPiped !== undefined ? plan : undefined;
+        const slotLen = mixedTuple?.slotPiped.length ?? 0;
+        return rawList.map((el, i) => {
+          const slotPiped =
+            pipedAll ||
+            (mixedTuple !== undefined &&
+              (i < slotLen ? mixedTuple.slotPiped[i] === true : mixedTuple.restPiped === true));
+          const slotProv = slotPiped ? inputProvenance : prov;
+          const boxed = freshIfSingleton(jsToScheme(callCtx.runCtx, el, {}, slotProv));
+          return slotPiped ? boxed : attestDeep(boxed);
+        }) as unknown as SchemeValue;
       }
     }
 
@@ -703,6 +799,10 @@ _installRosettaMembraneApply(async (proc, args, callCtx) => {
               runReads?.tracker,
             );
     } catch (error) {
+      if (isCrossingRaise(error) && inv && typeof inv.id === "number") {
+        if (typeof inv.markProvenancePoint === "function") inv.markProvenancePoint();
+        else inv.isProvenancePoint = true;
+      }
       if (emitActive && startedId !== undefined) {
         if (isCrossingRaise(error)) {
           emitCrossingMint({
@@ -717,6 +817,7 @@ _installRosettaMembraneApply(async (proc, args, callCtx) => {
             stampIds: [],
             raised: true,
           });
+          bindCrossingRaiseRecord(error, startedId);
         }
         emission.onCrossing?.({
           phase: "reject",
@@ -737,45 +838,101 @@ _installRosettaMembraneApply(async (proc, args, callCtx) => {
   // World-flip door: the impl's return must be plain JS — boxing belongs to the membrane below.
   assertNoWorldFlip(name, result);
 
-  let resultProvenance = inputProvenance;
+  let sourceProvenance = inputProvenance;
   let stampId: number | undefined;
   if (!m.forwards) {
-    if (inv && typeof inv.id === "number") {
+    const hasInvId = inv !== undefined && typeof inv.id === "number";
+    const ownsInv =
+      hasInvId &&
+      (callNode === undefined ||
+        (inv as { node?: unknown }).node === undefined ||
+        (inv as { node?: unknown }).node === callNode);
+    if (ownsInv && hasInvId) {
       if (typeof inv.markProvenancePoint === "function") inv.markProvenancePoint();
       else inv.isProvenancePoint = true;
       stampId = inv.id;
-      resultProvenance = pointProvenance(inv.id);
-    } else if (emitActive || callCtx.runCtx.eagerStamps) {
-      stampId = claimRunStampId(callCtx.runCtx);
-      resultProvenance = pointProvenance(stampId);
+      bumpRunStampCounter(callCtx.runCtx, [stampId]);
+      sourceProvenance = pointProvenance(stampId);
+    } else if (emitActive || callCtx.runCtx.eagerStamps || hasInvId) {
+      if (hasInvId) {
+        if (typeof inv.markProvenancePoint === "function") inv.markProvenancePoint();
+        else inv.isProvenancePoint = true;
+        bumpRunStampCounter(callCtx.runCtx, [inv.id]);
+      }
+      stampId = hasInvId ? claimUntracedStampId(callCtx.runCtx) : claimRunStampId(callCtx.runCtx);
+      sourceProvenance = pointProvenance(stampId);
     }
   }
 
   let finalOut: SchemeValue;
-  if (m.singleOut) {
+  const plan = m.outputPlan;
+  if (m.voidOut) {
+    finalOut = theVoid;
+  } else if (m.singleOut) {
     const encoded = m.escapeSlots[0]
       ? result
       : (z.withMarshalCtx(callCtx.runCtx, () => z.encode(m.outSchema, [result])) as unknown[])[0];
-    const boxed: unknown = jsToScheme(callCtx.runCtx, encoded, {}, resultProvenance);
-    finalOut = (m.forwards ? boxed : attestDeep(freshIfSingleton(boxed))) as SchemeValue;
+    if (plan.origin === "mixed" && plan.dictFieldPiped !== undefined && encoded instanceof ADict) {
+      const entries: [DictKey, SchemeValue][] = [];
+      for (const key of encoded.keys()) {
+        const fieldPiped = plan.dictFieldPiped.get(key) === true;
+        const prov = fieldPiped ? inputProvenance : sourceProvenance;
+        const rawVal = encoded.get(key);
+        const boxed = freshIfSingleton(jsToScheme(callCtx.runCtx, rawVal, {}, prov));
+        entries.push([new ASymbol(key), fieldPiped ? boxed : attestDeep(boxed)]);
+      }
+      finalOut = new ADict(entries, EMPTY_PROVENANCE);
+    } else {
+      const piped = plan.origin === "all-pipe";
+      const resultProv = piped ? inputProvenance : sourceProvenance;
+      const boxed = jsToScheme(callCtx.runCtx, encoded, {}, resultProv);
+      finalOut = piped ? boxed : attestDeep(freshIfSingleton(boxed));
+    }
   } else {
-    const resultVector = result as readonly unknown[];
+    invariant(Array.isArray(result), `${name}: multi-value rosetta impl must return an array`);
+    const resultVector: readonly unknown[] = result;
     const outputSlots = m.outputSlots;
     const encoded = z.withMarshalCtx(callCtx.runCtx, () =>
       m.escapeSlots.some(Boolean) && outputSlots
-        ? resultVector.map((v, i) =>
-            m.escapeSlots[i] ? v : z.encode(normalizeVector([outputSlots[i] as never]), [v])[0],
-          )
+        ? resultVector.map((v, i) => {
+            const slot = outputSlots[i];
+            return m.escapeSlots[i] || slot === undefined ? v : z.encode(normalizeVector([slot]), [v])[0];
+          })
         : z.encode(m.outSchema, resultVector),
     ) as unknown[];
-    finalOut = encoded.map((v) => {
-      const boxed: unknown = jsToScheme(callCtx.runCtx, v, {}, resultProvenance);
-      return m.forwards ? boxed : attestDeep(freshIfSingleton(boxed));
+    const mixedTuple = plan.origin === "mixed" && plan.slotPiped !== undefined ? plan : undefined;
+    const slotLen = mixedTuple?.slotPiped.length ?? 0;
+    finalOut = encoded.map((v, i) => {
+      const slotPiped =
+        plan.origin === "all-pipe" ||
+        (mixedTuple !== undefined && (i < slotLen ? mixedTuple.slotPiped[i] === true : mixedTuple.restPiped === true));
+      const slotProv = slotPiped ? inputProvenance : sourceProvenance;
+      const boxed = jsToScheme(callCtx.runCtx, v, {}, slotProv);
+      return slotPiped ? boxed : attestDeep(freshIfSingleton(boxed));
     }) as unknown as SchemeValue;
   }
 
   if (emitActive && startedId !== undefined) {
-    const peeledValue = peelSnapshotValue(finalOut);
+    let peeledValue: unknown;
+    const rawSnapshot = snapshotRawOf(finalOut);
+    if (hasSnapshotPromise(rawSnapshot)) {
+      try {
+        peeledValue = peelSnapshotValue(await awaitResolveSnapshotPromises(rawSnapshot));
+      } catch (error) {
+        emission.onCrossing?.({
+          phase: "reject",
+          id: startedId,
+          op: name,
+          ...(site === undefined ? {} : { site }),
+          ...(siteId === undefined ? {} : { siteId }),
+          ...(rootSite === undefined ? {} : { rootSite }),
+          error,
+        });
+        throw error;
+      }
+    } else {
+      peeledValue = peelSnapshotValue(finalOut);
+    }
     const stampIds = stampId === undefined ? [] : [stampId];
     emitCrossingMint({
       runCtx: callCtx.runCtx,

@@ -67,7 +67,7 @@ export function createChibiHarnessV2(): { capability: EnvCapability; sink: Outco
       // scheme values, unvalidated; see common/symbols/native.ts) — the runtime value is the
       // boxed `ALambda` `chibi-test-equal?` defines to, invoked later via `applyCallback`.
       "js-register-comparator": symbol.native`js-register-comparator: fetch the scheme comparator lambda once`(
-        { input: [z.lambda], output: [z.undefinedResult] },
+        { input: [z.lambda({})], output: [] },
         function (this: CallCtx, fn): AVoid {
           comparator = fn;
           return theVoid;
@@ -87,7 +87,7 @@ export function createChibiHarnessV2(): { capability: EnvCapability; sink: Outco
       // `this.runCtx` so CorpusRunner.create(manifest, { strict: true }) is load-bearing.
       "js-run-test":
         symbol.native`js-run-test: run expected/actual thunks, compare via the scheme comparator, sink the outcome`(
-          { input: [z.schemeValue, z.lambda, z.lambda], output: [z.undefinedResult] },
+          { input: [z.schemeValue, z.lambda({}), z.lambda({})], output: [] },
           async function (this: CallCtx, _name, expectedThunk, actualThunk): Promise<AVoid> {
             // One CallCtx per js-run-test fire — same run as the outer form (Pass A or loose).
             const thunkCtx = testCallCtx({ runCtx: this.runCtx });

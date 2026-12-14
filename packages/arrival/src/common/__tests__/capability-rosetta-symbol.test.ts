@@ -227,13 +227,13 @@ describe("the rosetta SymbolDef arm — bound via the vocabulary build", () => {
     expect(withCtx.real).toBe(5);
   });
 
-  it("pure: true FORWARDS input provenance even WITH a ctx invocation (transform, not source — never mints)", async () => {
+  it("effectful: false + z.pipe(...) FORWARDS input provenance even WITH a ctx invocation (transform, not source — never mints)", async () => {
     // The contrast to the mint test above: SAME ctx.currentInvocation(42) + SAME tagged input {99},
-    // but `pure: true` makes it a TRANSFORM — the output carries the FORWARDED input union {99},
-    // NOT pointProvenance(42), and the invocation is NOT marked a point. (Minting here would
-    // fabricate a fresh origin — the seal-laundering class of bug `pure` exists to prevent.)
+    // but `effectful: false` + `z.pipe(z.string)` makes it a TRANSFORM — the output carries the
+    // FORWARDED input union {99}, NOT pointProvenance(42), and the invocation is NOT marked a point.
+    // (Minting here would fabricate a fresh origin — the seal-laundering class of bug `z.pipe` exists to prevent.)
     const def = symbol.rosetta`echo: identity string`(
-      { input: [z.string], output: [z.string], provenance: "pipe" },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
       function (this: CallCtx, s) {
         return s;
       },

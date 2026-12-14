@@ -3,7 +3,7 @@ import { z as rawZod } from "zod";
 
 import { contractOf } from "../../common/capability-internals.js";
 import * as z from "../../common/scheme-zod/index.js";
-import { contractMayCarryCallable, topLevelSchemas } from "../../common/symbols/_bake.js";
+import { contractMayCarryCallable, topLevelSchemas, type SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
 import srfi2Capability from "../../env/srfi/srfi-2.js";
 import srfi13Capability from "../../env/srfi/srfi-13.js";
@@ -64,13 +64,10 @@ describe("Audit P0-4 Red: _bake, define, sequence, value, vocabulary, z.lambda, 
     expect(dynFixedWithStringRest).toBeDefined();
   });
 
-  it("symbol.define stamps derived provenanceRole onto contractOf(proc) and humanizes output ZodErrors", async () => {
+  it("symbol.define attaches defineTemplateForm onto non-pure procs, compiles to DefineTemplate, and humanizes output ZodErrors", async () => {
     const cap = EnvCapability.define("audit/define-derived", {
       symbols: (sym, zod) => ({
-        "audit/src": sym.rosetta`audit/src: source`(
-          { input: [], output: [zod.string], provenance: "source" },
-          () => "secret",
-        ),
+        "audit/src": sym.rosetta`audit/src: source`({ input: [], output: [zod.string] }, () => "secret"),
         "audit/wraps-src": sym.define`audit/wraps-src: wraps source`(
           { input: [], output: [zod.string] },
           `(lambda () (audit/src))`,
@@ -82,9 +79,28 @@ describe("Audit P0-4 Red: _bake, define, sequence, value, vocabulary, z.lambda, 
       }),
     });
     const vocab = await buildVocabulary([cap, ...BASE_ROSTER], undefined, evalScheme);
-    const proc = vocab.map.get("audit/wraps-src") as { provenanceRole?: string };
-    expect(proc.provenanceRole).toBe("opaque");
-    expect((contractOf(proc as never) as { provenance?: string }).provenance).toBe("opaque");
+    const proc = vocab.map.get("audit/wraps-src") as {
+      provenanceMeta?: SymbolProvenanceMeta;
+      defineTemplateForm?: unknown;
+    };
+    expect(proc.defineTemplateForm).toBeDefined();
+    expect(proc.provenanceMeta?.effectful).toBe(true);
+    expect((contractOf(proc as never) as { provenanceMeta?: SymbolProvenanceMeta }).provenanceMeta?.effectful).toBe(
+      true,
+    );
+
+    const wfForms = await parse(`(audit/wraps-src)`);
+    const wfProg = buildWireframe(wfForms, {
+      classifier: {
+        metaOf: (op) => (vocab.map.get(op) as { provenanceMeta?: SymbolProvenanceMeta } | undefined)?.provenanceMeta,
+      },
+      defineFormOf: (op) =>
+        (vocab.map.get(op) as { defineTemplateForm?: unknown } | undefined)?.defineTemplateForm as never,
+      isBaseName: () => false,
+    });
+    expect(wfProg.templates.has("audit/wraps-src")).toBe(true);
+    expect(wfProg.main.nodes.some((n) => n.kind === "template-ref" && n.name === "audit/wraps-src")).toBe(true);
+    expect(wfProg.main.nodes.some((n) => n.kind === "opaque")).toBe(false);
 
     await expect(exec(`(audit/bad-out)`, { capabilities: [cap] })).rejects.toThrow(/bad-out|expected|rejected/i);
     try {
@@ -299,7 +315,7 @@ describe("Audit P0-3 Core Red: ALambda identity/TCO, guard/exceptions, syntax do
     );
     void forms;
     const prog = buildWireframe([quasiForm], {
-      classifier: { roleOf: () => undefined },
+      classifier: { metaOf: () => undefined },
       isBaseName: () => false,
     });
     expect(prog.main).toBeDefined();
@@ -312,13 +328,10 @@ describe("Audit P0-3 Stdlib Red: lists, chars, bytevectors, vectors, AJSArray, e
   const taintedCap = EnvCapability.define("audit/taint-cap", {
     symbols: (sym, zod) => ({
       "audit/tainted-str": sym.rosetta`audit/tainted-str: tainted string`(
-        { input: [], output: [zod.string], provenance: "source" },
+        { input: [], output: [zod.string] },
         () => "abc",
       ),
-      "audit/tainted-num": sym.rosetta`audit/tainted-num: tainted number`(
-        { input: [], output: [zod.exact], provenance: "source" },
-        () => 5,
-      ),
+      "audit/tainted-num": sym.rosetta`audit/tainted-num: tainted number`({ input: [], output: [zod.exact] }, () => 5),
       "audit/borrowed-arr": sym.rosetta`audit/borrowed-arr: borrowed js array`(
         { input: [], output: [zod.dynamic] },
         () => [10, 20, 30],

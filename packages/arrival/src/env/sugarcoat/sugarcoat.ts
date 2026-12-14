@@ -29,7 +29,8 @@ export default EnvCapability.define("scheme/sugarcoat", {
     "**": symbol.define`**: exponentiation — sugarcoat alias of expt (JS/Python spelling)`(
       {
         input: [z.schemeNumber, z.schemeNumber],
-        output: [z.schemeNumber],
+        output: [z.pipe(z.schemeNumber)],
+        effectful: false,
         type: "(base: number, exponent: number) => number",
       },
       `(lambda (base exponent) (expt base exponent))`,
@@ -38,7 +39,8 @@ export default EnvCapability.define("scheme/sugarcoat", {
     "%": symbol.define`%: remainder — sugarcoat alias of remainder (JS/Python spelling)`(
       {
         input: [z.schemeNumber, z.schemeNumber],
-        output: [z.schemeNumber],
+        output: [z.pipe(z.schemeNumber)],
+        effectful: false,
         type: "(n: number, d: number) => number",
       },
       `(lambda (n d) (remainder n d))`,
@@ -48,7 +50,8 @@ export default EnvCapability.define("scheme/sugarcoat", {
       {
         input: [z.schemeValue],
         inputRest: z.schemeValue,
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: "(...args: unknown[]) => boolean",
       },
       `(lambda (a . rest)

@@ -36,7 +36,7 @@
  *      per call; a fan applies the verb (`(op fn s…)`) to replay callables; a guard catches via the
  *      evaluator's own `guard` and routes the condition to clause wires (`slot: "condition"`).
  */
-import { ArrivalError, R7RSError, type ErrorClass } from "../errors.js";
+import { R7RSError, ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
 import { currentCallNode, currentClosureCall } from "../eval/dynamic-call-site.js";
 import { ensureInferenceEnvPopulated, execInFrame, execState, resolverForRun } from "../eval/generator-exec.js";
 import { type EvalTap } from "../eval/evaluator.js";
@@ -55,16 +55,18 @@ import { buildVocabulary } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
 import { baseNamePredicate } from "./base-names.js";
-import type { DeclaredRole } from "./lineage.js";
 import { collapseProvenance } from "./provenance-collapse.js";
-import { AValue, EMPTY_PROVENANCE, pointProvenance } from "../values/primitives/AValue.js";
+import { AValue, EMPTY_PROVENANCE, pointProvenance, unionProvenance } from "../values/primitives/AValue.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
+import { ADict, type DictKey } from "../values/primitives/ADict.js";
+import { ASymbol } from "../values/primitives/ASymbol.js";
 import { APair } from "../values/primitives/APair.js";
 import { nil } from "../values/primitives/ANil.js";
 import { toJS, jsToScheme } from "../membrane/rosetta.js";
 import { attestDeep, freshIfSingleton } from "../values/attestation.js";
+import { analyzeOutputProvenance, type OutputProvenanceAnalysis } from "../common/scheme-zod/index.js";
 import {
   CONSTANT_CTX,
   type PlaybackLookup,
@@ -86,12 +88,14 @@ import type { SigmaStore } from "./store/sigma.js";
 import { expandProgram } from "../eval/expand-program.js";
 import { parseProgram } from "../eval/exec-phases.js";
 import { buildWireframe, type WireframeBuildOptions } from "./wireframe/builder.js";
-import type { CallbackRoles } from "../common/symbols/_bake.js";
+import type { SymbolProvenanceMeta } from "../common/symbols/_bake.js";
 import type { MintRecord, ProvenanceRecord } from "./store/records.js";
 import {
   compareOrdinalPaths,
+  ordinalPathKey,
   stripBranchTrackSegments,
   type OrdinalPath,
+  type RecordId,
   type RegionEpoch,
   type RegionId,
   type TemplateHash,
@@ -99,58 +103,6 @@ import {
 import { revolvePlan } from "./revolve.js";
 import type { ReplayWalkStep } from "./replay-walk.js";
 import type { EmittedWire, Wire, WireframeGraph, WireframeNode, WireframeProgram } from "./wireframe/types.js";
-
-/** Teaching door: demand outside this driver's scope — routes, never silently wrong. */
-export class ReplayScopeError extends Error {
-  constructor(
-    readonly nodeKind: string,
-    readonly span: string,
-    teach: string,
-  ) {
-    super(`replay: ${nodeKind} node at ${span} is outside this driver's scope — ${teach}`);
-    this.name = "ReplayScopeError";
-  }
-}
-
-/** Raised during `resumeExec` when live program crossings diverge from recorded history (`argsHash` or op mismatch). */
-export class ReplayDivergenceError extends ArrivalError {
-  public readonly name = "ReplayDivergenceError";
-  readonly "arrival/error-category": ErrorClass = "other";
-  readonly op: string;
-  readonly track: TrackPath;
-  readonly site?: string;
-  readonly siteId?: string;
-  readonly reason: "args-mismatch" | "unexpected-crossing";
-  readonly expectedArgsHash?: string;
-  readonly actualArgsHash?: string;
-  readonly expectedOp?: string;
-
-  constructor(opts: {
-    readonly op: string;
-    readonly track: TrackPath;
-    readonly site?: string;
-    readonly siteId?: string;
-    readonly reason: "args-mismatch" | "unexpected-crossing";
-    readonly expectedArgsHash?: string;
-    readonly actualArgsHash?: string;
-    readonly expectedOp?: string;
-  }) {
-    const where = opts.siteId ?? opts.site ?? opts.track.join(".");
-    const detail =
-      opts.reason === "args-mismatch"
-        ? `argsHash mismatch at ${opts.op} (${where}): expected ${opts.expectedArgsHash}, got ${opts.actualArgsHash}`
-        : `unexpected crossing ${opts.op} (${where}): expected recorded ${opts.expectedOp}`;
-    super(`resume divergence: ${detail}`);
-    this.op = opts.op;
-    this.track = opts.track;
-    this.site = opts.site;
-    this.siteId = opts.siteId;
-    this.reason = opts.reason;
-    this.expectedArgsHash = opts.expectedArgsHash;
-    this.actualArgsHash = opts.actualArgsHash;
-    this.expectedOp = opts.expectedOp;
-  }
-}
 
 /** Sentinel stamp base — outside eager/recorded ranges so cone∩sentinels is meaningful. */
 export const SENTINEL_BASE = 1 << 30;
@@ -309,11 +261,14 @@ export class FrozenMints {
     records: readonly ProvenanceRecord[],
     payloads: PayloadStore,
     rootCoord: OrdinalPath = [0],
+    opts?: { readonly skipRaised?: boolean | ((id: RecordId) => boolean) },
   ): Promise<FrozenMints> {
     const frozen = new FrozenMints();
     const mints = records
       .filter((r): r is MintRecord => r.kind === "mint" && r.op !== undefined)
       .toSorted((a, b) => compareOrdinalPaths(a.id.ordinalPath, b.id.ordinalPath));
+    const loaded: Array<{ readonly record: MintRecord; readonly payload: Payload }> = [];
+    const indexByCoord = new Map<string, number>();
     for (const m of mints) {
       const p = await payloads.get(m.payloadHash);
       const payload: Payload = {
@@ -322,6 +277,23 @@ export class FrozenMints {
         ...(p.raised === true ? { raised: true as const } : {}),
         ...(p.retention === undefined ? {} : { retention: p.retention }),
       };
+      const key = ordinalPathKey(m.id.ordinalPath);
+      const prevIdx = indexByCoord.get(key);
+      if (prevIdx !== undefined) {
+        const prev = loaded[prevIdx]!;
+        if (prev.payload.raised === true && m.seq >= prev.record.seq) {
+          loaded[prevIdx] = { record: m, payload };
+          continue;
+        }
+      }
+      indexByCoord.set(key, loaded.length);
+      loaded.push({ record: m, payload });
+    }
+    const skipRaisedOpt = opts?.skipRaised;
+    const shouldSkipRaised = (id: RecordId): boolean =>
+      typeof skipRaisedOpt === "function" ? skipRaisedOpt(id) : skipRaisedOpt === true;
+    for (const { record: m, payload } of loaded) {
+      if (payload.raised === true && shouldSkipRaised(m.id)) continue;
       frozen.push(m.op!, payload, trackOfRecord(m.id.ordinalPath, rootCoord), m.site, m.siteId, m.argsHash);
     }
     return frozen;
@@ -613,19 +585,6 @@ export function bindFormals(
   return out;
 }
 
-/** A recorded REJECTED crossing, re-raised: replay never consults the world, so the throw the
- *  program branched on is replayed from the `raised` payload. A scheme `guard` (in-γ) catches it as
- *  an ordinary host error; the drivers catch it around a guard body's ingress. */
-export class ReplayRaise extends Error {
-  constructor(
-    readonly condition: string,
-    readonly span: string,
-  ) {
-    super(condition);
-    this.name = "ReplayRaise";
-  }
-}
-
 /** One source demand: the recorded mint boxed, a sentinel when unrecorded (D2), or the recorded
  *  raise re-thrown. Shared by both drivers' source arms and `ref:port` closures. */
 export function sourceValue(
@@ -841,6 +800,21 @@ async function drainSteps<T>(gen: AsyncGenerator<ReplayWalkStep, T>): Promise<T>
   return step.value;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as object | null;
+  return proto === Object.prototype || proto === null;
+}
+
+function sourceOutputPlan(env: HermeticEnv, op: string): OutputProvenanceAnalysis | undefined {
+  const proc = env.runCtx.vocabulary?.get(op) ?? env.scope.env.get(op, { throwError: false });
+  if (proc instanceof ARosettaProcedure) return proc.membrane?.outputPlan;
+  if (proc instanceof ANativeProcedure && proc.contract !== undefined && "out" in proc.contract) {
+    return analyzeOutputProvenance(proc.contract.out);
+  }
+  return undefined;
+}
+
 /** Shared step-yielding / whole-graph replay engine consumed by both `replayGraphIn` and `walkGraphReplay`. */
 export async function* walkGraphIn(
   base: HermeticEnv,
@@ -991,13 +965,41 @@ async function* walkGraphInstance(
     let value: SchemeValue;
     switch (node.kind) {
       case "source": {
-        // R1: recorded payload is the value; unrecorded demand → sentinel (D2).
-        value = sourceValue(frozen, node.op, node.span, current.runCtx, instance.track, node.siteId);
+        const plan = sourceOutputPlan(current, node.op);
+        if (plan?.origin === "mixed" && plan.dictFieldPiped !== undefined) {
+          const argValues: SchemeValue[] = [];
+          for (let k = 0; graph.wires.some((w) => w.consumer.node === idx && w.consumer.slot === `arg${k}`); k++) {
+            argValues.push(yield* gammaWire(wireFor(idx, `arg${k}`), idx, `arg${k}`));
+          }
+          const payload = frozen.next(node.op, instance.track, node.span, node.siteId);
+          if (payload === undefined) {
+            value = frozen.sentinel(current.runCtx, `source:${node.op}@${node.span}`);
+          } else if (payload.raised === true) {
+            throw new ReplayRaise(String(payload.value), node.span);
+          } else if (isPlainRecord(payload.value)) {
+            const inputAValues = argValues.filter((a): a is Extract<SchemeValue, AValue> => a instanceof AValue);
+            const inputProvenance = unionProvenance(inputAValues);
+            const prov = new Set(payload.stampIds);
+            const entries: [DictKey, SchemeValue][] = [];
+            for (const [key, rawVal] of Object.entries(payload.value)) {
+              const fieldPiped = plan.dictFieldPiped.get(key) === true;
+              const fieldProv = fieldPiped ? inputProvenance : prov;
+              const boxed = freshIfSingleton(jsToScheme(current.runCtx, rawVal, {}, fieldProv));
+              entries.push([new ASymbol(key), fieldPiped ? boxed : attestDeep(boxed)]);
+            }
+            value = new ADict(entries, EMPTY_PROVENANCE);
+          } else {
+            value = boxPayload(payload, current.runCtx);
+          }
+        } else {
+          // R1: recorded payload is the value; unrecorded demand → sentinel (D2).
+          value = sourceValue(frozen, node.op, node.span, current.runCtx, instance.track, node.siteId);
+        }
         break;
       }
       case "sink":
         // No egress — sequencing residue; sentinel must not flow (D2).
-        value = frozen.sentinel(base.runCtx, `sink:${node.op}@${node.span}`);
+        value = frozen.sentinel(current.runCtx, `sink:${node.op}@${node.span}`);
         break;
       case "mux": {
         // D3: recorded arm or selector-γ; always γ selector for control-dependency taint.
@@ -1051,7 +1053,7 @@ async function* walkGraphInstance(
           args[capName] = yield* gammaWire(wireFor(idx, `capture:${capName}`), idx, `capture:${capName}`);
         }
         // decisions index THIS graph's nodes; a template graph has its own node space (A6).
-        value = yield* walkGraphIn(base, program, template.graph, frozen, args, undefined, instance, emitSteps);
+        value = yield* walkGraphIn(current, program, template.graph, frozen, args, undefined, instance, emitSteps);
         break;
       }
       case "closure":
@@ -1112,7 +1114,6 @@ async function* walkGraphInstance(
           node.span,
           "loops are the half wire-γ does NOT claim (widening makes loop cones non-least); exact reconstruction is one γ-step away via aggregation count + quoted body — `replayProgramWithPlayback`",
         );
-      case "transparent":
       case "opaque":
         throw new ReplayScopeError(
           node.kind,
@@ -1297,6 +1298,15 @@ export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Pr
   return { boxed, value: toJS(boxed) };
 }
 
+const SYNTHETIC_MINT_META: SymbolProvenanceMeta = Object.freeze({
+  effectful: false,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: Object.freeze([]),
+  parallelizing: false,
+  outOfTime: false,
+});
+
 export async function defaultWireframeBuildOptions(opts?: {
   readonly mintOps?: Iterable<string>;
   readonly basePacks?: readonly EnvCapability[];
@@ -1308,27 +1318,30 @@ export async function defaultWireframeBuildOptions(opts?: {
   const basePacks = opts?.basePacks;
   let vocabMap: ReadonlyMap<string, unknown> | undefined;
   if (basePacks !== undefined && basePacks.length > 0) {
-    const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as AmbientRuntime);
+    const evalScheme = (env: unknown, src: unknown, forms?: readonly unknown[]): unknown =>
+      execInFrame((forms ?? src) as string | readonly SchemeValue[], env as AmbientRuntime);
     const vocab = await buildVocabulary([...basePacks, ...BASE_ROSTER], opts?.config, evalScheme);
     vocabMap = vocab.map;
   }
-  const entryOf = (op: string): { provenanceRole?: DeclaredRole; callbackRoles?: CallbackRoles } | undefined =>
+  const entryOf = (
+    op: string,
+  ): { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue } | undefined =>
     (vocabMap?.get(op) ?? inferenceEnv.get(op, { throwError: false })) as
-      | { provenanceRole?: DeclaredRole; callbackRoles?: CallbackRoles }
+      | { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue }
       | undefined;
 
   return {
     classifier: {
-      roleOf: (op) => {
-        const declared = entryOf(op)?.provenanceRole;
+      metaOf: (op) => {
+        const declared = entryOf(op)?.provenanceMeta;
         if (declared !== undefined) return declared;
-        if (mintOps?.has(op)) return "source";
+        if (mintOps?.has(op)) return SYNTHETIC_MINT_META;
         return undefined;
       },
     },
     isBaseName:
       vocabMap === undefined ? basePred : (name) => basePred(name) || (!mintOps?.has(name) && vocabMap.has(name)),
-    callbackRolesOf: (op) => entryOf(op)?.callbackRoles,
+    defineFormOf: (op) => entryOf(op)?.defineTemplateForm,
   };
 }
 
@@ -1349,6 +1362,8 @@ export interface ResumeExecOptions {
   readonly effects?: EffectLog;
   readonly strict?: boolean;
   readonly tap?: EvalTap;
+  readonly retryRaised?: boolean;
+  readonly sourceName?: string;
 }
 
 export interface ResumeExecResult {
@@ -1385,14 +1400,32 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     effects,
     strict,
     tap,
+    retryRaised = false,
+    sourceName,
   } = opts;
 
   await ensureInferenceEnvPopulated();
   const records = await sigma.provenance.readStream(regionId);
-  const frozen = await FrozenMints.fromRecords(records, sigma.payloads, root);
+  const shouldSkipRaised = (id: RecordId): boolean => !sigma.isRaisedHandled(regionId, id);
+  let recordsForSeed: readonly ProvenanceRecord[] = records;
+  if (retryRaised) {
+    const filtered: ProvenanceRecord[] = [];
+    for (const r of records) {
+      if (r.kind === "mint" && shouldSkipRaised(r.id)) {
+        const p = await sigma.payloads.get(r.payloadHash);
+        if (p.raised === true) continue;
+      }
+      filtered.push(r);
+    }
+    recordsForSeed = filtered;
+  }
+  const frozen = await FrozenMints.fromRecords(records, sigma.payloads, root, {
+    skipRaised: retryRaised ? shouldSkipRaised : false,
+  });
 
   const effectiveCapabilities = [...capabilities, ...BASE_ROSTER];
-  const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as AmbientRuntime);
+  const evalScheme = (env: unknown, src: unknown, forms?: readonly unknown[]): unknown =>
+    execInFrame((forms ?? src) as string | readonly SchemeValue[], env as AmbientRuntime);
   const vocab = await buildVocabulary(effectiveCapabilities, config, evalScheme);
   const baseFrame = ResolvingAmbient.root("resume-expand") as EnvWithInternals<ResolvingAmbient>;
   for (const [k, v] of vocab.map) baseFrame.bind(k, v);
@@ -1401,18 +1434,22 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
 
   const effectiveWireframe: WireframeBuildOptions = wireframe ?? {
     classifier: {
-      roleOf: (op) => (vocab.map.get(op) as { provenanceRole?: DeclaredRole } | undefined)?.provenanceRole,
+      metaOf: (op) => (vocab.map.get(op) as { provenanceMeta?: SymbolProvenanceMeta } | undefined)?.provenanceMeta,
     },
     isBaseName: baseNamePredicate(inferenceEnv),
+    defineFormOf: (op) => (vocab.map.get(op) as { defineTemplateForm?: SchemeValue } | undefined)?.defineTemplateForm,
   };
 
-  const parsed = await parseProgram(source, { strict });
+  const parsed = await parseProgram(source, {
+    strict,
+    ...(sourceName === undefined ? {} : { source: sourceName }),
+  });
   const expanded = await expandProgram(parsed, expandResolver, CONSTANT_CTX);
   const built = buildWireframe(expanded.forms, effectiveWireframe);
   frozen.declareProgram(built);
 
   const emission = sigma.emissionFor(regionId, { templateHash, ordinalPath: root, regionEpoch }, built.closureSites);
-  seedResumeEmission(emission, records, root);
+  seedResumeEmission(emission, recordsForSeed, root);
 
   let replayedCount = 0;
   let liveCount = 0;

@@ -25,7 +25,8 @@ import { hashGraph } from "../provenance/wireframe/hash.js";
 import { PayloadStoreFake } from "../provenance/store/fakes.js";
 import type { Payload } from "../provenance/store/interfaces.js";
 import { PayloadTierMachine } from "../provenance/store/tiering.js";
-import { replayGraphEgress, ReplayScopeError } from "../provenance/replay.js";
+import { ReplayScopeError } from "../errors.js";
+import { replayGraphEgress } from "../provenance/replay.js";
 import { answerQuery, ReplayMemo, type ReplayMemoKey } from "../provenance/replay-memo.js";
 import {
   SameProcessExecutor,
@@ -33,7 +34,7 @@ import {
   type OffloadIngress,
   type VerificationCandidate,
 } from "../provenance/offload.js";
-import { CORPUS_ROLES } from "../__tests__/provenance/w1-corpus.js";
+import { CORPUS_META } from "../__tests__/provenance/w1-corpus.js";
 import { baseNamePredicate } from "../provenance/base-names.js";
 import { recordRun, type RecordedMint } from "../__tests__/provenance/q16-harness.js";
 import {
@@ -44,7 +45,7 @@ import {
   WORKLOAD_SHAPE,
 } from "./support/provenance-budget-workload.js";
 
-const corpusClassifier: Classifier = { roleOf: (op) => CORPUS_ROLES[op] };
+const corpusClassifier: Classifier = { metaOf: (op) => CORPUS_META[op] };
 const corpusIsBaseName = baseNamePredicate(inferenceEnv); // production predicate: env membership ∪ cxr synthesis
 
 beforeAll(async () => {

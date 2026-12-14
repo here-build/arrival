@@ -48,7 +48,6 @@ export function slotsOf(n: LineageNode, out: Set<string> = new Set()): Set<strin
       return out;
     case "pipe":
     case "field":
-    case "transparent": // cone-identical to pipe (transparent neither mints nor stamps) — UNREACHABLE today
       slotsOf(n.child, out);
       return out;
     case "fan":

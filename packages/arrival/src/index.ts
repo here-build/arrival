@@ -68,12 +68,14 @@ export type {
   VectorSpec,
   RestSpec,
   Contract,
-  ProvenanceRole,
+  SymbolProvenanceMeta,
+  OutputOrigin,
   CacheClass,
   DoorSymbolDef,
   AEntity,
   RosettaSymbolDef,
 } from "./common/symbols/_bake.js";
+export type { CallableSchemaOptions, CallableSlotMeta } from "./common/scheme-zod/index.js";
 export type { CallCtx } from "./run/CallCtx.js";
 // TIER RULE (hermeticity audit E3): a symbol earns the public tier over `/host-internals`
 // only when a real consumer constructs it from outside this package — not because it is
@@ -106,8 +108,6 @@ export type { SchemeValue } from "./values/types.js";
 // without importing the evaluator.
 export type { Invocation } from "./eval/dynamic-call-site.js";
 
-// Error root — every arrival error extends `ArrivalError`. `ErrorClass` (the
-// `"arrival/error-category"` union every subclass must declare) is a cross-package type
-// import for subclasses defined outside this package (e.g. arrival-provenance).
-// `formatRunError` renders scheme stack + require chain for host run-error surfaces.
-export { ArrivalError, formatRunError, type ErrorClass } from "./errors.js";
+// Errors — every public Arrival error class (for `instanceof`) plus `formatRunError`
+// and `ErrorClass`. Also exposed standalone as `@here.build/arrival/errors`.
+export * from "./errors-surface/index.js";

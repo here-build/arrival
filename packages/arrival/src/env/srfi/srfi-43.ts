@@ -44,8 +44,9 @@ export default EnvCapability.define("scheme/srfi-43", {
   symbols: (symbol, z) => ({
     "vector-fold": symbol.define`vector-fold: left fold over a vector — (kons acc elt) folded across indices 0..n-1`(
       {
-        input: [z.lambda, z.schemeValue, z.vector(z.schemeValue)],
-        output: [z.schemeValue],
+        input: [z.lambda({}), z.schemeValue, z.vector(z.schemeValue)],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T, A>(kons: (acc: A, elt: T) => A, knil: A, vec: readonly T[]): A;
@@ -62,8 +63,9 @@ export default EnvCapability.define("scheme/srfi-43", {
     "vector-fold-right":
       symbol.define`vector-fold-right: right fold over a vector — (kons acc elt) across indices n-1..0`(
         {
-          input: [z.lambda, z.schemeValue, z.vector(z.schemeValue)],
-          output: [z.schemeValue],
+          input: [z.lambda({}), z.schemeValue, z.vector(z.schemeValue)],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, A>(kons: (acc: A, elt: T) => A, knil: A, vec: readonly T[]): A;
@@ -78,8 +80,9 @@ export default EnvCapability.define("scheme/srfi-43", {
 
     "vector-count": symbol.define`vector-count: number of indices where (pred elt) is truthy`(
       {
-        input: [z.lambda, z.vector(z.schemeValue)],
-        output: [z.exact],
+        input: [z.lambda({}), z.vector(z.schemeValue)],
+        output: [z.pipe(z.exact)],
+        effectful: false,
         type: dedent`
           {
             <T>(pred: (elt: T) => unknown, vec: readonly T[]): number;
@@ -95,8 +98,9 @@ export default EnvCapability.define("scheme/srfi-43", {
 
     "vector-index": symbol.define`vector-index: first index where (pred elt) is truthy, else #f`(
       {
-        input: [z.lambda, z.vector(z.schemeValue)],
-        output: [z.union([z.exact, z.booleanFalse])],
+        input: [z.lambda({}), z.vector(z.schemeValue)],
+        output: [z.pipe(z.union([z.exact, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <T>(pred: (elt: T) => unknown, vec: readonly T[]): number | false;
@@ -114,8 +118,9 @@ export default EnvCapability.define("scheme/srfi-43", {
     "vector-binary-search":
       symbol.define`vector-binary-search: index of value equal under (cmp elt value)=0 in sorted vec, else #f`(
         {
-          input: [z.vector(z.schemeValue), z.schemeValue, z.lambda],
-          output: [z.union([z.exact, z.booleanFalse])],
+          input: [z.vector(z.schemeValue), z.schemeValue, z.lambda({ effectful: false })],
+          output: [z.pipe(z.union([z.exact, z.booleanFalse]))],
+          effectful: false,
           type: dedent`
           {
             <T>(vec: readonly T[], value: T, cmp: (elt: T, value: T) => number): number | false;
@@ -133,14 +138,15 @@ export default EnvCapability.define("scheme/srfi-43", {
       ),
 
     "vector-empty?": symbol.define`vector-empty?: #t iff the vector has length 0`(
-      { input: [z.vector(z.schemeValue)], output: [z.boolean] },
+      { input: [z.vector(z.schemeValue)], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (vec) (= (vector-length vec) 0))`,
     ),
 
     "vector-any": symbol.define`vector-any: first truthy (pred elt), scanning left to right, else #f`(
       {
-        input: [z.lambda, z.vector(z.schemeValue)],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        input: [z.lambda({}), z.vector(z.schemeValue)],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <T, R>(pred: (elt: T) => R, vec: readonly T[]): R | false;
@@ -157,8 +163,9 @@ export default EnvCapability.define("scheme/srfi-43", {
 
     "vector-every": symbol.define`vector-every: last (pred elt) if all truthy, else #f (short-circuits on #f)`(
       {
-        input: [z.lambda, z.vector(z.schemeValue)],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        input: [z.lambda({}), z.vector(z.schemeValue)],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <T, R>(pred: (elt: T) => R, vec: readonly T[]): R | true | false;

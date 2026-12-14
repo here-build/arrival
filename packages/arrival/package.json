@@ -86,6 +86,10 @@
       "types": "./dist/type-layer/index.d.ts",
       "default": "./dist/type-layer/index.js"
     },
+    "./errors": {
+      "types": "./dist/errors-surface/index.d.ts",
+      "default": "./dist/errors-surface/index.js"
+    },
     "./grammar.ebnf": "./src/reader/grammar.ebnf"
   },
   "main": "./dist/index.js",

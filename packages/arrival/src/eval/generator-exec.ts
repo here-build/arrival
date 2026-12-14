@@ -16,15 +16,18 @@ import { Capabilities } from "./Capabilities.js";
 import { LexicalScope } from "./LexicalScope.js";
 import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { StaticValidationError, type Diagnostic } from "../static-validation/validate-program.js";
-import type { EnvCapability } from "../common/capability.js";
+import { EnvCapability } from "../common/capability.js";
 import type { EvalPreludeInto, EvalSchemeInto, SchemeEnv } from "../common/scheme-env.js";
 import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
 import { expandProgram, isExpandedProgram } from "./expand-program.js";
 import { parseProgram, validateAgainstResolution, type ParsedProgram } from "./exec-phases.js";
+import { validateCallbackEffects, type Classifier } from "../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../common/symbols/_bake.js";
 import { scopeId } from "../provenance/scope-id.js";
 import { isPair } from "../provenance/surface.js";
 import {
   applyMembraneClosure,
+  CONSTANT_CTX,
   RunContext,
   type MembraneClosure,
   type RunEmission,
@@ -147,15 +150,21 @@ async function runForms(
  * `runCtx` reused when supplied (prelude pass threads its own run's handle);
  * absent (define-bake, no run) ⇒ a throwaway one is minted and disposed here.
  */
-export async function execInFrame(source: string, frame: AmbientRuntime, runCtx?: RunContext): Promise<unknown[]> {
-  const program = await parseProgram(source);
+export async function execInFrame(
+  source: string | readonly SchemeValue[],
+  frame: AmbientRuntime,
+  runCtx?: RunContext,
+): Promise<unknown[]> {
+  const forms = Array.isArray(source)
+    ? (source as readonly SchemeValue[])
+    : (await parseProgram(source as string)).forms;
   const runResolver = new Resolver(frame);
   const ownRunCtx = runCtx === undefined;
   const actualRunCtx = runCtx ?? new RunContext({ strict: false });
   const callBound = armCall(actualRunCtx, undefined, undefined, true);
   try {
     const results: SchemeValue[] = [];
-    for (const expr of program.forms) {
+    for (const expr of forms) {
       results.push(await runOne(expr, runResolver, actualRunCtx, undefined, undefined, false, undefined, true));
     }
     return results.map((v) => applyMembraneClosure(actualRunCtx, () => toJS(v)));
@@ -170,10 +179,10 @@ export async function execInFrame(source: string, frame: AmbientRuntime, runCtx?
 
 // Build-time evalScheme — injected into buildVocabulary's Pass-2 define bake.
 // Shared across every run of a given tuple; no runCtx to carry.
-const capabilityEvalScheme: EvalSchemeInto = (env, source) => {
+const capabilityEvalScheme: EvalSchemeInto = (env, source, forms) => {
   if (!isAmbientRuntime(env))
     throw new AmbientShapeError("capability define-bake", "expected a concrete AmbientRuntime");
-  return execInFrame(source, env);
+  return execInFrame((forms as readonly SchemeValue[] | undefined) ?? source, env);
 };
 
 // Per-run prelude evalScheme — carries THIS run's runCtx so a resource-touching
@@ -427,13 +436,31 @@ export interface ValidateSourceOptions {
  * resources, never executes preludes or user forms, and returns ALL diagnostics (including
  * warnings).
  */
+function normalizeCapabilitiesOption(capabilities: unknown, fnName: string): readonly EnvCapability[] {
+  if (capabilities === undefined) return [];
+  if (
+    typeof capabilities === "string" ||
+    capabilities === null ||
+    typeof (capabilities as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== "function"
+  ) {
+    const got =
+      capabilities instanceof EnvCapability
+        ? `a single EnvCapability ("${capabilities.name}") — wrap it in an array: { capabilities: [cap] }`
+        : `${capabilities === null ? "null" : typeof capabilities}`;
+    throw new TypeError(
+      `${fnName}(..., { capabilities }): \`capabilities\` must be an iterable array of EnvCapability packs (e.g. { capabilities: [cap] }), got ${got}.`,
+    );
+  }
+  return [...(capabilities as Iterable<EnvCapability>)];
+}
+
 export async function validateSource(
   code: string | SchemeValue,
   options: ValidateSourceOptions = {},
 ): Promise<readonly Diagnostic[]> {
   const { capabilities, config, scope, program: passedProgram, strict } = options;
   const program = passedProgram ?? (await parseProgram(code, { strict }));
-  const effectiveCapabilities = [...(capabilities ?? []), ...BASE_ROSTER];
+  const effectiveCapabilities = [...normalizeCapabilitiesOption(capabilities, "validateSource"), ...BASE_ROSTER];
   const vocabulary = await buildVocabulary(effectiveCapabilities, config, capabilityEvalScheme);
   const { chain } = sealedVocabularyChain(vocabulary);
   return validateAgainstResolution(program, chain, vocabulary.degraded, scope ?? LexicalScope.fresh());
@@ -468,6 +495,17 @@ export async function validateSource(
  * SymbolDeclaration rejects bare `{ fn }` records at the type level — they cannot
  * reach this function.
  */
+function vocabularyClassifier(vocabulary: Vocabulary, scope?: LexicalScope): Classifier {
+  const scopeEnv = scope?.env;
+  return {
+    metaOf: (op) => {
+      const scoped = scopeEnv?.get(op, { throwError: false }) as { provenanceMeta?: SymbolProvenanceMeta } | undefined;
+      const entry = scoped ?? (vocabulary.map.get(op) as { provenanceMeta?: SymbolProvenanceMeta } | undefined);
+      return entry?.provenanceMeta;
+    },
+  };
+}
+
 export async function execState(code: string | SchemeValue, options: ExecOptions = {}): Promise<ExecState> {
   const {
     capabilities,
@@ -501,7 +539,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
   // path: a run carries the vocabulary it was spawned against, so re-folding a tuple to rebuild
   // one is redundant. `capabilities`/`config` are SPAWN inputs; a call that already holds a run
   // needs neither.
-  const effectiveCapabilities = [...(capabilities ?? []), ...BASE_ROSTER];
+  const effectiveCapabilities = [...normalizeCapabilitiesOption(capabilities, "execState"), ...BASE_ROSTER];
 
   const vocabulary =
     (passedRunCtx === undefined ? undefined : vocabularyOf(passedRunCtx)) ??
@@ -515,6 +553,11 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
   if (staticValidation === "on") {
     const diagnostics = validateAgainstResolution(program, chain, vocabulary.degraded, scope ?? LexicalScope.fresh());
     if (diagnostics.some((d) => d.severity === "error")) throw new StaticValidationError(diagnostics);
+    const expandEnv = (scope?.env ?? ResolvingAmbient.root("static-validate")) as EnvWithInternals<ResolvingAmbient>;
+    const expandedForCheck = isExpandedProgram(program)
+      ? program
+      : await expandProgram(program, new Resolver(expandEnv, new Capabilities(chainFrame, chain)), CONSTANT_CTX);
+    validateCallbackEffects(expandedForCheck.forms, vocabularyClassifier(vocabulary, scope));
   }
 
   // assembleRun is THE ONE place preludes run — mints RunContext THEN runs the

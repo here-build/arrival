@@ -141,7 +141,8 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
       {
         input: [z.string],
         inputRest: z.schemeValue,
-        output: [z.error],
+        output: [z.pipe(z.error)],
+        effectful: false,
       },
       function (message, ...irritants) {
         const msg = message instanceof AString ? message.valueOf() : String(message);
@@ -151,7 +152,7 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
 
     "%invoke-noncontinuable":
       symbol.native`%invoke-noncontinuable: invoke the current exception handler non-continuably (machinery)`(
-        { input: [z.union([z.schemeValue, z.error])], output: [z.undefinedResult] },
+        { input: [z.union([z.schemeValue, z.error])], output: [], effectful: false },
         async function (obj) {
           await dispatchException(obj, false, this);
           return theVoid;
@@ -160,7 +161,11 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
 
     "%invoke-continuable":
       symbol.native`%invoke-continuable: invoke the current exception handler continuably and return its result (machinery)`(
-        { input: [z.union([z.schemeValue, z.error])], output: [z.union([z.schemeValue, z.error])] },
+        {
+          input: [z.union([z.schemeValue, z.error])],
+          output: [z.pipe(z.union([z.schemeValue, z.error]))],
+          effectful: false,
+        },
         async function (obj) {
           return dispatchException(obj, true, this);
         },
@@ -168,7 +173,11 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
 
     "%with-handler":
       symbol.native`%with-handler: run thunk with handler pushed onto the exception-handler stack (machinery)`(
-        { input: [z.lambda, z.lambda], output: [z.union([z.schemeValue, z.error])] },
+        {
+          input: [z.lambda({}), z.lambda({})],
+          output: [z.pipe(z.union([z.schemeValue, z.error]))],
+          effectful: false,
+        },
         async function (handler, thunk) {
           const prev = (this.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
           const nextCtx: CallCtx = { ...this, exceptionHandlers: [...prev, { kind: "proc", fn: handler }] };
@@ -178,7 +187,11 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
 
     "%guard-eval":
       symbol.native`%guard-eval: run body thunk under a guard handler that preserves raise-continuable on clause miss (machinery)`(
-        { input: [z.lambda, z.lambda], output: [z.union([z.schemeValue, z.error])] },
+        {
+          input: [z.lambda({}), z.lambda({})],
+          output: [z.pipe(z.union([z.schemeValue, z.error]))],
+          effectful: false,
+        },
         async function (thunk, testProc) {
           const prev = (this.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
           const entry: GuardHandlerEntry = {
@@ -214,7 +227,7 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
 
     "%error-object-from-irritants":
       symbol.native`%error-object-from-irritants: build an R7RS error object from a message and a scheme list of irritants (machinery)`(
-        { input: [z.string, z.schemeValue], output: [z.error] },
+        { input: [z.string, z.schemeValue], output: [z.pipe(z.error)], effectful: false },
         function (message, irritantsList) {
           const msg = message instanceof AString ? message.valueOf() : String(message);
           const irritants = to_array("error")(irritantsList);
@@ -224,27 +237,40 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
 
     raise:
       symbol.define`raise: invoke the current exception handler with obj (R7RS §6.11) — pops the handler first so a raise inside it can't loop on the same entry`(
-        { input: [z.union([z.schemeValue, z.error])], output: [z.undefinedResult] },
+        { input: [z.union([z.schemeValue, z.error])], output: [], effectful: false },
         `(lambda (obj)
            (%invoke-noncontinuable obj))`,
       ),
 
     "raise-continuable":
       symbol.define`raise-continuable: like raise, but the handler's return value flows back to raise-continuable's own call site (R7RS §6.11)`(
-        { input: [z.union([z.schemeValue, z.error])], output: [z.union([z.schemeValue, z.error])] },
+        {
+          input: [z.union([z.schemeValue, z.error])],
+          output: [z.pipe(z.union([z.schemeValue, z.error]))],
+          effectful: false,
+        },
         `(lambda (obj)
            (%invoke-continuable obj))`,
       ),
 
     "with-exception-handler":
       symbol.define`with-exception-handler: install handler for the dynamic extent of thunk, removed on the way out (R7RS §6.11)`(
-        { input: [z.lambda, z.lambda], output: [z.union([z.schemeValue, z.error])] },
+        {
+          input: [z.lambda({}), z.lambda({})],
+          output: [z.pipe(z.union([z.schemeValue, z.error]))],
+          effectful: false,
+        },
         `(lambda (handler thunk)
            (%with-handler handler thunk))`,
       ),
 
     error: symbol.define`error: raise a new error object built from message and irritants (R7RS §6.11)`(
-      { input: [z.string], inputRest: z.union([z.schemeValue, z.error]), output: [z.undefinedResult] },
+      {
+        input: [z.string],
+        inputRest: z.union([z.schemeValue, z.error]),
+        output: [],
+        effectful: false,
+      },
       `(lambda (message . irritants)
          (raise (%error-object-from-irritants message irritants)))`,
     ),

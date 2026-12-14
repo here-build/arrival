@@ -23,7 +23,8 @@ import * as fc from "fast-check";
 import { describe, it, expect, beforeAll } from "vitest";
 import { parse, execState, execStateOverFrame } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
-import type { Classifier, DeclaredRole } from "../../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../../provenance/lineage.js";
 import { classifyProgramPrelude, buildPreludeSource } from "../../provenance/prelude.js";
 import { hermeticEnv } from "../../provenance/hermetic-env.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
@@ -41,15 +42,44 @@ import {
   prospectiveSourceCone,
   type SourceShape,
 } from "../../__tests__/provenance/w1-harness.js";
-import { W1_CORPUS, CORPUS_ROLES, CORPUS_BASE_NAMES, genLinearProgram } from "../../__tests__/provenance/w1-corpus.js";
+import { W1_CORPUS, CORPUS_META, CORPUS_BASE_NAMES, genLinearProgram } from "../../__tests__/provenance/w1-corpus.js";
 
 const num: SourceShape = "num";
 
-// ── Q8a harness: a synthetic declared-role classifier (Q3's shape) + a synthetic
-// hermetic-base predicate. Production reads `.provenanceRole` off the sealed chain;
-// the LAW is about the builder's output shape, not the role source. ──
-const ROLES: Record<string, DeclaredRole> = { "src-a": "source", "fetch-item": "source", "emit!": "sink", map: "fan" };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+// ── Q8a harness: a synthetic declared-meta classifier (Q3's shape) + a synthetic
+// hermetic-base predicate. Production reads `.provenanceMeta` off the sealed chain;
+// the LAW is about the builder's output shape, not the metadata source. ──
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "src-a": SOURCE_META,
+  "fetch-item": SOURCE_META,
+  "emit!": SINK_META,
+  map: FAN_META,
+};
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 const BASE = new Set(["+", "-", "*", ">", "positive?", "car", "cons", "list", "length"]);
 const isBaseName = (n: string): boolean => BASE.has(n);
 
@@ -144,7 +174,7 @@ describe("W1 agreement (§7: eager-oracle cone == wireframe cone, SCOPED per the
   // law family is built around, quoted so no future edit "fixes" the scoping by
   // accident: "Do not \"fix\" this by re-recording — the trade IS the ruling."
 
-  const corpusClassifier: Classifier = { roleOf: (op) => CORPUS_ROLES[op] };
+  const corpusClassifier: Classifier = { metaOf: (op) => CORPUS_META[op] };
   const corpusIsBaseName = (n: string): boolean => CORPUS_BASE_NAMES.has(n);
   async function wfCorpus(code: string) {
     const forms = await parse(code);
@@ -260,8 +290,9 @@ describe("W1 agreement (§7: eager-oracle cone == wireframe cone, SCOPED per the
     // Wave 2.2 peels `begin` and strips non-tail dropped expressions from value wires,
     // so `emit!` keeps its `src-a` ingress while the egress wire depends only on `src-b`.
     it("(begin (emit! (src-a)) (src-b)): wireframe cone equals eager's {src-b} — dropped non-tail sink does not leak into egress", async () => {
-      const ROLES_SINK: Record<string, DeclaredRole> = { ...CORPUS_ROLES, "emit!": "sink" };
-      const classifierWithSink: Classifier = { roleOf: (op) => ROLES_SINK[op] };
+      const classifierWithSink: Classifier = {
+        metaOf: (op) => (op === "emit!" ? SINK_META : CORPUS_META[op]),
+      };
       const forms = await parse(`(begin (emit! (src-a)) (src-b))`);
       const program = buildWireframe(forms, { classifier: classifierWithSink, isBaseName: corpusIsBaseName });
       const wireframe = prospectiveSourceCone(program);
@@ -273,10 +304,8 @@ describe("W1 agreement (§7: eager-oracle cone == wireframe cone, SCOPED per the
         EnvCapability.define("test/w1-begin-finding", {
           symbols: (symbol, z) => ({
             "emit!": symbol.native`emit!: void sink`(
-              { input: [z.schemeValue], output: [], provenance: "sink" },
-              function (this: CallCtx): [] {
-                return [];
-              },
+              { input: [z.schemeValue], output: [] },
+              function (this: CallCtx): void {},
             ),
           }),
         }),
@@ -461,7 +490,7 @@ describe("Q7 — program prelude: a pure helper stays a REFERENCE, the positive 
       "calling define resolves through the SEALED chain at ordinary lookup — never as " +
       "an ingress payload (`hermeticEnv` is called with an EMPTY ingress bag below)",
     async () => {
-      const C: Classifier = { roleOf: () => undefined }; // no declared ports anywhere
+      const C: Classifier = { metaOf: () => undefined }; // no declared ports anywhere
       const forms = await parse(
         `(define (helper x) (+ x 1))
          (define (caller y) (helper y))`,

@@ -93,8 +93,13 @@ export interface RegionScope {
   open: boolean;
   /** Reverse calls started but not yet settled. Read at close; decremented as each settles. */
   pending: number;
+  /** Non-`outOfTime` reverse calls started but not yet settled — enforces `RegionIncompleteError` at close. */
+  scopedPending: number;
   /** True only for {@link detachedScope} — no real crossing owns it. */
   readonly detached?: true;
+  /** True when the host contract declared `outOfTime: true` on a callable slot — permits
+   *  callback invocation after the exporting symbol returns (still bounded by RunContext). */
+  readonly outOfTime?: boolean;
   /** Derived from the run's abort signal — never independently triggerable. */
   readonly signal: AbortSignal;
   /** Enclosing symbol invocation's RunContext — reverse-entry args mint under THIS. */
@@ -156,6 +161,7 @@ export function detachedScope(): RegionScope {
   return {
     open: true,
     pending: 0,
+    scopedPending: 0,
     detached: true,
     // Lazy getter: neverAborts() constructs AbortController on first read (workerd).
     get signal(): AbortSignal {
@@ -176,11 +182,13 @@ export function detachedScope(): RegionScope {
 /** Mint a fresh open scope for one symbol invocation. parentSignal from RunContext
  *  (undefined for CONSTANT_CTX) — derived via AbortSignal.any so this scope's listener
  *  is independently disposed when GC'd rather than pinned to the run's controller. */
-export function openRegionScope(opts: { runCtx: RunContext; dynSite: unknown }): RegionScope {
+export function openRegionScope(opts: { runCtx: RunContext; dynSite: unknown; outOfTime?: boolean }): RegionScope {
   const parentSignal = opts.runCtx.signal;
   return {
     open: true,
     pending: 0,
+    scopedPending: 0,
+    ...(opts.outOfTime === true ? { outOfTime: true as const } : {}),
     signal: parentSignal === undefined ? neverAborts() : AbortSignal.any([parentSignal]),
     runCtx: opts.runCtx,
     dynSite: opts.dynSite,
@@ -215,6 +223,7 @@ export async function reconstructRegionScope(opts: {
   dynSite: unknown;
   coordinate: TrackCoordinate;
   sink: TrackEmissionSink;
+  outOfTime?: boolean;
 }): Promise<RegionScope> {
   const { runCtx, dynSite, coordinate, sink } = opts;
   const records = await sink.store.readStream(sink.regionId);
@@ -224,6 +233,8 @@ export async function reconstructRegionScope(opts: {
     open: true,
     // Crash that left track-open without track-close → pending > 0; close throws incomplete.
     pending: fold.pending,
+    scopedPending: opts.outOfTime === true ? 0 : fold.pending,
+    ...(opts.outOfTime === true ? { outOfTime: true as const } : {}),
     signal: parentSignal === undefined ? neverAborts() : AbortSignal.any([parentSignal]),
     runCtx,
     dynSite,
@@ -254,11 +265,11 @@ function regionIncompleteDoor(pending: number): Error {
  * is a caller bug, not a warning.
  */
 export function closeRegionScope(scope: RegionScope): void {
-  scope.open = false;
   // Flush BEFORE incomplete-door throw — a completed host-schedule is independent of
   // whether some OTHER reverse call is still pending.
   flushHostSchedule(scope);
-  if (scope.pending > 0) throw regionIncompleteDoor(scope.pending);
+  scope.open = false;
+  if (scope.scopedPending > 0) throw regionIncompleteDoor(scope.scopedPending);
 }
 
 /**
@@ -267,15 +278,22 @@ export function closeRegionScope(scope: RegionScope): void {
  * marshaling; this wrapper owns only bookkeeping. noteTrackOpen/Close fire detached
  * alongside pending++/--.
  */
-export async function withRegionCall<T>(scope: RegionScope, fn: () => Promise<T> | T): Promise<T> {
-  if (!scope.open) throw regionEscapeDoor();
+export async function withRegionCall<T>(
+  scope: RegionScope,
+  fn: () => Promise<T> | T,
+  opts?: { readonly outOfTime?: boolean },
+): Promise<T> {
+  const isOutOfTime = opts?.outOfTime ?? scope.outOfTime === true;
+  if (!isOutOfTime && !scope.open) throw regionEscapeDoor();
   if (isRunContextDisposed(scope.runCtx)) throw new RunDisposedError();
   scope.pending++;
+  if (!isOutOfTime) scope.scopedPending++;
   noteTrackOpen(scope);
   try {
     return await raceRegionAbort(Promise.resolve().then(fn), scope.signal);
   } finally {
     scope.pending--;
+    if (!isOutOfTime) scope.scopedPending--;
     noteTrackClose(scope);
   }
 }

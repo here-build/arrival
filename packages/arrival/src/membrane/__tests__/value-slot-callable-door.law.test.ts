@@ -72,7 +72,7 @@ describe("the z.dynamic-callable door", () => {
     const cap = EnvCapability.define("test/procedure-slot-lambda-ok", {
       symbols: (symbol, z) => ({
         "call-it": symbol.rosetta`call-it: invokes the procedure arg once`(
-          { input: [z.procedure()], output: [z.undefinedResult] },
+          { input: [z.procedure()], output: [] },
           async function (fn: (...args: unknown[]) => unknown) {
             await fn(41);
             called = true;

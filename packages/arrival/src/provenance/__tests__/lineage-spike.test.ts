@@ -7,19 +7,32 @@
  *    (minimal demand) — the reconciliation the probe conflict demanded.
  */
 import { describe, it, expect } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { parse } from "../../eval/generator-exec.js";
 import { reachesPort } from "../prelude.js";
 import { classify, fullCone, countCone, type Classifier, type LineageNode } from "../../provenance/lineage.js";
 
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
 const C: Classifier = {
-  roleOf: (op) =>
-    ["infer", "fetch", "db-read"].includes(op)
-      ? "source"
-      : ["map", "filter"].includes(op)
-        ? "fan"
-        : ["ext-call"].includes(op)
-          ? "opaque"
-          : undefined, // +, -, *, /, <, >, =, car, cdr, cons, list, length, not — no declared role, pure fallthrough
+  metaOf: (op) =>
+    ["infer", "fetch", "db-read"].includes(op) ? SOURCE_META : ["map", "filter"].includes(op) ? FAN_META : undefined, // +, -, *, /, <, >, =, car, cdr, cons, list, length, not — pure fallthrough
 };
 
 async function skeleton(src: string): Promise<LineageNode> {
@@ -75,10 +88,19 @@ describe("lineage spike — Rosetta-in mints, opaque is holistic", () => {
     expect(fullCone(n, { infer: [42] })).toEqual([42]);
   });
 
-  it("(ext-call a b) is an opaque (black-box) holistic merge of its inputs", async () => {
+  it("(ext-call a b) combines its inputs holistically, and opaque nodes aggregate all children", async () => {
     const n = await skeleton(`(ext-call a b)`);
-    expect(n.kind).toBe("opaque");
+    expect(n.kind).toBe("merge");
     expect(fullCone(n, { a: [1], b: [2] })).toEqual([1, 2]);
+    const opaqueNode: LineageNode = {
+      kind: "opaque",
+      op: "ext-call",
+      children: [
+        { kind: "leaf", slot: "a" },
+        { kind: "leaf", slot: "b" },
+      ],
+    };
+    expect(fullCone(opaqueNode, { a: [1], b: [2] })).toEqual([1, 2]);
   });
 });
 

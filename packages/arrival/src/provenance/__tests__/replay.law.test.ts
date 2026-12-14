@@ -33,19 +33,18 @@ import { execState, execStateOverFrame, parse } from "../../eval/generator-exec.
 import { inferenceEnv } from "../../env/inference-env.js";
 import { toJS } from "../../membrane/rosetta.js";
 import type { Classifier } from "../../provenance/lineage.js";
-import { buildWireframe } from "../../provenance/wireframe/builder.js";
+import { buildWireframe, type WireframeBuildOptions } from "../../provenance/wireframe/builder.js";
 import { freeVars } from "../../provenance/wireframe/free-vars.js";
 import { hermeticEnv } from "../../provenance/hermetic-env.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
 import {
-  ReplayScopeError,
   SENTINEL_BASE,
   boxPayload,
   replayBetweenRecords,
   replayGraphEgress,
   replayProgramWithPlayback,
 } from "../../provenance/replay.js";
-import { UnboundVariableError } from "../../errors.js";
+import { ReplayScopeError, UnboundVariableError } from "../../errors.js";
 import { walkGraphReplay } from "../../provenance/replay-walk.js";
 import type { EmittedWire, WireframeGraph } from "../../provenance/wireframe/types.js";
 import { EnvCapability } from "../../common/capability.js";
@@ -54,7 +53,8 @@ import { ARosettaProcedure } from "../../values/primitives/ARosettaProcedure.js"
 import { prospectiveSourceCone } from "../../__tests__/provenance/w1-harness.js";
 import {
   CORPUS_BASE_NAMES,
-  CORPUS_ROLES,
+  CORPUS_META,
+  CORPUS_SOURCE_META,
   W1_CORPUS,
   genLinearProgram,
   type CorpusEntry,
@@ -64,13 +64,27 @@ import {
   freezeMints,
   playbackOf,
   recordRun,
-  recordWireframe,
   replayedCone,
   type RecordingShape,
 } from "../../__tests__/provenance/q16-harness.js";
 
-const corpusClassifier: Classifier = { roleOf: (op) => CORPUS_ROLES[op] };
+const corpusClassifier: Classifier = { metaOf: (op) => CORPUS_META[op] };
 const corpusIsBaseName = (n: string): boolean => CORPUS_BASE_NAMES.has(n);
+
+const FAN_HOST_NAMES: ReadonlySet<string> = new Set([
+  "vector",
+  "vector-map",
+  "vector-for-each",
+  "for-each",
+  "string-for-each",
+]);
+
+function wireframeFor(sources: Record<string, RecordingShape>): WireframeBuildOptions {
+  return {
+    classifier: { metaOf: (op) => (op in sources ? CORPUS_SOURCE_META : CORPUS_META[op]) },
+    isBaseName: (n) => CORPUS_BASE_NAMES.has(n) || FAN_HOST_NAMES.has(n),
+  };
+}
 
 async function wfCorpus(code: string) {
   const forms = await parse(code);
@@ -99,7 +113,9 @@ describe("wire-γ (§4 CHOSEN: the frame is abstract interpretation, loop-free s
     "loop-free adjunction: $klass / $name",
     (entry) => {
       it(`${entry.code}`, async () => {
-        const run = await recordRun(inferenceEnv, entry.code, entry.sources);
+        const run = await recordRun(inferenceEnv, entry.code, entry.sources, {
+          wireframe: wireframeFor(entry.sources),
+        });
         const program = await wfCorpus(entry.code);
         const replayed = await replayGraphEgress({ program, frozen: run.frozen });
         expect(replayed.value).toEqual(run.egress);
@@ -118,7 +134,7 @@ describe("wire-γ (§4 CHOSEN: the frame is abstract interpretation, loop-free s
         const { code, sources } = genLinearProgram(seed);
         const sourceShapes: Record<string, RecordingShape> = {};
         for (const s of sources) sourceShapes[s] = "num";
-        const run = await recordRun(inferenceEnv, code, sourceShapes);
+        const run = await recordRun(inferenceEnv, code, sourceShapes, { wireframe: wireframeFor(sourceShapes) });
         const program = await wfCorpus(code);
         const replayed = await replayGraphEgress({ program, frozen: run.frozen });
         expect(replayed.value, `program: ${code}`).toEqual(run.egress);
@@ -138,7 +154,7 @@ describe("wire-γ (§4 CHOSEN: the frame is abstract interpretation, loop-free s
           const [lam] = await parse(w.source);
           for (const name of freeVars(lam)) {
             expect(
-              CORPUS_ROLES[name],
+              CORPUS_META[name],
               `declared-role op "${name}" is FREE in wire ${w.source} — it should have been cut to a node`,
             ).toBeUndefined();
           }
@@ -153,8 +169,8 @@ describe("wire-γ (§4 CHOSEN: the frame is abstract interpretation, loop-free s
     // frame's own bindings — an unbound reference is the structural proof.
     const program = await wfCorpus(`(+ (src-a) 1)`);
     const base = await hermeticEnv([...BASE_ROSTER], program.prelude.source);
-    for (const op of Object.keys(CORPUS_ROLES)) {
-      if (CORPUS_ROLES[op] === "source") {
+    for (const op of Object.keys(CORPUS_META)) {
+      if (CORPUS_META[op]?.outputOrigin === "all-source") {
         await expect(
           execState(op, {
             capabilities: base.capabilities,
@@ -173,7 +189,9 @@ describe("wire-γ (§4 CHOSEN: the frame is abstract interpretation, loop-free s
     expect(entry).toBeDefined();
     if (entry === undefined) return;
 
-    const run = await recordRun(inferenceEnv, entry.code, entry.sources);
+    const run = await recordRun(inferenceEnv, entry.code, entry.sources, {
+      wireframe: wireframeFor(entry.sources),
+    });
     // the aggregation count: the loop crossed its interior source once per iteration
     // (i = 0..3 under the corpus's literal bound) — 4 recorded payloads.
     expect(run.mints).toHaveLength(4);
@@ -194,11 +212,13 @@ describe("wire-γ (§4 CHOSEN: the frame is abstract interpretation, loop-free s
     "regions replay at region granularity: $name",
     (entry) => {
       it(`${entry.code}`, async () => {
-        const run = await recordRun(inferenceEnv, entry.code, entry.sources);
+        const run = await recordRun(inferenceEnv, entry.code, entry.sources, {
+          wireframe: wireframeFor(entry.sources),
+        });
         const replayed = await replayProgramWithPlayback({
           source: entry.code,
           playback: playbackOf(run),
-          wireframe: recordWireframe(entry.sources),
+          wireframe: wireframeFor(entry.sources),
         });
         expect(replayed.value).toEqual(run.egress);
       });
@@ -258,8 +278,8 @@ describe("completion-order invariance (D1: payloads are addressed by track, not 
 
   describe.each(FAN_PROGRAMS)("$name", ({ code }) => {
     it.each(SCHEDULES)("playback and γ reproduce the record completed %s", async (_name, schedule) => {
-      const run = await recordRun(inferenceEnv, code, SOURCES, { completion: schedule() });
-      const wireframe = recordWireframe(SOURCES);
+      const wireframe = wireframeFor(SOURCES);
+      const run = await recordRun(inferenceEnv, code, SOURCES, { completion: schedule(), wireframe });
 
       const replayed = await replayProgramWithPlayback({ source: code, playback: playbackOf(run), wireframe });
       expect(replayed.value).toEqual(run.egress);
@@ -301,8 +321,8 @@ describe("completion-order invariance (D1: payloads are addressed by track, not 
     describe.each(PROGRAMS)("$name", ({ code }) => {
       it.each([1, 2, 3, 4, 5, 6])("yield pattern %i, under each completion schedule", async (yieldSeed) => {
         for (const schedule of [CompletionScheduler.seeded(2), CompletionScheduler.seeded(4)]) {
-          const run = await recordRun(inferenceEnv, code, SOURCES, { completion: schedule });
-          const wireframe = recordWireframe(SOURCES);
+          const wireframe = wireframeFor(SOURCES);
+          const run = await recordRun(inferenceEnv, code, SOURCES, { completion: schedule, wireframe });
           const program = buildWireframe(await parse(code), wireframe);
           await withJumpyClock(yieldSeed, async () => {
             const replayed = await replayProgramWithPlayback({ source: code, playback: playbackOf(run), wireframe });
@@ -317,8 +337,15 @@ describe("completion-order invariance (D1: payloads are addressed by track, not 
 
   it("the lever bites: reversing live completion changes what the live run computed", async () => {
     const code = FAN_PROGRAMS[0].code;
-    const forward = await recordRun(inferenceEnv, code, SOURCES, { completion: CompletionScheduler.forward() });
-    const reverse = await recordRun(inferenceEnv, code, SOURCES, { completion: CompletionScheduler.reverse() });
+    const wireframe = wireframeFor(SOURCES);
+    const forward = await recordRun(inferenceEnv, code, SOURCES, {
+      completion: CompletionScheduler.forward(),
+      wireframe,
+    });
+    const reverse = await recordRun(inferenceEnv, code, SOURCES, {
+      completion: CompletionScheduler.reverse(),
+      wireframe,
+    });
     expect(reverse.egress).not.toEqual(forward.egress);
     // ... and the record does NOT arrive in call order — the stream is in completion order
     expect(reverse.mints.map((m) => m.track)).not.toEqual(forward.mints.map((m) => m.track));
@@ -326,12 +353,13 @@ describe("completion-order invariance (D1: payloads are addressed by track, not 
 
   it("a record with no coordinates degrades to plain per-op FIFO (sequential programs, offload ingress)", async () => {
     const code = "(list (fetch-item 0) (fetch-item 1))";
-    const run = await recordRun(inferenceEnv, code, SOURCES);
+    const wireframe = wireframeFor(SOURCES);
+    const run = await recordRun(inferenceEnv, code, SOURCES, { wireframe });
     const bare = new Map([["fetch-item", run.mints.map((m) => m.payload)]]);
     const replayed = await replayProgramWithPlayback({
       source: code,
       playback: bare,
-      wireframe: recordWireframe(SOURCES),
+      wireframe,
     });
     expect(replayed.value).toEqual(run.egress);
   });
@@ -347,7 +375,7 @@ describe("replay-nondeterminism (§4 R1 + §7: frozen-payload replay stable unde
   const CODE = `(list (fetch-live) (clock-now) (gensym-id))`;
   const SOURCES: Record<string, RecordingShape> = { "fetch-live": "num", "clock-now": "num", "gensym-id": "num" };
   const MUTATED_ROLES: Classifier = {
-    roleOf: (op) => (op in SOURCES ? "source" : CORPUS_ROLES[op]),
+    metaOf: (op) => (op in SOURCES ? CORPUS_SOURCE_META : CORPUS_META[op]),
   };
 
   async function wfMutated(code: string) {
@@ -382,7 +410,9 @@ describe("replay-nondeterminism (§4 R1 + §7: frozen-payload replay stable unde
 
   // the mutated world is provably different (live control run diverges), so frozen-payload stability is non-vacuous
   it("replay from frozen port payloads is stable under a deliberately mutated external world", async () => {
-    const run = await recordRun(inferenceEnv, CODE, SOURCES);
+    const run = await recordRun(inferenceEnv, CODE, SOURCES, {
+      wireframe: { classifier: MUTATED_ROLES, isBaseName: corpusIsBaseName },
+    });
 
     // The world mutates: the same ops now answer 1001, 1002, 1003.
     const mutatedCalls = new Map<string, number>();
@@ -408,7 +438,9 @@ describe("replay-nondeterminism (§4 R1 + §7: frozen-payload replay stable unde
   });
 
   it("re-execution stability is NEVER claimed — a live re-fetch is a different run, only γ is stable (§4 EXCLUDED)", async () => {
-    const run = await recordRun(inferenceEnv, CODE, SOURCES);
+    const run = await recordRun(inferenceEnv, CODE, SOURCES, {
+      wireframe: { classifier: MUTATED_ROLES, isBaseName: corpusIsBaseName },
+    });
     const mutatedCalls = new Map<string, number>();
 
     // Fresh live run #1 and #2 under the mutated world: each is its own run — they
@@ -431,7 +463,12 @@ describe("replay-nondeterminism (§4 R1 + §7: frozen-payload replay stable unde
   // a divergent GLASS demand hits a teaching door, never a live re-fetch
   it("GLASS: whole-program re-run with penetration playback — recorded answers authoritative, zero new records", async () => {
     const code = `(define (both) (cons (glass-read) (glass-read))) (both)`;
-    const run = await recordRun(inferenceEnv, code, { "glass-read": "num" });
+    const run = await recordRun(
+      inferenceEnv,
+      code,
+      { "glass-read": "num" },
+      { wireframe: wireframeFor({ "glass-read": "num" }) },
+    );
     expect(run.mints).toHaveLength(2);
 
     const before = (await run.store.readStream(run.regionId)).length;
@@ -459,7 +496,9 @@ describe("pure-mux derivation (§1 A2 soundness + §7: γ rederives every collap
   // γ over frozen ingress rederives the collapsed mux decision; the taken-arm attribution matches the eager oracle
   describe.each(PURE_MUX_ROWS)("rederivation: $klass / $name", (entry) => {
     it(`${entry.code}`, async () => {
-      const run = await recordRun(inferenceEnv, entry.code, entry.sources);
+      const run = await recordRun(inferenceEnv, entry.code, entry.sources, {
+        wireframe: wireframeFor(entry.sources),
+      });
       const program = await wfCorpus(entry.code);
       const replayed = await replayGraphEgress({ program, frozen: run.frozen });
 
@@ -483,7 +522,9 @@ describe("pure-mux derivation (§1 A2 soundness + §7: γ rederives every collap
 
   describe.each(PURE_MUX_ROWS)("exact arm attribution, one γ-step past W1's abstract cone: $name", (entry) => {
     it(`${entry.code}`, async () => {
-      const run = await recordRun(inferenceEnv, entry.code, entry.sources);
+      const run = await recordRun(inferenceEnv, entry.code, entry.sources, {
+        wireframe: wireframeFor(entry.sources),
+      });
       const program = await wfCorpus(entry.code);
       const abstract = prospectiveSourceCone(program); // W1's both-arms cone (Q9's own scope)
       const replayed = await replayGraphEgress({ program, frozen: run.frozen });
@@ -523,7 +564,12 @@ describe("effect-track replay-between-records (§4 CHOSEN, §7 sub-gate)", () =>
 
   it("an effect track replays in REPLAY-BETWEEN-RECORDS mode — pure stretches γ'd, port events verbatim", async () => {
     const xs = [10, 20, 30];
-    const run = await recordRun(inferenceEnv, foldProgram(xs), { "emit-step!": "echo" });
+    const run = await recordRun(
+      inferenceEnv,
+      foldProgram(xs),
+      { "emit-step!": "echo" },
+      { wireframe: wireframeFor({ "emit-step!": "echo" }) },
+    );
     expect(run.egress).toBe(60);
     expect(run.mints.map((m) => m.payload.value)).toEqual([10, 20, 30]); // the recorded crossings, seq order
 
@@ -578,7 +624,12 @@ describe("effect-track replay-between-records (§4 CHOSEN, §7 sub-gate)", () =>
   });
 
   it("an INCOMPLETE region refuses replay-between-records (fold-checked, I4's post-hoc mirror)", async () => {
-    const run = await recordRun(inferenceEnv, foldProgram([1, 2]), { "emit-step!": "echo" });
+    const run = await recordRun(
+      inferenceEnv,
+      foldProgram([1, 2]),
+      { "emit-step!": "echo" },
+      { wireframe: wireframeFor({ "emit-step!": "echo" }) },
+    );
     // Fabricate an eviction-shaped stream state: a track opened, never closed.
     const { emitTrackOpen } = await import("../../provenance/store/emit.js");
     await emitTrackOpen({
@@ -604,7 +655,12 @@ describe("effect-track replay-between-records (§4 CHOSEN, §7 sub-gate)", () =>
         // derive k in 2..6 and k values in 1..99 from the seed arithmetic alone.
         const k = 2 + (seed % 5);
         const xs = Array.from({ length: k }, (_, i) => 1 + ((seed >>> (i % 24)) % 99));
-        const run = await recordRun(inferenceEnv, foldProgram(xs), { "emit-step!": "echo" });
+        const run = await recordRun(
+          inferenceEnv,
+          foldProgram(xs),
+          { "emit-step!": "echo" },
+          { wireframe: wireframeFor({ "emit-step!": "echo" }) },
+        );
 
         const { steps, egress } = await replayBetweenRecords({
           store: run.store,

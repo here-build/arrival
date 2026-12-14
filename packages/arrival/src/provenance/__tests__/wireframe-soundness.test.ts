@@ -7,21 +7,39 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { execState, parse } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
-import type { Classifier, DeclaredRole } from "../lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../lineage.js";
 import { buildWireframe } from "../wireframe/builder.js";
 import { unboundSlots } from "../wireframe/validate.js";
 import { boxPayload, FrozenMints, replayGraphEgress, SENTINEL_BASE } from "../replay.js";
 import { walkGraphReplay } from "../replay-walk.js";
 import { freezeMints, recordRun, type RecordingShape } from "../../__tests__/provenance/q16-harness.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "src-a": "source",
-  "src-b": "source",
-  "src-c": "source",
-  "mcp/tool": "source",
-  "meta-reactivity/added": "sink",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const classifier: Classifier = { roleOf: (op) => ROLES[op] };
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "src-a": SOURCE_META,
+  "src-b": SOURCE_META,
+  "src-c": SOURCE_META,
+  "mcp/tool": SOURCE_META,
+  "meta-reactivity/added": SINK_META,
+};
+const classifier: Classifier = { metaOf: (op) => METAS[op] };
 const BASE = new Set(["+", "-", "*", "=", ">", "positive?", "car", "cons", "list", "length", "not"]);
 const isBaseName = (n: string): boolean => BASE.has(n);
 
@@ -31,7 +49,7 @@ async function wf(code: string) {
 
 /** Record `code` live, build its wireframe, and replay both drivers from the frozen mints. */
 async function replayAgrees(code: string, shapes: Record<string, RecordingShape>): Promise<void> {
-  const run = await recordRun(inferenceEnv, code, shapes);
+  const run = await recordRun(inferenceEnv, code, shapes, { wireframe: { classifier, isBaseName } });
   const program = await wf(code);
   const whole = await replayGraphEgress({ program, frozen: freezeMints(run.mints) });
   expect(whole.value).toEqual(run.egress);
@@ -90,7 +108,7 @@ describe("W-A2 — do result: replay of the loop interior from the last iteratio
     // (i = 2, acc = both mints) = the recur's NEXT values from the last iteration's state
     // (i = 1, acc = (m0)) — so only the LAST mint is demanded.
     const code = "(do ((i 0 (+ i 1)) (acc (list) (cons (src-a i) acc))) ((= i 2) (cons i acc)))";
-    const run = await recordRun(inferenceEnv, code, { "src-a": "num" });
+    const run = await recordRun(inferenceEnv, code, { "src-a": "num" }, { wireframe: { classifier, isBaseName } });
     const program = await wf(code);
     const binder = program.main.nodes.find((n) => n.kind === "binder");
     if (binder?.kind !== "binder") throw new Error("no binder");

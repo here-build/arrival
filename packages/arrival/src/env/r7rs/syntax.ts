@@ -35,7 +35,7 @@ const SYNTAX_ERROR =
 export default EnvCapability.define("scheme/r7rs/syntax", {
   symbols: (symbol, z) => ({
     "%check-define-syntax": symbol.native`%check-define-syntax: validate (define-syntax name transformer) form shape`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       function (rawArgs) {
         if (!(rawArgs instanceof APair) || !(rawArgs.cdr instanceof APair) || !(rawArgs.cdr.cdr instanceof ANil)) {
           throw new SpecialFormShapeError("define-syntax", "expected (define-syntax name transformer)");

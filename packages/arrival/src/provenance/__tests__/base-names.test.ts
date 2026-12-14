@@ -22,7 +22,7 @@ describe("baseNamePredicate", () => {
   });
 
   it("buildWireframe keeps a synthesized cxr by name instead of lifting it to ingress", async () => {
-    const classifier: Classifier = { roleOf: () => undefined };
+    const classifier: Classifier = { metaOf: () => undefined };
     const forms = await parse("(+ (caddr xs) (cadr ys))");
     const p = buildWireframe(forms, { classifier, isBaseName: baseNamePredicate(inferenceEnv) });
     expect(p.main.wires[0].params).toEqual(["xs", "ys"]);

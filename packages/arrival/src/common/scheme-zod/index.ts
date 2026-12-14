@@ -131,25 +131,43 @@ function named<S extends z.ZodType>(name: string, schema: S): S {
   return schema;
 }
 
+export interface ZodDefView {
+  readonly type?: string;
+  readonly innerType?: unknown;
+  readonly in?: unknown;
+  readonly out?: unknown;
+  readonly element?: z.ZodTypeAny;
+  readonly items?: readonly z.ZodTypeAny[];
+  readonly rest?: z.ZodTypeAny | null;
+  readonly shape?: Record<string, z.ZodTypeAny>;
+  readonly keyType?: unknown;
+  readonly valueType?: unknown;
+  readonly options?: readonly unknown[];
+  readonly [key: string]: unknown;
+}
+
+interface LayeredSchemaShape {
+  readonly _zod?: {
+    readonly parent?: unknown;
+    readonly def?: ZodDefView;
+  };
+}
+
+function nextSchemaLayer(s: LayeredSchemaShape): unknown {
+  if (s._zod?.parent) return s._zod.parent;
+  return s._zod?.def?.innerType ?? s._zod?.def?.in;
+}
+
 // Walk to the registered core. Check registry at EACH hop — a registered codec
 // IS a pipe and carries `def.in`; unwrapping past it loses registration.
 // Order: registered? → core. Else `_zod.parent` (set ONLY by `.refine()`/
 // `.check()`, NOT `.extend()`) → walk. Else unwrap `.optional()`/`.default()`
 // (`def.innerType`) or unregistered wrapper's `def.in`. Drift pin: zod 4.3.6.
 function resolveCore(schema: unknown): z.ZodType | undefined {
-  let s = schema as { _zod?: { parent?: unknown; def?: { innerType?: unknown; in?: unknown } } } | undefined;
-  while (s) {
+  let s: unknown = schema;
+  while (s && typeof s === "object") {
     if (NAMES.has(s as z.ZodType)) return s as z.ZodType;
-    if (s._zod?.parent) {
-      s = s._zod.parent as typeof s;
-      continue;
-    }
-    const inner = s._zod?.def?.innerType ?? s._zod?.def?.in;
-    if (inner) {
-      s = inner as typeof s;
-      continue;
-    }
-    break;
+    s = nextSchemaLayer(s as LayeredSchemaShape);
   }
   return undefined;
 }
@@ -161,10 +179,9 @@ export function lookupName(schema: unknown): string | undefined {
 
 /** Sole sanctioned `_zod.def` doorway for structural def introspection (tuple `items`,
  *  array `element`, object `shape`, tuple `rest`, …). Reads the schema's OWN def — no
- *  registry walk, unlike `resolveCore`. Loosely typed on purpose: callers narrow to the
- *  shape they need. Same drift pin as `resolveCore` above: zod 4.3.6. */
-export function defOf(schema: unknown): Record<string, unknown> | undefined {
-  return (schema as { _zod?: { def?: Record<string, unknown> } } | undefined)?._zod?.def;
+ *  registry walk, unlike `resolveCore`. Same drift pin as `resolveCore` above: zod 4.3.6. */
+export function defOf(schema: unknown): ZodDefView | undefined {
+  return (schema as LayeredSchemaShape | undefined)?._zod?.def;
 }
 
 /** Element schema(s) a `list`/`cons` was built with — single schema / `[car,cdr]` /
@@ -174,6 +191,208 @@ export function lookupCollectionElement(
 ): z.ZodTypeAny | readonly [z.ZodTypeAny, z.ZodTypeAny] | undefined {
   const core = resolveCore(schema);
   return core ? COLLECTION_ELEMENT.get(core) : undefined;
+}
+
+// ── Provenance & callable metadata registries ──────────────────────────────
+
+const PIPED_SCHEMAS = new WeakSet<object>();
+
+/** Options on `z.lambda(opts?)` and `z.procedure(..., opts?)` slots. */
+export interface CallableSchemaOptions {
+  /** Concurrent P18 tracks, CQS concurrency, execution-graph `par` frame. Default false. */
+  readonly parallelizing?: boolean;
+  /** Permits callback invocation after host symbol returns (relaxes I4 region-escape error;
+   *  still bounded by RunContext disposal and tracked in provenance). Default false. */
+  readonly outOfTime?: boolean;
+  /** Optional refine constraint on callback effectfulness:
+   *  - undefined (default): effect-polymorphic (contagious from lambda body).
+   *  - false: rejects effectful callbacks (e.g. `sort` comparator).
+   *  - true: requires an effectful callback. */
+  readonly effectful?: boolean;
+}
+
+const CALLABLE_META = new WeakMap<object, CallableSchemaOptions>();
+
+/** Mark an output slot (or `z.dict` field / tuple element) as piped — forwards input
+ *  lineage instead of minting a fresh source origin. Uses `.check(() => {})` so Zod 4
+ *  creates a distinct wrapper instance with `_zod.parent === schema` without mutating
+ *  shared schema singletons and without colliding with Zod 4's `ZodType#pipe(target)`. */
+export function pipe<S extends z.ZodType>(schema: S): S {
+  const wrapped = schema.check(() => {});
+  PIPED_SCHEMAS.add(wrapped);
+  return wrapped;
+}
+
+/** True iff `schema` (or any wrapper/parent layer along `_zod.parent` / `innerType` / `in`)
+ *  was wrapped with {@link pipe}. */
+export function isPiped(schema: unknown): boolean {
+  let s: unknown = schema;
+  while (s && typeof s === "object") {
+    if (PIPED_SCHEMAS.has(s)) return true;
+    const layer = s as LayeredSchemaShape;
+    const next = nextSchemaLayer(layer);
+    if (next) {
+      s = next;
+      continue;
+    }
+    const def = layer._zod?.def;
+    if (def?.type === "union" && Array.isArray(def.options) && def.options.length > 0) {
+      return def.options.every((opt) => isPiped(opt));
+    }
+    break;
+  }
+  return false;
+}
+
+/** Read {@link CallableSchemaOptions} attached to a `z.lambda(opts)` or `z.procedure(...)`
+ *  schema (walking `.optional()` / `.default()` / `.check()` wrappers). */
+export function lookupCallableMeta(schema: unknown): CallableSchemaOptions | undefined {
+  let s: unknown = schema;
+  while (s && typeof s === "object") {
+    const hit = CALLABLE_META.get(s);
+    if (hit !== undefined) return hit;
+    s = nextSchemaLayer(s as LayeredSchemaShape);
+  }
+  return undefined;
+}
+
+export type CallableSlotMeta =
+  | {
+      readonly kind: "positional";
+      readonly position: number;
+      readonly parallelizing: boolean;
+      readonly outOfTime: boolean;
+      readonly effectful: boolean | undefined;
+    }
+  | {
+      readonly kind: "rest";
+      readonly startPosition: number;
+      readonly parallelizing: boolean;
+      readonly outOfTime: boolean;
+      readonly effectful: boolean | undefined;
+    }
+  | {
+      readonly kind: "keyword";
+      readonly key: string;
+      readonly parallelizing: boolean;
+      readonly outOfTime: boolean;
+      readonly effectful: boolean | undefined;
+    };
+
+export type OutputProvenanceAnalysis =
+  | { readonly origin: "all-pipe" | "all-source" | "void" }
+  | {
+      readonly origin: "mixed";
+      readonly dictFieldPiped: ReadonlyMap<string, boolean>;
+      readonly slotPiped?: never;
+      readonly restPiped?: never;
+    }
+  | {
+      readonly origin: "mixed";
+      readonly slotPiped: readonly boolean[];
+      readonly restPiped?: boolean;
+      readonly dictFieldPiped?: never;
+    };
+
+function inspectDictFieldPiped(schema: unknown): ReadonlyMap<string, boolean> | undefined {
+  const core = resolveCore(schema);
+  if (core === undefined || NAMES.get(core) !== "dict") return undefined;
+  const codecDef = defOf(core);
+  if (codecDef?.out === undefined) return undefined;
+  const outDef = defOf(codecDef.out);
+  if (outDef?.type !== "object" || !outDef.shape) return undefined;
+  const fieldMap = new Map<string, boolean>();
+  for (const [key, fieldSchema] of Object.entries(outDef.shape)) {
+    fieldMap.set(key, isPiped(fieldSchema));
+  }
+  return fieldMap;
+}
+
+/** Inspect a normalized output VectorSchema (`z.tuple` / `z.array` / schema) for
+ *  `z.pipe(...)` annotations on slots and `z.dict(shape)` fields. */
+export function analyzeOutputProvenance(outSchema: z.ZodTypeAny): OutputProvenanceAnalysis {
+  const def = defOf(outSchema);
+  if (def?.type === "tuple") {
+    const items = def.items ?? [];
+    if (items.length === 0 && def.rest == null) {
+      return { origin: "void" };
+    }
+    if (isPiped(outSchema)) return { origin: "all-pipe" };
+    const [slot] = items;
+    if (items.length === 1 && def.rest == null && slot !== undefined) {
+      if (isPiped(slot)) return { origin: "all-pipe" };
+      const dictFieldPiped = inspectDictFieldPiped(slot);
+      if (dictFieldPiped !== undefined && dictFieldPiped.size > 0) {
+        const vals = [...dictFieldPiped.values()];
+        if (vals.every(Boolean)) return { origin: "all-pipe" };
+        if (vals.some(Boolean)) return { origin: "mixed", dictFieldPiped };
+      }
+      return { origin: "all-source" };
+    }
+    const slotPiped = items.map((item) => isPiped(item));
+    const restPiped = def.rest == null ? undefined : isPiped(def.rest);
+    const allPiped = slotPiped.every(Boolean) && (restPiped === undefined || restPiped);
+    if (allPiped) return { origin: "all-pipe" };
+    const anyPiped = slotPiped.some(Boolean) || restPiped === true;
+    if (anyPiped) return { origin: "mixed", slotPiped, ...(restPiped === undefined ? {} : { restPiped }) };
+    return { origin: "all-source" };
+  }
+  if (def?.type === "array" && def.element !== undefined) {
+    return isPiped(outSchema) || isPiped(def.element) ? { origin: "all-pipe" } : { origin: "all-source" };
+  }
+  return isPiped(outSchema) ? { origin: "all-pipe" } : { origin: "all-source" };
+}
+
+function callableMetaOfSlot(schema: unknown): CallableSchemaOptions | undefined {
+  const name = lookupName(schema);
+  if (name === "lambda" || name === "procedure") return lookupCallableMeta(schema) ?? {};
+  const def = defOf(schema);
+  if (def?.innerType !== undefined) return callableMetaOfSlot(def.innerType);
+  if (def?.type === "union" && Array.isArray(def.options)) {
+    for (const opt of def.options) {
+      const hit = callableMetaOfSlot(opt);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+/** Extract callable slot metadata (`z.lambda` / `z.procedure`) from a normalized input schema. */
+export function extractCallableSlots(inSchema: z.ZodTypeAny): readonly CallableSlotMeta[] {
+  const def = defOf(inSchema);
+  const out: CallableSlotMeta[] = [];
+  const pushIfCallable = (
+    slot: unknown,
+    address:
+      | { readonly kind: "positional"; readonly position: number }
+      | { readonly kind: "rest"; readonly startPosition: number }
+      | { readonly kind: "keyword"; readonly key: string },
+  ): void => {
+    const meta = callableMetaOfSlot(slot);
+    if (meta === undefined) return;
+    out.push({
+      ...address,
+      parallelizing: meta.parallelizing === true,
+      outOfTime: meta.outOfTime === true,
+      effectful: meta.effectful,
+    });
+  };
+  if (def?.type === "tuple") {
+    const items = def.items ?? [];
+    items.forEach((item, i) => pushIfCallable(item, { kind: "positional", position: i }));
+    if (def.rest != null) pushIfCallable(def.rest, { kind: "rest", startPosition: items.length });
+    return out;
+  }
+  if (def?.type === "array" && def.element !== undefined) {
+    pushIfCallable(def.element, { kind: "rest", startPosition: 0 });
+    return out;
+  }
+  if (def?.type === "object" && def.shape !== undefined) {
+    for (const [key, field] of Object.entries(def.shape)) pushIfCallable(field, { kind: "keyword", key });
+    return out;
+  }
+  pushIfCallable(inSchema, { kind: "positional", position: 0 });
+  return out;
 }
 
 // ── schemeValue / dynamic (defined early: list/vector default element) ─────
@@ -502,18 +721,22 @@ export const bytevector = named(
 /** Callable VALUE predicate — `ALambda` / `ANativeProcedure` / `ARosettaProcedure`
  *  / `DoorProcedure` / `AKeywordSymbol` (`:key` accessors). Bare host functions
  *  and arbitrary non-procedure objects (even with ad-hoc `[tf("apply")]`) are refused.
- *  `DoorProcedure` type-checks under `z.lambda` and still throws `PurityError` when invoked. */
-export const lambda = named(
-  "lambda",
-  z.custom<ACallable>(
-    (v) =>
-      v instanceof ALambda ||
-      v instanceof ANativeProcedure ||
-      v instanceof ARosettaProcedure ||
-      v instanceof DoorProcedure ||
-      v instanceof AKeywordSymbol,
-  ),
-);
+ *  `DoorProcedure` type-checks under `z.lambda(...)` and still throws `PurityError` when invoked. */
+export function lambda(opts: CallableSchemaOptions = {}) {
+  const schema = named(
+    "lambda",
+    z.custom<ACallable>(
+      (v) =>
+        v instanceof ALambda ||
+        v instanceof ANativeProcedure ||
+        v instanceof ARosettaProcedure ||
+        v instanceof DoorProcedure ||
+        v instanceof AKeywordSymbol,
+    ),
+  );
+  CALLABLE_META.set(schema, opts);
+  return schema;
+}
 
 // ── Collections (head-tuple + optional tail, mirrors Contract.input/inputRest) ─
 
@@ -833,49 +1056,55 @@ export function instance<T extends object>(Ctor: new (...args: any[]) => T) {
  * (`docs/membrane.md` §REGION): reads ambient `currentRegionScope()`, falls
  * back to `detachedScope()` when decoded with no live crossing.
  */
-export function procedure<I extends z.ZodTypeAny, O extends z.ZodTypeAny>(input?: I, output?: O) {
-  return named(
+function buildProcedureSchema(
+  input: z.ZodTypeAny | undefined,
+  resolvedOut: z.ZodTypeAny | undefined,
+  callableOpts: CallableSchemaOptions,
+) {
+  const schema = named(
     "procedure",
     z.codec(
       z.union([z.instanceof(ALambda), z.instanceof(ANativeProcedure), z.instanceof(ARosettaProcedure)]),
       z.custom<(...a: unknown[]) => unknown>((v) => typeof v === "function"),
       {
-        // `as never` at marshal sites: generic ZodTypeAny makes in/out opaque.
         decode: (callable) => {
           const scope = currentRegionScope() ?? detachedScope();
-          // `"typed"` key in the two-level wrapper cache — pre-split single key
-          // let whichever family crossed first serve its wrapper to the other
-          // (docs/membrane.md §REGION).
+          const slotOutOfTime = callableOpts.outOfTime === true;
+          const cacheKey = slotOutOfTime ? "typed:oot" : "typed";
           let byKey = scope.cache.get(callable);
           if (byKey === undefined) {
             byKey = new Map();
             scope.cache.set(callable, byKey);
           }
-          const cached = byKey.get("typed");
+          const cached = byKey.get(cacheKey);
           if (cached) return cached;
           // Close over `scope` at decode — never re-read ambient at invoke time.
           // `withRegionCall` owns escape/pending/abort; this owns only marshaling.
           const wrapper = (...rawJsArgs: unknown[]) =>
             applyMembraneClosure(scope.runCtx, () =>
-              withRegionCall(scope, async () => {
-                // JS calling convention (Array#map passes value,index,array): drop extras past a
-                // finite max arity. Too-few args still reach the scheme-side arity door.
-                const jsArgs = trimToArity(rawJsArgs, callable);
-                // Install closed-over `scope.runCtx` — invoke may run long after
-                // decode, when ambient scope is unrelated or undefined.
-                const schemeArgs = input
-                  ? withMarshalCtx(scope.runCtx, () => jsArgs.map((a) => z.encode(input, a as never)))
-                  : jsArgs.map((a) => jsToScheme(scope.runCtx, a));
-                // Re-entry nests under exporting invocation (`scope.dynSite`);
-                // `withDynamicCallSite` for nested lambda re-entry.
-                const callCtx = makeCallCtx(scope.runCtx, scope.dynSite as InvocationLike | undefined);
-                const r = await withDynamicCallSite(scope.runCtx, scope.dynSite, () =>
-                  applyCallback(callable, schemeArgs as SchemeValue[], callCtx),
-                );
-                return output ? withMarshalCtx(scope.runCtx, () => z.decode(output, r as never)) : r;
-              }),
+              withRegionCall(
+                scope,
+                async () => {
+                  // JS calling convention (Array#map passes value,index,array): drop extras past a
+                  // finite max arity. Too-few args still reach the scheme-side arity door.
+                  const jsArgs = trimToArity(rawJsArgs, callable);
+                  // Install closed-over `scope.runCtx` — invoke may run long after
+                  // decode, when ambient scope is unrelated or undefined.
+                  const schemeArgs = input
+                    ? withMarshalCtx(scope.runCtx, () => jsArgs.map((a) => z.encode(input, a)))
+                    : jsArgs.map((a) => jsToScheme(scope.runCtx, a));
+                  // Re-entry nests under exporting invocation (`scope.dynSite`);
+                  // `withDynamicCallSite` for nested lambda re-entry.
+                  const callCtx = makeCallCtx(scope.runCtx, scope.dynSite as InvocationLike | undefined);
+                  const r = await withDynamicCallSite(scope.runCtx, scope.dynSite, () =>
+                    applyCallback(callable, schemeArgs as SchemeValue[], callCtx),
+                  );
+                  return resolvedOut ? withMarshalCtx(scope.runCtx, () => z.decode(resolvedOut, r)) : r;
+                },
+                { outOfTime: slotOutOfTime },
+              ),
             );
-          byKey.set("typed", wrapper);
+          byKey.set(cacheKey, wrapper);
           return wrapper;
         },
         encode: (jsFn) =>
@@ -888,13 +1117,36 @@ export function procedure<I extends z.ZodTypeAny, O extends z.ZodTypeAny>(input?
             impl: async (schemeArgs, callCtx) =>
               applyMembraneClosure(callCtx.runCtx, async () => {
                 const jsArgs = withMarshalCtx(callCtx.runCtx, () =>
-                  input ? schemeArgs.map((a) => z.decode(input, a as never)) : schemeArgs,
+                  input ? schemeArgs.map((a) => z.decode(input, a)) : schemeArgs,
                 );
                 const r = await jsFn(...jsArgs);
-                return withMarshalCtx(callCtx.runCtx, () => (output ? z.encode(output, r as never) : r)) as SchemeValue;
+                return withMarshalCtx(callCtx.runCtx, () =>
+                  resolvedOut ? z.encode(resolvedOut, r) : r,
+                ) as SchemeValue;
               }),
           }),
       },
     ),
   );
+  CALLABLE_META.set(schema, callableOpts);
+  return schema;
+}
+
+type ProcedureSchema = ReturnType<typeof buildProcedureSchema>;
+
+export function procedure(
+  opts?: CallableSchemaOptions & { readonly input?: z.ZodTypeAny; readonly output?: z.ZodTypeAny },
+): ProcedureSchema;
+export function procedure(input: z.ZodTypeAny, output?: z.ZodTypeAny, opts?: CallableSchemaOptions): ProcedureSchema;
+export function procedure(
+  inputOrOpts?:
+    | z.ZodTypeAny
+    | (CallableSchemaOptions & { readonly input?: z.ZodTypeAny; readonly output?: z.ZodTypeAny }),
+  output?: z.ZodTypeAny,
+  opts?: CallableSchemaOptions,
+): ProcedureSchema {
+  if (inputOrOpts === undefined || !(inputOrOpts instanceof z.ZodType)) {
+    return buildProcedureSchema(inputOrOpts?.input, inputOrOpts?.output, inputOrOpts ?? {});
+  }
+  return buildProcedureSchema(inputOrOpts, output, opts ?? {});
 }

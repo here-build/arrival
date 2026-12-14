@@ -117,7 +117,7 @@ describe("a reverse lambda is region-bound to its invocation", () => {
     const cap = EnvCapability.define("test/region-law-trace-nesting", {
       symbols: (symbol, z) => ({
         "region-law-capture": symbol.rosetta`region-law-capture: `(
-          { input: [z.procedure()], output: [z.undefinedResult] },
+          { input: [z.procedure()], output: [] },
           // `this.invocation.currentInvocation` is the run wrapper's own receiver shape
           // (common/symbols/rosetta.ts's `run`, reached via `common/capability.ts`'s
           // `rosettaCtx(runCtx)` adapter) — the SAME invocation the region scope opened
@@ -206,14 +206,14 @@ describe("a reverse lambda is region-bound to its invocation", () => {
     const cap = EnvCapability.define("test/region-law-burst-bypass", {
       symbols: (symbol, z) => ({
         "sink!": symbol.rosetta`sink!: an effect a lambda re-entry may reach`(
-          { input: [z.number], output: [z.undefinedResult], provenance: "sink" },
+          { input: [z.number], output: [] },
           async function (this: CallCtx, _n: number) {
             sinkFires++;
             return undefined;
           },
         ),
         "call-with-lambda": symbol.rosetta`call-with-lambda: invoke the lambda arg once`(
-          { input: [z.procedure()], output: [z.undefinedResult] },
+          { input: [z.procedure()], output: [], effectful: false },
           async function (this: CallCtx, lambdaWrapper: (...args: unknown[]) => unknown) {
             await lambdaWrapper();
             return undefined;

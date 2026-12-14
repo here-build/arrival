@@ -11,16 +11,16 @@
  * leaf-binding here; calling `classify(body, classifier)` on the raw parsed body is
  * already exactly `classifyFanTemplate`'s per-element leaf substitution, for free.
  *
- * "Reaches a port" reads the THREE graph-layer crossing kinds (`source`/`sink`/
- * `transparent`) anywhere in the classified tree, a `fan` whose mapped function itself
- * mints (`introduces`), or an `opaque` black box — conservative: an unauditable node
- * MAY reach a port. Transitive port-reachability through first-class HOFs is exactly
- * the case this conservative rejection protects (it falls to wireframe material rather
- * than risk a false PURE). `reachesPort` is an EXHAUSTIVE structural walk (not a
- * demand-pruned cone), mirroring `countOpaqueNodes`'s traversal shape.
+ * "Reaches a port" reads the TWO membrane crossing kinds (`source`/`sink`) anywhere in
+ * the classified tree, a `fan` whose mapped function itself mints (`introduces`), or an
+ * `opaque` black box — conservative: an unauditable node MAY reach a port. Transitive
+ * port-reachability through first-class HOFs is exactly the case this conservative
+ * rejection protects (it falls to wireframe material rather than risk a false PURE).
+ * `reachesPort` is an EXHAUSTIVE structural walk (not a demand-pruned cone), mirroring
+ * `countOpaqueNodes`'s traversal shape.
  *
  * TRANSITIVITY — the gap classify() cannot see through: an application `(helper x)`
- * where `helper` is a plain top-level Scheme define (no declared `.provenanceRole`)
+ * where `helper` is a plain top-level Scheme define (no declared `.provenanceMeta`)
  * classifies via the default arm as an ordinary pipe/merge over its ARGUMENTS —
  * `classify()` has no notion of "what helper's own body does" (it classifies ONE
  * expression, structurally, never expanding a call site into its callee). So a caller
@@ -33,7 +33,7 @@
  * define is ITSELF port-reaching, to a fixpoint.
  */
 import type { SchemeValue } from "../values/types.js";
-import { assertNever, classify, type Classifier, type LineageNode } from "./lineage.js";
+import { assertNever, classify, isEffectfulExpr, type Classifier, type LineageNode } from "./lineage.js";
 import { defineNameOf, referencedSymbols, writeForm } from "./slice.js";
 import { chain, isPair, isSymbol, symSourceName } from "./surface.js";
 import { PreludeMembershipError } from "../errors.js";
@@ -64,8 +64,7 @@ export function reachesPort(n: LineageNode): boolean {
       return false;
     case "source":
     case "sink":
-    case "transparent":
-      return true; // the three graph-layer crossing kinds
+      return true; // membrane crossing kinds
     case "opaque":
       return true; // conservative: an unauditable black box MAY reach a port
     case "closure":
@@ -133,20 +132,18 @@ export function classifyProgramPrelude(forms: readonly SchemeValue[], classifier
   const wireframe = new Set<string>();
   const reasons = new Map<string, string>();
 
-  // Pass 0 — DIRECT port reach across ALL definitions of each name:
-  //   (a) classify() over every body expression;
-  //   (b) a ROLE-BEARING NAME anywhere in any form defining the name (minus its own name).
-  const PORT_ROLES: ReadonlySet<string> = new Set(["source", "sink", "transparent", "opaque"]);
+  // Pass 0 — DIRECT port / effect reach across ALL definitions of each name:
+  //   (a) classify() / isEffectfulExpr() over every body expression;
+  //   (b) a non-pure SYMBOL NAME anywhere in any form defining the name (minus its own name).
   for (const name of names) {
     let direct = false;
     for (const body of bodiesOf.get(name) ?? []) {
       const tree: LineageNode = classify(body as SchemeValue, classifier);
-      if (reachesPort(tree)) {
+      if (reachesPort(tree) || isEffectfulExpr(body, classifier)) {
         wireframe.add(name);
         reasons.set(
           name,
-          `its own body crosses a port directly (a source/sink/transparent membrane crossing, ` +
-            `or an opaque black box) — port-reaching defines are wireframe material, never prelude`,
+          `its own body crosses a port or invokes an effectful symbol directly — non-pure defines are wireframe material, never prelude`,
         );
         direct = true;
         break;
@@ -155,12 +152,19 @@ export function classifyProgramPrelude(forms: readonly SchemeValue[], classifier
     if (direct) continue;
     for (const ref of refsOf.get(name) ?? []) {
       if (ref === name) continue;
-      const role = classifier.roleOf(ref);
-      if (role === undefined || !PORT_ROLES.has(role)) continue;
+      const meta = classifier.metaOf(ref);
+      if (meta === undefined) continue;
+      const isPortOrEffect =
+        meta.sink ||
+        meta.effectful ||
+        meta.outputOrigin === "all-source" ||
+        meta.outputOrigin === "mixed" ||
+        meta.outOfTime;
+      if (!isPortOrEffect) continue;
       wireframe.add(name);
       reasons.set(
         name,
-        `it names "${ref}" (a ${role} port) somewhere in its form — inside a lambda, a non-final ` +
+        `it names "${ref}" (a non-pure / port-reaching symbol) somewhere in its form — inside a lambda, a non-final ` +
           `body position, or a higher-order argument, where the structural classifier cannot see; ` +
           `port-reaching defines are wireframe material, never prelude`,
       );

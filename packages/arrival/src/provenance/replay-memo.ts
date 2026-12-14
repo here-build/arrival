@@ -37,8 +37,9 @@
  * fall through to the caller-supplied payload arm. One `tier` field either way —
  * the caller never infers freshness from which branch happened to answer.
  */
+import { ReplayScopeError } from "../errors.js";
 import { collapseProvenance } from "./provenance-collapse.js";
-import { ReplayScopeError, type ReplayedValue } from "./replay.js";
+import type { ReplayedValue } from "./replay.js";
 import type { EvidenceTier } from "./store/interfaces.js";
 import type { PayloadEvidenceEnvelope } from "./store/tiering.js";
 import type { OrdinalPath } from "./store/ids.js";

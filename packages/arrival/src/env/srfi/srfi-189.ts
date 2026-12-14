@@ -73,52 +73,52 @@ export default EnvCapability.define("scheme/srfi-189", {
   symbols: (symbol, z) => ({
     // ── constructors ──────────────────────────────────────────────────────────
     just: symbol.define`just: SRFI-189 — wrap x as a Just (the present/success case of Maybe)`(
-      { input: [z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (x) (list 'just x))`,
     ),
     nothing: symbol.define`nothing: SRFI-189 — the absent Maybe (Nothing); a 0-argument constructor`(
-      { input: [], output: [z.schemeValue] },
+      { input: [], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda () (list 'nothing))`,
     ),
     left: symbol.define`left: SRFI-189 — wrap x as a Left (conventionally the failure/error case of Either)`(
-      { input: [z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (x) (list 'left x))`,
     ),
     right: symbol.define`right: SRFI-189 — wrap x as a Right (conventionally the success case of Either)`(
-      { input: [z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (x) (list 'right x))`,
     ),
 
     // ── predicates ────────────────────────────────────────────────────────────
     "just?": symbol.define`just?: #t iff m is a Just`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (m) (and (pair? m) (eq? (car m) 'just) (pair? (cdr m)) (null? (cdr (cdr m)))))`,
     ),
     "nothing?": symbol.define`nothing?: #t iff m is Nothing`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (m) (and (pair? m) (eq? (car m) 'nothing) (null? (cdr m))))`,
     ),
     "maybe?": symbol.define`maybe?: #t iff m is a Just or Nothing`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (m) (or (just? m) (nothing? m)))`,
     ),
     "left?": symbol.define`left?: #t iff e is a Left`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (e) (and (pair? e) (eq? (car e) 'left) (pair? (cdr e)) (null? (cdr (cdr e)))))`,
     ),
     "right?": symbol.define`right?: #t iff e is a Right`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (e) (and (pair? e) (eq? (car e) 'right) (pair? (cdr e)) (null? (cdr (cdr e)))))`,
     ),
     "either?": symbol.define`either?: #t iff e is a Left or Right`(
-      { input: [z.schemeValue], output: [z.boolean] },
+      { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
       `(lambda (e) (or (left? e) (right? e)))`,
     ),
 
     // ── Maybe accessors / combinators ────────────────────────────────────────
     "maybe-ref":
       symbol.define`maybe-ref: unwrap a Just (or apply optional success proc); on Nothing call optional failure thunk (default: error)`(
-        { input: [z.schemeValue], inputRest: z.lambda, output: [z.schemeValue] },
+        { input: [z.schemeValue], inputRest: z.lambda({}), output: [z.pipe(z.schemeValue)], effectful: false },
         `(lambda (m . procs)
          (cond ((or (null? procs) (null? (cdr procs)))
                 (cond ((just? m) (car (cdr m)))
@@ -132,39 +132,39 @@ export default EnvCapability.define("scheme/srfi-189", {
                (else (error "maybe-ref: expected 1 to 3 arguments"))))`,
       ),
     "maybe-ref/default": symbol.define`maybe-ref/default: unwrap a Just, or return default on Nothing`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (m default)
          (cond ((just? m) (car (cdr m)))
                ((nothing? m) default)
                (else (error "maybe-ref/default: expected a Maybe" m))))`,
     ),
     "maybe-bind": symbol.define`maybe-bind: monadic bind — apply f to the wrapped value; Nothing short-circuits`(
-      { input: [z.schemeValue, z.lambda], output: [z.schemeValue] },
+      { input: [z.schemeValue, z.lambda({})], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (m f)
          (cond ((just? m) (f (car (cdr m))))
                ((nothing? m) m)
                (else (error "maybe-bind: expected a Maybe" m))))`,
     ),
     "maybe-map": symbol.define`maybe-map: map f over the wrapped value, preserving Nothing`(
-      { input: [z.lambda, z.schemeValue], output: [z.schemeValue] },
+      { input: [z.lambda({}), z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (f m)
          (cond ((just? m) (just (f (car (cdr m)))))
                ((nothing? m) m)
                (else (error "maybe-map: expected a Maybe" m))))`,
     ),
     "maybe->list": symbol.define`maybe->list: a Just becomes a 1-element list; Nothing becomes '()`(
-      { input: [z.schemeValue], output: [z.list(z.schemeValue)] },
+      { input: [z.schemeValue], output: [z.pipe(z.list(z.schemeValue))], effectful: false },
       `(lambda (m)
          (cond ((just? m) (list (car (cdr m))))
                ((nothing? m) '())
                (else (error "maybe->list: expected a Maybe" m))))`,
     ),
     "list->maybe": symbol.define`list->maybe: the empty list becomes Nothing; else Just of the first element`(
-      { input: [z.list(z.schemeValue)], output: [z.schemeValue] },
+      { input: [z.list(z.schemeValue)], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (lst) (if (null? lst) (nothing) (just (car lst))))`,
     ),
     "maybe->either": symbol.define`maybe->either: a Just becomes Right; Nothing becomes Left of no-just`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (m no-just)
          (cond ((just? m) (right (car (cdr m))))
                ((nothing? m) (left no-just))
@@ -174,7 +174,7 @@ export default EnvCapability.define("scheme/srfi-189", {
     // ── Either accessors / combinators ───────────────────────────────────────
     "either-ref":
       symbol.define`either-ref: unwrap a Right (or apply optional success proc); on Left call optional failure procedure with the left value (default: error)`(
-        { input: [z.schemeValue], inputRest: z.lambda, output: [z.schemeValue] },
+        { input: [z.schemeValue], inputRest: z.lambda({}), output: [z.pipe(z.schemeValue)], effectful: false },
         `(lambda (e . procs)
            (cond ((or (null? procs) (null? (cdr procs)))
                   (cond ((right? e) (car (cdr e)))
@@ -188,35 +188,35 @@ export default EnvCapability.define("scheme/srfi-189", {
                  (else (error "either-ref: expected 1 to 3 arguments"))))`,
       ),
     "either-ref/default": symbol.define`either-ref/default: unwrap a Right, or return default on Left`(
-      { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (e default)
          (cond ((right? e) (car (cdr e)))
                ((left? e) default)
                (else (error "either-ref/default: expected an Either" e))))`,
     ),
     "either-bind": symbol.define`either-bind: monadic bind — apply f to the Right value; Left short-circuits`(
-      { input: [z.schemeValue, z.lambda], output: [z.schemeValue] },
+      { input: [z.schemeValue, z.lambda({})], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (e f)
          (cond ((right? e) (f (car (cdr e))))
                ((left? e) e)
                (else (error "either-bind: expected an Either" e))))`,
     ),
     "either-map": symbol.define`either-map: map f over a Right, preserving Left`(
-      { input: [z.lambda, z.schemeValue], output: [z.schemeValue] },
+      { input: [z.lambda({}), z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (f e)
          (cond ((right? e) (right (f (car (cdr e)))))
                ((left? e) e)
                (else (error "either-map: expected an Either" e))))`,
     ),
     "either->list": symbol.define`either->list: a Right becomes a 1-element list; Left becomes '()`(
-      { input: [z.schemeValue], output: [z.list(z.schemeValue)] },
+      { input: [z.schemeValue], output: [z.pipe(z.list(z.schemeValue))], effectful: false },
       `(lambda (e)
          (cond ((right? e) (list (car (cdr e))))
                ((left? e) '())
                (else (error "either->list: expected an Either" e))))`,
     ),
     "either-swap": symbol.define`either-swap: swap a Left and a Right (errors on a non-Either)`(
-      { input: [z.schemeValue], output: [z.schemeValue] },
+      { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
       `(lambda (e)
          (cond ((left? e) (right (car (cdr e))))
                ((right? e) (left (car (cdr e))))

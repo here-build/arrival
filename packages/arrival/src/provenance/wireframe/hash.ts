@@ -51,7 +51,6 @@ function canonicalNode(node: WireframeNode): string {
   switch (node.kind) {
     case "source":
     case "sink":
-    case "transparent":
     case "opaque":
       return `${node.kind}:${node.op}`;
     case "mux":
@@ -64,7 +63,6 @@ function canonicalNode(node: WireframeNode): string {
         `elParams:${node.elementParams ? node.elementParams.join(",") : ""}`,
         ...(node.elementRest === undefined ? [] : [`elRest:${node.elementRest}`]),
         `fnOp:${node.fnOp ?? ""}`,
-        `roles:${node.callbackRoles ? JSON.stringify(node.callbackRoles) : ""}`,
         `template:${node.template ? hashGraph(node.template) : ""}`,
         ...(node.captures.length > 0 ? [`captures:${node.captures.join(",")}`] : []),
       ].join("/");

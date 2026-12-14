@@ -28,10 +28,11 @@ export default EnvCapability.define("scheme/srfi-95", {
         // truth declares `arrival/tagless-final/sort`'s own param as exactly
         // `(a: unknown, b: unknown) => unknown` (mirrored by deriveSortCompare, op-helpers.ts),
         // so the contract states the SAME signature rather than a blanket z.schemeValue.
-        input: [z.schemeValue, z.lambda.optional()],
+        input: [z.schemeValue, z.lambda({ effectful: false }).optional()],
         // output: the sorted sequence is a SchemeValue (APair | ANil for a list, AVector for a
         // vector) — z.schemeValue again, matching the term algebra's own declared return type.
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         // The z.custom optional comparator is unrepresentable to the harvest printer, collapsing the
         // whole signature to the degrade path `(...args: unknown[]) => unknown`. Author-assert the
         // real shape: seq + optional binary comparator. Representation-agnosticism is stated as an
@@ -46,13 +47,6 @@ export default EnvCapability.define("scheme/srfi-95", {
             <T>(seq: readonly T[], less?: (a: T, b: T) => unknown): readonly T[];
           }
         `,
-        // callbackRoles DECLARED: sort is a pipe host with value egress, so shape alone
-        // underdetermines the comparator's role. less? is `control` (the ORDERING return;
-        // the merged selector+decision role) — sort is the canonical host-schedule op
-        // (spec §5's `(left-ordinal, right-ordinal, verdict)` record cites exactly this
-        // comparator's verdicts). Roles align with LAMBDA arms: less? is arm 0 despite
-        // input position 1.
-        callbackRoles: ["control"],
       },
       (args, runCtx) => {
         const [seq, comparator] = args;

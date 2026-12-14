@@ -28,7 +28,7 @@ function bigTextCapability(size: number) {
   return EnvCapability.define("test/big-text", {
     symbols: (symbol, z) => ({
       "big-text": symbol.rosetta`big-text: a tool response big enough to matter for byte accounting`(
-        { input: [], output: [z.string], provenance: "source" },
+        { input: [], output: [z.string] },
         async function (this: CallCtx) {
           return "x".repeat(size);
         },
@@ -94,7 +94,7 @@ describe("EvalTrace.stats() / .points() / .clear() — explicit provenance GC", 
     const guarded = EnvCapability.define("test/guarded", {
       symbols: (symbol, z) => ({
         "mid-run": symbol.rosetta`mid-run: calls clear() on its OWN still-open trace mid-call`(
-          { input: [], output: [z.string], provenance: "source" },
+          { input: [], output: [z.string] },
           async function (this: CallCtx) {
             try {
               trace.clear();

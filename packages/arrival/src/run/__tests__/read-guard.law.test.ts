@@ -176,14 +176,14 @@ function makeCap(tracker: MemoryReadTracker) {
   const cap = EnvCapability.define("test/read-guard", {
     symbols: (symbol, z) => ({
       "read!": symbol.rosetta`read!: `(
-        { input: [z.string], output: [z.undefinedResult] },
+        { input: [z.string], output: [], effectful: false },
         function (this: CallCtx, key: string) {
           tracker.record(key);
           return undefined;
         },
       ),
       "write!": symbol.rosetta`write!: `(
-        { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+        { input: [z.string], output: [] },
         async function (this: CallCtx, _key: string) {
           writeFires++;
           return undefined;

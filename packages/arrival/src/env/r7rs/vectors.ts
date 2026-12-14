@@ -55,7 +55,8 @@ export default EnvCapability.define("scheme/vectors", {
     "make-vector": symbol.native`make-vector: a vector of length k, each slot fill`(
       {
         input: [z.schemeNumber, z.schemeValue.optional()],
-        output: [z.vector()],
+        output: [z.pipe(z.vector())],
+        effectful: false,
         // Harvest: fill T → readonly T[] (zod prints undeduped unknown[] | unknown[]).
         type: dedent`
           {
@@ -91,7 +92,8 @@ export default EnvCapability.define("scheme/vectors", {
       {
         input: [],
         inputRest: z.schemeValue,
-        output: [z.vector()],
+        output: [z.pipe(z.vector())],
+        effectful: false,
         type: dedent`
           {
             <T>(...xs: T[]): readonly T[];
@@ -109,7 +111,8 @@ export default EnvCapability.define("scheme/vectors", {
       {
         input: [],
         inputRest: z.vector(),
-        output: [z.vector()],
+        output: [z.pipe(z.vector())],
+        effectful: false,
         // Homogeneous concat — vectors have no dotted-tail residue (unlike list append).
         type: dedent`
           {
@@ -141,7 +144,8 @@ export default EnvCapability.define("scheme/vectors", {
     "vector-length": symbol.native`vector-length: number of elements in vec`(
       {
         input: [z.vector()],
-        output: [z.number],
+        output: [z.pipe(z.number)],
+        effectful: false,
         // Monomorphic; override mainly kills unknown[] | unknown[] printer gap + readonly.
         type: dedent`
           {
@@ -160,7 +164,8 @@ export default EnvCapability.define("scheme/vectors", {
       // element output.
       {
         input: [z.vector(), z.schemeNumber],
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(v: readonly T[], k: number): T;
@@ -197,7 +202,8 @@ export default EnvCapability.define("scheme/vectors", {
       // vector-ref's own element-output convention.
       {
         input: [z.vector(), z.schemeNumber.optional(), z.schemeNumber.optional()],
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(v: readonly T[], start?: number, end?: number): List<T>;
@@ -215,7 +221,8 @@ export default EnvCapability.define("scheme/vectors", {
     "list->vector": symbol.native`list->vector: a vector of the list's elements`(
       {
         input: [z.listAlike],
-        output: [z.vector()],
+        output: [z.pipe(z.vector())],
+        effectful: false,
         type: dedent`
           {
             <T>(xs: List<T>): readonly T[];
@@ -232,7 +239,8 @@ export default EnvCapability.define("scheme/vectors", {
     "vector->string": symbol.native`vector->string: a string from vec's character elements in [start, end)`(
       {
         input: [z.vector(), z.schemeNumber.optional(), z.schemeNumber.optional()],
-        output: [z.string],
+        output: [z.pipe(z.string)],
+        effectful: false,
         // Char face is string in the carrier vocab (same as z.char / printType).
         type: dedent`
           {
@@ -263,7 +271,8 @@ export default EnvCapability.define("scheme/vectors", {
     "string->vector": symbol.native`string->vector: a vector of str's characters in [start, end)`(
       {
         input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()],
-        output: [z.vector()],
+        output: [z.pipe(z.vector())],
+        effectful: false,
         type: dedent`
           {
             (s: string, start?: number, end?: number): readonly string[];
@@ -286,7 +295,8 @@ export default EnvCapability.define("scheme/vectors", {
     "vector-copy": symbol.native`vector-copy: a fresh copy of vec over [start, end)`(
       {
         input: [z.vector(), z.schemeNumber.optional(), z.schemeNumber.optional()],
-        output: [z.vector()],
+        output: [z.pipe(z.vector())],
+        effectful: false,
         type: dedent`
           {
             <T>(v: readonly T[], start?: number, end?: number): readonly T[];
@@ -308,10 +318,10 @@ export default EnvCapability.define("scheme/vectors", {
       // (`inputRest`) — mirrors apply/for-each/string-map's own head/rest split. The rest
       // is z.vector() (this file's own vector-identity schema), not representation-blind.
       {
-        input: [z.lambda],
+        input: [z.lambda({ parallelizing: true })],
         inputRest: z.vector(),
-        output: [z.vector()],
-        provenance: "fan",
+        output: [z.pipe(z.vector())],
+        effectful: false,
         type: dedent`
           {
             <T, B>(f: (x: T) => B, v: readonly T[]): readonly B[];
@@ -344,12 +354,10 @@ export default EnvCapability.define("scheme/vectors", {
     "vector-for-each": symbol.native`vector-for-each: apply proc across the vectors for effect`(
       // Same head/rest migration as vector-map above (callable head, z.vector() rest).
       {
-        input: [z.lambda],
+        input: [z.lambda({ parallelizing: true })],
         inputRest: z.vector(),
-        output: [z.undefinedResult],
-        // P18: fan of effect tracks (see for-each, r7rs/lists.ts).
-        provenance: "fan",
-        callbackRoles: ["effect"],
+        output: [],
+        effectful: false,
         type: dedent`
           {
             <T>(f: (x: T) => unknown, v: readonly T[]): void;

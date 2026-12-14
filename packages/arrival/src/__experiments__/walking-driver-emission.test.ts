@@ -36,7 +36,8 @@ import { EnvCapability } from "../common/capability.js";
 import { applyCapability } from "../__tests__/_fresh-env.js";
 import { toJS } from "../membrane/rosetta.js";
 import type { EvalTap } from "../eval/evaluator.js";
-import type { Classifier, DeclaredRole } from "../provenance/lineage.js";
+import type { Classifier } from "../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../common/symbols/_bake.js";
 import { buildWireframe } from "../provenance/wireframe/builder.js";
 import { baseNamePredicate } from "../provenance/base-names.js";
 import { hashGraph, rootOrdinalPath, siteHash, siteOf } from "../provenance/wireframe/hash.js";
@@ -50,8 +51,17 @@ import { APair } from "../values/primitives/APair.js";
 import type { AListAlike, SchemeValue } from "../values/types.js";
 import type { CallCtx } from "../run/CallCtx.js";
 
-const ROLES: Record<string, DeclaredRole> = { "fetch-item": "source" };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "fetch-item": {
+    effectful: true,
+    outputOrigin: "all-source",
+    sink: false,
+    callables: [],
+    parallelizing: false,
+    outOfTime: false,
+  },
+};
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 const isBaseName = baseNamePredicate(inferenceEnv); // production predicate: env membership ∪ cxr synthesis
 
 const REGION = "region-walking-driver-spike";

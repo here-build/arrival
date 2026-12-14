@@ -292,9 +292,9 @@ export default EnvCapability.define("scheme/lists", {
       // HEAD = fn; TAIL = sequences answering tf(map) (Pair/Nil/Vector) → z.schemeValue,
       // not pair|nil. Output z.schemeValue (SchemeValue | Promise, no raw-primitive leak).
       {
-        input: z.tuple([z.lambda], z.schemeValue),
-        output: [z.schemeValue],
-        provenance: "fan",
+        input: z.tuple([z.lambda({ parallelizing: true })], z.schemeValue),
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T, B>(f: (x: T) => B, xs: List<T>): List<B>;
@@ -328,15 +328,12 @@ export default EnvCapability.define("scheme/lists", {
     // R7RS 6.4 — for-each: map for side effects, unspecified result.
     "for-each": symbol.native`for-each: apply fn to corresponding elements of one or more lists, for side effects`(
       // fn = fixed HEAD; lists = variadic TAIL (list-only, not map's z.schemeValue).
-      // Output UNSPECIFIED → z.undefinedResult.
+      // Output UNSPECIFIED → empty output tuple (void).
       {
-        input: [z.lambda],
+        input: [z.lambda({ parallelizing: true })],
         inputRest: z.listAlike,
-        output: [z.undefinedResult],
-        // P18: for-each is a fan whose tracks are the callback applications; its callback is an
-        // `effect` (void egress — no product wire). Order among tracks is not observable.
-        provenance: "fan",
-        callbackRoles: ["effect"],
+        output: [],
+        effectful: false,
         type: dedent`
           {
             <T>(f: (x: T) => unknown, xs: List<T>): void;
@@ -360,7 +357,8 @@ export default EnvCapability.define("scheme/lists", {
     cons: symbol.native`cons: a pair (car . cdr) — the fundamental list constructor`(
       {
         input: [z.schemeValue, z.schemeValue],
-        output: [z.pair],
+        output: [z.pipe(z.pair)],
+        effectful: false,
         type: dedent`
           {
             <H, T>(h: H, t: List<T>): List<H | T>;
@@ -378,7 +376,8 @@ export default EnvCapability.define("scheme/lists", {
     list: symbol.native`list: a proper list of its arguments`(
       {
         input: z.array(z.schemeValue),
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(...xs: T[]): List<T>;
@@ -401,7 +400,8 @@ export default EnvCapability.define("scheme/lists", {
     length: symbol.native`length: the number of elements in a proper list (or any .length carrier)`(
       {
         input: [z.schemeValue],
-        output: [z.schemeNumber],
+        output: [z.pipe(z.schemeNumber)],
+        effectful: false,
         type: dedent`
           {
             (xs: List<unknown> | readonly unknown[] | string): number;
@@ -441,9 +441,10 @@ export default EnvCapability.define("scheme/lists", {
       // R7RS §6.10: (apply proc arg₁ … argₙ arg-list). HEAD = callable; TAIL = leading
       // args + final list to splice.
       {
-        input: [z.lambda],
+        input: [z.lambda({})],
         inputRest: z.schemeValue,
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <R>(proc: () => R, args: List<never>): R;
@@ -482,7 +483,8 @@ export default EnvCapability.define("scheme/lists", {
       // Constructor always yields proper list → pair|nil, not open schemeValue.
       {
         input: [z.schemeNumber, z.schemeValue.optional()],
-        output: [z.union([z.pair, z.nil])],
+        output: [z.pipe(z.union([z.pair, z.nil]))],
+        effectful: false,
         type: dedent`
           {
             <T>(k: number, fill?: T): List<T>;
@@ -507,7 +509,8 @@ export default EnvCapability.define("scheme/lists", {
       // z.schemeValue: walked-to position may be an improper list's dangling tail.
       {
         input: [z.listAlike, z.schemeNumber],
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(xs: List<T>, k: number): List<T>;
@@ -528,7 +531,8 @@ export default EnvCapability.define("scheme/lists", {
     "list-ref": symbol.native`list-ref: the element at index k`(
       {
         input: [z.listAlike, z.schemeNumber],
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(xs: List<T>, k: number): T;
@@ -555,7 +559,8 @@ export default EnvCapability.define("scheme/lists", {
       // z.schemeValue: tolerates improper list (dangling tail returned as-is).
       {
         input: [z.listAlike],
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(xs: List<T>): List<T>;
@@ -587,7 +592,8 @@ export default EnvCapability.define("scheme/lists", {
     memq: symbol.native`memq: first sublist whose car is eq? to obj, else #f`(
       {
         input: [z.schemeValue, z.listAlike],
-        output: [z.union([z.pair, z.booleanFalse])],
+        output: [z.pipe(z.union([z.pair, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <T>(obj: T, list: List<T>): List<T> | false;
@@ -609,7 +615,8 @@ export default EnvCapability.define("scheme/lists", {
     memv: symbol.native`memv: first sublist whose car is eqv? to obj, else #f`(
       {
         input: [z.schemeValue, z.listAlike],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <T>(obj: T, list: List<T>): List<T> | false;
@@ -632,7 +639,8 @@ export default EnvCapability.define("scheme/lists", {
     assq: symbol.native`assq: first alist entry whose car is eq? to obj, else #f`(
       {
         input: [z.schemeValue, z.listAlike],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <K, V>(obj: K, alist: List<[K, V]>): [K, V] | false;
@@ -660,7 +668,8 @@ export default EnvCapability.define("scheme/lists", {
     assv: symbol.native`assv: first alist entry whose car is eqv? to obj, else #f`(
       {
         input: [z.schemeValue, z.listAlike],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <K, V>(obj: K, alist: List<[K, V]>): [K, V] | false;
@@ -684,16 +693,15 @@ export default EnvCapability.define("scheme/lists", {
     // equal?-grade search. compare returns unknown (boxed SchemeBool) → is_false, not raw boolean.
     member: symbol.native`member: first sublist whose car is equal? to obj (or per compare), else #f`(
       {
-        input: [z.schemeValue, z.listAlike, z.lambda.optional()],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        input: [z.schemeValue, z.listAlike, z.lambda({}).optional()],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <T>(obj: T, list: List<T>): List<T> | false;
             <T>(obj: T, list: List<T>, compare: (a: T, b: T) => unknown): List<T> | false;
           }
         `,
-        // compare is `control` (equality selector decides which sublist egresses).
-        callbackRoles: ["control"],
       },
       function (obj, list, compare) {
         const current: SchemeValue = list;
@@ -727,15 +735,15 @@ export default EnvCapability.define("scheme/lists", {
     // R7RS §6.4 structural-equality member of the assq/assv/assoc trio.
     assoc: symbol.native`assoc: first alist entry whose car is equal? to obj (or per compare), else #f`(
       {
-        input: [z.schemeValue, z.listAlike, z.lambda.optional()],
-        output: [z.union([z.schemeValue, z.booleanFalse])],
+        input: [z.schemeValue, z.listAlike, z.lambda({}).optional()],
+        output: [z.pipe(z.union([z.schemeValue, z.booleanFalse]))],
+        effectful: false,
         type: dedent`
           {
             <K, V>(obj: K, alist: List<[K, V]>): [K, V] | false;
             <K, V>(obj: K, alist: List<[K, V]>, compare: (a: K, b: K) => unknown): [K, V] | false;
           }
         `,
-        callbackRoles: ["control"],
       },
       function (obj, alist, compare) {
         const current: SchemeValue = alist;
@@ -773,7 +781,8 @@ export default EnvCapability.define("scheme/lists", {
     append: symbol.native`append: a fresh list splicing all argument lists (R7RS, last arg may be improper)`(
       {
         input: z.array(z.schemeValue),
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(...lists: List<T>[]): List<T>;
@@ -819,7 +828,8 @@ export default EnvCapability.define("scheme/lists", {
       // pair|nil only — no raw-array branch.
       {
         input: [z.listAlike],
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <T>(xs: List<T>): List<T>;

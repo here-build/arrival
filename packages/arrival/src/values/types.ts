@@ -207,9 +207,10 @@ export type AList<Car extends SchemeValue = any, Cdr extends Car extends ANil ? 
  *  rosetta.ts's `_modeKeyExhaustive` makes forgetting a compile error. */
 export type EgressMode = "bare" | "mem";
 
-/** Region wrapper cache's inner key — NOT EgressMode: `"typed"` is scheme-zod's
- *  z.procedure family; `"bare"` never mints wrappers. Live domain: {"mem","typed"}. */
-export type WrapperKey = EgressMode | "typed";
+/** Region wrapper cache's inner key — NOT EgressMode: `"typed"` / `"typed:oot"` belong to
+ *  scheme-zod's z.procedure family (normal vs `outOfTime: true` slot); `"bare"` never mints
+ *  wrappers. Live domain: {"mem","typed","typed:oot"}. */
+export type WrapperKey = EgressMode | "typed" | "typed:oot";
 
 /**
  * Membrane element exit, handed to any `arrival/toJS(exit?)` implementor.

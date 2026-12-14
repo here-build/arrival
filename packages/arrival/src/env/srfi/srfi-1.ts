@@ -59,7 +59,6 @@
 // %any-null? / %some / %any / %every / %every-value / zip use that idiom. take/drop are
 // tagless dispatchers. validate:false unused — evidence-gated only.
 import { type CallCtx } from "../../run/CallCtx.js";
-import { withContractFields, withCallbackRoles } from "../../common/symbols/_bake.js";
 import type { MaybePromise } from "../../types/utility.js";
 import dedent from "dedent";
 import { EnvCapability } from "../../common/capability.js";
@@ -272,29 +271,16 @@ export default EnvCapability.define("scheme/srfi-1", {
     // Sole inventory for silent→door coverage of the rest of SRFI-1 (see DOORS).
     const DOOR_SYMBOLS = doorSymbols(DOORS);
     return {
-      // input is a plain FIXED 2-tuple (pred, seq) — NOT z.tuple([z.schemeValue], z.schemeValue)'s
-      // unbounded rest (filter's impl is strictly binary: `const [pred, seq] = args`, always
-      // exactly 2). pred uses the established callable-schema convention (z.custom<(...args)
-      // => T>(), matching vector-map/vector-for-each); seq stays z.schemeValue — it's dispatched
-      // via tf("filter") term-lookup, representation-agnostic. `symbol.sequence`'s impl signature
-      // is always `(args: unknown[], runCtx)` regardless of the contract shape (see
-      // SequenceImpl in _bake.ts), so this is a declaration-only fix — the impl is unchanged.
       filter: symbol.sequence`filter: keep elements matching a pred (or RegExp); term-dispatch, totalic`(
         // Output is `z.schemeValue` (the representation-BLIND scheme-value identity), NOT a "proper
         // list" type: `filter` is genuinely polymorphic over the RECEIVER's own representation
         // (list, vector, …) — it dispatches to whatever `arrival/tagless-final/filter` term the
         // `seq` operand implements and returns a value in THAT SAME representation, so there is
         // no single richer scheme-zod collection type honest for every call site.
-        // callbackRoles OVERRIDE: filter's contract is shape-identical to map's (fan
-        // host, lambda + value in, value out), so extraction's fan default would say
-        // element-transformer — but the pred is a SELECTOR: its verdict decides
-        // membership (a length-changing verb), the merged selector+decision role
-        // this codebase calls `control`.
         {
-          input: [z.lambda, z.schemeValue],
-          output: [z.schemeValue],
-          provenance: "fan",
-          callbackRoles: ["control"],
+          input: [z.lambda({ parallelizing: true }), z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, S extends T>(p: (x: T) => x is S, xs: List<T>): List<S>;
@@ -312,25 +298,23 @@ export default EnvCapability.define("scheme/srfi-1", {
           return m.call(seq, pred, runCtx);
         },
       ),
-      // The DECLARED acc-chain marker ("fold declares acc chain"): reduce's f is the
-      // fold-shaped `accumulator` callback,
-      // the source of CHAINED track composition (`egress(Tᵢ) → ingress(Tᵢ₊₁)`, the only
-      // sanctioned inter-track edge — the track-separation law's one exception). A tagless
-      // def is contract-less (shapeless `z.array(z.schemeValue)` in), so declaration is the ONLY
-      // channel — `withCallbackRoles`, not a Contract field.
-      reduce: withCallbackRoles(
-        withContractFields(
-          symbol.tagless`reduce: left fold in scheme convention fn(element, acc); ridentity if empty`,
-          {
-            type: dedent`
+      reduce: symbol.sequence`reduce: left fold in scheme convention fn(element, acc); ridentity if empty`(
+        {
+          input: [z.lambda({}), z.schemeValue, z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
+          type: dedent`
           {
             <T, A>(f: (element: T, acc: A) => A, ridentity: A, xs: List<T>): A;
             <T, A>(f: (element: T, acc: A) => A, ridentity: A, xs: readonly T[]): A;
           }
         `,
-          },
-        ),
-        ["accumulator"],
+        },
+        (args, runCtx) => {
+          const [fn, initial, seq] = args;
+          const m = requireTerm(seq, "reduce");
+          return m.call(seq, fn, initial, runCtx);
+        },
       ),
       // fold — SRFI-1's bare LEFT fold is deliberately NOT bound under this name: `reduce`
       // (above) IS the left fold here, same fn(element, acc) convention with an explicit
@@ -341,8 +325,9 @@ export default EnvCapability.define("scheme/srfi-1", {
       fold: symbol.notImplemented`fold: SRFI-1's bare fold is not bound under this name — use reduce (left fold, fn(element, acc) convention, explicit seed) or fold-right (right-associative); both are bound here`,
       find: symbol.native`find: first list element matching the predicate, else #f`(
         {
-          input: [z.lambda, z.listAlike],
-          output: [z.schemeValue],
+          input: [z.lambda({}), z.listAlike],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           // harvest `type:` images miss as `null` with type-guard overloads
           type: dedent`
           {
@@ -350,14 +335,10 @@ export default EnvCapability.define("scheme/srfi-1", {
             <T>(p: (x: T) => unknown, xs: List<T>): T | null;
           }
         `,
-          // callbackRoles DECLARED: the host is a pipe (not fan) with value egress, so
-          // shape underdetermines the pred's role. It is `control` — a boolean-returning
-          // selector deciding WHICH element egresses (the merged selector+decision role).
-          callbackRoles: ["control"],
         },
         // Thin dispatch-bound wrapper: supplies the recursive findImpl with the live
         // `this.runCtx` (findImpl itself recurses via a plain call, so it cannot recover
-        // ctx off `this`). `arg` is `z.lambda` → ACallable.
+        // ctx off `this`). `arg` is `z.lambda({})` → ACallable.
         function (arg, list) {
           TypeError.invariant(!(list instanceof APair && isCircularList(list)), "find: circular list");
           return findImpl(arg, list, this);
@@ -366,21 +347,18 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       // ============ SRFI-1 (list library completion) ============
 
-      // take-while / drop-while — tagless-final dispatchers, NOT scheme-spine bodies: a
-      // spine-walking `(and (pair? xs) …)` named-let is #f on a vector (`pair?` never
-      // holds there), so a tool-result vector would silently answer '() instead of
-      // raising. Receiver-LAST, exactly like `reduce` above (scheme surface is
-      // `(take-while pred xs)`; symbol.tagless's convention takes the LAST scheme arg as
-      // receiver, so `xs` lands there and `pred` passes through leading). The term
-      // (`arrival/tagless-final/take-while` — AValue.ts) OWNS the algebra: list AND
-      // vector both answer (list→fresh list; vector→fresh vector, same-kind), and a
-      // receiver declaring NEITHER hits `symbol.tagless`'s own TaglessProtocolError door,
-      // loud rather than a silent '(). pred's role is "control": a selector deciding
-      // prefix membership, the same override reasoning as `filter`'s callbackRoles above.
-      "take-while": withCallbackRoles(
-        withContractFields(
-          symbol.tagless`take-while: longest prefix of xs satisfying pred, in xs's own representation (list→fresh list, vector→fresh vector)`,
+      // take-while / drop-while — tagless-final dispatchers via symbol.sequence, NOT
+      // scheme-spine bodies: a spine-walking `(and (pair? xs) …)` named-let is #f on a
+      // vector (`pair?` never holds there), so a tool-result vector would silently answer
+      // '() instead of raising. Scheme surface is `(take-while pred xs)` — `xs` is last,
+      // and `requireTerm` dispatches to `arrival/tagless-final/take-while` / `drop-while`
+      // on `xs` (list→fresh list; vector→fresh vector, same-kind).
+      "take-while":
+        symbol.sequence`take-while: longest prefix of xs satisfying pred, in xs's own representation (list→fresh list, vector→fresh vector)`(
           {
+            input: [z.lambda({}), z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): List<T>;
@@ -388,15 +366,20 @@ export default EnvCapability.define("scheme/srfi-1", {
           }
         `,
           },
+          (args, runCtx) => {
+            const [pred, seq] = args;
+            const m = requireTerm(seq, "take-while");
+            return m.call(seq, pred, runCtx);
+          },
         ),
-        ["control"],
-      ),
-      // drop-while — the take-while remainder, same receiver-last/term-owns-algebra/loud-
-      // crash reasoning as take-while directly above (see that comment).
-      "drop-while": withCallbackRoles(
-        withContractFields(
-          symbol.tagless`drop-while: xs with the take-while prefix removed, in xs's own representation (list: a shared tail of xs)`,
+      // drop-while — the take-while remainder, same term-owns-algebra/loud-crash reasoning
+      // as take-while directly above (see that comment).
+      "drop-while":
+        symbol.sequence`drop-while: xs with the take-while prefix removed, in xs's own representation (list: a shared tail of xs)`(
           {
+            input: [z.lambda({}), z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): List<T>;
@@ -404,9 +387,12 @@ export default EnvCapability.define("scheme/srfi-1", {
           }
         `,
           },
+          (args, runCtx) => {
+            const [pred, seq] = args;
+            const m = requireTerm(seq, "drop-while");
+            return m.call(seq, pred, runCtx);
+          },
         ),
-        ["control"],
-      ),
 
       // take / drop — tagless-final dispatchers via symbol.sequence, NOT symbol.tagless:
       // scheme surface is `(take xs n)` — xs is FIRST, not last, so symbol.tagless's
@@ -432,7 +418,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       take: symbol.sequence`take: the first n elements of xs, in xs's own representation (list→fresh list, dotted tails tolerated per SRFI-1; vector→fresh vector)`(
         {
           input: [z.schemeValue, z.schemeNumber],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>, n: number): List<T>;
@@ -454,7 +441,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       drop: symbol.sequence`drop: xs after the first n elements, in xs's own representation (list: the n-th cdr — shares structure with xs; vector→fresh vector)`(
         {
           input: [z.schemeValue, z.schemeNumber],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>, n: number): List<T>;
@@ -470,8 +458,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       span: symbol.define`span: (list (take-while pred xs) (drop-while pred xs)) in one pass`(
         {
-          input: [z.lambda, listAlike],
-          output: [listAlike],
+          input: [z.lambda({}), listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): [List<T>, List<T>];
@@ -487,8 +476,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       break: symbol.define`break: span on the negation of pred — (list prefix-failing-pred rest)`(
         {
-          input: [z.lambda, listAlike],
-          output: [listAlike],
+          input: [z.lambda({}), listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): [List<T>, List<T>];
@@ -504,8 +494,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       partition: symbol.define`partition: (list yes no) splitting xs by pred, order-preserving`(
         {
-          input: [z.lambda, listAlike],
-          output: [listAlike],
+          input: [z.lambda({}), listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): [List<T>, List<T>];
@@ -521,8 +512,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "find-tail": symbol.define`find-tail: first tail of xs whose car satisfies pred, else #f`(
         {
-          input: [z.lambda, listAlike],
-          output: [z.union([z.pair, z.booleanFalse])],
+          input: [z.lambda({}), listAlike],
+          output: [z.pipe(z.union([z.pair, z.booleanFalse]))],
+          effectful: false,
           type: dedent`
           {
             <T, S extends T>(p: (x: T) => x is S, xs: List<T>): List<S> | false;
@@ -543,7 +535,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       "last-pair": symbol.define`last-pair: the last pair of a non-empty (possibly dotted) list`(
         {
           input: [z.pair],
-          output: [z.pair],
+          output: [z.pipe(z.pair)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): Tuple<T, List<T> | T>;
@@ -558,7 +551,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       last: symbol.define`last: the last element of a non-empty proper list`(
         {
           input: [z.pair],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -586,7 +580,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       // the `(not (pair? xs))` teaching error, first…tenth's own error surface.
       "%list-nth":
         symbol.define`%list-nth: the k-th element of xs, or (error msg) when xs is too short (private walker for first…tenth)`(
-          { input: [z.schemeValue, z.schemeNumber, z.string], output: [z.schemeValue] },
+          { input: [z.schemeValue, z.schemeNumber, z.string], output: [z.pipe(z.schemeValue)], effectful: false },
           `(lambda (xs k msg)
          (let loop ((xs (if (vector? xs) (vector->list xs) xs)) (k k))
            (cond ((not (pair? xs)) (error msg))
@@ -604,7 +598,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       first: symbol.define`first: the 1st element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -616,7 +611,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       second: symbol.define`second: the 2nd element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -628,7 +624,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       third: symbol.define`third: the 3rd element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -640,7 +637,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       fourth: symbol.define`fourth: the 4th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -652,7 +650,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       fifth: symbol.define`fifth: the 5th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -664,7 +663,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       sixth: symbol.define`sixth: the 6th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -676,7 +676,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       seventh: symbol.define`seventh: the 7th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -688,7 +689,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       eighth: symbol.define`eighth: the 8th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -700,7 +702,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       ninth: symbol.define`ninth: the 9th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -712,7 +715,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       tenth: symbol.define`tenth: the 10th element of a proper list (errors if too short)`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(xs: List<T>): T;
@@ -724,8 +728,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "list-tabulate": symbol.define`list-tabulate: (list (f 0) (f 1) … (f (- n 1)))`(
         {
-          input: [z.schemeNumber, z.lambda],
-          output: [listAlike],
+          input: [z.schemeNumber, z.lambda({})],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <B>(n: number, f: (i: number) => B): List<B>;
@@ -741,8 +746,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "fold-right": symbol.define`fold-right: right-associative fold — (f x0 (f x1 … (f xn knil)))`(
         {
-          input: [z.lambda, z.schemeValue, listAlike],
-          output: [z.schemeValue],
+          input: [z.lambda({}), z.schemeValue, listAlike],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, A>(f: (x: T, acc: A) => A, knil: A, xs: List<T>): A;
@@ -757,8 +763,9 @@ export default EnvCapability.define("scheme/srfi-1", {
       "reduce-right": symbol.define`reduce-right: fold-right with the last element as the seed; ridentity if empty`(
         // Same f/knil/xs shape as fold-right for the non-empty path; empty uses ridentity.
         {
-          input: [z.lambda, z.schemeValue, listAlike],
-          output: [z.schemeValue],
+          input: [z.lambda({}), z.schemeValue, listAlike],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, A>(f: (x: T, acc: A) => A, knil: A, xs: List<T>): A;
@@ -779,7 +786,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       concatenate: symbol.define`concatenate: append a list of lists into one list`(
         {
           input: [listAlike],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T>(lists: List<List<T>>): List<T>;
@@ -794,7 +802,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       "append-reverse": symbol.define`append-reverse: (append (reverse rev) tail), accumulator-friendly`(
         {
           input: [listAlike, z.schemeValue],
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, U>(rev: List<T>, tail: U): List<T> | U;
@@ -808,8 +817,9 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       delete: symbol.define`delete: remove all elements equal? to x from xs, as a fresh list`(
         {
-          input: [z.schemeValue, listAlike, z.lambda.optional()],
-          output: [listAlike],
+          input: [z.schemeValue, listAlike, z.lambda({}).optional()],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <T>(x: T, xs: List<T>, eltEq?: (a: T, b: T) => unknown): List<T>;
@@ -833,8 +843,9 @@ export default EnvCapability.define("scheme/srfi-1", {
       remove:
         symbol.define`remove: keep the elements NOT satisfying pred (predicate twin of delete; delegates to filter's term dispatch)`(
           {
-            input: [z.lambda, z.schemeValue],
-            output: [z.schemeValue],
+            input: [z.lambda({ parallelizing: true }), z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             type: dedent`
           {
             <T, S extends T>(p: (x: T) => x is S, xs: List<T>): List<S>;
@@ -864,7 +875,8 @@ export default EnvCapability.define("scheme/srfi-1", {
         symbol.define`first?: the head of xs, or #f (falsy!) when xs is not a pair — the safe guard twin of first`(
           {
             input: [z.schemeValue],
-            output: [z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             type: dedent`
           {
             <T>(xs: List<T> | unknown): T | false;
@@ -877,7 +889,8 @@ export default EnvCapability.define("scheme/srfi-1", {
         symbol.define`first-or: the head of xs, or default when xs is not a pair — the defaulted twin of first?`(
           {
             input: [z.schemeValue, z.schemeValue],
-            output: [z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             type: dedent`
           {
             <T, D>(xs: List<T> | unknown, default: D): T | D;
@@ -892,7 +905,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       "length+": symbol.define`length+: list length, or #f for a circular list (Floyd cycle detection)`(
         {
           input: [listAlike],
-          output: [z.union([z.exact, z.booleanFalse])],
+          output: [z.pipe(z.union([z.exact, z.booleanFalse]))],
+          effectful: false,
           type: dedent`
           {
             (xs: List<unknown>): number | false;
@@ -919,7 +933,8 @@ export default EnvCapability.define("scheme/srfi-1", {
         {
           input: [z.schemeNumber],
           inputRest: z.schemeNumber,
-          output: [listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             (count: number, start?: number, step?: number): List<number>;
@@ -945,7 +960,8 @@ export default EnvCapability.define("scheme/srfi-1", {
       range: symbol.define`range: arrival's [0, stop) integer list — exactly (iota stop)`(
         {
           input: [z.schemeNumber],
-          output: [listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             (stop: number): List<number>;
@@ -958,8 +974,9 @@ export default EnvCapability.define("scheme/srfi-1", {
       "delete-duplicates":
         symbol.define`delete-duplicates: order-preserving dedup by equal? or optional (elt= earlier later) (retires the hand-rolled O(n²) dedupe)`(
           {
-            input: [listAlike, z.lambda.optional()],
-            output: [listAlike],
+            input: [listAlike, z.lambda({}).optional()],
+            output: [z.pipe(listAlike)],
+            effectful: false,
             type: dedent`
           {
             <T>(xs: List<T>, eltEq?: (earlier: T, later: T) => unknown): List<T>;
@@ -983,9 +1000,10 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "filter-map": symbol.define`filter-map: map then drop the falsy results, in one pass the model can't mismatch`(
         {
-          input: [z.lambda, listAlike],
+          input: [z.lambda({}), listAlike],
           inputRest: listAlike,
-          output: [listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <T, B>(f: (x: T) => B | false | null, xs: List<T>): List<Exclude<B, false | null>>;
@@ -1001,9 +1019,10 @@ export default EnvCapability.define("scheme/srfi-1", {
       // own declared output is z.schemeNumber — match the verb we delegate to.
       count: symbol.define`count: how many element-tuples across the parallel lists satisfy pred`(
         {
-          input: [z.lambda, listAlike],
+          input: [z.lambda({}), listAlike],
           inputRest: listAlike,
-          output: [z.schemeNumber],
+          output: [z.pipe(z.schemeNumber)],
+          effectful: false,
           type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): number;
@@ -1018,9 +1037,10 @@ export default EnvCapability.define("scheme/srfi-1", {
       // Output z.schemeValue, as concatenate: the appended results may embed an improper tail.
       "append-map": symbol.define`append-map: map then append the result lists`(
         {
-          input: [z.lambda, listAlike],
+          input: [z.lambda({}), listAlike],
           inputRest: listAlike,
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, B>(f: (x: T) => List<B>, xs: List<T>): List<B>;
@@ -1039,7 +1059,7 @@ export default EnvCapability.define("scheme/srfi-1", {
       // '()-returning pred propagates '() (R7RS-truthy), not #t.
       "%any-null?":
         symbol.define`%any-null?: #t iff any of the parallel lists is exhausted (private helper for %some/%any/%every/%every-value)`(
-          { input: [listAlike], output: [z.boolean] },
+          { input: [listAlike], output: [z.pipe(z.boolean)], effectful: false },
           `(lambda (lst)
          (let loop ((lst lst))
            (if (null? lst)
@@ -1051,7 +1071,7 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "%some":
         symbol.define`%some: #t iff fn holds for some element-tuple of the parallel lists (private helper for any?, aliased as some)`(
-          { input: [z.lambda, listAlike], output: [z.boolean] },
+          { input: [z.lambda({}), listAlike], output: [z.pipe(z.boolean)], effectful: false },
           `(lambda (fn lists)
          (let loop ((lists lists))
            (if (or (null? lists) (%any-null? lists))
@@ -1064,9 +1084,10 @@ export default EnvCapability.define("scheme/srfi-1", {
       "any?":
         symbol.define`any?: #t iff pred holds for some element-tuple across the parallel lists (HONEST boolean predicate — SRFI-1's own \`any\` returns the predicate's truthy RESULT instead; see bare \`any\`)`(
           {
-            input: [z.lambda, listAlike],
+            input: [z.lambda({}), listAlike],
             inputRest: listAlike,
-            output: [z.boolean],
+            output: [z.pipe(z.boolean)],
+            effectful: false,
             type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): boolean;
@@ -1084,7 +1105,7 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "%any":
         symbol.define`%any: first truthy predicate RESULT across the parallel lists, or #f (private helper for any)`(
-          { input: [z.lambda, listAlike], output: [z.schemeValue] },
+          { input: [z.lambda({}), listAlike], output: [z.pipe(z.schemeValue)], effectful: false },
           `(lambda (fn lists)
          (let loop ((lists lists))
            (if (or (null? lists) (%any-null? lists))
@@ -1097,9 +1118,10 @@ export default EnvCapability.define("scheme/srfi-1", {
       // element, not a collapsed #t), or #f. See any?/some for the honest boolean twin.
       any: symbol.define`any: SRFI-1's \`any\` — the first truthy predicate RESULT across the parallel lists (not the element!), or #f; R7RS truthiness means a '()-returning predicate yields '() itself (see any? / some for the honest boolean)`(
         {
-          input: [z.lambda, listAlike],
+          input: [z.lambda({}), listAlike],
           inputRest: listAlike,
-          output: [z.schemeValue],
+          output: [z.pipe(z.schemeValue)],
+          effectful: false,
           type: dedent`
           {
             <T, R>(p: (x: T) => R, xs: List<T>): R | false;
@@ -1114,7 +1136,7 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "%every":
         symbol.define`%every: #t iff fn holds for every element-tuple of the parallel lists (private helper for every?)`(
-          { input: [z.lambda, listAlike], output: [z.boolean] },
+          { input: [z.lambda({}), listAlike], output: [z.pipe(z.boolean)], effectful: false },
           `(lambda (fn lists)
          (let loop ((lists lists))
            (if (or (null? lists) (%any-null? lists))
@@ -1127,9 +1149,10 @@ export default EnvCapability.define("scheme/srfi-1", {
       "every?":
         symbol.define`every?: #t iff pred holds for every element-tuple across the parallel lists (HONEST boolean predicate; vacuously #t on empty — SRFI-1's own \`every\` returns the LAST predicate's RESULT instead; see bare \`every\`)`(
           {
-            input: [z.lambda, listAlike],
+            input: [z.lambda({}), listAlike],
             inputRest: listAlike,
-            output: [z.boolean],
+            output: [z.pipe(z.boolean)],
+            effectful: false,
             type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): boolean;
@@ -1144,7 +1167,7 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "%every-value":
         symbol.define`%every-value: the LAST predicate RESULT if every element-tuple is truthy, #t on the empty list, #f on the first falsy result (private helper for every)`(
-          { input: [z.lambda, listAlike], output: [z.schemeValue] },
+          { input: [z.lambda({}), listAlike], output: [z.pipe(z.schemeValue)], effectful: false },
           `(lambda (fn lists)
          (let loop ((lists lists) (last #t))
            (if (or (null? lists) (%any-null? lists))
@@ -1162,9 +1185,10 @@ export default EnvCapability.define("scheme/srfi-1", {
       every:
         symbol.define`every: SRFI-1's \`every\` — the LAST predicate RESULT if every element-tuple across the parallel lists is truthy, #t on the empty list, #f on the first falsy result (see every? for the honest boolean)`(
           {
-            input: [z.lambda, listAlike],
+            input: [z.lambda({}), listAlike],
             inputRest: listAlike,
-            output: [z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             type: dedent`
           {
             <T, R>(p: (x: T) => R, xs: List<T>): R | boolean;
@@ -1186,7 +1210,8 @@ export default EnvCapability.define("scheme/srfi-1", {
         {
           input: [],
           inputRest: listAlike,
-          output: [listAlike],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <A>(as: List<A>): List<List<A>>;
@@ -1204,9 +1229,10 @@ export default EnvCapability.define("scheme/srfi-1", {
 
       "list-index": symbol.define`list-index: index of the first element-tuple satisfying pred, or #f`(
         {
-          input: [z.lambda, listAlike],
+          input: [z.lambda({}), listAlike],
           inputRest: listAlike,
-          output: [z.union([z.exact, z.booleanFalse])],
+          output: [z.pipe(z.union([z.exact, z.booleanFalse]))],
+          effectful: false,
           type: dedent`
           {
             <T>(p: (x: T) => unknown, xs: List<T>): number | false;
@@ -1225,8 +1251,9 @@ export default EnvCapability.define("scheme/srfi-1", {
       // (head . next) or #f to stop), preserved 1:1.
       unfold: symbol.define`unfold: build a list by iterating fn from init; fn returns (head . next) or #f to stop`(
         {
-          input: [z.lambda, z.schemeValue],
-          output: [listAlike],
+          input: [z.lambda({}), z.schemeValue],
+          output: [z.pipe(listAlike)],
+          effectful: false,
           type: dedent`
           {
             <S, T>(f: (state: S) => [T, S] | false | null, init: S): List<T>;

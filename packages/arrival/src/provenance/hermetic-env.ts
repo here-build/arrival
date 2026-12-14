@@ -29,9 +29,9 @@ import type { RunContext, RunEmission } from "../run/RunContext.js";
 
 /** Bake seam for basePack `symbol.define` / `defineSyntax` — `execInFrame`, same
  *  internal path as generator-exec's capability bake (no public-exec bootstrap gate). */
-const replayEvalScheme: EvalSchemeInto = (env, source) => {
+const replayEvalScheme: EvalSchemeInto = (env, source, forms) => {
   invariant(isAmbientRuntime(env), "hermeticEnv: expected a concrete AmbientRuntime");
-  return execInFrame(source, env);
+  return execInFrame((forms as readonly import("../values/types.js").SchemeValue[] | undefined) ?? source, env);
 };
 
 /** Bake seam for basePack `.spec.prelude` via assembleRun's per-run pass. */

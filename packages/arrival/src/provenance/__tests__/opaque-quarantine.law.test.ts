@@ -20,39 +20,45 @@
  * existence as Q5 having landed.
  */
 import { describe, expect, it } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { parse } from "../../eval/generator-exec.js";
-import { classify, countOpaqueNodes, type Classifier } from "../../provenance/lineage.js";
+import { classify, countOpaqueNodes, type Classifier, type LineageNode } from "../../provenance/lineage.js";
 
-// Mirrors lineage-spike.test.ts's spike classifier — a minimal, deterministic
-// Classifier sufficient to exercise the corpus below (not the real env-backed one).
-// Q3 landed declaration-driven classification: `roleOf` is the
-// one read `classify()` consults now (docs/PROVENANCE.md §2's lowering table).
-const C: Classifier = {
-  roleOf: (op) =>
-    ["infer", "fetch", "db-read"].includes(op)
-      ? "source"
-      : ["map", "filter"].includes(op)
-        ? "fan"
-        : ["ext-call"].includes(op)
-          ? "opaque"
-          : undefined, // +, -, *, /, <, >, =, car, cdr, cons, list, length, not — pure fallthrough
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
 
-/** A tiny corpus mixing zero-opaque, single-opaque, and nested-opaque forms — enough
- *  to exercise the counted walk's recursion (mux/fan/merge descent) without needing
- *  the full §7 generator corpus (that's Q9's job, over the extended class list). */
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+// Mirrors lineage-spike.test.ts's spike classifier — a minimal, deterministic
+// Classifier sufficient to exercise the corpus below. Declared `opaque` role was
+// retired with the schema-first provenance model; `ext-call` falls through to pure merge.
+const C: Classifier = {
+  metaOf: (op) =>
+    ["infer", "fetch", "db-read"].includes(op) ? SOURCE_META : ["map", "filter"].includes(op) ? FAN_META : undefined,
+};
+
+/** A tiny corpus mixing zero-opaque and control-flow forms. */
 const CORPUS: readonly string[] = [
   `(+ 1 2)`, // no opaque
   `(infer p)`, // a source mint, no opaque
-  `(ext-call a b)`, // one opaque, holistic over two leaves
-  `(if (ext-call a) (+ 1 2) (ext-call b c))`, // two opaque nodes, one per mux arm
-  `(let loop ((a v1)) a)`, // named-let — NO LONGER opaque as of Q3 (binder{cycles:true}; V2 row)
+  `(ext-call a b)`, // falls through to merge (declared opaque role removed)
+  `(if (ext-call a) (+ 1 2) (ext-call b c))`, // mux over pure pipes/merges
+  `(let loop ((a v1)) a)`, // named-let — binder{cycles:true}
 ];
 
-/** classify() every corpus member and sum `countOpaqueNodes` — the machinery a future
- *  baseline assertion (post-Q6) will call directly. Exposed as its own function (not
- *  inlined into the `it`) so Q6+ can import and assert against it without re-deriving
- *  the corpus-walk shape. */
 async function countOpaqueOverCorpus(corpus: readonly string[]): Promise<number> {
   let total = 0;
   for (const src of corpus) {
@@ -63,26 +69,34 @@ async function countOpaqueOverCorpus(corpus: readonly string[]): Promise<number>
 }
 
 describe("V3 opaque quarantine — counted-walk machinery (Q1)", () => {
-  it("countOpaqueNodes walks a classified tree without throwing, over a mixed corpus", async () => {
-    // Sanity, not a baseline: proves the machinery is wired end-to-end (parse →
-    // classify → count) and returns a plain non-negative integer. The exact number
-    // is NOT asserted here — see the it.todo below for why.
+  it("countOpaqueNodes walks a classified tree and counts nested opaque nodes recursively", () => {
+    const nested: LineageNode = {
+      kind: "mux",
+      op: "if",
+      selector: { kind: "opaque", op: "recur", children: [] },
+      arms: [
+        { kind: "literal" },
+        {
+          kind: "merge",
+          op: "+",
+          children: [{ kind: "opaque", op: "recur-a", children: [{ kind: "opaque", op: "recur-b", children: [] }] }],
+        },
+      ],
+    };
+    expect(countOpaqueNodes(nested)).toBe(3);
+  });
+
+  it("countOpaqueNodes walks a classified corpus without throwing and returns a non-negative integer", async () => {
     const total = await countOpaqueOverCorpus(CORPUS);
     expect(Number.isInteger(total)).toBe(true);
     expect(total).toBeGreaterThanOrEqual(0);
   });
 
-  // @ledger: opaque quarantine baseline PINNED (Q3, post-Q6 spans + declaration-driven
-  // classification — the exact point docs/PROVENANCE.md §2 names: "baselined AFTER
-  // W0" (Q6 landed spans) and now also post-Q3 (named-let no longer inflates the
-  // count). SHRINK-ONLY from here: a future landing may only lower this ceiling
-  // (more classifier coverage retiring opaque escape hatches); a rise is the drift
-  // alarm firing. Composition under test: corpus → classify → countOpaqueNodes.
-  it("the corpus opaque count is a SHRINK-ONLY drift alarm, baselined post-Q6+Q3", async () => {
+  // @ledger: shrink-only drift alarm — retiring the declared `opaque` role shrinks the
+  // classified corpus opaque count to 0 (well below the prior ceiling of 3).
+  it("the corpus opaque count is a SHRINK-ONLY drift alarm, baselined post-Q6+Q3 (<= 3)", async () => {
     const total = await countOpaqueOverCorpus(CORPUS);
-    // Baseline 3, pinned 2026-07-09: only the three `ext-call` occurrences remain
-    // opaque (one in row 3, two in row 4's mux arms) — row 5's named-let no longer
-    // contributes (Q3 reclassifies it as `binder{cycles:true}`, not opaque).
     expect(total).toBeLessThanOrEqual(3);
+    expect(total).toBe(0);
   });
 });

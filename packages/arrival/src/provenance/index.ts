@@ -63,15 +63,27 @@ export { baseNamePredicate } from "./base-names.js";
 export { hermeticApply, type HermeticApplyOptions } from "./gamma.js";
 
 // Cross-package reads from arrival-provenance `/analysis` (lineage engine stays core).
-export { classify, fieldResolve, type LineageNode, type Bindings, type Classifier } from "./lineage.js";
+export {
+  classify,
+  countCone,
+  countOpaqueNodes,
+  fieldCone,
+  fieldResolve,
+  fullCone,
+  isCallableEffectful,
+  isEffectfulExpr,
+  validateCallbackEffects,
+  type LineageNode,
+  type Bindings,
+  type Classifier,
+} from "./lineage.js";
 export { slotsOf, type AutoBindings } from "./lineage-auto-bindings.js";
 export { parseProgram, type ParsedProgram } from "../eval/exec-phases.js";
 export { flushEmission, type ClosureSite, type RecordCoordinate } from "../eval/provenance-hooks.js";
 export type { RunEmission } from "../run/RunContext.js";
+export { ReplayDivergenceError, ReplayRaise, ReplayScopeError, SnapshotError, EpochRefusalError } from "../errors.js";
 export {
   FrozenMints,
-  ReplayDivergenceError,
-  ReplayScopeError,
   defaultWireframeBuildOptions,
   replayBetweenRecords,
   replayGraphEgress,
@@ -90,7 +102,6 @@ export { revolvePlan, type RevolveSchedule } from "./revolve.js";
 export {
   EventSourcedSession,
   restoreSession,
-  SnapshotError,
   snapshotSession,
   type SerializedLambda,
   type SessionEventLog,
@@ -106,14 +117,17 @@ export {
   type SigmaMintEntry,
   type SigmaPlaybackEntry,
   type SigmaRunCacheOptions,
+  type SigmaStoreSnapshot,
 } from "./store/sigma.js";
 export { foldRegionStream, type RegionFoldState } from "./store/fold.js";
 export {
   coordinatePrecedes,
   coordinatesAreConcurrent,
+  recordIdKey,
   stripBranchTrackSegments,
   type OrdinalPath,
   type RecordId,
   type RegionId,
 } from "./store/ids.js";
 export type { CrossingLifecycleEvent, MintRecord, ProvenanceRecord } from "./store/records.js";
+export { burst, MemoryEffectLog } from "../run/effect-log.js";

@@ -73,7 +73,8 @@ export const overridableCapability = EnvCapability.define("arrival/overridable",
         // recursive raw scheme data, not a marshaled JS shape).
         {
           input: [sz.dynamic, sz.dynamic, sz.dynamic],
-          output: [sz.dynamic],
+          output: [sz.pipe(sz.dynamic)],
+          effectful: false,
           type: "(name: symbol, type: string|list, default: any): any",
         },
         function (nameSym, typeTag, defaultVal) {

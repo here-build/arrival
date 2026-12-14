@@ -110,7 +110,7 @@ function makeRendezvousCap(parties: number, log: string[]) {
   return EnvCapability.define(`test/wave5-barrier-${parties}-${++capSeq}`, {
     symbols: (symbol, z) => ({
       barrier: symbol.rosetta`barrier: waits until all concurrent parties enter`(
-        { input: [z.string], output: [z.string], provenance: "source" },
+        { input: [z.string], output: [z.string] },
         async function (this: CallCtx, label: string) {
           log.push(`${label}-enter`);
           entered += 1;
@@ -127,7 +127,7 @@ function makeRendezvousCap(parties: number, log: string[]) {
         },
       ),
       step: symbol.rosetta`step: yields one microtask and records entry/exit order`(
-        { input: [z.string], output: [z.string], provenance: "source" },
+        { input: [z.string], output: [z.string] },
         async function (this: CallCtx, label: string) {
           log.push(`${label}-start`);
           await Promise.resolve();
@@ -225,7 +225,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
       const cap = EnvCapability.define(`test/wave5-sched-${name}`, {
         symbols: (symbol, z) => ({
           fetch: symbol.rosetta`fetch: scheduled source`(
-            { input: [z.string], output: [z.number], provenance: "source" },
+            { input: [z.string], output: [z.number] },
             async function (this: CallCtx, tag: string) {
               await scheduler.admit(tag);
               return VALUES[tag]!;
@@ -300,7 +300,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
     const cap1 = EnvCapability.define("test/wave5-resume-1", {
       symbols: (symbol, z) => ({
         "fetch-tag": symbol.rosetta`fetch-tag: pauses on pause-right after ok-left completes`(
-          { input: [z.string], output: [z.string], provenance: "source" },
+          { input: [z.string], output: [z.string] },
           async function (this: CallCtx, tag: string) {
             run1Log.push(tag);
             if (tag === "ok-left") {
@@ -332,7 +332,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
     const cap2 = EnvCapability.define("test/wave5-resume-2", {
       symbols: (symbol, z) => ({
         "fetch-tag": symbol.rosetta`fetch-tag: resumes live only on unrecorded branches`(
-          { input: [z.string], output: [z.string], provenance: "source" },
+          { input: [z.string], output: [z.string] },
           async function (this: CallCtx, tag: string) {
             run2Log.push(tag);
             return `val:${tag}`;
@@ -367,21 +367,21 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
     const cancelCap = EnvCapability.define("test/wave5-cancel", {
       symbols: (symbol, z) => ({
         hang: symbol.rosetta`hang: waits until cancelled by sibling abort`(
-          { input: [], output: [z.number], provenance: "source" },
+          { input: [], output: [z.number] },
           async function (this: CallCtx) {
             branch0ReadyResolve();
             return await new Promise<number>(() => {});
           },
         ),
         "mark-catch!": symbol.rosetta`mark-catch!: records catch execution`(
-          { input: [], output: [z.undefinedResult], provenance: "sink" },
+          { input: [], output: [] },
           function (this: CallCtx) {
             catchRan = true;
             return undefined;
           },
         ),
         "mark-finally!": symbol.rosetta`mark-finally!: records finally execution`(
-          { input: [], output: [z.undefinedResult], provenance: "sink" },
+          { input: [], output: [] },
           function (this: CallCtx) {
             finallyRan = true;
             finallyDoneResolve();
@@ -389,7 +389,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
           },
         ),
         boom: symbol.rosetta`boom: fails after sibling enters hang`(
-          { input: [], output: [z.number], provenance: "source" },
+          { input: [], output: [z.number] },
           async function (this: CallCtx) {
             await branch0Ready;
             throw new Error("sibling-boom");
@@ -419,7 +419,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
     const yieldCap = EnvCapability.define("test/wave5-fiber-exc", {
       symbols: (symbol, z) => ({
         "yield-turn": symbol.rosetta`yield-turn: awaits peer entry so sibling handlers overlap`(
-          { input: [z.string], output: [z.string], provenance: "source" },
+          { input: [z.string], output: [z.string] },
           async function (this: CallCtx, label: string) {
             await new Promise<void>((resolve) => {
               overlapWaiters.push(resolve);
@@ -457,8 +457,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
           "emit-path!": symbol.rosetta`emit-path!: deferred sink with resource path segments`(
             {
               input: [z.string],
-              output: [z.undefinedResult],
-              provenance: "sink",
+              output: [],
               effects: (p: string) => [p.split("/")],
             },
             async function (this: CallCtx, _p: string) {
@@ -466,14 +465,14 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
             },
           ),
           "hold-branch": symbol.rosetta`hold-branch: parks until sibling releases gate`(
-            { input: [], output: [z.boolean], provenance: "source" },
+            { input: [], output: [z.boolean] },
             async function (this: CallCtx) {
               await gate;
               return true;
             },
           ),
           "release-branch": symbol.rosetta`release-branch: opens gate after sibling finishes`(
-            { input: [], output: [z.boolean], provenance: "source" },
+            { input: [], output: [z.boolean] },
             function (this: CallCtx) {
               releaseGate();
               return true;
@@ -602,8 +601,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
           "e-path": symbol.rosetta`e-path: sink effect with resource path`(
             {
               input: [z.string],
-              output: [z.undefinedResult],
-              provenance: "sink",
+              output: [],
               effects: (k: string) => [["res", k]],
             },
             function (this: CallCtx, _k: string) {
@@ -611,21 +609,21 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
             },
           ),
           "hold-branch": symbol.rosetta`hold-branch: awaits sibling gate`(
-            { input: [], output: [z.boolean], provenance: "source" },
+            { input: [], output: [z.boolean] },
             async function (this: CallCtx) {
               await gate;
               return true;
             },
           ),
           "release-branch": symbol.rosetta`release-branch: opens sibling gate`(
-            { input: [], output: [z.boolean], provenance: "source" },
+            { input: [], output: [z.boolean] },
             function (this: CallCtx) {
               releaseGate();
               return true;
             },
           ),
           "read-cell": symbol.rosetta`read-cell: records read coordinate`(
-            { input: [z.string], output: [z.string], provenance: "source" },
+            { input: [z.string], output: [z.string] },
             function (this: CallCtx, key: string) {
               tracker?.record(serializeResourcePath(["cell", key]), this.crossingCoordinate);
               return `r:${key}`;
@@ -634,8 +632,7 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
           "write-cell!": symbol.rosetta`write-cell!: deferred sink writing cell path`(
             {
               input: [z.string],
-              output: [z.undefinedResult],
-              provenance: "sink",
+              output: [],
               effects: (k: string) => [["cell", k]],
             },
             async function (this: CallCtx, _key: string) {

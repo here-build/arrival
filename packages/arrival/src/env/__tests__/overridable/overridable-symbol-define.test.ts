@@ -33,7 +33,7 @@ import { exec, execState, type ExecOptions, execInFrame } from "../../../eval/ge
 import { LexicalScope } from "../../../eval/LexicalScope.js";
 import { AString } from "../../../values/primitives/AString.js";
 import { buildVocabulary } from "../../vocabulary.js";
-import { DefineForwardReferenceError, DefineLocalityError, ProvenanceRoleShapeError } from "../../../errors.js";
+import { DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
 import { overridableCapability } from "../../overridable/overridable.js";
 import type { AEntity, DefineSyntaxSymbolDef } from "../../../common/symbols/_bake.js";
 import type { SymbolDeclaration } from "../../../common/capability.js";
@@ -85,13 +85,12 @@ describe("arrival/overridable — the §2.1 bake FV law is out of scope for defi
     await expect(buildVocabulary([overridableCapability], { params: {} }, evalScheme)).resolves.not.toThrow();
   });
 
-  it("never throws DefineLocalityError/DefineForwardReferenceError/ProvenanceRoleShapeError", async () => {
+  it("never throws DefineLocalityError/DefineForwardReferenceError", async () => {
     try {
       await buildVocabulary([overridableCapability], { params: {} }, evalScheme);
     } catch (error) {
       expect(error).not.toBeInstanceOf(DefineLocalityError);
       expect(error).not.toBeInstanceOf(DefineForwardReferenceError);
-      expect(error).not.toBeInstanceOf(ProvenanceRoleShapeError);
       throw error; // any OTHER failure is a real regression — surface it
     }
   });

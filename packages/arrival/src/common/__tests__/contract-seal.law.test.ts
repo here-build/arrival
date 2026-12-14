@@ -9,16 +9,16 @@
  * contract AFTER every bake gate ran, making introspection lie.
  *
  * Production = instantiation: `ANativeProcedure` / `ARosettaProcedure` ctors
- * freeze the contract object. The declaration-site channels
- * (`withContractFields` / `withCallbackRoles`) keep their chainable API but
- * RE-MINT: a new instance around the same impl, with a new frozen contract —
- * never a mutation. Their key/vocabulary whitelists are enforced at runtime,
+ * freeze the contract object. The declaration-site channel
+ * (`withContractFields`) keeps its chainable API but
+ * RE-MINTS: a new instance around the same impl, with a new frozen contract —
+ * never a mutation. Its key whitelist is enforced at runtime,
  * not just in types.
  */
 import { describe, it, expect } from "vitest";
 import * as z from "../scheme-zod/index.js";
 import * as symbol from "../../common/symbols/index.js";
-import { withContractFields, withCallbackRoles } from "./../symbols/_bake.js";
+import { withContractFields } from "./../symbols/_bake.js";
 import { ContractSealError } from "../../errors.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
@@ -52,25 +52,17 @@ describe("contract seal (audit B3)", () => {
   it("N-SEAL-CHANNEL — withContractFields refuses keys outside the declaration whitelist", () => {
     const value = symbol.tagless`seal-ch: doc`;
     expect(() => withContractFields(value, { queries: () => [["d"]] } as never)).toThrow(ContractSealError);
-    expect(() => withContractFields(value, { provenance: "sink" } as never)).toThrow(ContractSealError);
+    expect(() => withContractFields(value, { effectful: false } as never)).toThrow(ContractSealError);
     expect(() => withContractFields(value, { cacheClass: "view" } as never)).toThrow(ContractSealError);
-  });
-
-  it("N-SEAL-CHANNEL-ROLES — withCallbackRoles refuses out-of-vocabulary roles", () => {
-    const value = symbol.tagless`seal-rv: doc`;
-    expect(() => withCallbackRoles(value, ["definitely-not-a-role"] as never)).toThrow(ContractSealError);
   });
 
   it("P-SEAL-CHANNEL — the declaration chain re-mints; the base instance never mutates", () => {
     const base = symbol.tagless`seal-p: doc`;
-    const stamped = withCallbackRoles(withContractFields(base, { type: "(x: T) => T" }), ["accumulator"]);
+    const stamped = withContractFields(base, { type: "(x: T) => T" });
 
     expect((base.contract as { type?: string }).type).toBeUndefined();
-    expect(base.callbackRoles).toBeUndefined();
 
     expect((stamped.contract as { type?: string }).type).toBe("(x: T) => T");
-    expect(stamped.callbackRoles).toEqual(["accumulator"]);
-    expect((stamped.contract as { callbackRoles?: readonly string[] }).callbackRoles).toEqual(["accumulator"]);
     expect(Object.isFrozen(stamped.contract)).toBe(true);
 
     // the impl travels: the re-mint is the same dispatchable value

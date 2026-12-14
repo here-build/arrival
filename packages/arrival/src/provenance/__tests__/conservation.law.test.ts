@@ -474,12 +474,12 @@ describe("mint-at-edge — ids appear only at declared crossings", () => {
     );
   });
 
-  it("a `pure: true` rosetta NEVER mints, even under a live invocation ctx (the seal-laundering guard)", async () => {
-    // Mirrors capability-rosetta-symbol.test.ts's "pure: true FORWARDS input provenance
-    // even WITH a ctx invocation" — restated here as the F2 mint-at-edge law's own row.
+  it("a pure pipe rosetta (`z.pipe` + `effectful: false`) NEVER mints, even under a live invocation ctx (the seal-laundering guard)", async () => {
+    // Mirrors capability-rosetta-symbol.test.ts's "pure pipe (`z.pipe` + `effectful: false`)
+    // FORWARDS input provenance even WITH a ctx invocation" — restated here as the F2 mint-at-edge law's own row.
     const verb = await wireRosetta((symbol, z) =>
       symbol.rosetta`echo: identity string`(
-        { input: [z.string], output: [z.string], provenance: "pipe" },
+        { input: [z.string], output: [z.pipe(z.string)], effectful: false },
         function (this: CallCtx, s: string) {
           return s;
         },

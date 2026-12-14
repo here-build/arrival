@@ -26,17 +26,12 @@
 import * as z from "../scheme-zod/index.js";
 import { type ANativeProcedure, type NativeSymbolDef } from "../../values/primitives/ANativeProcedure.js";
 import type { SchemeValue } from "../../values/types.js";
+import type { AVoid } from "../../values/primitives/AVoid.js";
 import { type RunContext } from "../../run/RunContext.js";
 import { type CallCtx } from "../../run/CallCtx.js";
 import { Macro } from "../../eval/Macro.js";
 import { ZodType, ZodUnion } from "zod";
-import {
-  CacheClassShapeError,
-  ContractSealError,
-  ContractSlotKindError,
-  KeywordPairingError,
-  ProvenanceRoleShapeError,
-} from "../../errors.js";
+import { CacheClassShapeError, ContractSealError, ContractSlotKindError, KeywordPairingError } from "../../errors.js";
 // TYPE-ONLY (erased — no runtime edge into capability.ts): Activation for dynamic metadata.
 import type { Activation } from "../capability.js";
 // TYPE-ONLY, one-directional (`common/symbols` → `emit`): compiler rule surface a Contract may carry.
@@ -96,9 +91,13 @@ type SpecInferReturn<S extends VectorSpec, F extends Face> = S extends readonly 
     ? ProjectReturnFace<S, F>
     : never;
 
-export type DecodedReturn<O extends VectorSpec, F extends Face = "js"> = O extends readonly [z.ZodTypeAny]
-  ? SpecInferReturn<O, F>[0]
-  : SpecInferReturn<O, F>;
+export type DecodedReturn<O extends VectorSpec, F extends Face = "js"> = O extends readonly []
+  ? F extends "scheme"
+    ? AVoid | void
+    : void
+  : O extends readonly [z.ZodTypeAny]
+    ? SpecInferReturn<O, F>[0]
+    : SpecInferReturn<O, F>;
 
 // ── 1.5 Metadata — per-field static-or-dynamic (read channel: ./metadata.js) ─
 
@@ -142,27 +141,32 @@ export type DecodedArgsWithRest<
       [{ [K in keyof Rest]: ProjectFace<Rest[K] & z.ZodTypeAny, F> }]
     : DecodedArgs<I, F>;
 
-/** Declared-role vocabulary (P7: data in string key space; class/def is representation authority).
- *  `pipe`/`fan`/`source` are declaration defaults; `sink`/`transparent`/`loop`/`opaque` are
- *  graph-layer targets (lineage node kinds exist; union stays full so `Contract.provenance`
- *  stays stable as roles go live). */
-export type ProvenanceRole = "pipe" | "fan" | "source" | "sink" | "transparent" | "loop" | "opaque";
+export type OutputOrigin = "all-pipe" | "all-source" | "mixed" | "void";
 
-/** Cache-class vocabulary — explicit declaration, never derived from lineage role. See `Contract.cacheClass`. */
+/** Derived provenance & callable summary stamped onto baked procedures (`_bake.ts` →
+ *  `ANativeProcedure.provenanceMeta` / `ARosettaProcedure.provenanceMeta`). Computed once
+ *  at bake from `(kind, contract.effectful, inSchema, outSchema)` — never a hand-authored enum. */
+export interface SymbolProvenanceMeta {
+  readonly effectful: boolean;
+  readonly outputOrigin: OutputOrigin;
+  /** True iff crossing (`rosetta`) + void output (`output: []`) + `effectful !== false`. */
+  readonly sink: boolean;
+  readonly callables: readonly z.CallableSlotMeta[];
+  readonly parallelizing: boolean;
+  readonly outOfTime: boolean;
+}
+
+export const PURE_PIPE_META: SymbolProvenanceMeta = Object.freeze({
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: Object.freeze([]),
+  parallelizing: false,
+  outOfTime: false,
+});
+
+/** Cache-class vocabulary — explicit declaration, never derived from lineage. See `Contract.cacheClass`. */
 export type CacheClass = "view" | "pure";
-
-/** Per-z.lambda-arm dual of `ProvenanceRole` (host role). Shape extracts where it decides;
- *  `Contract.callbackRoles` declares where underdetermined (`extractCallbackRoles`):
- *  - `element-transformer` — return BECOMES the element (map). Parallel track composition.
- *  - `control` — boolean/ordering (filter pred, sort less?, member/assoc compare). One merged role.
- *  - `effect` — void under sink-ish hosts (for-each). Terminal — no egress.
- *  - `accumulator` — fold acc arm. DECLARES THE ACC CHAIN: `egress(Tᵢ) → ingress(Tᵢ₊₁)`, the
- *    ONLY sanctioned inter-track edge (track-separation law's one exception). */
-export type CallbackRole = "element-transformer" | "control" | "effect" | "accumulator";
-
-/** Per-arm roles in LAMBDA order (k-th entry = k-th lambda arm, NOT k-th input position).
- *  `undefined` = underdetermined-and-undeclared — honest hole, never a guessed default. */
-export type CallbackRoles = readonly (CallbackRole | undefined)[];
 
 export interface Contract<I extends VectorSpec, O extends VectorSpec, Rest extends RestSpec = undefined> {
   input: I;
@@ -174,23 +178,17 @@ export interface Contract<I extends VectorSpec, O extends VectorSpec, Rest exten
    *  zod membrane schemas. Author assertion, not derived; inert outside harvest —
    *  `signatureOf` prefers it over computing from `in`/`out`. Absent ⇒ zod-derived. */
   readonly type?: string;
-  /** Declared provenance role. `undefined` ⇒ kind default: native/sequence/tagless/
-   *  taglessGuard → `"pipe"`; rosetta → `"source"`. Resolved role lands on the baked def;
-   *  capability.ts stamps `provenanceRole` on the bound callable for the lineage classifier
-   *  (`env.get(op)` — never a duck-read). Shape checks: `assertProvenanceRoleShape`. */
-  readonly provenance?: ProvenanceRole;
+  /** Side-effect declaration (default `true` — conservative/fail-safe: every verb is
+   *  treated as effectful unless explicitly marked `effectful: false`).
+   *  - `rosetta` + `output: []` + `effectful !== false` ⇒ deferred sink (gather-then-burst).
+   *  - `effectful: false` + `output: []` ⇒ pure void (e.g. `for-each`, NOT skipped in gather). */
+  readonly effectful?: boolean;
   /** Explicit cache class — declaration, never derived from lineage. docs/execution.md §MODE-LAW:
    *  - "view": cacheable across runs; demands serializable contract (`assertCacheClassShape`).
    *  - "pure": regenerateable from decoded args; recovery = re-call; never persisted; no shape gate.
    *  - absent: regenerateable (safe default).
-   *  Orthogonal to lineage: this is the cache axis; `provenance` is the lineage axis.
-   *  NAMING HAZARD: this `pure` is a cache class on a source — not a lineage "pipe" synonym. */
+   *  Orthogonal to provenance: this is the cache axis. */
   readonly cacheClass?: CacheClass;
-  /** Per z.lambda arm in LAMBDA ORDER — override where shape underdetermines (`z.lambda`
-   *  carries no return shape). `extractCallbackRoles`: void-family host ⇒ every arm `effect`
-   *  (contradiction throws); fan + value egress ⇒ default `element-transformer` (overridable);
-   *  underdetermined+undeclared ⇒ `undefined`. Shorter than arm count OK; longer throws. */
-  readonly callbackRoles?: readonly CallbackRole[];
   /** Assembly-time-only: binds into `Vocabulary.preludeOnly`; overlay only on the
    *  discarded per-run prelude frame (`assembleRun`). Unbound from user code.
    *  Closures minted during prelude keep lexical captures. */
@@ -274,19 +272,12 @@ export type CrossingContract<I extends VectorSpec, O extends VectorSpec, Rest ex
    * CQS check passes and BEFORE impl (self-door impossible — check never sees this E).
    */
   readonly effects?: ResourcePathFn;
-} & // sink ∧ queries ban (ruling 2026-08-13): under gather a sink's impl is SKIPPED — a declared
-  // Q would journal a read for a body that never ran. sink+effects stays legal (a sink IS an
-  // effect). Runtime twin: ResourcePathRoleConflictError at bake.
-  (| { readonly provenance: "sink"; readonly queries?: never }
-    | { readonly provenance?: Exclude<ProvenanceRole, "sink"> }
-  ) &
+} & // sink (void ∧ effectful) ∧ queries ban (ruling 2026-08-13): under gather a sink's impl
+  // is SKIPPED — a declared Q would journal a read for a body that never ran.
+  (O extends readonly [] ? { readonly effectful: false } | { readonly queries?: never } : unknown) &
   // effects-only-return ban (ruling 2026-08-13): the return of an effectful verb is licensed
-  // by its Q half — upsert-with-return is the hybrid shape. Effects-only must be void-family.
-  // Runtime twin: ResourcePathRoleConflictError("effects-only-return") at bake.
-  (| { readonly effects?: undefined }
-    | { readonly queries: ResourcePathFn }
-    | { readonly output: readonly (typeof z.undefinedResult)[] }
-  ) &
+  // by its Q half — upsert-with-return is the hybrid shape. Effects-only must be void (`[]`).
+  (O extends readonly [] ? unknown : { readonly effects?: undefined } | { readonly queries: ResourcePathFn }) &
   (HasBrand<I, z.ContourOnly<unknown>> extends true ? { input: ContractKindMismatch<ContourMsgIn> } : unknown) &
   (HasBrand<Rest, z.ContourOnly<unknown>> extends true
     ? { inputRest: ContractKindMismatch<ContourMsgRest> }
@@ -308,26 +299,6 @@ export type ContourContract<I extends VectorSpec, O extends VectorSpec, Rest ext
     ? { inputRest: ContractKindMismatch<CrossingMsgRest> }
     : unknown) &
   (HasBrand<O, z.CrossingOnly<unknown>> extends true ? { output: ContractKindMismatch<CrossingMsgOut> } : unknown);
-
-/** @deprecated Prefer CrossingContract on the contract param; factories return the procedure. */
-export type CrossingResult<I extends VectorSpec, O extends VectorSpec, Rest extends RestSpec, Real> =
-  HasBrand<I, z.ContourOnly<unknown>> extends true
-    ? ContractKindMismatch<ContourMsgIn>
-    : HasBrand<Rest, z.ContourOnly<unknown>> extends true
-      ? ContractKindMismatch<ContourMsgRest>
-      : HasBrand<O, z.ContourOnly<unknown>> extends true
-        ? ContractKindMismatch<ContourMsgOut>
-        : Real;
-
-/** @deprecated Prefer ContourContract on the contract param; factories return the procedure. */
-export type ContourResult<I extends VectorSpec, O extends VectorSpec, Rest extends RestSpec, Real> =
-  HasBrand<I, z.CrossingOnly<unknown>> extends true
-    ? ContractKindMismatch<CrossingMsgIn>
-    : HasBrand<Rest, z.CrossingOnly<unknown>> extends true
-      ? ContractKindMismatch<CrossingMsgRest>
-      : HasBrand<O, z.CrossingOnly<unknown>> extends true
-        ? ContractKindMismatch<CrossingMsgOut>
-        : Real;
 
 // CallCtx / makeCallCtx: import from run/CallCtx.ts — importing here would cycle
 // (ACallable → scheme-zod → _bake) and can leave z.instanceof class captures undefined.
@@ -360,13 +331,10 @@ export interface RosettaSymbolDef<
   /** Authored JS impl (decoded args → result). Harvest/inspection only — apply spine lives
    *  on ARosettaProcedure's `arrival/tagless-final/apply`. */
   readonly impl: AnyFn;
-  /** Resolved role (`contract.provenance ?? "source"`). `"pipe"` forwards; `"source"` mints. */
-  readonly provenance: ProvenanceRole;
+  readonly effectful: boolean;
+  readonly provenanceMeta: SymbolProvenanceMeta;
   /** Resolved cache class. Run-cache gates on this (docs/execution.md §CHOKEPOINT). Absent = regenerateable. */
   readonly cacheClass?: CacheClass;
-  readonly callbackRoles?: CallbackRoles;
-  /** Authored callback roles passed from contract before bake extraction. */
-  readonly declaredCallbackRoles?: readonly CallbackRole[];
   readonly queries?: ResourcePathFn;
   readonly effects?: ResourcePathFn;
   readonly type?: string;
@@ -388,13 +356,10 @@ export interface TaglessSymbolDef {
   readonly in: z.ZodTypeAny;
   readonly out: z.ZodTypeAny;
   readonly run: (...schemeArgs: readonly SchemeValue[]) => MaybePromise<SchemeValue>;
-  /** Always `"pipe"` — no Contract param, no author override channel. */
-  readonly provenance: ProvenanceRole;
+  readonly effectful: false;
+  readonly provenanceMeta: SymbolProvenanceMeta;
   /** Harvest signature (shapeless binder; HOF generics set this for List/vector overloads). */
   readonly type?: string;
-  /** Declared callback roles — shapeless `in`, so shape never extracts; `withCallbackRoles`
-   *  is the only channel (e.g. reduce's acc chain). */
-  readonly callbackRoles?: CallbackRoles;
   /** Declaration-site only (`withContractFields`); factory never sets. */
   readonly emit?: EmitRule;
   readonly narrows?: { readonly witness: string };
@@ -410,11 +375,10 @@ export interface TaglessGuardSymbolDef {
   readonly in: z.ZodTypeAny;
   readonly out: z.ZodTypeAny;
   readonly run: (...schemeArgs: readonly SchemeValue[]) => Promise<SchemeValue>;
-  /** Always `"pipe"`. */
-  readonly provenance: ProvenanceRole;
+  readonly effectful: false;
+  readonly provenanceMeta: SymbolProvenanceMeta;
   /** Harvest signature — type predicates set a TS type-guard form. */
   readonly type?: string;
-  readonly callbackRoles?: CallbackRoles;
   readonly emit?: EmitRule;
   /** Self-witnessing predicate idiom (`pair?` proves itself). */
   readonly narrows?: { readonly witness: string };
@@ -431,12 +395,9 @@ export interface SequenceSymbolDef {
   readonly out: z.ZodTypeAny;
   readonly run: (this: CallCtx, ...schemeArgs: readonly SchemeValue[]) => MaybePromise<SchemeValue>;
   readonly type?: string;
-  /** Resolved role (`contract.provenance ?? "pipe"`). */
-  readonly provenance: ProvenanceRole;
+  readonly effectful: boolean;
+  readonly provenanceMeta: SymbolProvenanceMeta;
   readonly cacheClass?: CacheClass;
-  readonly callbackRoles?: CallbackRoles;
-  /** Authored callback roles passed from contract before bake extraction. */
-  readonly declaredCallbackRoles?: readonly CallbackRole[];
   readonly emit?: EmitRule;
   readonly narrows?: { readonly witness: string };
   readonly refPolicy?: RefPolicy;
@@ -512,22 +473,18 @@ export interface DefineSymbolDef {
   /** Single-value return from authored (pre-normalization) output. Always true for constants.
    *  Stored because normalized `out` is not a raw VectorSpec for `isSingleOutput`. */
   readonly singleOut: boolean;
+  /** True when authored `output` is `[]` (void return — skip tuple decode). */
+  readonly voidOut: boolean;
   /** RHS expression source — not a whole `(define name …)` form. */
   readonly body: string;
-  /** Derived via fixpoint over the capability's define set: port-free ⇒ `"pipe"`;
-   *  port-reaching ⇒ `"opaque"`. Authored `provenance` is a drift door only (mismatch throws). */
-  readonly provenance: ProvenanceRole;
-  /** Authored role for drift check (procedure only). Never the resolved `provenance`. */
-  readonly declaredProvenance?: ProvenanceRole;
+  readonly effectful: boolean;
+  readonly provenanceMeta: SymbolProvenanceMeta;
   readonly type?: string;
   readonly preludeOnly?: boolean;
   readonly requiresConfig?: readonly (string | readonly string[])[];
   /** Per-call zod validation (default true) — same cost valve as rosetta. */
   readonly validate: boolean;
   readonly cacheClass?: CacheClass;
-  readonly callbackRoles?: CallbackRoles;
-  /** Authored callback roles passed from contract before bake extraction. */
-  readonly declaredCallbackRoles?: readonly CallbackRole[];
   /** Procedure defines only — optional hand-polish for CoreForm-compiled bodies. */
   readonly emit?: EmitRule;
   readonly narrows?: { readonly witness: string };
@@ -624,7 +581,7 @@ export function normalizeVector(spec: VectorSpec): VectorSchema {
 }
 
 /** Bare-tuple member vs single array-ish schema (`readonly`-aware). */
-function isSchemaTuple(spec: VectorSpec): spec is readonly z.ZodTypeAny[] {
+export function isSchemaTuple(spec: VectorSpec): spec is readonly z.ZodTypeAny[] {
   return Array.isArray(spec);
 }
 
@@ -645,18 +602,19 @@ export function isSingleOutput(output: VectorSpec): boolean {
   return Array.isArray(output) && output.length === 1;
 }
 
-// ── 3b. Drift alarm — declared provenance vs contract SHAPE ──────────────────
-// Shape catches CONTRADICTIONS, not LIES (a JS body that fans while declared pipe is
-// invisible). Two decidable cases only.
+/** Empty output vector `output: []` ⇒ impl returns void. */
+export function isVoidOutput(output: VectorSpec): boolean {
+  return Array.isArray(output) && output.length === 0;
+}
+
+// ── 3b. Derived provenance summary + axis shape gates ────────────────────────
 
 /** Top-level slots of a normalized VectorSchema: tuple items + optional rest, array
  *  element as 1-list, or undefined (kwargs object / bare). Local `_zod.def` copy —
  *  importing schema-to-ts would pull harvest into the bake layer. Exported for
  *  rosetta's z.dynamic-callable door. */
 export function topLevelSchemas(schema: z.ZodTypeAny): readonly z.ZodTypeAny[] | undefined {
-  const def = z.defOf(schema) as
-    | { type?: string; items?: readonly z.ZodTypeAny[]; rest?: z.ZodTypeAny | null; element?: z.ZodTypeAny }
-    | undefined;
+  const def = z.defOf(schema);
   if (def?.type === "tuple") {
     const items = def.items ?? [];
     return def.rest == null ? items : [...items, def.rest];
@@ -665,48 +623,30 @@ export function topLevelSchemas(schema: z.ZodTypeAny): readonly z.ZodTypeAny[] |
   return undefined;
 }
 
-/** Throws ProvenanceRoleShapeError when declared role contradicts shape. Bake-time only.
- *  1. `sink`/`transparent` claim no egress — real return schema contradicts.
- *  2. `fan` claims apply-across-elements — no `z.lambda` arm contradicts. */
-export function assertProvenanceRoleShape(
-  name: string,
-  role: ProvenanceRole,
+/** Derive the unified `SymbolProvenanceMeta` directly from contract fields and schemas. */
+export function deriveSymbolProvenanceMeta(
+  kind: ContractAxesKind,
+  effectful: boolean,
   inSchema: z.ZodTypeAny,
   outSchema: z.ZodTypeAny,
-): void {
-  if (role === "sink" || role === "transparent") {
-    const items = topLevelSchemas(outSchema);
-    // Void family: zero-item OR all-`undefinedResult` (docs/execution.md §CHOKEPOINT sink-void proof).
-    const hasEgress = items === undefined ? true : items.some((item) => z.lookupName(item) !== "undefinedResult");
-    if (hasEgress) {
-      throw new ProvenanceRoleShapeError(
-        name,
-        role,
-        role === "sink"
-          ? "a sink is a port with no egress wire, but this contract's output vector carries a real return value"
-          : "a transparent crossing neither mints nor stamps a returned value, but this contract's output vector carries one",
-      );
-    }
-  }
-  if (role === "fan") {
-    const items = topLevelSchemas(inSchema);
-    const hasLambda =
-      items === undefined ? z.lookupName(inSchema) === "lambda" : items.some((item) => z.lookupName(item) === "lambda");
-    if (!hasLambda) {
-      throw new ProvenanceRoleShapeError(
-        name,
-        role,
-        "a fan op applies a proc across elements, but this contract's input vector has no z.lambda arm to apply",
-      );
-    }
-  }
+): SymbolProvenanceMeta {
+  const output = z.analyzeOutputProvenance(outSchema);
+  const callables = z.extractCallableSlots(inSchema);
+  return {
+    effectful,
+    outputOrigin: output.origin,
+    sink: kind === "rosetta" && output.origin === "void" && effectful,
+    callables,
+    parallelizing: callables.some((c) => c.parallelizing),
+    outOfTime: callables.some((c) => c.outOfTime),
+  };
 }
 
 /** Cache-gate slots: topLevelSchemas + kwargs object fields + bare fallback. */
 function cacheGateSlots(schema: z.ZodTypeAny): readonly z.ZodTypeAny[] {
   const items = topLevelSchemas(schema);
   if (items !== undefined) return items;
-  const def = z.defOf(schema) as { type?: string; shape?: Record<string, z.ZodTypeAny> } | undefined;
+  const def = z.defOf(schema);
   if (def?.type === "object" && def.shape) return Object.values(def.shape);
   return [schema];
 }
@@ -722,20 +662,7 @@ function directChildSchemas(schema: object): readonly unknown[] {
   if (Array.isArray(collEl)) out.push(...collEl);
   else if (collEl !== undefined) out.push(collEl);
 
-  const def = z.defOf(schema) as
-    | {
-        innerType?: unknown;
-        element?: unknown;
-        items?: readonly unknown[];
-        rest?: unknown;
-        shape?: Record<string, unknown>;
-        keyType?: unknown;
-        valueType?: unknown;
-        options?: readonly unknown[];
-        in?: unknown;
-        out?: unknown;
-      }
-    | undefined;
+  const def = z.defOf(schema);
   if (!def) return out;
 
   out.push(def.innerType, def.element, def.rest, def.keyType, def.valueType, def.in, def.out);
@@ -884,159 +811,74 @@ export function assertResourcePathContractShape(
   }
 }
 
-/** Path-role conflict doors (rulings 2026-08-13; hoisted from rosetta.ts inline ifs —
- *  hermeticity audit E1, "six doors, one home"): named beside their axis-door siblings
- *  instead of anonymous ifs at the rosetta call site.
+/** Path-role conflict doors (rulings 2026-08-13):
  *  - sink ∧ queries: under gather a sink's impl is SKIPPED — a declared Q would journal a
  *    read for a body that never ran. sink+effects stays legal (a sink IS an effect).
  *  - effects-only-return: the return of an effectful verb is licensed by its Q half —
- *    upsert-with-return is the hybrid shape. Effects-only must be void-family. */
+ *    upsert-with-return is the hybrid shape. Effects-only must be void. */
 export function assertResourcePathRoles(
   name: string,
-  provenance: ProvenanceRole,
+  meta: SymbolProvenanceMeta,
   queries: ResourcePathFn | undefined,
   effects: ResourcePathFn | undefined,
-  outSchema: z.ZodTypeAny,
 ): void {
-  if (provenance === "sink" && queries !== undefined) {
+  if (meta.sink && queries !== undefined) {
     throw new ResourcePathRoleConflictError(name, "sink-queries");
   }
-  if (effects !== undefined && queries === undefined) {
-    const outItems = topLevelSchemas(outSchema);
-    const voidFamily = outItems !== undefined && outItems.every((item) => z.lookupName(item) === "undefinedResult");
-    if (!voidFamily) {
-      throw new ResourcePathRoleConflictError(name, "effects-only-return");
-    }
+  if (effects !== undefined && queries === undefined && meta.outputOrigin !== "void") {
+    throw new ResourcePathRoleConflictError(name, "effects-only-return");
   }
 }
 
-/** Per z.lambda arm: derive CallbackRole from shape; declared roles override underdetermined arms.
- *  - DECIDED: void-family host egress ⇒ every arm `effect` (contradiction throws).
- *  - DEFAULT: fan + value egress ⇒ `element-transformer` (overridable — filter is fan-shaped
- *    like map but pred is `control`; under-trigger, never guess).
- *  - NOT extracted: `control`/`accumulator` — arrive by declaration only (z.lambda has no
- *    return shape; host boolean egress is not a proxy).
- *  Longer-than-arm-count declaration throws. No lambda arms ⇒ undefined. */
-export function extractCallbackRoles(
-  name: string,
-  hostRole: ProvenanceRole,
-  inSchema: z.ZodTypeAny,
-  outSchema: z.ZodTypeAny,
-  declared: readonly CallbackRole[] | undefined,
-): CallbackRoles | undefined {
-  const inItems = topLevelSchemas(inSchema) ?? [];
-  // lookupName walks .optional() — z.lambda.optional() still counts.
-  const lambdaCount = inItems.filter((item) => z.lookupName(item) === "lambda").length;
-  if (declared !== undefined && declared.length > lambdaCount) {
-    throw new ProvenanceRoleShapeError(
-      name,
-      declared.join(","),
-      lambdaCount === 0
-        ? "callbackRoles declared, but this contract's input vector has no z.lambda arm to carry a callback role"
-        : `callbackRoles declares ${declared.length} role(s), but this contract's input vector carries only ${lambdaCount} z.lambda arm(s) — a role for a phantom callback`,
-    );
-  }
-  if (lambdaCount === 0) return undefined;
-  // Void family includes zero-output vector; non-introspectable output stays conservative.
-  const outItems = topLevelSchemas(outSchema);
-  const voidEgress = outItems !== undefined && outItems.every((item) => z.lookupName(item) === "undefinedResult");
-  const roles: (CallbackRole | undefined)[] = [];
-  for (let k = 0; k < lambdaCount; k++) {
-    const decided: CallbackRole | undefined = voidEgress ? "effect" : undefined;
-    const declaredRole = declared?.[k];
-    if (declaredRole !== undefined && decided !== undefined && declaredRole !== decided) {
-      throw new ProvenanceRoleShapeError(
-        name,
-        declaredRole,
-        `callback arm ${k} is shape-DECIDED "${decided}" (void-family host egress — the callback's product has no egress wire), contradicting the declared "${declaredRole}"`,
-      );
-    }
-    const dflt: CallbackRole | undefined = hostRole === "fan" && !voidEgress ? "element-transformer" : undefined;
-    roles.push(declaredRole ?? decided ?? dflt);
-  }
-  return roles;
-}
-
-// ── 3c. One aggregator, six doors, one home (hermeticity audit E1) ───────────
+// ── 3c. One aggregator, axis gates, one home ─────────────────────────────────
 
 /** Contract-bearing kinds `assertContractAxes` covers. Contract-less kinds
  *  (tagless/tagless-guard) never reach a factory that calls it. */
 export type ContractAxesKind = "rosetta" | "native" | "sequence" | "define";
 
-/** Everything a factory has on hand when it's ready to gate. Optional fields are the axes a
- *  given `kind` doesn't carry (e.g. `define`'s provenance/cacheClass resolve later, in
- *  `define-bake.ts` — see the `kind === "define"` arm below). */
+/** Everything a factory has on hand when it's ready to gate. */
 export interface ContractAxesOpts {
   readonly inSchema: z.ZodTypeAny;
   readonly outSchema: z.ZodTypeAny;
-  readonly provenance?: ProvenanceRole;
+  readonly effectful?: boolean;
   readonly cacheClass?: CacheClass;
-  readonly declaredCallbackRoles?: readonly CallbackRole[];
   /** Rosetta-only path producers — see `CrossingContract.queries`/`.effects`. */
   readonly queries?: ResourcePathFn;
   readonly effects?: ResourcePathFn;
 }
 
-/** The one call site every factory uses instead of sequencing the individual axis gates by
- *  hand (hermeticity audit E1 — "six pairwise axis doors, five sites, no legal-region map").
- *  Six doors + the slot-kind walls, one aggregator: `assertProvenanceRoleShape` (sink/
- *  transparent⇒void, fan⇒lambda), `assertCacheClassShape` (view⇒serializable),
- *  `assertResourcePathRoles` (sink∧queries ban, effects-only⇒void — hoisted from rosetta's
- *  former inline ifs), `assertResourcePathContractShape` (queries⇒serializable), and
- *  `assertSlotKinds` (contour/crossing brand runtime twin). `extractCallbackRoles` rides
- *  along in the same call (not a door — a shape-derived value the caller needs back) since
- *  its position in the sequence is load-bearing (voidEgress reads `outSchema` the same way
- *  the doors do).
- *
- *  ORDER is preserved PER KIND exactly as each factory called these before consolidation —
- *  not a single fixed order, because the pre-consolidation orders genuinely differed:
- *  - **rosetta**: provenance-shape → cache-shape → callback-roles → path-role-conflict doors
- *    → path-shape → slot-kinds (docs/environments.md §AXES legal-region table cites this).
- *  - **native / sequence**: slot-kinds → provenance-shape → cache-shape → callback-roles.
- *  - **define**: slot-kinds only — provenance/cacheClass are DERIVED later over the whole
- *    define set (`define-bake.ts`), not gated here.
- *  Individual gates stay exported — law tests pin them directly; this is a call-site
- *  consolidation, not a replacement API. */
-export function assertContractAxes(
-  name: string,
-  kind: ContractAxesKind,
-  opts: ContractAxesOpts,
-): CallbackRoles | undefined {
+/** The one call site every factory uses to validate axis constraints and derive `SymbolProvenanceMeta`. */
+export function assertContractAxes(name: string, kind: ContractAxesKind, opts: ContractAxesOpts): SymbolProvenanceMeta {
   const { inSchema, outSchema } = opts;
+  const effectful = opts.effectful ?? true;
   if (kind === "define") {
     assertSlotKinds(name, kind, inSchema, outSchema);
-    return undefined;
+    return deriveSymbolProvenanceMeta(kind, effectful, inSchema, outSchema);
   }
-  const provenance = opts.provenance!; // rosetta/native/sequence always resolve one before baking
   if (kind === "rosetta") {
-    assertProvenanceRoleShape(name, provenance, inSchema, outSchema);
+    const meta = deriveSymbolProvenanceMeta(kind, effectful, inSchema, outSchema);
     assertCacheClassShape(name, opts.cacheClass, inSchema, outSchema);
-    const callbackRoles = extractCallbackRoles(name, provenance, inSchema, outSchema, opts.declaredCallbackRoles);
-    assertResourcePathRoles(name, provenance, opts.queries, opts.effects, outSchema);
+    assertResourcePathRoles(name, meta, opts.queries, opts.effects);
     assertResourcePathContractShape(name, opts.queries, inSchema, outSchema);
     assertSlotKinds(name, kind, inSchema, outSchema);
-    return callbackRoles;
+    return meta;
   }
   assertSlotKinds(name, kind, inSchema, outSchema);
-  assertProvenanceRoleShape(name, provenance, inSchema, outSchema);
   assertCacheClassShape(name, opts.cacheClass, inSchema, outSchema);
-  return extractCallbackRoles(name, provenance, inSchema, outSchema, opts.declaredCallbackRoles);
+  return deriveSymbolProvenanceMeta(kind, effectful, inSchema, outSchema);
 }
 
-// Declaration channels for contract-less kinds (tagless/tagless-guard). The contract is
-// FROZEN at instantiation (ContractSealError doc, ruling 2026-08-13), so both channels
-// RE-MINT via `_withDeclarationFields` — a new instance around the same #impl with a new
-// frozen contract — never a stamp in place. Whitelists are runtime facts, not just types:
-// an untyped caller pushing a gated field (queries/cacheClass/provenance/…) doors loudly.
-
-const CALLBACK_ROLE_VOCAB: readonly CallbackRole[] = ["element-transformer", "control", "effect", "accumulator"];
+// Declaration channel for contract-less kinds (tagless/tagless-guard). The contract is
+// FROZEN at instantiation (ContractSealError doc, ruling 2026-08-13), so `withContractFields`
+// RE-MINTS via `_withDeclarationFields` — a new instance around the same #impl with a new
+// frozen contract — never a stamp in place. Whitelists are runtime facts, not just types.
 
 function sealTargetName(value: ANativeProcedure): string {
   const contractName = (value.contract as { name?: string } | undefined)?.name;
   return contractName ?? (typeof value.name === "string" ? value.name : String(value.name));
 }
 
-function assertSealTarget(value: ANativeProcedure, channel: "withContractFields" | "withCallbackRoles"): void {
+function assertSealTarget(value: ANativeProcedure, channel: "withContractFields"): void {
   if (value.contract === undefined) {
     throw new ContractSealError(
       sealTargetName(value),
@@ -1044,26 +886,6 @@ function assertSealTarget(value: ANativeProcedure, channel: "withContractFields"
       "this value carries no contract (synthetic/host mint) — the declaration channel extends a baked contract, it does not create one",
     );
   }
-}
-
-/** Declaration channel for callback roles (shapeless `in` ⇒ shape never extracts;
- *  live use: reduce's `["accumulator"]`). Re-mints; chainable. */
-export function withCallbackRoles(value: ANativeProcedure, callbackRoles: readonly CallbackRole[]): ANativeProcedure {
-  assertSealTarget(value, "withCallbackRoles");
-  for (const role of callbackRoles) {
-    if (!CALLBACK_ROLE_VOCAB.includes(role)) {
-      throw new ContractSealError(
-        sealTargetName(value),
-        "withCallbackRoles",
-        `"${String(role)}" is not a callback role — the vocabulary is ${CALLBACK_ROLE_VOCAB.join("/")} (Contract.callbackRoles doc)`,
-      );
-    }
-  }
-  const contract = Object.freeze({
-    ...(value.contract as object),
-    callbackRoles,
-  }) as NonNullable<ANativeProcedure["contract"]>;
-  return value._withDeclarationFields(contract, callbackRoles);
 }
 
 const CONTRACT_FIELD_WHITELIST: readonly string[] = ["type", "emit", "narrows", "refPolicy"];
@@ -1082,7 +904,7 @@ export function withContractFields(
         sealTargetName(value),
         "withContractFields",
         `"${key}" is not a declaration-site field — the channel carries ${CONTRACT_FIELD_WHITELIST.join("/")} only; ` +
-          `gated contract fields (queries/effects/cacheClass/provenance/…) are declared in the factory's ` +
+          `gated contract fields (queries/effects/cacheClass/effectful/…) are declared in the factory's ` +
           `contract param, where the bake doors check them`,
       );
     }
@@ -1094,17 +916,11 @@ export function withContractFields(
   return value._withDeclarationFields(contract);
 }
 
-/** Acc-chain marker: true iff roles carry an `accumulator` arm.
- *  `egress(Tᵢ) → ingress(Tᵢ₊₁)` is the only sanctioned inter-track edge. */
-export function declaresAccChain(callbackRoles: CallbackRoles | undefined): boolean {
-  return callbackRoles !== undefined && callbackRoles.includes("accumulator");
-}
-
 // ── 4. Shared types the per-tag factories build from (no separate bake* ctors) ─
 
-/** Sequence impl: one args array (not spread) + RunContext; scheme face; no Rest. */
-export type SequenceImpl<I extends VectorSpec, O extends VectorSpec> = (
-  args: DecodedArgs<I, "scheme">,
+/** Sequence impl: one args array (not spread) + RunContext; scheme face. */
+export type SequenceImpl<I extends VectorSpec, O extends VectorSpec, Rest extends RestSpec = undefined> = (
+  args: DecodedArgsWithRest<I, Rest, "scheme">,
   runCtx: RunContext,
 ) => MaybePromise<DecodedReturn<O, "scheme">>;
 

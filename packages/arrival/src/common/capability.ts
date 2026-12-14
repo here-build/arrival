@@ -289,6 +289,24 @@ export class EnvCapability<C extends ZodMap = any, R extends Record<string, Reso
     name: string,
     defSpec: DefineCapabilitySpec<Shape, Resources>,
   ): EnvCapability<Shape, Record<string, never>> {
+    if (typeof name !== "string" || name.length === 0) {
+      throw new TypeError(
+        `EnvCapability.define(name, spec): arg 1 must be a non-empty capability name string, got ${name === null ? "null" : typeof name}. ` +
+          `Write: EnvCapability.define("domain/pack", { deps: [...], symbols: (symbol, z) => ({ ... }) }).`,
+      );
+    }
+    if (typeof defSpec === "function") {
+      throw new TypeError(
+        `EnvCapability.define("${name}", spec): arg 2 must be a spec object { deps?, configuration?, resources?, prelude?, symbols: (symbol, z) => ({ ... }) }, not a bare factory function. ` +
+          `Wrap it: EnvCapability.define("${name}", { symbols: (symbol, z) => ({ ... }) }).`,
+      );
+    }
+    if (defSpec === null || typeof defSpec !== "object" || typeof defSpec.symbols !== "function") {
+      throw new TypeError(
+        `EnvCapability.define("${name}", spec): arg 2 must be a spec object with a \`symbols: (symbol, z) => ({ ... })\` factory function. ` +
+          `Write: EnvCapability.define("${name}", { deps: [...], symbols: (symbol, z) => ({ ... }) }).`,
+      );
+    }
     const symbolFactory = makeSymbolFactory<InferCfg<Shape>, Resources>();
     const symbolsRec = defSpec.symbols(symbolFactory, schemeZod);
     return new DefinedEnvCapability<Shape, Resources>(

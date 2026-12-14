@@ -32,18 +32,18 @@ import { hashGraph } from "../../provenance/wireframe/hash.js";
 import type { Payload } from "../../provenance/store/interfaces.js";
 import type { TemplateHash } from "../../provenance/store/ids.js";
 import type { WireframeProgram } from "../../provenance/wireframe/types.js";
+import { EpochRefusalError } from "../../errors.js";
 import {
-  EpochRefusalError,
   SameProcessExecutor,
   sampledIndices,
   type DrillInRequest,
   type OffloadIngress,
   type VerificationCandidate,
 } from "../../provenance/offload.js";
-import { CORPUS_BASE_NAMES, CORPUS_ROLES } from "../../__tests__/provenance/w1-corpus.js";
+import { CORPUS_BASE_NAMES, CORPUS_META } from "../../__tests__/provenance/w1-corpus.js";
 import { recordRun, type RecordedMint, type RecordedRun } from "../../__tests__/provenance/q16-harness.js";
 
-const corpusClassifier: Classifier = { roleOf: (op) => CORPUS_ROLES[op] };
+const corpusClassifier: Classifier = { metaOf: (op) => CORPUS_META[op] };
 const corpusIsBaseName = (n: string): boolean => CORPUS_BASE_NAMES.has(n);
 
 const EPOCH_A = "arrival-provenance-v0";
@@ -78,7 +78,12 @@ async function buildFixture(): Promise<{
   readonly ingress: OffloadIngress;
 }> {
   const code = `(+ (src-a) (src-b))`;
-  const run = await recordRun(inferenceEnv, code, { "src-a": "num", "src-b": "num" });
+  const run = await recordRun(
+    inferenceEnv,
+    code,
+    { "src-a": "num", "src-b": "num" },
+    { wireframe: { classifier: corpusClassifier, isBaseName: corpusIsBaseName } },
+  );
   const program = await wfCorpus(code);
   return { program, templateHash: hashGraph(program.main), run, ingress: ingressFromMints(run.mints) };
 }

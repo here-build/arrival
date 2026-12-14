@@ -12,16 +12,33 @@
  * still holds live spans before `hashGraph` strips them) already derived.
  */
 import { describe, expect, it, beforeAll } from "vitest";
+import type { SymbolProvenanceMeta } from "../../../common/symbols/_bake.js";
 import { parse } from "../../../eval/generator-exec.js";
-import type { Classifier, DeclaredRole } from "../../lineage.js";
+import type { Classifier } from "../../lineage.js";
 import { buildWireframe } from "../../wireframe/builder.js";
 import { hashGraph, siteHash, siteOf, MAIN_PROGRAM_SITE } from "../../wireframe/hash.js";
 import type { WireframeProgram } from "../../wireframe/types.js";
 import { appendOrdinal, ROOT_ORDINAL_PATH } from "../ids.js";
 import { TemplateNotFound, TemplateStoreFake } from "../fakes.js";
 
-const ROLES: Record<string, DeclaredRole> = { "src-a": "source", map: "fan" };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+const METAS: Record<string, SymbolProvenanceMeta> = { "src-a": SOURCE_META, map: FAN_META };
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 const isBaseName = (n: string): boolean => n === "+";
 
 async function wf(code: string): Promise<WireframeProgram> {

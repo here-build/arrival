@@ -23,28 +23,8 @@
 // but are keyworded too, so no hygiene-renamed head ever misses dispatch.
 
 import { EnvCapability } from "../../common/capability.js";
-import { currentCallNode, currentClosureCall } from "../../eval/dynamic-call-site.js";
-import {
-  advanceLogicalStep,
-  bumpRunStampCounter,
-  claimRunStampId,
-  emitCrossingMint,
-  mintId,
-} from "../../eval/provenance-hooks.js";
-import { scopeId, siteIdOf } from "../../provenance/scope-id.js";
 import { type CallCtx } from "../../run/CallCtx.js";
-import { runCacheKey } from "../../run/run-cache.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { pointProvenance } from "../../values/primitives/AValue.js";
-import { gensym, hidden_prop } from "../../values/values-repr.js";
-
-function safeGensymArgsHash(hint: Parameters<typeof gensym>[0]): string | undefined {
-  try {
-    return runCacheKey("gensym", hint == null ? [] : [hint instanceof ASymbol ? String(hint.valueOf()) : String(hint)]);
-  } catch {
-    return undefined;
-  }
-}
+import { gensym } from "../../values/values-repr.js";
 
 export default EnvCapability.define("scheme/core", {
   // gensym resolves at macro-EXPANSION time; the floor (assembled first) binds it where
@@ -78,79 +58,10 @@ export default EnvCapability.define("scheme/core", {
         input: [z.symbol.optional()],
         output: [z.symbol],
         type: "(name?: string) => string",
-        provenance: "source",
+        effectful: false,
       },
       function (this: CallCtx | undefined, hint?: Parameters<typeof gensym>[0]) {
-        const runCtx = this?.runCtx;
-        if (runCtx?.playback !== undefined) {
-          const activeWindow = this?.closureCall ?? currentClosureCall(runCtx);
-          const track = (activeWindow?.coordinate.ordinalPath ?? runCtx.playback.root).slice(
-            runCtx.playback.root.length,
-          );
-          const callNode = currentCallNode(runCtx);
-          const site = callNode === undefined ? undefined : scopeId(callNode);
-          const siteId = siteIdOf(callNode);
-          const argsHash = safeGensymArgsHash(hint);
-          const lookedUp = runCtx.playback.consume({ op: "gensym", track, site, siteId, argsHash });
-          if (lookedUp.hit) {
-            advanceLogicalStep(runCtx, activeWindow);
-            bumpRunStampCounter(runCtx, lookedUp.payload.stampIds);
-            return new ASymbol(Symbol(String(lookedUp.payload.value)), new Set(lookedUp.payload.stampIds));
-          }
-        }
-        let sym = gensym(hint);
-        if (runCtx !== undefined) {
-          const emitActive = runCtx.emission !== undefined && !runCtx.silent;
-          if (emitActive || runCtx.eagerStamps) {
-            const inv = this?.invocation?.currentInvocation;
-            const stampId = inv && typeof inv.id === "number" ? inv.id : claimRunStampId(runCtx);
-            const lit = sym[ASymbol.literal];
-            sym = sym.withProvenance(pointProvenance(stampId));
-            if (lit !== undefined) hidden_prop(sym, "__literal__", lit);
-            if (emitActive) {
-              const emission = runCtx.emission!;
-              const id = mintId(emission, this?.closureCall ?? currentClosureCall(runCtx), runCtx);
-              const callNode = currentCallNode(runCtx);
-              const site = callNode === undefined ? undefined : scopeId(callNode);
-              const siteId = siteIdOf(callNode);
-              const rootSite = runCtx.observation.rootSite;
-              const argsHash = safeGensymArgsHash(hint);
-              const hintArgs = hint == null ? [] : [hint instanceof ASymbol ? String(hint.valueOf()) : String(hint)];
-              const symStr = sym.toString();
-              emission.onCrossing?.({
-                phase: "start",
-                id,
-                op: "gensym",
-                ...(site === undefined ? {} : { site }),
-                ...(siteId === undefined ? {} : { siteId }),
-                ...(rootSite === undefined ? {} : { rootSite }),
-                args: hintArgs,
-              });
-              emitCrossingMint({
-                runCtx,
-                id,
-                op: "gensym",
-                ...(site === undefined ? {} : { site }),
-                ...(siteId === undefined ? {} : { siteId }),
-                ...(rootSite === undefined ? {} : { rootSite }),
-                ...(argsHash === undefined ? {} : { argsHash }),
-                value: symStr,
-                stampIds: [stampId],
-              });
-              emission.onCrossing?.({
-                phase: "resolve",
-                id,
-                op: "gensym",
-                ...(site === undefined ? {} : { site }),
-                ...(siteId === undefined ? {} : { siteId }),
-                ...(rootSite === undefined ? {} : { rootSite }),
-                value: symStr,
-                stampIds: [stampId],
-              });
-            }
-          }
-        }
-        return sym;
+        return gensym(hint);
       },
     ),
 

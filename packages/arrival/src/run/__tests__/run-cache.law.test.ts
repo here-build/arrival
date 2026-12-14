@@ -117,7 +117,7 @@ describe("single-flight (D1) + eviction — at the wrapper", () => {
   it("two identical `sink` calls fire TWICE — a live effect is never deduped", async () => {
     let fires = 0;
     const def = symbol.rosetta`rc-sink-twice: `(
-      { input: [z.number], output: [z.undefinedResult], provenance: "sink" },
+      { input: [z.number], output: [] },
       async function (this: CallCtx, _n: number) {
         fires++;
         await sleep(5);
@@ -181,7 +181,7 @@ function fixture() {
         },
       ),
       "fire!": symbol.rosetta`fire!: an effect`(
-        { input: [z.number], output: [z.undefinedResult], provenance: "sink" },
+        { input: [z.number], output: [] },
         function (this: CallCtx, _n: number) {
           counts.sink++;
           return undefined;

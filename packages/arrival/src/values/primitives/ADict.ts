@@ -17,8 +17,9 @@
  * AJSObject stays for genuinely foreign objects with no prior Scheme lineage.
  */
 import { encodeSchemeString, needsBarQuoting } from "@here.build/arrival-syntax";
-import { CONSTANT_CTX } from "../../run/RunContext.js";
-import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
+import { CONSTANT_CTX, type RunContext } from "../../run/RunContext.js";
+import { AValue, EMPTY_PROVENANCE, mergeProvenance } from "./AValue.js";
+import { reStampChild } from "./deep-restamp.js";
 import { egressContainerProxy } from "../../membrane/egress-proxy.js";
 import { APair } from "./APair.js";
 import { ASymbol } from "./ASymbol.js";
@@ -160,6 +161,11 @@ export class ADict extends AValue {
         (cell) => this.byKey.set(key, cell),
       );
     }
+    if (this.provenance.size > 0 && entry instanceof AValue) {
+      const prov = mergeProvenance(entry.provenance, this.provenance);
+      const stamped = prov === entry.provenance ? entry : entry.withProvenance(prov);
+      return pluck(stamped);
+    }
     return pluck(entry);
   }
 
@@ -177,6 +183,21 @@ export class ADict extends AValue {
     const d = new ADict([...this.byKey.entries()], p, this.location, this.literalForms, this.origin);
     if (this.lowerCtor !== undefined) d.lowerCtor = this.lowerCtor;
     return d;
+  }
+
+  /** Deep re-stamp (inbound membrane). Fresh dict; non-Promise entries through reStampChild.
+   *  Does NOT copy `literalForms` or `location` — a membrane-crossed dict is never a reader-minted literal. */
+  ["arrival/withProvenanceDeep"](
+    ctx: RunContext,
+    p: ReadonlySet<number>,
+    seen: WeakSet<object> = new WeakSet(),
+  ): ADict {
+    seen.add(this);
+    const pairs: Array<readonly [DictKey, SchemeValue | Promise<SchemeValue>]> = [];
+    for (const [key, val] of this.byKey.entries()) {
+      pairs.push([key, is_promise(val) ? val : reStampChild(val, ctx, p, seen)]);
+    }
+    return new ADict(pairs, mergeProvenance(this.provenance, p), undefined, undefined, this.origin);
   }
 
   override *["arrival/provenanceChildren"](): Iterable<unknown> {

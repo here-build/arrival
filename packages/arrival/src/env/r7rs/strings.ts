@@ -98,7 +98,7 @@ const SPECIAL_REALS: Record<string, number | undefined> = {
 export default EnvCapability.define("scheme/strings", {
   symbols: (symbol, z) => ({
     "make-string": symbol.native`make-string: a string of k copies of a fill character`(
-      { input: [z.schemeNumber, z.char.optional()], output: [z.string] },
+      { input: [z.schemeNumber, z.char.optional()], output: [z.pipe(z.string)], effectful: false },
       function (k, char) {
         const len = Number(coerceNumeric(k).valueOf());
         // O(1) cap check BEFORE `.repeat(len)` allocates — see assertAllocatable.
@@ -112,7 +112,7 @@ export default EnvCapability.define("scheme/strings", {
     ),
 
     string: symbol.native`string: a string built from the character arguments`(
-      { input: [], inputRest: z.char, output: [z.string] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.string)], effectful: false },
       // Union of every character argument — same shape as `vector` below.
       function (...chars) {
         return withInputProvenance(this.runCtx, chars, new AString(chars.map(charValue).join("")));
@@ -120,14 +120,14 @@ export default EnvCapability.define("scheme/strings", {
     ),
 
     "string-length": symbol.native`string-length: number of characters in the string`(
-      { input: [z.string], output: [z.exact] },
+      { input: [z.string], output: [z.pipe(z.exact)], effectful: false },
       function (str) {
         return withInputProvenance(this.runCtx, [str], new AExact([...stringValue(str)].length));
       },
     ),
 
     "string-ref": symbol.native`string-ref: the character at index k`(
-      { input: [z.string, z.schemeNumber], output: [z.char] },
+      { input: [z.string, z.schemeNumber], output: [z.pipe(z.char)], effectful: false },
       function (str, k) {
         // Bounds-checked (R7RS §6.7: "k must be a valid index") — an out-of-range index
         // raises a clean, catchable RangeError here, matching list-ref's error quality
@@ -150,7 +150,7 @@ export default EnvCapability.define("scheme/strings", {
     "string-fill!": symbol.notImplemented`string-fill!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (make-string with the fill)`,
 
     "string=?": symbol.native`string=?: typed equivalence over strings`(
-      { input: [], inputRest: z.string, output: [z.boolean] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.boolean)], effectful: false },
       function (...strs) {
         let verdict = true;
         if (strs.length >= 2) {
@@ -164,24 +164,24 @@ export default EnvCapability.define("scheme/strings", {
     // string</>/<=/>= derive from SchemeString's arrival/tagless-final/lte via the
     // shared deriveOrd chain — same adapter as the char family.
     "string<?": symbol.native`string<?: strictly-increasing string order`(
-      { input: z.array(z.string), output: [z.boolean] },
+      { input: z.array(z.string), output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd("<"),
     ),
     "string>?": symbol.native`string>?: strictly-decreasing string order`(
-      { input: z.array(z.string), output: [z.boolean] },
+      { input: z.array(z.string), output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd(">"),
     ),
     "string<=?": symbol.native`string<=?: non-decreasing string order`(
-      { input: z.array(z.string), output: [z.boolean] },
+      { input: z.array(z.string), output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd("<="),
     ),
     "string>=?": symbol.native`string>=?: non-increasing string order`(
-      { input: z.array(z.string), output: [z.boolean] },
+      { input: z.array(z.string), output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd(">="),
     ),
 
     "string-ci=?": symbol.native`string-ci=?: case-insensitive string equivalence`(
-      { input: [], inputRest: z.string, output: [z.boolean] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.boolean)], effectful: false },
       function (...strs) {
         let verdict = true;
         if (strs.length >= 2) {
@@ -193,27 +193,27 @@ export default EnvCapability.define("scheme/strings", {
     ),
 
     "string-ci<?": symbol.native`string-ci<?: case-insensitive strictly-increasing order`(
-      { input: [], inputRest: z.string, output: [z.boolean] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a < b),
     ),
 
     "string-ci>?": symbol.native`string-ci>?: case-insensitive strictly-decreasing order`(
-      { input: [], inputRest: z.string, output: [z.boolean] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a > b),
     ),
 
     "string-ci<=?": symbol.native`string-ci<=?: case-insensitive non-decreasing order`(
-      { input: [], inputRest: z.string, output: [z.boolean] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a <= b),
     ),
 
     "string-ci>=?": symbol.native`string-ci>=?: case-insensitive non-increasing order`(
-      { input: [], inputRest: z.string, output: [z.boolean] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a >= b),
     ),
 
     "string-append": symbol.native`string-append: concatenation of all string arguments`(
-      { input: [], inputRest: z.string, output: [z.union([z.string, z.string])] },
+      { input: [], inputRest: z.string, output: [z.pipe(z.union([z.string, z.string]))], effectful: false },
       // Collapsing op: the result inherits lineage from every input — and DEEP, so a
       // nested structure (a list/vector/array of inference-stamped values) is hoisted,
       // not just the top-level AValue args. Without this, `(string-append prefix
@@ -226,7 +226,8 @@ export default EnvCapability.define("scheme/strings", {
     "string->list": symbol.native`string->list: list of the string's characters`(
       {
         input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()],
-        output: [z.union([z.pair, z.nil])],
+        output: [z.pipe(z.union([z.pair, z.nil]))],
+        effectful: false,
       },
       function (str, start, end) {
         const chars = [...stringValue(str)];
@@ -241,7 +242,7 @@ export default EnvCapability.define("scheme/strings", {
     ),
 
     "list->string": symbol.native`list->string: string built from a list of characters`(
-      { input: [z.listAlike], output: [z.string] },
+      { input: [z.listAlike], output: [z.pipe(z.string)], effectful: false },
       function (list) {
         const chars = to_array("list->string")(list).map(charValue);
         const text = chars.join("");
@@ -250,7 +251,11 @@ export default EnvCapability.define("scheme/strings", {
     ),
 
     "string-copy": symbol.native`string-copy: a fresh copy of the string (or slice)`(
-      { input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()], output: [z.string] },
+      {
+        input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()],
+        output: [z.pipe(z.string)],
+        effectful: false,
+      },
       function (str, start, end) {
         const chars = [...stringValue(str)];
         const { start: startIdx, end: endIdx } = sliceRange("string-copy", chars.length, start, end, "string");
@@ -268,21 +273,21 @@ export default EnvCapability.define("scheme/strings", {
     // new origin; inherit the source's lineage so downstream `define` of the
     // result still traces to the original infer/query call.
     "string-upcase": symbol.native`string-upcase: uppercase form of the string`(
-      { input: [z.string], output: [z.string] },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
       function (str) {
         return withInputProvenance(this.runCtx, [str], new AString(stringValue(str).toUpperCase()));
       },
     ),
 
     "string-downcase": symbol.native`string-downcase: lowercase form of the string`(
-      { input: [z.string], output: [z.string] },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
       function (str) {
         return withInputProvenance(this.runCtx, [str], new AString(stringValue(str).toLowerCase()));
       },
     ),
 
     "string-foldcase": symbol.native`string-foldcase: case-folded form of the string`(
-      { input: [z.string], output: [z.string] },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
       function (str) {
         return withInputProvenance(this.runCtx, [str], new AString(foldCase(stringValue(str))));
       },
@@ -300,19 +305,16 @@ export default EnvCapability.define("scheme/strings", {
       // real shape (callable → `(...args: unknown[]) => unknown`; the rest harvests z.string
       // as `string`), same convention as the sibling srfi curry/find overrides.
       {
-        input: [z.lambda],
+        input: [z.lambda({ parallelizing: true })],
         inputRest: z.string,
-        output: [z.string],
+        output: [z.pipe(z.string)],
+        effectful: false,
         type: dedent`
           {
             (f: (c: string) => string, s: string): string;
             (f: (...chars: string[]) => string, ...strings: string[]): string;
           }
         `,
-        // callbackRoles DECLARED: the host is role `pipe` (string-map was never a
-        // declared fan), so the fan default can't fire and shape underdetermines.
-        // proc's return BECOMES the output character — `element-transformer`.
-        callbackRoles: ["element-transformer"],
       },
       function (proc, ...strings) {
         invariant(strings.length > 0, "string-map: expected at least one string");
@@ -342,12 +344,10 @@ export default EnvCapability.define("scheme/strings", {
       // Same degrade + author-assertion as string-map (the for-effect twin) → `void` (R7RS
       // unspecified; bare `void` as in env/core/core.ts's own hand-written type).
       {
-        input: [z.lambda],
+        input: [z.lambda({ parallelizing: true })],
         inputRest: z.string,
-        output: [z.undefinedResult],
-        // P18: fan of effect tracks (see for-each, r7rs/lists.ts).
-        provenance: "fan",
-        callbackRoles: ["effect"],
+        output: [],
+        effectful: false,
         type: dedent`
           {
             (f: (c: string) => unknown, s: string): void;
@@ -381,7 +381,7 @@ export default EnvCapability.define("scheme/strings", {
     // scheme/polyglot. Substring search is SRFI-13 `string-contains` /
     // `string-contains?`.
     substring: symbol.native`substring: the slice of the string between start and end`(
-      { input: [z.string, z.schemeNumber, z.schemeNumber.optional()], output: [z.string] },
+      { input: [z.string, z.schemeNumber, z.schemeNumber.optional()], output: [z.pipe(z.string)], effectful: false },
       function (string, start, end) {
         // `string` is an AString (grafted String.prototype), the indices AExact/AInexact.
         // Code-point slice with a taught range error — JS `substring` would swap
@@ -395,7 +395,7 @@ export default EnvCapability.define("scheme/strings", {
 
     "string->number":
       symbol.native`string->number: parse the string as a number, or #f; surrounding whitespace is shed`(
-        { input: [z.string, z.number.optional()], output: [z.union([z.number, z.boolean])] },
+        { input: [z.string, z.number.optional()], output: [z.pipe(z.union([z.number, z.boolean]))], effectful: false },
         function (arg, radix) {
           const str = stringValue(arg).trim();
           const inputs = radix === undefined ? [arg] : [arg, radix];

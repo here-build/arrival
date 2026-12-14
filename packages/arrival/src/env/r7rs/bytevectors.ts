@@ -48,7 +48,8 @@ export default EnvCapability.define("scheme/bytevectors", {
     "bytevector?": symbol.native`bytevector?: #t iff the object is a bytevector (boxed or raw binary)`(
       {
         input: [z.schemeValue],
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           {
             (x: unknown): x is Uint8Array;
@@ -76,7 +77,7 @@ export default EnvCapability.define("scheme/bytevectors", {
     ),
 
     "make-bytevector": symbol.native`make-bytevector: a bytevector of length k filled with byte`(
-      { input: [z.schemeNumber, z.schemeNumber.optional()], output: [z.bytevector] },
+      { input: [z.schemeNumber, z.schemeNumber.optional()], output: [z.pipe(z.bytevector)], effectful: false },
       function (k, byte) {
         const len = toIndex(k);
         // Allocation cap + non-negative-integer door BEFORE the typed array materializes
@@ -97,7 +98,7 @@ export default EnvCapability.define("scheme/bytevectors", {
       // precise element schema, not an inputRest split. Each element flows through
       // toIndex(b) below, exactly like make-bytevector's byte/k args — z.schemeNumber
       // is that same op's own precedent for "this slot is a scheme number".
-      { input: [], inputRest: z.schemeNumber, output: [z.bytevector] },
+      { input: [], inputRest: z.schemeNumber, output: [z.pipe(z.bytevector)], effectful: false },
       function (...bytes) {
         return withInputProvenance(
           this.runCtx,
@@ -108,14 +109,14 @@ export default EnvCapability.define("scheme/bytevectors", {
     ),
 
     "bytevector-length": symbol.native`bytevector-length: number of bytes in the bytevector`(
-      { input: [z.bytevector], output: [z.number] },
+      { input: [z.bytevector], output: [z.pipe(z.number)], effectful: false },
       function (bv) {
         return withInputProvenance(this.runCtx, [bv], new AExact(asBytevector(bv, "bytevector-length").byteLength));
       },
     ),
 
     "bytevector-u8-ref": symbol.native`bytevector-u8-ref: the byte at index k`(
-      { input: [z.bytevector, z.schemeNumber], output: [z.number] },
+      { input: [z.bytevector, z.schemeNumber], output: [z.pipe(z.number)], effectful: false },
       function (bv, k) {
         const view = asBytevector(bv, "bytevector-u8-ref");
         const idx = toIndex(k);
@@ -137,7 +138,11 @@ export default EnvCapability.define("scheme/bytevectors", {
     "bytevector-fill!": symbol.notImplemented`bytevector-fill!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (make-bytevector with the fill / bytevector-copy)`,
 
     "bytevector-copy": symbol.native`bytevector-copy: a fresh copy of the bytevector (or slice)`(
-      { input: [z.bytevector, z.schemeNumber.optional(), z.schemeNumber.optional()], output: [z.bytevector] },
+      {
+        input: [z.bytevector, z.schemeNumber.optional(), z.schemeNumber.optional()],
+        output: [z.pipe(z.bytevector)],
+        effectful: false,
+      },
       function (bv, start, end) {
         const view = asBytevector(bv, "bytevector-copy");
         const range = sliceRange("bytevector-copy", view.byteLength, start, end, "bytevector");
@@ -150,7 +155,7 @@ export default EnvCapability.define("scheme/bytevectors", {
       // IS a bytevector, so z.bytevector is the precise element schema. The raw-binary
       // FFI polymorphism asBytevector tolerates stays a runtime-only property,
       // unaffected by this types-only schema (see the module doc comment).
-      { input: [], inputRest: z.bytevector, output: [z.bytevector] },
+      { input: [], inputRest: z.bytevector, output: [z.pipe(z.bytevector)], effectful: false },
       function (...bvs) {
         const views = bvs.map((bv) => asBytevector(bv, "bytevector-append"));
         const totalLen = views.reduce((sum, v) => sum + v.byteLength, 0);
@@ -165,7 +170,11 @@ export default EnvCapability.define("scheme/bytevectors", {
     ),
 
     "utf8->string": symbol.native`utf8->string: decode a bytevector slice as UTF-8`(
-      { input: [z.bytevector, z.schemeNumber.optional(), z.schemeNumber.optional()], output: [z.string] },
+      {
+        input: [z.bytevector, z.schemeNumber.optional(), z.schemeNumber.optional()],
+        output: [z.pipe(z.string)],
+        effectful: false,
+      },
       function (bv, start, end) {
         const view = asBytevector(bv, "utf8->string");
         const range = sliceRange("utf8->string", view.byteLength, start, end, "bytevector");
@@ -177,7 +186,11 @@ export default EnvCapability.define("scheme/bytevectors", {
       },
     ),
     "string->utf8": symbol.native`string->utf8: encode a string slice as UTF-8 bytes`(
-      { input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()], output: [z.bytevector] },
+      {
+        input: [z.string, z.schemeNumber.optional(), z.schemeNumber.optional()],
+        output: [z.pipe(z.bytevector)],
+        effectful: false,
+      },
       function (str, start, end) {
         const chars = [...stringValue(str)];
         const range = sliceRange("string->utf8", chars.length, start, end, "string");

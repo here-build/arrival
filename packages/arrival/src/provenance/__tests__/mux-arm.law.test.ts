@@ -9,19 +9,28 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { parse } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
-import type { Classifier, DeclaredRole } from "../lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../lineage.js";
 import { buildWireframe } from "../wireframe/builder.js";
 import { replayGraphEgress } from "../replay.js";
 import { walkGraphReplay } from "../replay-walk.js";
 import { freezeMints, recordRun, replayedCone } from "../../__tests__/provenance/q16-harness.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "src-a": "source",
-  "src-b": "source",
-  "src-c": "source",
-  "src-d": "source",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const classifier: Classifier = { roleOf: (op) => ROLES[op] };
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "src-a": SOURCE_META,
+  "src-b": SOURCE_META,
+  "src-c": SOURCE_META,
+  "src-d": SOURCE_META,
+};
+const classifier: Classifier = { metaOf: (op) => METAS[op] };
 const BASE = new Set(["+", "-", "*", ">", "positive?", "car", "cons", "list", "length"]);
 const isBaseName = (n: string): boolean => BASE.has(n);
 
@@ -42,11 +51,16 @@ const MUX_FORMS: Record<string, string> = {
 describe("decisions-less γ picks the eager oracle's arm for every builder-emitted mux op", () => {
   describe.each(Object.entries(MUX_FORMS))("%s", (_name, code) => {
     it.each([5, -5])("selector %i", async (sel) => {
-      const run = await recordRun(inferenceEnv, code, {
-        "src-a": { value: () => sel },
-        "src-b": "num",
-        "src-c": "num",
-      });
+      const run = await recordRun(
+        inferenceEnv,
+        code,
+        {
+          "src-a": { value: () => sel },
+          "src-b": "num",
+          "src-c": "num",
+        },
+        { wireframe: { classifier, isBaseName } },
+      );
       const program = await wf(code);
       expect(program.main.nodes.some((n) => n.kind === "mux")).toBe(true);
 
@@ -79,12 +93,17 @@ describe("cond mux — sequential selectors, γ arm == eager arm (was a teaching
       [-5, 5],
       [-5, -5],
     ])("selectors %i / %i", async (a, d) => {
-      const run = await recordRun(inferenceEnv, code, {
-        "src-a": { value: () => a },
-        "src-b": "num",
-        "src-c": "num",
-        "src-d": { value: () => d },
-      });
+      const run = await recordRun(
+        inferenceEnv,
+        code,
+        {
+          "src-a": { value: () => a },
+          "src-b": "num",
+          "src-c": "num",
+          "src-d": { value: () => d },
+        },
+        { wireframe: { classifier, isBaseName } },
+      );
       const program = await wf(code);
       expect(program.main.nodes.some((n) => n.kind === "mux" && n.op === "cond")).toBe(true);
       const whole = await replayGraphEgress({ program, frozen: freezeMints(run.mints) });
@@ -102,12 +121,17 @@ describe("decisions are scoped to the graph they index (A6)", () => {
   // main's node 0 must not force the template's node 0.
   const code = "(define (f) (if (positive? (src-a)) (src-b) (src-c)))\n(if (positive? (src-d)) (f) 0)";
   it("a main-graph decision does not leak into a nested template graph", async () => {
-    const run = await recordRun(inferenceEnv, code, {
-      "src-a": { value: () => -5 }, // template selector false → eager takes src-c
-      "src-b": "num",
-      "src-c": "num",
-      "src-d": "num", // main selector true → arm0
-    });
+    const run = await recordRun(
+      inferenceEnv,
+      code,
+      {
+        "src-a": { value: () => -5 }, // template selector false → eager takes src-c
+        "src-b": "num",
+        "src-c": "num",
+        "src-d": "num", // main selector true → arm0
+      },
+      { wireframe: { classifier, isBaseName } },
+    );
     const program = await wf(code);
     const decisions = new Map([[0, 0]]); // main mux: then-arm (would force the template's mux to src-b)
     const whole = await replayGraphEgress({ program, frozen: freezeMints(run.mints), decisions });
@@ -197,7 +221,7 @@ describe("W-6 — case / and / or muxes: γ arm == eager arm, both drivers", () 
       expect((await wf(code)).main.nodes.some((n) => n.kind === "mux")).toBe(true);
     });
     it.each(outcomes)("selectors %i / %i", async (sel, sel2) => {
-      const run = await recordRun(inferenceEnv, code, SOURCES(sel, sel2));
+      const run = await recordRun(inferenceEnv, code, SOURCES(sel, sel2), { wireframe: { classifier, isBaseName } });
       const program = await wf(code);
 
       const whole = await replayGraphEgress({ program, frozen: freezeMints(run.mints) });

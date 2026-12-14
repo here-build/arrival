@@ -6,11 +6,10 @@ import type { MembraneExit, SchemeBounceMarker, SchemeValue } from "../types.js"
 import type { CallCtx } from "../../run/CallCtx.js";
 import type {
   CacheClass,
-  CallbackRoles,
   DefineSymbolDef,
   MetadataRecord,
-  ProvenanceRole,
   SequenceSymbolDef,
+  SymbolProvenanceMeta,
   TaglessGuardSymbolDef,
   TaglessSymbolDef,
 } from "../../common/symbols/_bake.js";
@@ -41,12 +40,12 @@ export interface NativeSymbolDef {
   readonly preludeOnly?: boolean;
   /** See `Contract.requiresConfig` — bind loop auto-mints a config-gated door. */
   readonly requiresConfig?: readonly (string | readonly string[])[];
-  /** Resolved provenance role (`contract.provenance ?? "pipe"`). Non-optional after bake. */
-  readonly provenance: ProvenanceRole;
+  /** Side-effect declaration (default true). */
+  readonly effectful: boolean;
+  /** Derived provenance & callable summary from contract schemas. */
+  readonly provenanceMeta: SymbolProvenanceMeta;
   /** Resolved cache class — optional; absent = regenerateable. */
   readonly cacheClass?: CacheClass;
-  /** Resolved per-lambda-arm callback roles; undefined when no z.lambda arm. */
-  readonly callbackRoles?: CallbackRoles;
   /** Compiler harvest — see `Contract.emit`. */
   readonly emit?: EmitRule;
   /** See `Contract.narrows`. */
@@ -92,9 +91,11 @@ export class ANativeProcedure extends AValue {
    * stamp their own kind. Undefined only for synthetic test/host mints with no harvest bag.
    */
   readonly contract: ANativeProcedureContract | undefined;
-  readonly provenanceRole?: ProvenanceRole;
+  readonly provenanceMeta?: SymbolProvenanceMeta;
   readonly cacheClass?: CacheClass;
-  readonly callbackRoles?: CallbackRoles;
+  /** Synthesized `(define (name . formals) . body)` AST for port/effect-reaching capability
+   *  `symbol.define` procedures so `buildWireframe` compiles them into `DefineTemplate`s. */
+  readonly defineTemplateForm?: SchemeValue;
   readonly #impl: CallableImpl;
 
   constructor(opts: {
@@ -102,33 +103,33 @@ export class ANativeProcedure extends AValue {
     arity: Arity;
     contract?: ANativeProcedureContract;
     impl: CallableImpl;
-    provenanceRole?: ProvenanceRole;
+    provenanceMeta?: SymbolProvenanceMeta;
     cacheClass?: CacheClass;
-    callbackRoles?: CallbackRoles;
+    defineTemplateForm?: SchemeValue;
   }) {
     super();
     this.name = opts.name;
     this.arity = opts.arity;
     // Contract freezes at construct; remint via `_withDeclarationFields`.
     this.contract = opts.contract === undefined ? undefined : Object.freeze(opts.contract);
-    this.provenanceRole = opts.provenanceRole;
+    this.provenanceMeta = opts.provenanceMeta;
     this.cacheClass = opts.cacheClass;
-    this.callbackRoles = opts.callbackRoles;
+    this.defineTemplateForm = opts.defineTemplateForm;
     this.#impl = opts.impl;
   }
 
-  /** Declaration-site re-mint (`_bake.ts` withContractFields/withCallbackRoles ONLY): the
+  /** Declaration-site re-mint (`_bake.ts` withContractFields ONLY): the
    *  contract freezes at construction, so the declaration channel builds a NEW instance
    *  around the same #impl instead of stamping in place. */
-  _withDeclarationFields(contract: ANativeProcedureContract, callbackRoles?: CallbackRoles): ANativeProcedure {
+  _withDeclarationFields(contract: ANativeProcedureContract): ANativeProcedure {
     return new ANativeProcedure({
       name: this.name,
       arity: this.arity,
       contract,
       impl: this.#impl,
-      provenanceRole: this.provenanceRole,
+      provenanceMeta: this.provenanceMeta,
       cacheClass: this.cacheClass,
-      callbackRoles: callbackRoles ?? this.callbackRoles,
+      defineTemplateForm: this.defineTemplateForm,
     });
   }
 

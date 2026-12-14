@@ -196,9 +196,10 @@ describe("SRFI-95 sort — contract element precision", () => {
     expect((comparator as ZodOptional<ZodTypeAny>).unwrap().type).toBe("custom");
   });
 
-  it("declares the output as the representation-blind scheme identity (z.schemeValue), matching the receiver algebra's declared SchemeValue return", () => {
+  it("declares the output as a piped representation-blind scheme identity (z.pipe(z.schemeValue)), matching the receiver algebra's declared SchemeValue return", () => {
     const items = tupleItems(bakedSort().out);
-    expect(items[0]).toBe(z.schemeValue);
+    expect(z.isPiped(items[0])).toBe(true);
+    expect(z.lookupName(items[0])).toBe("schemeValue");
   });
 });
 

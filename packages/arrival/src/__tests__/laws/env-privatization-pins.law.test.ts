@@ -34,6 +34,7 @@
  */
 import { describe, expect, it } from "vitest";
 import * as arrival from "../../index.js";
+import * as errorsSurface from "../../errors-surface/index.js";
 import { exec, execState } from "../../eval/generator-exec.js";
 import { LexicalScope, type LexicalScopeWithInternals, type SessionScope } from "../../eval/LexicalScope.js";
 import { inferenceEnv as sandboxedEnv } from "../../env/inference-env.js";
@@ -76,7 +77,6 @@ describe("V0 pin — barrel surface", () => {
     expect(names).toEqual(
       [
         "ANil",
-        "ArrivalError",
         "EMPTY_PROVENANCE",
         "EnvCapability",
         "LexicalScope",
@@ -86,8 +86,6 @@ describe("V0 pin — barrel surface", () => {
         "exec",
         "execExpr",
         "execState",
-        // Host run-error rendering (scheme stack + require chain) — errors.ts.
-        "formatRunError",
         // Membrane: public outbound exit + double-wrap predicate (see index.ts).
         "isSchemeValue",
         "jsToScheme",
@@ -99,8 +97,26 @@ describe("V0 pin — barrel surface", () => {
         "toJS",
         "withContractFields",
         "z",
+        ...Object.keys(errorsSurface),
       ].sort(),
     );
+  });
+
+  it("every error class exported from @here.build/arrival/errors is also exported on root and works with instanceof", () => {
+    for (const [exportName, val] of Object.entries(errorsSurface)) {
+      expect((arrival as Record<string, unknown>)[exportName]).toBe(val);
+      if (exportName.endsWith("Error")) {
+        expect(typeof val).toBe("function");
+      }
+    }
+    const purity = new arrival.ContractPurityError("test-op", "pure slot");
+    expect(purity).toBeInstanceOf(arrival.ContractPurityError);
+    expect(purity).toBeInstanceOf(arrival.ArrivalError);
+    expect(purity).toBeInstanceOf(Error);
+    const replayRaise = new arrival.ReplayRaise("boom", "span:1");
+    expect(replayRaise).toBeInstanceOf(arrival.ReplayRaise);
+    expect(replayRaise).toBeInstanceOf(errorsSurface.ReplayRaise);
+    expect(replayRaise).toBeInstanceOf(Error);
   });
 });
 

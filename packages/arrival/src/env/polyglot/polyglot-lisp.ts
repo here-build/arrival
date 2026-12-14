@@ -30,7 +30,7 @@ import srfi1 from "../srfi/srfi-1.js";
 export default EnvCapability.define("scheme/polyglot-lisp", {
   deps: [srfi1, equality, lists],
   symbols: (symbol, z) => {
-    const applicable = z.union([z.lambda, z.symbol]);
+    const applicable = z.union([z.lambda({ parallelizing: true }), z.symbol]);
     return {
       // mapcar — Common Lisp: identical argument order to R7RS map (proc, then one
       // or more lists), so it is a direct alias. `f` passes through to map's own
@@ -38,7 +38,7 @@ export default EnvCapability.define("scheme/polyglot-lisp", {
       // and map over lists yields a list — the honest output).
       mapcar:
         symbol.define`mapcar: Common Lisp — identical argument order to R7RS map (proc, then one or more lists); a direct alias`(
-          { input: [z.schemeValue], inputRest: z.list(), output: [z.list()] },
+          { input: [z.schemeValue], inputRest: z.list(), output: [z.pipe(z.list())], effectful: false },
           `(lambda (f . lists) (apply map (cons f lists)))`,
         ),
       // remove-if / remove-if-not — Common Lisp: filter, with the sense of the
@@ -49,11 +49,11 @@ export default EnvCapability.define("scheme/polyglot-lisp", {
       // legal receiver returning a vector), so `z.list()` in/out would narrow it.
       "remove-if":
         symbol.define`remove-if: Common Lisp — keep the elements NOT satisfying pred (filter with the sense flipped)`(
-          { input: [applicable, z.schemeValue], output: [z.schemeValue] },
+          { input: [applicable, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
           `(lambda (pred lst) (filter (lambda (x) (not (pred x))) lst))`,
         ),
       "remove-if-not": symbol.define`remove-if-not: Common Lisp — keep the elements satisfying pred (a filter alias)`(
-        { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+        { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
         `(lambda (pred lst) (filter pred lst))`,
       ),
     };

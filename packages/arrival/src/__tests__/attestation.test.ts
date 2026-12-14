@@ -88,7 +88,7 @@ describe("bakeRosetta return walk (stamp site 1)", () => {
 
   it("a PURE rosetta's return is NOT machine-attested (a transform, not a source)", async () => {
     const pureDef = symbol.rosetta`p: pure transform`(
-      { input: [], output: [z.number], provenance: "pipe" },
+      { input: [], output: [z.pipe(z.number)], effectful: false },
       function (this: CallCtx) {
         return 42;
       },

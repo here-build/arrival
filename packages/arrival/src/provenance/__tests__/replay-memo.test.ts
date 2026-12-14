@@ -12,7 +12,8 @@
 import { describe, expect, it } from "vitest";
 import * as z from "../../common/scheme-zod/index.js";
 import type { SchemeValue } from "../../values/types.js";
-import { ReplayScopeError, type ReplayedValue } from "../replay.js";
+import { ReplayScopeError } from "../../errors.js";
+import { type ReplayedValue } from "../replay.js";
 import { answerQuery, memoizedReplayGraphEgress, ReplayMemo, type ReplayMemoKey } from "../replay-memo.js";
 import type { PayloadEvidenceEnvelope } from "../store/tiering.js";
 

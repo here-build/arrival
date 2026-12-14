@@ -45,7 +45,7 @@ function crossRunCapability() {
         },
       ),
       "capture!": symbol.native`capture!: stash a raw scheme closure into a cross-run JS holder`(
-        { input: [sz.lambda], output: [sz.schemeValue] },
+        { input: [sz.lambda({})], output: [sz.schemeValue] },
         function (closure) {
           held = closure;
           return closure;
@@ -62,7 +62,7 @@ function crossRunCapability() {
       // prove a lambda MINTED DURING run B's call (the arg is minted by run B's body) also
       // observes B (its def-time ctx.runCtx is the substituted bodyCtx = B).
       "apply-now": symbol.native`apply-now: apply the given lambda immediately through THIS dispatch's runCtx`(
-        { input: [sz.lambda], output: [sz.schemeValue] },
+        { input: [sz.lambda({})], output: [sz.schemeValue] },
         function (this: CallCtx, thunk) {
           return applyCallback(thunk, [], this);
         },

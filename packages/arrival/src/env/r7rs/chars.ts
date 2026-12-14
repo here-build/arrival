@@ -58,7 +58,7 @@ export default EnvCapability.define("scheme/chars", {
     }),
 
     "char=?": symbol.native`char=?: typed equivalence over characters`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       function (...chars) {
         if (chars.length < 2) return mintVerdict(this.runCtx, chars, true);
         const first = charValue(chars[0]);
@@ -73,24 +73,24 @@ export default EnvCapability.define("scheme/chars", {
     // char</>/<=/>= derive from SchemeCharacter's arrival/tagless-final/lte via the
     // shared deriveOrd chain.
     "char<?": symbol.native`char<?: strictly-increasing character order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd("<"),
     ),
     "char>?": symbol.native`char>?: strictly-decreasing character order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd(">"),
     ),
     "char<=?": symbol.native`char<=?: non-decreasing character order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd("<="),
     ),
     "char>=?": symbol.native`char>=?: non-increasing character order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       deriveOrd(">="),
     ),
 
     "char-ci=?": symbol.native`char-ci=?: case-insensitive character equivalence`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       function (...chars) {
         if (chars.length < 2) return mintVerdict(this.runCtx, chars, true);
         const first = foldChar(charValue(chars[0]));
@@ -103,22 +103,22 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-ci<?": symbol.native`char-ci<?: case-insensitive strictly-increasing order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a < b),
     ),
 
     "char-ci>?": symbol.native`char-ci>?: case-insensitive strictly-decreasing order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a > b),
     ),
 
     "char-ci<=?": symbol.native`char-ci<=?: case-insensitive non-decreasing order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a <= b),
     ),
 
     "char-ci>=?": symbol.native`char-ci>=?: case-insensitive non-increasing order`(
-      { input: [], inputRest: z.char, output: [z.boolean] },
+      { input: [], inputRest: z.char, output: [z.pipe(z.boolean)], effectful: false },
       ciOrder((a, b) => a >= b),
     ),
 
@@ -129,7 +129,7 @@ export default EnvCapability.define("scheme/chars", {
     // returns #f. `unicodeProperties.getCategory(codepoint)` is the source of
     // truth.
     "char-alphabetic?": symbol.native`char-alphabetic?: #t iff the character is a letter`(
-      { input: [z.char], output: [z.boolean] },
+      { input: [z.char], output: [z.pipe(z.boolean)], effectful: false },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
         const cat = unicodeProperties.getCategory(cp);
@@ -142,7 +142,7 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-numeric?": symbol.native`char-numeric?: #t iff the character is a numeric digit`(
-      { input: [z.char], output: [z.boolean] },
+      { input: [z.char], output: [z.pipe(z.boolean)], effectful: false },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
         // Number categories: Nd (decimal digit), Nl (letter number), No (other).
@@ -152,14 +152,14 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-whitespace?": symbol.native`char-whitespace?: #t iff the character is whitespace`(
-      { input: [z.char], output: [z.boolean] },
+      { input: [z.char], output: [z.pipe(z.boolean)], effectful: false },
       function (char) {
         return mintVerdict(this.runCtx, [char], /^\s$/.test(charValue(char)));
       },
     ),
 
     "char-upper-case?": symbol.native`char-upper-case?: #t iff the character is uppercase`(
-      { input: [z.char], output: [z.boolean] },
+      { input: [z.char], output: [z.pipe(z.boolean)], effectful: false },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
         return mintVerdict(this.runCtx, [char], unicodeProperties.getCategory(cp) === "Lu");
@@ -167,7 +167,7 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-lower-case?": symbol.native`char-lower-case?: #t iff the character is lowercase`(
-      { input: [z.char], output: [z.boolean] },
+      { input: [z.char], output: [z.pipe(z.boolean)], effectful: false },
       function (char) {
         const cp = charValue(char).codePointAt(0)!;
         return mintVerdict(this.runCtx, [char], unicodeProperties.getCategory(cp) === "Ll");
@@ -175,7 +175,7 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "digit-value": symbol.native`digit-value: numeric value of a digit character, or #f`(
-      { input: [z.char], output: [z.union([z.number, z.boolean])] },
+      { input: [z.char], output: [z.pipe(z.union([z.number, z.boolean]))], effectful: false },
       function (char) {
         const c = charValue(char);
         const codePoint = c.codePointAt(0)!;
@@ -193,7 +193,7 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-upcase": symbol.native`char-upcase: uppercase form of the character`(
-      { input: [z.char], output: [z.char] },
+      { input: [z.char], output: [z.pipe(z.char)], effectful: false },
       function (char) {
         const c = charValue(char);
         const up = c.toUpperCase();
@@ -204,7 +204,7 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-downcase": symbol.native`char-downcase: lowercase form of the character`(
-      { input: [z.char], output: [z.char] },
+      { input: [z.char], output: [z.pipe(z.char)], effectful: false },
       function (char) {
         const c = charValue(char);
         const low = c.toLowerCase();
@@ -215,7 +215,7 @@ export default EnvCapability.define("scheme/chars", {
     ),
 
     "char-foldcase": symbol.native`char-foldcase: case-folded form of the character`(
-      { input: [z.char], output: [z.char] },
+      { input: [z.char], output: [z.pipe(z.char)], effectful: false },
       function (char) {
         // R7RS § 6.6: char-foldcase returns a character (single Unicode scalar).
         const c = charValue(char);
@@ -226,7 +226,7 @@ export default EnvCapability.define("scheme/chars", {
 
     // Character/integer conversion
     "char->integer": symbol.native`char->integer: Unicode scalar value of the character`(
-      { input: [z.char], output: [z.exact] },
+      { input: [z.char], output: [z.pipe(z.exact)], effectful: false },
       function (char) {
         return withInputProvenance(this.runCtx, [char], new AExact(charValue(char).codePointAt(0)!));
       },
@@ -234,7 +234,7 @@ export default EnvCapability.define("scheme/chars", {
 
     // R7RS § 6.6: inverse of char->integer over Unicode scalar range.
     "integer->char": symbol.native`integer->char: character for a Unicode scalar value`(
-      { input: [z.schemeNumber], output: [z.char] },
+      { input: [z.schemeNumber], output: [z.pipe(z.char)], effectful: false },
       function (n) {
         const num = coerceNumeric(n, this.runCtx);
         const code = num instanceof AExact ? (num.denom === 1 ? Number(num.num) : Number.NaN) : num.real;

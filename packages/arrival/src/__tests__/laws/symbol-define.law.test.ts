@@ -16,10 +16,14 @@
 import { describe, expect, it } from "vitest";
 import * as symbol from "../../common/symbols/index.js";
 import { EnvCapability } from "../../common/capability.js";
-import { execInFrame, execOverFrame, execStateOverFrame } from "../../eval/generator-exec.js";
+import { execInFrame, execOverFrame, execStateOverFrame, parse } from "../../eval/generator-exec.js";
 import { applyCapability, freshEnv } from "../_fresh-env.js";
 import { buildVocabulary } from "../../env/vocabulary.js";
-import { DefineForwardReferenceError, DefineLocalityError, ProvenanceRoleShapeError } from "../../errors.js";
+import { ContractPurityError, DefineForwardReferenceError, DefineLocalityError } from "../../errors.js";
+import { PURE_PIPE_META, type SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { buildWireframe } from "../../provenance/wireframe/builder.js";
+import type { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
@@ -263,26 +267,26 @@ describe("symbol.define — §2.3's eager-forward-reference door", () => {
   });
 });
 
-describe("symbol.define — §1.4 derived provenance role + its drift door", () => {
-  it('a fixpoint-closed (port-free) body derives "pipe"', async () => {
+describe("symbol.define — §1.4 derived provenanceMeta, defineTemplateForm, & ContractPurityError drift door", () => {
+  it("a fixpoint-closed (port-free) pure body derives PURE_PIPE_META and no defineTemplateForm", async () => {
     const env = await freshEnv();
     const cap = EnvCapability.define("test/define-derived-pipe", {
       symbols: (symbol, z) => ({
         "pure-thing": symbol.define`pure-thing: a pure lambda, no ports`(
-          { input: [z.number], output: [z.number] },
+          { input: [z.number], output: [z.pipe(z.number)], effectful: false },
           `(lambda (n) n)`,
         ),
       }),
     });
     await applyCapability(env, [cap]);
-    const proc = env.get("pure-thing") as { provenanceRole?: string };
-    expect(proc.provenanceRole).toBe("pipe");
+    const proc = env.get("pure-thing") as ANativeProcedure;
+    expect(proc.provenanceMeta).toEqual(PURE_PIPE_META);
+    expect(proc.defineTemplateForm).toBeUndefined();
   });
 
-  it('a body reaching a port (calling a same-capability SOURCE rosetta) derives "opaque"', async () => {
+  it("a non-pure body reaching a port attaches defineTemplateForm and compiles to a DefineTemplate in WireframeProgram.templates", async () => {
     const env = await freshEnv();
-    // rosetta defaults to "source" (mints) — the port this define's body reaches.
-    const cap = EnvCapability.define("test/define-derived-opaque", {
+    const cap = EnvCapability.define("test/define-derived-template", {
       symbols: (symbol, z) => {
         const mint = symbol.rosetta`mint-source: a source rosetta`(
           { input: [], output: [z.number] },
@@ -298,11 +302,22 @@ describe("symbol.define — §1.4 derived provenance role + its drift door", () 
       },
     });
     await applyCapability(env, [cap]);
-    const proc = env.get("wraps-source") as { provenanceRole?: string };
-    expect(proc.provenanceRole).toBe("opaque");
+    const proc = env.get("wraps-source") as ANativeProcedure & { provenanceMeta?: SymbolProvenanceMeta };
+    expect(proc.defineTemplateForm).toBeDefined();
+    expect(proc.provenanceMeta?.effectful).toBe(true);
+
+    const forms = await parse(`(wraps-source)`);
+    const program = buildWireframe(forms, {
+      classifier: classifierFromEnv(env),
+      defineFormOf: (op) => (env.get(op, { throwError: false }) as ANativeProcedure | undefined)?.defineTemplateForm,
+      isBaseName: () => false,
+    });
+    expect(program.templates.has("wraps-source")).toBe(true);
+    expect(program.main.nodes.some((n) => n.kind === "template-ref" && n.name === "wraps-source")).toBe(true);
+    expect(program.main.nodes.some((n) => n.kind === "opaque")).toBe(false);
   });
 
-  it("a DECLARED role that contradicts the DERIVED classification throws ProvenanceRoleShapeError", async () => {
+  it("declaring effectful: false or z.pipe when body reaches a port throws ContractPurityError", async () => {
     const env = await freshEnv();
     const cap = EnvCapability.define("test/define-role-drift", {
       symbols: (symbol, z) => {
@@ -312,22 +327,40 @@ describe("symbol.define — §1.4 derived provenance role + its drift door", () 
             return 1;
           },
         );
-        const liar = symbol.define`liar-pipe: declares "pipe" but its body reaches a port`(
-          { input: [], output: [z.number], provenance: "pipe" },
+        const liarPipe = symbol.define`liar-pipe: declares z.pipe + effectful: false but body reaches a port`(
+          { input: [], output: [z.pipe(z.number)], effectful: false },
           `(lambda () (mint-source-2))`,
         );
-        return { "mint-source-2": mint, "liar-pipe": liar };
+        return { "mint-source-2": mint, "liar-pipe": liarPipe };
       },
     });
-    await expect(applyCapability(env, [cap])).rejects.toThrow(ProvenanceRoleShapeError);
+    await expect(applyCapability(env, [cap])).rejects.toThrow(ContractPurityError);
+
+    const env2 = await freshEnv();
+    const capPipeOnly = EnvCapability.define("test/define-pipe-drift", {
+      symbols: (symbol, z) => {
+        const mint = symbol.rosetta`mint-source-3: a source rosetta`(
+          { input: [], output: [z.number] },
+          function (this: CallCtx) {
+            return 1;
+          },
+        );
+        const liarPipe = symbol.define`liar-pipe-2: declares z.pipe but body reaches a port`(
+          { input: [], output: [z.pipe(z.number)] },
+          `(lambda () (mint-source-3))`,
+        );
+        return { "mint-source-3": mint, "liar-pipe-2": liarPipe };
+      },
+    });
+    await expect(applyCapability(env2, [capPipeOnly])).rejects.toThrow(ContractPurityError);
   });
 
-  it("a declared role MATCHING the derived classification is a legal no-op (no drift door)", async () => {
+  it("an honest pure declaration (effectful: false + z.pipe) is a legal no-op (no drift door)", async () => {
     const env = await freshEnv();
     const cap = EnvCapability.define("test/define-role-honest", {
       symbols: (symbol, z) => ({
-        "honest-pipe": symbol.define`honest-pipe: declares "pipe" and IS pipe`(
-          { input: [z.number], output: [z.number], provenance: "pipe" },
+        "honest-pipe": symbol.define`honest-pipe: declares pure pipe and IS pure`(
+          { input: [z.number], output: [z.pipe(z.number)], effectful: false },
           `(lambda (n) n)`,
         ),
       }),

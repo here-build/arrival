@@ -7,6 +7,7 @@
 // undefined when a subclass extends it. StackFrame / SchemeValue are TYPE-only.
 // -------------------------------------------------------------------------
 import type { StackFrame } from "./eval/evaluator.js";
+import type { RegionId } from "./provenance/store/ids.js";
 import type { SchemeValue } from "./values/types.js";
 
 // SPEC-TAXONOMY CODES — stable ids (E-UNTERMINATED, E-DICT-DUP-KEY, …).
@@ -114,7 +115,7 @@ export type ErrorClass =
   | "exact-overflow" // crash-on-overflow guarantee — see ExactOverflowError
   | "prohibited-dynamics" // immutability/no-dynamics-by-design — see PurityError
   | "domain-immutability" // temporal zoning of domain lanes (CQS) — see ResourcePathConflictError
-  | "contract-shape" // bake-time contract contradiction — ProvenanceRoleShapeError, CacheClassShapeError, ResourcePathDeclarationError
+  | "contract-shape" // bake-time contract contradiction — ContractPurityError, CacheClassShapeError, ResourcePathDeclarationError
   | "user-error" // R7RS (error …) raise
   /** @deprecated Prefer a named class — the fallback bin accumulates unrelated failures. */
   | "other";
@@ -302,26 +303,22 @@ export function strictGate(
 }
 
 // -------------------------------------------------------------------------
-// :: ProvenanceRoleShapeError — declared `provenance` role vs contract SHAPE.
+// :: ContractPurityError — declared purity / pipe / callback effectful constraint violation.
 //
-// A symbol declares a `provenance` role (the declaration vocabulary — pipe/fan/source/
-// sink/transparent/loop/opaque) that its OWN contract's normalized in/out vectors
-// structurally disprove. Thrown at ASSEMBLY (bake time —
-// `common/symbols/{native,rosetta,sequence}.ts`, via `assertProvenanceRoleShape` in
-// `_bake.ts`), never at call time. LIMIT: shape catches CONTRADICTIONS, not LIES — a
-// JS body that fans while declared `pipe` is consistent-but-wrong and invisible to shape.
+// Thrown at bake (define-bake.ts when declared `effectful: false` or `z.pipe(...)`
+// is contradicted by a port/effect-reaching Scheme body) or static/runtime check
+// (when a callback violates a slot's `z.lambda({ effectful: ... })` constraint).
 // -------------------------------------------------------------------------
-export class ProvenanceRoleShapeError extends ArrivalError {
-  public readonly name = "ProvenanceRoleShapeError";
+export class ContractPurityError extends ArrivalError {
+  public readonly name = "ContractPurityError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
     /** The declaring symbol's name — routing/telemetry key. */
     public readonly op: string,
-    public readonly role: string,
     public readonly rule: string,
   ) {
-    super(`${op}: declared provenance role "${role}" contradicts its own contract — ${rule}`);
+    super(`${op}: contract purity violation — ${rule}`);
   }
 }
 
@@ -334,7 +331,7 @@ export class ProvenanceRoleShapeError extends ArrivalError {
 // slot (`z.schemeValue`/`z.dynamic` — neither carries a
 // serialization story). Thrown at
 // ASSEMBLY (bake time — `common/symbols/{native,rosetta,sequence}.ts`, via
-// `assertCacheClassShape` in `_bake.ts`, beside `assertProvenanceRoleShape`), never
+// `assertCacheClassShape` in `_bake.ts`), never
 // at call time. `pure` gets NO shape gate — its recovery is re-call, nothing of it
 // is persisted; the author's way out of this door is declaring `pure` (or nothing).
 // -------------------------------------------------------------------------
@@ -393,11 +390,10 @@ export class ContractSlotKindError extends ArrivalError {
 // A contract is the declaration of record (harvest/catalog/static readers and
 // the dispatch spine treat its fields as truth); it freezes the moment it gets
 // inside the symbol instance (ruling 2026-08-13). The ONLY post-factory
-// declaration channels are `withContractFields` (type/emit/narrows/refPolicy)
-// and `withCallbackRoles` (role vocabulary) — both RE-MINT a new instance with
-// a new frozen contract, and both enforce their whitelist at runtime. This
-// door fires when a caller pushes a gated field (queries/cacheClass/
-// provenance/…) or an out-of-vocabulary role through those channels.
+// declaration channel is `withContractFields` (type/emit/narrows/refPolicy) —
+// it RE-MINTS a new instance with a new frozen contract and enforces its whitelist
+// at runtime. This door fires when a caller pushes a gated field (queries/
+// cacheClass/effectful/…) through that channel.
 // -------------------------------------------------------------------------
 export class ContractSealError extends ArrivalError {
   public readonly name = "ContractSealError";
@@ -406,7 +402,7 @@ export class ContractSealError extends ArrivalError {
   constructor(
     /** The symbol's name — routing/telemetry key. */
     public readonly op: string,
-    public readonly channel: "withContractFields" | "withCallbackRoles",
+    public readonly channel: "withContractFields",
     public readonly rule: string,
   ) {
     super(`${op}: ${channel} refused — ${rule}`);
@@ -751,8 +747,10 @@ export class WorldFlipError extends ArrivalError {
     super(
       `${op}: the impl returned a boxed scheme value (${typeName}) — an illegal world flip. ` +
         `A rosetta impl speaks plain JS; its return crosses back through the membrane, which owns ` +
-        `boxing, provenance, and attestation. Return the raw JS value and let the membrane box it — ` +
-        `or declare the verb symbol.native if it genuinely works over scheme values.`,
+        `boxing, provenance, and attestation. Return the raw JS value and let the membrane box it ` +
+        `(note: z.procedure(..., z.dynamic) callbacks return boxed Scheme values — type the procedure's ` +
+        `output concretely or unwrap with toJS), or declare the verb symbol.native if it genuinely works ` +
+        `over scheme values.`,
     );
   }
 }
@@ -1482,7 +1480,14 @@ export function isUncatchable(error: Error, signal: AbortSignal | undefined): bo
     e instanceof Error && depth < 4;
     e = (e as { cause?: unknown }).cause, depth++
   ) {
-    if (e instanceof BudgetExceededError || e instanceof TraceBudgetError || isHostRuntimeBug(e)) return true;
+    if (
+      e instanceof BudgetExceededError ||
+      e instanceof TraceBudgetError ||
+      e instanceof ReplayDivergenceError ||
+      isHostRuntimeBug(e)
+    ) {
+      return true;
+    }
     // Only THIS call's signal makes an abort uncatchable: a host-raised AbortError from an
     // unrelated controller is an ordinary, catchable failure.
     if (signal?.aborted && (e === signal.reason || e.name === "AbortError")) return true;
@@ -1491,3 +1496,101 @@ export function isUncatchable(error: Error, signal: AbortSignal | undefined): bo
 }
 
 // KwargsRejectionError lives in common/kwargs-rejection.ts (mechanism-local).
+
+// -------------------------------------------------------------------------
+// :: Provenance replay, session snapshot, and offload doors
+// -------------------------------------------------------------------------
+
+/** Teaching door: demand outside this driver's scope — routes, never silently wrong. */
+export class ReplayScopeError extends Error {
+  constructor(
+    readonly nodeKind: string,
+    readonly span: string,
+    teach: string,
+  ) {
+    super(`replay: ${nodeKind} node at ${span} is outside this driver's scope — ${teach}`);
+    this.name = "ReplayScopeError";
+  }
+}
+
+/** Raised during `resumeExec` when live program crossings diverge from recorded history (`argsHash` or op mismatch). */
+export class ReplayDivergenceError extends ArrivalError {
+  public readonly name = "ReplayDivergenceError";
+  readonly "arrival/error-category": ErrorClass = "other";
+  readonly op: string;
+  readonly track: readonly number[];
+  readonly site?: string;
+  readonly siteId?: string;
+  readonly reason: "args-mismatch" | "unexpected-crossing";
+  readonly expectedArgsHash?: string;
+  readonly actualArgsHash?: string;
+  readonly expectedOp?: string;
+
+  constructor(opts: {
+    readonly op: string;
+    readonly track: readonly number[];
+    readonly site?: string;
+    readonly siteId?: string;
+    readonly reason: "args-mismatch" | "unexpected-crossing";
+    readonly expectedArgsHash?: string;
+    readonly actualArgsHash?: string;
+    readonly expectedOp?: string;
+  }) {
+    const where =
+      opts.siteId && opts.site ? `${opts.siteId} / ${opts.site}` : (opts.siteId ?? opts.site ?? opts.track.join("."));
+    const detail =
+      opts.reason === "args-mismatch"
+        ? `argsHash mismatch at ${opts.op} (${where}): expected ${opts.expectedArgsHash}, got ${opts.actualArgsHash}`
+        : `unexpected crossing ${opts.op} (${where}): expected recorded ${opts.expectedOp}`;
+    super(`resume divergence: ${detail}`);
+    this.op = opts.op;
+    this.track = opts.track;
+    this.site = opts.site;
+    this.siteId = opts.siteId;
+    this.reason = opts.reason;
+    this.expectedArgsHash = opts.expectedArgsHash;
+    this.actualArgsHash = opts.actualArgsHash;
+    this.expectedOp = opts.expectedOp;
+  }
+}
+
+/** Raised when capturing or restoring a cross-isolate `SessionScope` snapshot fails. */
+export class SnapshotError extends Error {
+  constructor(
+    readonly bindingPath: string,
+    readonly detail: string,
+  ) {
+    super(`session-snapshot (${bindingPath}): ${detail}`);
+    this.name = "SnapshotError";
+  }
+}
+
+/** Teaching door for offload stream epoch mismatch or verification disagreement. */
+export class EpochRefusalError extends Error {
+  constructor(
+    readonly requestEpoch: string,
+    readonly executorEpoch: string,
+    readonly regionId: RegionId,
+    readonly reason: "no-verification-offered" | "verification-disabled" | "verification-disagreed",
+    teach: string,
+  ) {
+    super(
+      `offload: stream epoch mismatch (request="${requestEpoch}" executor="${executorEpoch}") ` +
+        `for region "${regionId}" — ${teach}`,
+    );
+    this.name = "EpochRefusalError";
+  }
+}
+
+/** A recorded REJECTED crossing, re-raised: replay never consults the world, so the throw the
+ *  program branched on is replayed from the `raised` payload. A scheme `guard` (in-γ) catches it as
+ *  an ordinary host error; the drivers catch it around a guard body's ingress. */
+export class ReplayRaise extends Error {
+  constructor(
+    readonly condition: string,
+    readonly span: string,
+  ) {
+    super(condition);
+    this.name = "ReplayRaise";
+  }
+}

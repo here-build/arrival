@@ -4,18 +4,18 @@
  *
  * The vocabulary is Solidity's, declared, never derived from the lineage role:
  *   - `view`  = cacheable ACROSS runs (a boundary snapshot worth persisting) — demands a
- *               SERIALIZABLE contract (the bake-time shape gate beside
- *               `assertProvenanceRoleShape`): no z.lambda arms, no z.dynamic slots.
+ *               SERIALIZABLE contract (the bake-time shape gate): no z.lambda arms, no
+ *               z.dynamic slots.
  *   - `pure`  = regenerateable (deterministic from decoded args; recovery = re-call;
  *               never persisted) — NO shape gate.
  *   - absent  = regenerateable, the SAFE default (kills the rosetta default-`source`
  *               hole rev 2.1's role-derivation had — §1.7).
  *
  * LINEAGE ⊥ CACHE (the load-bearing independence): both `view` and `pure` stay
- * provenance `source` on the lineage axis ("we cannot not do it") — `infer` is the
- * standing proof (a provenance SOURCE that declares `cacheClass: "pure"`, Ruling B).
+ * `all-source` on the output-origin axis ("we cannot not do it") — `infer` is the
+ * standing proof (a source that declares `cacheClass: "pure"`, Ruling B).
  * The rows here pin that a cache-class declaration NEVER moves the resolved
- * `provenance`, and vice versa.
+ * `provenanceMeta`, and vice versa.
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import * as z from "../../common/scheme-zod/index.js";
@@ -23,7 +23,7 @@ import * as symbol from "../../common/symbols/index.js";
 import { type CacheClass, type RosettaSymbolDef, type SequenceSymbolDef } from "../../common/symbols/_bake.js";
 import { type NativeSymbolDef } from "../../values/primitives/ANativeProcedure.js";
 import { EnvCapability } from "../../common/capability.js";
-import { CacheClassShapeError, ProvenanceRoleShapeError } from "../../errors.js";
+import { CacheClassShapeError } from "../../errors.js";
 import { applyCapability, freshEnv } from "../../__tests__/_fresh-env.js";
 import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import type { CallCtx } from "../CallCtx.js";
@@ -90,7 +90,7 @@ describe("the `view` shape gate — a cache entry must serialize (bake-time door
   it("CacheClassShapeError is contract-shape (not other)", () => {
     try {
       symbol.rosetta`cc-view-cat: `(
-        { input: [z.lambda, z.string], output: [z.string], cacheClass: "view" },
+        { input: [z.lambda({}), z.string], output: [z.string], cacheClass: "view" },
         function (this: CallCtx, _f, s) {
           return s;
         },
@@ -105,7 +105,7 @@ describe("the `view` shape gate — a cache entry must serialize (bake-time door
   it("a `view` with a z.lambda arm throws at bake — a callable is not a boundary snapshot", () => {
     expect(() =>
       symbol.rosetta`cc-view-lambda: `(
-        { input: [z.lambda, z.string], output: [z.string], cacheClass: "view" },
+        { input: [z.lambda({}), z.string], output: [z.string], cacheClass: "view" },
         function (this: CallCtx, _f, s) {
           return s;
         },
@@ -161,7 +161,7 @@ describe("the `view` shape gate — a cache entry must serialize (bake-time door
     expect(
       contractOf<RosettaSymbolDef>(
         symbol.rosetta`cc-pure-ungated: `(
-          { input: [z.lambda, z.dynamic], output: [z.dynamic], cacheClass: "pure" },
+          { input: [z.lambda({}), z.dynamic], output: [z.dynamic], cacheClass: "pure" },
           function (this: CallCtx, _f, v) {
             return v;
           },
@@ -171,78 +171,74 @@ describe("the `view` shape gate — a cache entry must serialize (bake-time door
   });
 });
 
-describe("the `sink` gate — void-family output (the tombstone-skip's soundness floor)", () => {
-  it("a `sink` with a real value output throws (the pre-existing egress gate, unchanged)", () => {
-    expect(() =>
-      symbol.rosetta`cc-sink-egress: `(
-        { input: [z.string], output: [z.string], provenance: "sink" },
-        function (this: CallCtx, s) {
-          return s;
-        },
-      ),
-    ).toThrow(ProvenanceRoleShapeError);
-  });
+describe("the `sink` derivation — rosetta + void output (`output: []`) + default effectful", () => {
+  it("rosetta with output: [] and default effectful derives sink: true; effectful: false or native derives sink: false", () => {
+    const rosettaSink = contractOf<RosettaSymbolDef>(
+      symbol.rosetta`cc-sink-void: `({ input: [z.string], output: [] }, function (this: CallCtx) {
+        return undefined;
+      }),
+    );
+    expect(rosettaSink.provenanceMeta.sink).toBe(true);
+    expect(rosettaSink.provenanceMeta.outputOrigin).toBe("void");
+    expect(rosettaSink.provenanceMeta.effectful).toBe(true);
 
-  it("a `sink` with a void-family output passes — [] and [z.undefinedResult] both read as no-egress", () => {
-    expect(
-      contractOf<RosettaSymbolDef>(
-        symbol.rosetta`cc-sink-void: `(
-          { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
-          function (this: CallCtx) {
-            return undefined;
-          },
-        ),
-      ).provenance,
-    ).toBe("sink");
-    expect(
-      contractOf<NativeSymbolDef>(
-        symbol.native`cc-sink-empty: `(
-          { input: [z.schemeValue], output: [], provenance: "sink" },
-          function (this: CallCtx): [] {
-            return [];
-          },
-        ),
-      ).provenance,
-    ).toBe("sink");
+    const pureVoid = contractOf<RosettaSymbolDef>(
+      symbol.rosetta`cc-pure-void: `({ input: [z.string], output: [], effectful: false }, function (this: CallCtx) {
+        return undefined;
+      }),
+    );
+    expect(pureVoid.provenanceMeta.sink).toBe(false);
+    expect(pureVoid.provenanceMeta.outputOrigin).toBe("void");
+
+    const nativeVoid = contractOf<NativeSymbolDef>(
+      symbol.native`cc-sink-empty: `({ input: [z.schemeValue], output: [] }, function (this: CallCtx) {
+        return undefined;
+      }),
+    );
+    expect(nativeVoid.provenanceMeta.sink).toBe(false);
+    expect(nativeVoid.provenanceMeta.outputOrigin).toBe("void");
   });
 });
 
 describe("lineage ⊥ cache — the infer coexistence law (Ruling B)", () => {
-  it("a `pure` cache class coexists with the `source` lineage default — neither axis moves the other", () => {
+  it("a `pure` cache class coexists with the `all-source` outputOrigin default — neither axis moves the other", () => {
     const def = symbol.rosetta`cc-infer-shaped: source that declares pure`(
       { input: z.array(z.dynamic), output: [z.dynamic], cacheClass: "pure" },
       function (this: CallCtx, v) {
         return v;
       },
     );
-    expect(contractOf<RosettaSymbolDef>(def).provenance).toBe("source"); // lineage: mints (the result is new information)
-    expect(contractOf<RosettaSymbolDef>(def).cacheClass).toBe("pure"); // cache: regenerateable by contractual determinism
+    expect(contractOf<RosettaSymbolDef>(def).provenanceMeta.outputOrigin).toBe("all-source");
+    expect(contractOf<RosettaSymbolDef>(def).provenanceMeta.effectful).toBe(true);
+    expect(contractOf<RosettaSymbolDef>(def).cacheClass).toBe("pure");
   });
 
-  it("a `view` cache class leaves a DECLARED lineage role untouched", () => {
+  it("a `view` cache class leaves a `z.pipe` + `effectful: false` declaration untouched", () => {
     const def = symbol.rosetta`cc-view-pipe: `(
-      { input: [z.string], output: [z.string], provenance: "pipe", cacheClass: "view" },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false, cacheClass: "view" },
       function (this: CallCtx, s) {
         return s;
       },
     );
-    expect(contractOf<RosettaSymbolDef>(def).provenance).toBe("pipe");
+    expect(contractOf<RosettaSymbolDef>(def).provenanceMeta.outputOrigin).toBe("all-pipe");
+    expect(contractOf<RosettaSymbolDef>(def).provenanceMeta.effectful).toBe(false);
     expect(contractOf<RosettaSymbolDef>(def).cacheClass).toBe("view");
   });
 
-  it('the pipe-without-cacheClass row: a `provenance: "pipe"` rosetta with NO cache class stays exactly that — the new field never rewrites the `pure: true` → pipe mapping (removed API)', () => {
+  it("the pipe-without-cacheClass row: `effectful: false` + `z.pipe` with NO cache class stays exactly that", () => {
     const def = symbol.rosetta`cc-pipe-no-cache: `(
-      { input: [z.string], output: [z.string], provenance: "pipe" },
+      { input: [z.string], output: [z.pipe(z.string)], effectful: false },
       function (this: CallCtx, s) {
         return s;
       },
     );
-    expect(contractOf<RosettaSymbolDef>(def).provenance).toBe("pipe");
+    expect(contractOf<RosettaSymbolDef>(def).provenanceMeta.outputOrigin).toBe("all-pipe");
+    expect(contractOf<RosettaSymbolDef>(def).provenanceMeta.effectful).toBe(false);
     expect(contractOf<RosettaSymbolDef>(def).cacheClass).toBeUndefined();
   });
 });
 
-describe("stamping — the resolved class rides the provenanceRole rails onto the bound callable", () => {
+describe("stamping — the resolved class rides alongside provenanceMeta onto the bound callable", () => {
   let env: ResolvingAmbient;
   beforeAll(async () => {
     env = await freshEnv();
@@ -278,9 +274,13 @@ describe("stamping — the resolved class rides the provenanceRole rails onto th
     expect((env.get("cc/plain") as { cacheClass?: CacheClass }).cacheClass).toBeUndefined();
   });
 
-  it("the provenance stamp is unaffected — every bound verb still carries its resolved lineage role", () => {
-    expect((env.get("cc/view") as { provenanceRole?: string }).provenanceRole).toBe("source");
-    expect((env.get("cc/pure") as { provenanceRole?: string }).provenanceRole).toBe("source");
-    expect((env.get("cc/plain") as { provenanceRole?: string }).provenanceRole).toBe("source");
+  it("the provenanceMeta stamp is unaffected — every bound verb still carries its derived provenance metadata", () => {
+    for (const name of ["cc/view", "cc/pure", "cc/plain"]) {
+      const meta = (env.get(name) as { provenanceMeta?: { outputOrigin: string; effectful: boolean; sink: boolean } })
+        .provenanceMeta;
+      expect(meta?.outputOrigin).toBe("all-source");
+      expect(meta?.effectful).toBe(true);
+      expect(meta?.sink).toBe(false);
+    }
   });
 });

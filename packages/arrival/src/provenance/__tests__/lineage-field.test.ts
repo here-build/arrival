@@ -23,6 +23,7 @@
  * untouched; its retirement is a later phase.
  */
 import { describe, it, expect } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { parse } from "../../eval/generator-exec.js";
 import {
   classify,
@@ -33,17 +34,33 @@ import {
   type LineageNode,
 } from "../../provenance/lineage.js";
 
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
 const C: Classifier = {
-  // `dict` carries no declared role here — falls through to the pure-application
+  // `dict` carries no declared meta here — falls through to the pure-application
   // default, so the fan×lens body classifies as a constructor merge.
-  roleOf: (op) =>
+  metaOf: (op) =>
     ["infer", "fetch", "db-read"].includes(op)
-      ? "source"
+      ? SOURCE_META
       : ["map", "filter", "vector-map"].includes(op)
-        ? "fan"
-        : ["ext-call"].includes(op)
-          ? "opaque"
-          : undefined,
+        ? FAN_META
+        : undefined,
 };
 
 async function skeleton(src: string): Promise<LineageNode> {
@@ -272,13 +289,15 @@ describe("lineage field — fieldCone descends the matching field, prunes the si
     expect(fullCone(n, { a: [1], b: [2] })).toEqual([1, 2]); // teleological — same as the barrier fallback
   });
 
-  it("an OPAQUE head is ALSO a demand barrier (walk merge/opaque share the M2 case): a field demand drops to the full cone", async () => {
-    // walk()'s `case "merge": case "opaque":` is shared (lineage.ts:559-568): an opaque
-    // black-box is a fan-in to a fresh value just like a merge, so a field demand reaching
-    // it cannot be attributed to one child — the demand is DROPPED and every child walks the
-    // full cone. Only `merge` was covered before; `ext-call` (the classifier's lone opaque)
-    // exercises the opaque arm of the same barrier.
-    const n = await skeleton(`(ext-call (:foo a) (:bar b))`);
+  it("an OPAQUE node is ALSO a demand barrier (walk merge/opaque share the M2 case): a field demand drops to the full cone", async () => {
+    // walk()'s `case "merge": case "opaque":` is shared: an opaque black-box is a fan-in
+    // to a fresh value just like a merge, so a field demand reaching it cannot be
+    // attributed to one child — the demand is DROPPED and every child walks the full cone.
+    const n: LineageNode = {
+      kind: "opaque",
+      op: "ext-call",
+      children: [await skeleton(`(:foo a)`), await skeleton(`(:bar b)`)],
+    };
     expect(n.kind).toBe("opaque");
     expect(fieldCone(n, { a: [1], b: [2] }, { field: "foo" })).toEqual([1, 2]); // barrier: both children, demand dropped
     expect(fieldCone(n, { a: [1], b: [2] }, { field: "bar" })).toEqual([1, 2]); // barrier: both children

@@ -48,8 +48,8 @@ describe("printType — native identity primitives (scheme primitive → plain-T
     { name: "z.schemeValue (the honest top type) → SchemeValue", schema: z.schemeValue, expected: "SchemeValue" },
     { name: "z.dynamic (the rosetta escape hatch) → unknown", schema: z.dynamic, expected: "unknown" },
     {
-      name: "z.lambda → a callable signature, not degraded to unknown",
-      schema: z.lambda,
+      name: "z.lambda({}) → a callable signature, not degraded to unknown",
+      schema: z.lambda({}),
       expected: "(...args: unknown[]) => unknown",
     },
     {
@@ -266,6 +266,13 @@ describe("signatureOf — the args-vector → function-signature composer", () =
       return Date.now();
     });
     expect(sig(def)).toBe("() => Promise<number>");
+  });
+
+  it("composes a void (output: []) contract as void / Promise<void>", () => {
+    const nDef = symbol.native`log-n: log`({ input: [z.string], output: [] }, function () {});
+    const rDef = symbol.rosetta`log-r: log`({ input: [z.string], output: [] }, function () {});
+    expect(sig(nDef)).toBe("(a: string) => void");
+    expect(sig(rDef)).toBe("(a: string) => Promise<void>");
   });
 
   it("renders an omitted-verb door as 'never' (not callable)", () => {

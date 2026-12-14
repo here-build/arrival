@@ -46,17 +46,17 @@ export const schemaCapability = EnvCapability.define("arrival/schema", {
     return {
       "s/object":
         symbol.define`s/object: an object type tag from field-tag entries — (s/object (s/field name type)...)`(
-          { input: z.array(z.schemeValue), output: [z.list([z.string], z.schemeValue)] },
+          { input: z.array(z.schemeValue), output: [z.pipe(z.list([z.string], z.schemeValue))], effectful: false },
           `(lambda fields (cons "object" fields))`,
         ),
 
       "s/array": symbol.define`s/array: an array type tag whose elements are all shaped by element — (s/array tag)`(
-        { input: [tag], output: [z.list([z.string, z.schemeValue])] },
+        { input: [tag], output: [z.pipe(z.list([z.string, z.schemeValue]))], effectful: false },
         `(lambda (element) (list "array" element))`,
       ),
 
       "s/enum": symbol.define`s/enum: an enum type tag over the given literal values — (s/enum value...)`(
-        { input: z.array(z.schemeValue), output: [z.list([z.string], z.schemeValue)] },
+        { input: z.array(z.schemeValue), output: [z.pipe(z.list([z.string], z.schemeValue))], effectful: false },
         `(lambda values (cons "enum" values))`,
       ),
 
@@ -65,7 +65,7 @@ export const schemaCapability = EnvCapability.define("arrival/schema", {
       // → "string/optional") or list-headed (("enum" …) → ("enum/optional" …)) — one bounded
       // suffix, not a chain. Meaningful only on an object field's tag.
       "s/optional": symbol.define`s/optional: mark a tag's head /optional — meaningful only on an object field's tag`(
-        { input: [tag], output: [tag] },
+        { input: [tag], output: [z.pipe(tag)], effectful: false },
         `(lambda (tag)
          (if (pair? tag)
              (cons (string-append (car tag) "/optional") (cdr tag))
@@ -73,7 +73,7 @@ export const schemaCapability = EnvCapability.define("arrival/schema", {
       ),
 
       "s/field": symbol.define`s/field: (name type [description]) — an object field entry for s/object`(
-        { input: [z.string, z.schemeValue], inputRest: z.string, output: [fieldShape] },
+        { input: [z.string, z.schemeValue], inputRest: z.string, output: [z.pipe(fieldShape)], effectful: false },
         `(lambda (name type . desc)
          (if (null? desc) (list name type) (list name type (car desc))))`,
       ),
@@ -82,42 +82,42 @@ export const schemaCapability = EnvCapability.define("arrival/schema", {
       // "string"/"number"/"integer"/"boolean" literal never has to appear in authored code. Each
       // lowers to the SAME bare string tagToJsonSchema understands — authoring surface, not a new representation.
       "s/string": symbol.define`s/string: the "string" scalar type tag`(
-        { input: [], output: [z.string] },
+        { input: [], output: [z.pipe(z.string)], effectful: false },
         `(lambda () "string")`,
       ),
       "s/number": symbol.define`s/number: the "number" scalar type tag`(
-        { input: [], output: [z.string] },
+        { input: [], output: [z.pipe(z.string)], effectful: false },
         `(lambda () "number")`,
       ),
       "s/integer": symbol.define`s/integer: the "integer" scalar type tag`(
-        { input: [], output: [z.string] },
+        { input: [], output: [z.pipe(z.string)], effectful: false },
         `(lambda () "integer")`,
       ),
       "s/boolean": symbol.define`s/boolean: the "boolean" scalar type tag`(
-        { input: [], output: [z.string] },
+        { input: [], output: [z.pipe(z.string)], effectful: false },
         `(lambda () "boolean")`,
       ),
 
       "s/field/string": symbol.define`s/field/string: (s/field name "string" [description...]) shortcut`(
-        { input: [z.string], inputRest: z.string, output: [fieldShape] },
+        { input: [z.string], inputRest: z.string, output: [z.pipe(fieldShape)], effectful: false },
         `(lambda (name . rest) (apply s/field (cons name (cons "string" rest))))`,
       ),
       "s/field/number": symbol.define`s/field/number: (s/field name "number" [description...]) shortcut`(
-        { input: [z.string], inputRest: z.string, output: [fieldShape] },
+        { input: [z.string], inputRest: z.string, output: [z.pipe(fieldShape)], effectful: false },
         `(lambda (name . rest) (apply s/field (cons name (cons "number" rest))))`,
       ),
       "s/field/integer": symbol.define`s/field/integer: (s/field name "integer" [description...]) shortcut`(
-        { input: [z.string], inputRest: z.string, output: [fieldShape] },
+        { input: [z.string], inputRest: z.string, output: [z.pipe(fieldShape)], effectful: false },
         `(lambda (name . rest) (apply s/field (cons name (cons "integer" rest))))`,
       ),
       "s/field/boolean": symbol.define`s/field/boolean: (s/field name "boolean" [description...]) shortcut`(
-        { input: [z.string], inputRest: z.string, output: [fieldShape] },
+        { input: [z.string], inputRest: z.string, output: [z.pipe(fieldShape)], effectful: false },
         `(lambda (name . rest) (apply s/field (cons name (cons "boolean" rest))))`,
       ),
 
       "s/field/_composite":
         symbol.define`s/field/_composite: (name config) or (name desc config) — shared dispatcher for the composite s/field/<type> shortcuts`(
-          { input: [z.string], inputRest: z.schemeValue, output: [fieldShape] },
+          { input: [z.string], inputRest: z.schemeValue, output: [z.pipe(fieldShape)], effectful: false },
           `(lambda (name . rest)
          (cond ((= (length rest) 1) (s/field name (car rest)))
                ((= (length rest) 2) (s/field name (cadr rest) (car rest)))
@@ -126,17 +126,17 @@ export const schemaCapability = EnvCapability.define("arrival/schema", {
 
       "s/field/object":
         symbol.define`s/field/object: (s/field name (s/object ...)) / (s/field name description (s/object ...)) shortcut`(
-          { input: z.array(z.schemeValue), output: [fieldShape] },
+          { input: z.array(z.schemeValue), output: [z.pipe(fieldShape)], effectful: false },
           `(lambda args (apply s/field/_composite args))`,
         ),
       "s/field/array":
         symbol.define`s/field/array: (s/field name (s/array ...)) / (s/field name description (s/array ...)) shortcut`(
-          { input: z.array(z.schemeValue), output: [fieldShape] },
+          { input: z.array(z.schemeValue), output: [z.pipe(fieldShape)], effectful: false },
           `(lambda args (apply s/field/_composite args))`,
         ),
       "s/field/enum":
         symbol.define`s/field/enum: (s/field name (s/enum ...)) / (s/field name description (s/enum ...)) shortcut`(
-          { input: z.array(z.schemeValue), output: [fieldShape] },
+          { input: z.array(z.schemeValue), output: [z.pipe(fieldShape)], effectful: false },
           `(lambda args (apply s/field/_composite args))`,
         ),
     };

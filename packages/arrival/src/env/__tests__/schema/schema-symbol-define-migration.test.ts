@@ -32,7 +32,7 @@
 import { describe, expect, it } from "vitest";
 import { exec, execInFrame } from "../../../eval/generator-exec.js";
 import { buildVocabulary } from "../../vocabulary.js";
-import { DefineForwardReferenceError, DefineLocalityError, ProvenanceRoleShapeError } from "../../../errors.js";
+import { DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
 import { schemaCapability } from "../../schema/schema.js";
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import type { SymbolDeclaration } from "../../../common/capability.js";
@@ -99,13 +99,12 @@ describe("arrival/schema — the §2.1 bake FV law passes standalone (deps edge 
     await expect(buildVocabulary([schemaCapability], undefined, evalScheme)).resolves.not.toThrow();
   });
 
-  it("(regression pin) never throws DefineLocalityError/DefineForwardReferenceError/ProvenanceRoleShapeError", async () => {
+  it("(regression pin) never throws DefineLocalityError/DefineForwardReferenceError", async () => {
     try {
       await buildVocabulary([schemaCapability], undefined, evalScheme);
     } catch (error) {
       expect(error).not.toBeInstanceOf(DefineLocalityError);
       expect(error).not.toBeInstanceOf(DefineForwardReferenceError);
-      expect(error).not.toBeInstanceOf(ProvenanceRoleShapeError);
       throw error; // any OTHER failure is a real regression — surface it
     }
   });

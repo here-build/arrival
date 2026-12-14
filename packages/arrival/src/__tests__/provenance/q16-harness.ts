@@ -38,7 +38,7 @@ import { expandProgram } from "../../eval/expand-program.js";
 import { parseProgram } from "../../eval/exec-phases.js";
 import { buildWireframe, type WireframeBuildOptions } from "../../provenance/wireframe/builder.js";
 import type { Classifier } from "../../provenance/lineage.js";
-import { CORPUS_BASE_NAMES, CORPUS_ROLES } from "./w1-corpus.js";
+import { CORPUS_BASE_NAMES, CORPUS_META, CORPUS_SOURCE_META } from "./w1-corpus.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import { FrozenMints, trackOfRecord, type PlaybackEntry, type TrackPath } from "../../provenance/replay.js";
 import type { Payload } from "../../provenance/store/interfaces.js";
@@ -114,20 +114,21 @@ export class RecordingRegistry {
    *  (eager-oracle side) and awaits a real `emitMint` under a distinct RecordId
    *  (retrospective side) — see the module header's design call.
    *
-   *  Uses a test-local `EnvCapability` with a `symbol.native` verb declared
-   *  `provenance: "source"` — same WORLD-FLIP REBASELINE as w1-harness.ts's
-   *  `SourceRegistry.register` (ruling 2026-08-13): a rosetta impl may not return an
-   *  already-stamped `AValue`, and this fake source's whole point is minting its OWN
-   *  stamps — a scheme-world act, so the native contour (`z.schemeValue` slots, no
-   *  membrane, no auto-mint) is the honest home. Args arrive as raw scheme values;
-   *  the impl runs `toJS` on each itself, as before. */
+   *  Uses a test-local `EnvCapability` with a `symbol.native` verb declared with
+   *  `output: [z.pipe(z.schemeValue)], effectful: false` — same WORLD-FLIP REBASELINE as
+   *  w1-harness.ts's `SourceRegistry.register` (ruling 2026-08-13): a rosetta impl may not
+   *  return an already-stamped `AValue`, and this fake source's whole point is minting its
+   *  OWN stamps and emitting its own `emitMint` — a scheme-world act, so the native contour
+   *  (`z.schemeValue` slots, `z.pipe` + `effectful: false` so `wrapContourImpl` does not
+   *  auto-mint) is the honest home. Args arrive as raw scheme values; the impl runs `toJS`
+   *  on each itself, as before. */
   async register(env: AmbientRuntime, op: string, shape: RecordingShape): Promise<void> {
     const registry = this;
     await applyCapability(env, [
       EnvCapability.define(`test/q16-source-${op}`, {
         symbols: (symbol) => ({
           [op]: symbol.native`${op}: Q16 harness recording source`(
-            { input: [], inputRest: z.schemeValue, output: [z.schemeValue], provenance: "source" },
+            { input: [], inputRest: z.schemeValue, output: [z.pipe(z.schemeValue)], effectful: false },
             // `any[]` rest param — a `z.schemeValue` slot hands over the raw SchemeValue, and
             // `toJS`'s generic constraint (`T extends SchemeValue | null | undefined`) can't be
             // satisfied by an `unknown`-typed rest param without a cast; `any` here is the SAME
@@ -288,7 +289,7 @@ const FAN_HOST_NAMES: ReadonlySet<string> = new Set([
 /** The wireframe options a record run builds its closure sites with by default: the corpus's declared
  *  roles, every recorded source a `source`. A replay passes the SAME options (`wireframe`). */
 export function recordWireframe(sources: Record<string, RecordingShape>): WireframeBuildOptions {
-  const classifier: Classifier = { roleOf: (op) => (op in sources ? "source" : CORPUS_ROLES[op]) };
+  const classifier: Classifier = { metaOf: (op) => (op in sources ? CORPUS_SOURCE_META : CORPUS_META[op]) };
   return { classifier, isBaseName: (n) => CORPUS_BASE_NAMES.has(n) || FAN_HOST_NAMES.has(n) };
 }
 

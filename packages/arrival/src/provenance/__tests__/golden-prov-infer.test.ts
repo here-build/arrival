@@ -74,22 +74,22 @@ const OTHER_ID = 701; // infer-dict's `other` slot id (must be PRUNED by the pro
 // + `output: [z.dynamic]` ("impl returns raw, does its own conversion") so the pre-
 // stamped return rode `jsToScheme`'s AValue identity claim untouched. A rosetta impl's
 // return is now a JS-world value — an AValue there doors (`WorldFlipError`). A fake
-// source that mints its OWN stamps genuinely works over scheme values, which is exactly
-// the native contour: `z.schemeValue` slots, no membrane, no auto-mint — the custom
-// stamp survives by construction, and the declared `"source"` role keeps the lineage
-// classifier reading it as a source (the rosetta default it used to inherit).
+// source that mints its OWN fixed stamps genuinely works over scheme values on the native
+// contour (`z.schemeValue` slots, no membrane). `output: [z.pipe(z.schemeValue)],
+// effectful: false` leaves the returned pre-stamped SchemeValue untouched by `wrapContourImpl`
+// auto-minting so the deterministic MINT_X/MINT_Y/FIELD_ID/OTHER_ID ids stay exact.
 const inferSources: EnvSetup = async (env) => {
   const cap = EnvCapability.define("test/infer-sources", {
     symbols: (symbol, z) => ({
       // infer-x / infer-y: scalar sources, each minting a single fixed leaf.
       "infer-x": symbol.native`infer-x: fake scalar source (X)`(
-        { input: [z.schemeValue], output: [z.schemeValue], provenance: "source" },
+        { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
         function (this: CallCtx) {
           return sStr("RESULT-X", MINT_X);
         },
       ),
       "infer-y": symbol.native`infer-y: fake scalar source (Y)`(
-        { input: [z.schemeValue], output: [z.schemeValue], provenance: "source" },
+        { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
         function (this: CallCtx) {
           return sStr("RESULT-Y", MINT_Y);
         },
@@ -101,7 +101,7 @@ const inferSources: EnvSetup = async (env) => {
       // borrows it as an AJSObject WITHOUT touching the already-stamped field values (a
       // shallow, lazy-entries wrap).
       "infer-dict": symbol.native`infer-dict: fake structured source`(
-        { input: [z.schemeValue], output: [z.schemeValue], provenance: "source" },
+        { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
         function (this: CallCtx) {
           return jsToScheme(CONSTANT_CTX, { field: sStr("FV", FIELD_ID), other: sStr("OV", OTHER_ID) }) as never;
         },

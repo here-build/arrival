@@ -50,20 +50,18 @@ const MINT_B = 600;
 // golden-prov-infer.test.ts's `inferSources` for the full WORLD-FLIP REBASELINE
 // rationale (ruling 2026-08-13): a rosetta impl may no longer return an already-
 // stamped AValue, so a fixture minting its OWN stamps is a `symbol.native` with
-// `z.schemeValue` slots — no membrane, no auto-mint, the custom stamp survives by
-// construction. `provenance: "source"` keeps the source role the old rosetta
-// defaulted to (mint-on-invocation; no pure-pipe).
+// `z.schemeValue` slots (defaulting to `outputOrigin: "all-source"`).
 const sources: EnvSetup = async (env) => {
   const cap = EnvCapability.define("test/grounding-sources", {
     symbols: (symbol, z) => ({
       "source-a": symbol.native`source-a: fake source (A)`(
-        { input: [z.schemeValue], output: [z.schemeValue], provenance: "source" },
+        { input: [z.schemeValue], output: [z.schemeValue] },
         function (this: CallCtx) {
           return sStr("SRC-A", MINT_A);
         },
       ),
       "source-b": symbol.native`source-b: fake source (B)`(
-        { input: [z.schemeValue], output: [z.schemeValue], provenance: "source" },
+        { input: [z.schemeValue], output: [z.schemeValue] },
         function (this: CallCtx) {
           return sStr("SRC-B", MINT_B);
         },

@@ -8,42 +8,53 @@ import { CallCtx } from "../../run/CallCtx.js";
 import {
   assertContractAxes,
   type ContourContract,
-  DecodedArgs,
+  type DecodedArgsWithRest,
+  isVoidOutput,
+  normalizeInputVector,
   normalizeVector,
   parseNameDoc,
   type MetadataRecord,
+  type RestSpec,
   type SequenceImpl,
   type SequenceSymbolDef,
   type VectorSpec,
 } from "./_bake.js";
 import { assertNoResourcePathProducers } from "../../run/resource-paths.js";
+import { wrapContourImpl } from "./native-source.js";
 
 /** Ctx-aware host op. Slot bans on ContourContract (`_bake.ts` §1.7). */
 export function sequence(tpl: TemplateStringsArray, ...sub: unknown[]) {
   const { name, doc } = parseNameDoc(tpl, sub);
-  return <const I extends VectorSpec, const O extends VectorSpec>(
-    contract: ContourContract<I, O>,
-    impl: SequenceImpl<I, O>,
+  return <const I extends VectorSpec, const O extends VectorSpec, const Rest extends RestSpec = undefined>(
+    contract: ContourContract<I, O, Rest>,
+    impl: SequenceImpl<I, O, Rest>,
     opts: { metadata?: MetadataRecord } = {},
   ): ANativeProcedure => {
     assertNoResourcePathProducers(name, "sequence", contract as { queries?: unknown; effects?: unknown });
-    const inSchema = normalizeVector(contract.input);
+    const inSchema = normalizeInputVector(contract.input, contract.inputRest);
     const outSchema = normalizeVector(contract.output);
-    const provenance = contract.provenance ?? "pipe";
+    const voidOut = isVoidOutput(contract.output);
+    const effectful = contract.effectful ?? true;
     const cacheClass = contract.cacheClass;
-    const callbackRoles = assertContractAxes(name, "sequence", {
+    const provenanceMeta = assertContractAxes(name, "sequence", {
       inSchema,
       outSchema,
-      provenance,
+      effectful,
       cacheClass,
-      declaredCallbackRoles: contract.callbackRoles,
     });
     const adoptArgs = buildSlotAdopter(contract.input, contract.inputRest);
     // Erase to non-generic run shape (same boundary as rosetta's rawImpl).
     const run = function (this: CallCtx, ...args: readonly SchemeValue[]) {
       const adopted = adoptArgs === undefined ? args : adoptArgs(args);
-      return impl(adopted as DecodedArgs<I, "scheme">, this.runCtx);
+      return impl(adopted as DecodedArgsWithRest<I, Rest, "scheme">, this.runCtx);
     } as SequenceSymbolDef["run"];
+    const wrappedImpl = wrapContourImpl({
+      op: name,
+      outSchema,
+      provenanceMeta,
+      voidOut,
+      rawImpl: (args, callCtx) => run.call(callCtx, ...args) as SchemeValue,
+    });
     return new ANativeProcedure({
       name,
       arity: { min: 0, max: null },
@@ -55,9 +66,9 @@ export function sequence(tpl: TemplateStringsArray, ...sub: unknown[]) {
         out: outSchema,
         run,
         type: contract.type,
-        provenance,
+        effectful,
+        provenanceMeta,
         cacheClass,
-        callbackRoles,
         emit: contract.emit,
         narrows: contract.narrows,
         refPolicy: contract.refPolicy,
@@ -65,10 +76,9 @@ export function sequence(tpl: TemplateStringsArray, ...sub: unknown[]) {
         requiresConfig: contract.requiresConfig,
         metadata: opts.metadata,
       } satisfies SequenceSymbolDef,
-      impl: (args, callCtx) => run.call(callCtx, ...args),
-      provenanceRole: provenance,
+      impl: wrappedImpl,
+      provenanceMeta,
       cacheClass,
-      callbackRoles,
     });
   };
 }

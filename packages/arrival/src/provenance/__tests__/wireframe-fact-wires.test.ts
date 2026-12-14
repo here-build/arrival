@@ -9,20 +9,46 @@
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { parse } from "../../eval/generator-exec.js";
-import type { Classifier, DeclaredRole } from "../lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../lineage.js";
 import { buildWireframe } from "../wireframe/builder.js";
 import { reachableNodes, reachableNodesForDemand } from "../wireframe/loops.js";
 import type { Wire, WireframeGraph, WireframeProgram } from "../wireframe/types.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "src-a": "source",
-  "fetch-item": "source",
-  "fetch-list": "source",
-  "emit!": "sink",
-  map: "fan",
-  filter: "fan",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const C: Classifier = { roleOf: (op) => ROLES[op] };
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "src-a": SOURCE_META,
+  "fetch-item": SOURCE_META,
+  "fetch-list": SOURCE_META,
+  "emit!": SINK_META,
+  map: FAN_META,
+  filter: FAN_META,
+};
+const C: Classifier = { metaOf: (op) => METAS[op] };
 
 const BASE = new Set([
   "+",

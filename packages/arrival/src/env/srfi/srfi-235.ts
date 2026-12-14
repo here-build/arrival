@@ -38,8 +38,9 @@ export default EnvCapability.define("scheme/srfi-235", {
     // closure. `compose` is `scheme/polyglot`'s, a declared dep (see the file header).
     complement: symbol.define`complement: SRFI-235 — the boolean negation of fn`(
       {
-        input: [z.lambda],
-        output: [z.lambda],
+        input: [z.lambda({})],
+        output: [z.pipe(z.lambda({}))],
+        effectful: false,
         type: dedent`
           {
             <A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => boolean;
@@ -54,7 +55,8 @@ export default EnvCapability.define("scheme/srfi-235", {
     constantly: symbol.define`constantly: SRFI-235 — the K combinator (ignore args, return the constant x)`(
       {
         input: [z.schemeValue],
-        output: [z.lambda],
+        output: [z.pipe(z.lambda({}))],
+        effectful: false,
         type: dedent`
           {
             <T>(x: T): (...args: unknown[]) => T;
@@ -69,7 +71,8 @@ export default EnvCapability.define("scheme/srfi-235", {
       {
         input: [],
         inputRest: z.schemeValue,
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           (...args: unknown[]) => boolean
         `,
@@ -80,7 +83,8 @@ export default EnvCapability.define("scheme/srfi-235", {
       {
         input: [],
         inputRest: z.schemeValue,
-        output: [z.boolean],
+        output: [z.pipe(z.boolean)],
+        effectful: false,
         type: dedent`
           (...args: unknown[]) => boolean
         `,
@@ -101,9 +105,10 @@ export default EnvCapability.define("scheme/srfi-235", {
     // not a fixed-shape procedure — some polyglot aliases ARE genuinely shapeless).
     curry: symbol.define`curry: arrival's arity-aware partial application (combinator kin, not SRFI-235 itself)`(
       {
-        input: [z.lambda],
+        input: [z.lambda({})],
         inputRest: z.schemeValue,
-        output: [z.schemeValue],
+        output: [z.pipe(z.schemeValue)],
+        effectful: false,
         type: dedent`
           {
             <A, R>(fn: (a: A) => R): (a: A) => R;
@@ -125,8 +130,9 @@ export default EnvCapability.define("scheme/srfi-235", {
     "procedure-min-arity":
       symbol.native`procedure-min-arity: the minimum argument count fn accepts (arity introspection for scheme-authored combinators like curry)`(
         {
-          input: [z.lambda],
-          output: [z.exact],
+          input: [z.lambda({})],
+          output: [z.pipe(z.exact)],
+          effectful: false,
           type: dedent`
           {
             (fn: (...args: unknown[]) => unknown): number;

@@ -8,9 +8,11 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { parse } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
-import type { Classifier, DeclaredRole } from "../../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../../provenance/lineage.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
-import { replayGraphEgress, ReplayScopeError } from "../../provenance/replay.js";
+import { ReplayScopeError } from "../../errors.js";
+import { replayGraphEgress } from "../../provenance/replay.js";
 import { answerQuery, ReplayMemo, type ReplayMemoKey } from "../../provenance/replay-memo.js";
 import { recordRun } from "../provenance/q16-harness.js";
 import type { EvidenceTier } from "../../provenance/store/interfaces.js";
@@ -19,8 +21,17 @@ import { PayloadTierMachine } from "../../provenance/store/tiering.js";
 
 // A single-source, straight-line wire — no fan/mux needed to exercise the
 // envelope's tier composition. Shared by every Q17 row below.
-const ROLES: Record<string, DeclaredRole> = { "fetch-item": "source" };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "fetch-item": {
+    effectful: true,
+    outputOrigin: "all-source",
+    sink: false,
+    callables: [],
+    parallelizing: false,
+    outOfTime: false,
+  },
+};
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 const BASE = new Set(["*"]);
 const isBaseName = (n: string): boolean => BASE.has(n);
 const CODE = "(* (fetch-item) 2)";

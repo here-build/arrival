@@ -833,7 +833,7 @@ function contractFromSpec<
   O extends z.ZodTypeAny,
   Rest extends z.ZodTypeAny | undefined,
 >(spec: NumSpec<I, O, Rest>): Contract<I, readonly [O], Rest> {
-  return { input: spec.in, inputRest: spec.inRest, output: [spec.out] };
+  return { input: spec.in, inputRest: spec.inRest, output: [z.pipe(spec.out)], effectful: false };
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -958,7 +958,8 @@ const lcmSpec = numSpec({
  *  both narrow to `number`, never `bigint`. */
 const NUMBER_GUARD = {
   input: [z.schemeValue],
-  output: [z.boolean],
+  output: [z.pipe(z.boolean)],
+  effectful: false,
   type: dedent`
           {
             (x: unknown): x is number;
@@ -973,38 +974,44 @@ const INEXACT_GUARD = NUMBER_GUARD;
 
 const QUOTIENT_REMAINDER_PRODUCT_CONTRACT = {
   input: [z.schemeNumber, z.schemeNumber],
-  output: [z.pair],
+  output: [z.pipe(z.pair)],
+  effectful: false,
 } as const;
 
 /** exact-integer-sqrt → (s . r); one non-neg exact integer input. */
 const EXACT_ISQRT_PRODUCT_CONTRACT = {
   input: [z.schemeNumber],
-  output: [z.pair],
+  output: [z.pipe(z.pair)],
+  effectful: false,
 } as const;
 
 const ONE_ARG_NUM_OUTPUT_CONTRACT = {
   input: [z.schemeNumber],
-  output: [z.schemeNumber],
+  output: [z.pipe(z.schemeNumber)],
+  effectful: false,
 } as const;
 
 /** `rationalize` — two scheme numbers in, one out. */
 const TWO_ARG_NUM_OUTPUT_CONTRACT = {
   input: [z.schemeNumber, z.schemeNumber],
-  output: [z.schemeNumber],
+  output: [z.pipe(z.schemeNumber)],
+  effectful: false,
 } as const;
 
 /** `inexact`/`exact->inexact` — output `z.inexact` (narrower than the generic
  *  scheme-number union). The impl `coerceNumeric`s its input first. */
 const INEXACT_CONTRACT = {
   input: [z.schemeNumber],
-  output: [z.inexact],
+  output: [z.pipe(z.inexact)],
+  effectful: false,
 } as const;
 
 /** `exact`/`inexact->exact` — output `z.exact` (narrower than the generic
  *  scheme-number union). The impl `coerceNumeric`s its input first. */
 const EXACT_CONTRACT = {
   input: [z.schemeNumber],
-  output: [z.exact],
+  output: [z.pipe(z.exact)],
+  effectful: false,
 } as const;
 
 // Shared by two bindings each, so typed from the contract rather than inlined.
@@ -1035,7 +1042,8 @@ const exactFn: Impl<typeof EXACT_CONTRACT.input, typeof EXACT_CONTRACT.output, u
  *  `coerceNumeric`s each. */
 const NUMBER_TO_STRING_CONTRACT = {
   input: [z.schemeNumber, z.schemeNumber.optional()],
-  output: [z.string],
+  output: [z.pipe(z.string)],
+  effectful: false,
 } as const;
 
 // ════════════════════════════════════════════════════════════════════════════

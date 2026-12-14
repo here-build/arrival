@@ -154,7 +154,7 @@ export default EnvCapability.define("scheme/polyglot", {
   // A PLAIN record — a builder-function form would make the pack statically
   // un-enumerable, hiding `compose` from srfi-235's own FV allowlist.
   symbols: (symbol, z) => {
-    const applicable = z.union([z.lambda, z.symbol]);
+    const applicable = z.union([z.lambda({}), z.symbol]);
     return {
       // ═══════════════════════════════════════════════════════════════════════════
       // MEMBER-ACCESS PROTOCOL (every dialect reads through this)
@@ -172,7 +172,7 @@ export default EnvCapability.define("scheme/polyglot", {
         // pending-entry.ts), which the async dispatch wrapper awaits before encoding.
         // `z.schemeValue` is the identity term for "a polymorphic accessor's operand"
         // (common/scheme-zod/index.ts's own worked example).
-        { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+        { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
         function (obj, key) {
           return readMember(this, asReceiver(obj), key);
         },
@@ -180,7 +180,7 @@ export default EnvCapability.define("scheme/polyglot", {
       "@?": symbol.native`@?: #t iff obj has the member key`(
         // The verdict is the boxed scheme face (schemeBool flyweight — Face split; the
         // raw JS boolean the has term returns is a protocol-layer detail).
-        { input: [z.schemeValue, z.schemeValue], output: [z.boolean] },
+        { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
         function (obj, key) {
           return schemeBool(hasMember(this, asReceiver(obj), key));
         },
@@ -192,7 +192,7 @@ export default EnvCapability.define("scheme/polyglot", {
         // both refuse it and `toJS` doors it as a non-scheme value — while the dict stubs
         // teach `fold over (@keys d)` as the iteration idiom. Owned AVector, matching
         // `@values`/`@entries`: one return convention across the trio.
-        { input: [z.schemeValue], output: [z.vector(z.string)] },
+        { input: [z.schemeValue], output: [z.pipe(z.vector(z.string))], effectful: false },
         function (obj) {
           // Mint each key string under the live invocation ctx — `this.runCtx`,
           // carried by `this: CallCtx` (dispatch's `hostImpl.apply(makeCallCtx(runCtx),
@@ -202,7 +202,7 @@ export default EnvCapability.define("scheme/polyglot", {
         },
       ),
       "@values": symbol.native`@values: the own member values of obj, as a vector`(
-        { input: [z.schemeValue], output: [z.vector(z.schemeValue)] },
+        { input: [z.schemeValue], output: [z.pipe(z.vector(z.schemeValue))], effectful: false },
         function (obj) {
           return collectMembers(this, asReceiver(obj), (_key, value) => value);
         },
@@ -213,7 +213,7 @@ export default EnvCapability.define("scheme/polyglot", {
         // The COLLECTION is enumeration over own keys, the same face `@keys`/`@values`
         // present, so it is a vector. Reading `(cdr entry)` yields the value itself; a
         // 2-list would yield a one-element list wrapping it.
-        { input: [z.schemeValue], output: [z.vector(z.pair)] },
+        { input: [z.schemeValue], output: [z.pipe(z.vector(z.pair))], effectful: false },
         function (obj) {
           return collectMembers(this, asReceiver(obj), (key, value) => new APair(new AString(key), value));
         },
@@ -234,7 +234,7 @@ export default EnvCapability.define("scheme/polyglot", {
         // builds) an ADict.
         // The output contract is `dict()` — the open/homogeneous ADict codec — because
         // this op always builds an open-key ADict.
-        { input: z.array(z.schemeValue), output: [z.dict()] },
+        { input: z.array(z.schemeValue), output: [z.pipe(z.dict())], effectful: false },
         // Duplicate keys are last-write-wins: a Map re-set on an existing fold-name
         // updates the value but keeps the FIRST occurrence's iteration position. ADict's
         // own constructor requires unique fold-names up front (throws otherwise), so
@@ -289,7 +289,8 @@ export default EnvCapability.define("scheme/polyglot", {
         {
           input: [],
           inputRest: z.schemeValue,
-          output: [z.string],
+          output: [z.pipe(z.string)],
+          effectful: false,
           type: "(...args: unknown[]) => string",
         },
         function (...args) {
@@ -308,7 +309,8 @@ export default EnvCapability.define("scheme/polyglot", {
       join: symbol.native`join: list elements folded to one string with separator first — polyglot twin of SRFI-13 string-join`(
         {
           input: [z.string, z.listAlike],
-          output: [z.union([z.string, z.string])],
+          output: [z.pipe(z.union([z.string, z.string]))],
+          effectful: false,
           type: "(separator: string, list: List<string>) => string",
         },
         function (separator, list) {
@@ -329,7 +331,8 @@ export default EnvCapability.define("scheme/polyglot", {
         {
           input: [],
           inputRest: applicable,
-          output: [z.lambda],
+          output: [z.pipe(z.lambda({}))],
+          effectful: false,
           type: dedent`
           {
             (): <T>(x: T) => T;
@@ -355,7 +358,8 @@ export default EnvCapability.define("scheme/polyglot", {
         {
           input: [],
           inputRest: applicable,
-          output: [z.lambda],
+          output: [z.pipe(z.lambda({}))],
+          effectful: false,
           type: dedent`
           {
             (): <T>(x: T) => T;
@@ -376,7 +380,7 @@ export default EnvCapability.define("scheme/polyglot", {
                  (if (null? fs) acc (loop (cdr fs) ((car fs) acc)))))))`,
       ),
       // flow — CONSTANT alias of pipe (eq? identity). No Contract.type channel on constants.
-      flow: symbol.define`flow: an alias of pipe (left-to-right composition) — the Ramda/F# name`(z.lambda, `pipe`),
+      flow: symbol.define`flow: an alias of pipe (left-to-right composition) — the Ramda/F# name`(z.lambda({}), `pipe`),
 
       // ═══════════════════════════════════════════════════════════════════════════
       // PRIVATE HELPER — consumed cross-dialect (this pack's own `dict`, plus
@@ -398,7 +402,7 @@ export default EnvCapability.define("scheme/polyglot", {
       // comes back unchanged and the use-site span applies.
       "%with-span-of":
         symbol.native`%with-span-of: give a freshly-built form the source span of the user form it was derived from (private helper for threading macros)`(
-          { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+          { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
           function (userForm, fresh) {
             const loc = userForm instanceof APair || userForm instanceof ASymbol ? userForm.location : undefined;
             if (loc === undefined || !(fresh instanceof APair) || fresh.location !== undefined) return fresh;
@@ -407,7 +411,7 @@ export default EnvCapability.define("scheme/polyglot", {
         ),
       "%interleave":
         symbol.define`%interleave: zip ks and vs into a flat (k v k v …) list — the dict/apply argument shape (private helper)`(
-          { input: [z.schemeValue, z.schemeValue], output: [z.schemeValue] },
+          { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
           `(lambda (ks vs)
          (if (or (null? ks) (null? vs))
              '()

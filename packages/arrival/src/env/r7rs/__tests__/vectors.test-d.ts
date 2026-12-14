@@ -69,7 +69,7 @@ describe("scheme/vectors Contract precision — negative proof", () => {
     const RUN = false as boolean;
     if (RUN) {
       symbol.native`vm: proof`(
-        { input: [z.lambda], inputRest: z.vector(z.schemeValue), output: [z.vector(z.schemeValue)] },
+        { input: [z.lambda({})], inputRest: z.vector(z.schemeValue), output: [z.vector(z.schemeValue)] },
         // @ts-expect-error — rest args decode via z.vector (AVector | AJSArray), annotating them string is wrong
         function (proc: (...args: unknown[]) => SchemeValue, ...vectors: string[]): AVector {
           void proc;

@@ -10,7 +10,8 @@ import { AValue } from "./AValue.js";
 import type { MembraneExit, SchemeBounceMarker, SchemeValue } from "../types.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 import type { RunContext } from "../../run/RunContext.js";
-import type { CacheClass, CallbackRoles, ProvenanceRole } from "../../common/symbols/_bake.js";
+import type { CacheClass, SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { OutputProvenanceAnalysis } from "../../common/scheme-zod/index.js";
 import type { ResourcePathFn } from "../../run/resource-paths.js";
 import type { ZodTypeAny } from "zod";
 import invariant from "tiny-invariant";
@@ -34,13 +35,17 @@ export interface RosettaMembrane {
   readonly checkDynamicSlots?: (decodedArgs: readonly unknown[]) => void;
   readonly unwrapOpaqueHandles?: (decodedArgs: readonly unknown[]) => readonly unknown[];
   readonly singleOut: boolean;
+  readonly voidOut: boolean;
+  readonly outOfTime: boolean;
   readonly escapeSlots: readonly boolean[];
-  /** `provenance === "pipe"` — forward input provenance instead of minting. */
+  /** `outputOrigin === "all-pipe" && !effectful` — forward input provenance instead of minting. */
   readonly forwards: boolean;
-  /** `provenance === "sink"` — burst/cache penetration flag. */
+  /** `outputOrigin === "void" && effectful` — burst/cache penetration flag. */
   readonly sink: boolean;
+  /** Per-slot / per-dict-field `z.pipe(...)` plan from `analyzeOutputProvenance`. */
+  readonly outputPlan: OutputProvenanceAnalysis;
   /** Authored `contract.output` vector (multi-out per-slot escape encode). */
-  readonly outputSlots?: readonly unknown[];
+  readonly outputSlots?: readonly ZodTypeAny[];
   /** CQS query path producer — see Contract.queries / run/resource-paths.ts. */
   readonly queries?: ResourcePathFn;
   /** CQS effect path producer — see Contract.effects / run/resource-paths.ts. */
@@ -65,6 +70,7 @@ export function _linkRosettaHostProjection(fn: (self: ARosettaProcedure, exit?: 
 /** Membrane apply body — installed from symbols/rosetta.ts (owns zod + membrane imports). */
 export type RosettaMembraneApply = (
   proc: ARosettaProcedure,
+  membrane: RosettaMembrane,
   args: readonly SchemeValue[],
   callCtx: CallCtx,
 ) => CallResult;
@@ -103,9 +109,8 @@ export class ARosettaProcedure extends AValue {
   readonly arity: Arity;
   readonly contract: unknown;
   readonly strategy: unknown;
-  readonly provenanceRole?: ProvenanceRole;
+  readonly provenanceMeta?: SymbolProvenanceMeta;
   readonly cacheClass?: CacheClass;
-  readonly callbackRoles?: CallbackRoles;
   /** Bake state for the membrane spine — read by the installed apply body. */
   readonly membrane: RosettaMembrane | undefined;
   readonly #hostApply: CallableImpl | undefined;
@@ -116,9 +121,8 @@ export class ARosettaProcedure extends AValue {
       arity: Arity;
       contract: unknown;
       strategy?: unknown;
-      provenanceRole?: ProvenanceRole;
+      provenanceMeta?: SymbolProvenanceMeta;
       cacheClass?: CacheClass;
-      callbackRoles?: CallbackRoles;
       membrane?: RosettaMembrane;
       hostApply?: CallableImpl;
     },
@@ -130,15 +134,18 @@ export class ARosettaProcedure extends AValue {
       opts.membrane !== undefined || opts.hostApply !== undefined,
       "ARosettaProcedure: pass membrane (baked) or hostApply (lens/wrapper)",
     );
-    if (opts.membrane !== undefined && opts.provenanceRole !== undefined) {
+    if (opts.membrane !== undefined && opts.provenanceMeta !== undefined) {
       const name = typeof opts.name === "string" ? opts.name : displayName(opts.name);
+      const expectedForwards =
+        (opts.provenanceMeta.outputOrigin === "all-pipe" || opts.provenanceMeta.outputOrigin === "void") &&
+        !opts.provenanceMeta.effectful;
       invariant(
-        (opts.provenanceRole === "pipe") === opts.membrane.forwards,
-        `${name}: provenanceRole "${opts.provenanceRole}" disagrees with membrane.forwards=${opts.membrane.forwards}`,
+        expectedForwards === opts.membrane.forwards,
+        `${name}: provenanceMeta disagrees with membrane.forwards=${opts.membrane.forwards}`,
       );
       invariant(
-        (opts.provenanceRole === "sink") === opts.membrane.sink,
-        `${name}: provenanceRole "${opts.provenanceRole}" disagrees with membrane.sink=${opts.membrane.sink}`,
+        opts.provenanceMeta.sink === opts.membrane.sink,
+        `${name}: provenanceMeta disagrees with membrane.sink=${opts.membrane.sink}`,
       );
     }
 
@@ -149,9 +156,8 @@ export class ARosettaProcedure extends AValue {
     this.contract =
       typeof opts.contract === "object" && opts.contract !== null ? Object.freeze(opts.contract) : opts.contract;
     this.strategy = opts.strategy;
-    this.provenanceRole = opts.provenanceRole;
+    this.provenanceMeta = opts.provenanceMeta;
     this.cacheClass = opts.cacheClass;
-    this.callbackRoles = opts.callbackRoles;
     this.membrane = opts.membrane;
     this.#hostApply = opts.hostApply;
   }
@@ -172,7 +178,7 @@ export class ARosettaProcedure extends AValue {
         membraneApply !== undefined,
         "ARosettaProcedure: membrane apply not installed (symbols/rosetta.ts not loaded)",
       );
-      return membraneApply(this, args, callCtx);
+      return membraneApply(this, this.membrane, args, callCtx);
     }
     return this.#hostApply!(args, callCtx);
   }

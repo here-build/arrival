@@ -79,21 +79,21 @@ export class SourceRegistry {
    *  crossing, and the real membrane mints once per crossing regardless of how many
    *  times a fan/loop calls it (golden-prov-infer.test.ts's rationale, restated).
    *
-   *  Uses a test-local `EnvCapability` with a `symbol.native` verb declared
-   *  `provenance: "source"`. WORLD-FLIP REBASELINE (ruling 2026-08-13): the earlier
-   *  `symbol.rosetta` + `z.dynamic` shape is now an illegal move — a rosetta impl's
-   *  return is a JS-world value, and an ALREADY-STAMPED `AValue` there doors
+   *  Uses a test-local `EnvCapability` with a `symbol.native` verb declared with
+   *  `output: [z.pipe(z.schemeValue)], effectful: false`. WORLD-FLIP REBASELINE (ruling
+   *  2026-08-13): the earlier `symbol.rosetta` + `z.dynamic` shape is now an illegal move —
+   *  a rosetta impl's return is a JS-world value, and an ALREADY-STAMPED `AValue` there doors
    *  (`WorldFlipError`). A fake source that mints its OWN stamps genuinely works over
-   *  scheme values, which is exactly the native contour: `z.schemeValue` slots, no
-   *  membrane, no auto-mint — the custom stamp survives by construction, and the
-   *  declared `"source"` role keeps the lineage classifier reading it as a source. */
+   *  scheme values, which is exactly the native contour: `z.schemeValue` slots, `z.pipe` +
+   *  `effectful: false` so `wrapContourImpl` leaves the custom stamp untouched while the
+   *  corpus classifier (`CORPUS_META`) supplies source metadata for the prospective cone. */
   async register(env: AmbientRuntime, op: string, shape: SourceShape): Promise<void> {
     const mint = this.mint.bind(this);
     await applyCapability(env, [
       EnvCapability.define(`test/w1-source-${op}`, {
         symbols: (symbol) => ({
           [op]: symbol.native`${op}: W1 harness fake source`(
-            { input: [], inputRest: z.schemeValue, output: [z.schemeValue], provenance: "source" },
+            { input: [], inputRest: z.schemeValue, output: [z.pipe(z.schemeValue)], effectful: false },
             function (this: CallCtx, ..._args: unknown[]): SchemeValue {
               if (shape === "num") {
                 const id = mint(op);
@@ -223,7 +223,6 @@ function graphSourceNames(
         break;
       }
       case "sink":
-      case "transparent":
       case "mux":
       case "recur":
       case "opaque":

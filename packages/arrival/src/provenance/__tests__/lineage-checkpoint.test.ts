@@ -14,6 +14,7 @@ import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntim
  * STOP before building the IR. It doesn't fail.
  */
 import { describe, it, expect } from "vitest";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { parse } from "../../eval/generator-exec.js";
 import { execStateOverFrameEager as execState } from "../../__tests__/_require-eager-oracle.js";
 import { inferenceEnv } from "../../env/inference-env.js";
@@ -21,15 +22,27 @@ import { APair } from "../../values/primitives/APair.js";
 import { classify, fullCone, type Classifier, type LineageNode, provOf } from "../../provenance/lineage.js";
 import { sStr } from "../../__tests__/_lineage-test-helpers.js";
 
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
 const C: Classifier = {
-  roleOf: (op) =>
-    ["infer", "fetch", "db-read"].includes(op)
-      ? "source"
-      : ["map", "filter"].includes(op)
-        ? "fan"
-        : ["ext-call"].includes(op)
-          ? "opaque"
-          : undefined,
+  metaOf: (op) =>
+    ["infer", "fetch", "db-read"].includes(op) ? SOURCE_META : ["map", "filter"].includes(op) ? FAN_META : undefined,
 };
 
 function countNodes(n: LineageNode): number {
@@ -48,8 +61,6 @@ function countNodes(n: LineageNode): number {
       return 1 + countNodes(n.source);
     case "mux":
       return 1 + countNodes(n.selector) + n.arms.reduce((a, arm) => a + countNodes(arm), 0);
-    case "transparent":
-      return 1 + countNodes(n.child);
     case "merge":
     case "opaque":
     case "sink":

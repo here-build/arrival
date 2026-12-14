@@ -107,27 +107,27 @@ describe("Wave 2 — Zero-tap live emission, scheduling-invariant coordinates, q
     const cap = EnvCapability.define("test/wave2-zero-tap", {
       symbols: (symbol, z) => ({
         "fetch-item": symbol.rosetta`fetch-item: test source`(
-          { input: [z.number], output: [z.number], provenance: "source" },
+          { input: [z.number], output: [z.number] },
           async function (this: CallCtx, n: number) {
             fetchCount += 1;
             return n * 10 + fetchCount;
           },
         ),
         "emit!": symbol.rosetta`emit!: test sink`(
-          { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+          { input: [z.string], output: [] },
           async function (this: CallCtx, msg: string) {
             emitted.push(msg);
             return undefined;
           },
         ),
         fmt: symbol.rosetta`fmt: pure forwarding pipe`(
-          { input: [z.number], output: [z.string], provenance: "pipe" },
+          { input: [z.number], output: [z.pipe(z.string)], effectful: false },
           async function (this: CallCtx, n: number) {
             return `val:${n}`;
           },
         ),
         "fail-port": symbol.rosetta`fail-port: raising source`(
-          { input: [z.string], output: [z.number], provenance: "source" },
+          { input: [z.string], output: [z.number] },
           async function (this: CallCtx, _tag: string) {
             throw new Error("boom");
           },
@@ -229,19 +229,19 @@ describe("Wave 2 — Zero-tap live emission, scheduling-invariant coordinates, q
     const cap = EnvCapability.define("test/wave2-tap-parity", {
       symbols: (symbol, z) => ({
         "fetch-item": symbol.rosetta`fetch-item: deterministic source`(
-          { input: [z.number], output: [z.number], provenance: "source" },
+          { input: [z.number], output: [z.number] },
           async function (this: CallCtx, n: number) {
             return n * 100;
           },
         ),
         fmt: symbol.rosetta`fmt: pure pipe`(
-          { input: [z.number], output: [z.string], provenance: "pipe" },
+          { input: [z.number], output: [z.pipe(z.string)], effectful: false },
           async function (this: CallCtx, n: number) {
             return `#${n}`;
           },
         ),
         "emit!": symbol.rosetta`emit!: deterministic sink`(
-          { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+          { input: [z.string], output: [] },
           async function (this: CallCtx, s: string) {
             logs.push(s);
             return undefined;
@@ -344,7 +344,7 @@ describe("Wave 2 — Zero-tap live emission, scheduling-invariant coordinates, q
           const cap = EnvCapability.define(`test/wave2-sched-${schedName}`, {
             symbols: (symbol, z) => ({
               "fetch-item": symbol.rosetta`fetch-item: scheduled async source`(
-                { input: [z.number], output: [z.number], provenance: "source" },
+                { input: [z.number], output: [z.number] },
                 async function (this: CallCtx, n: number) {
                   await scheduler.admit("fetch-item");
                   return n * 100;
@@ -402,7 +402,7 @@ describe("Wave 2 — Zero-tap live emission, scheduling-invariant coordinates, q
         const cap = EnvCapability.define("test/wave2-stateful-sched", {
           symbols: (symbol, z) => ({
             "fetch-item": symbol.rosetta`fetch-item: stateful source`(
-              { input: [z.number], output: [z.number], provenance: "source" },
+              { input: [z.number], output: [z.number] },
               async function (this: CallCtx, n: number) {
                 await scheduler.admit("fetch-item");
                 counter += 1;
@@ -443,7 +443,7 @@ describe("Wave 2 — Zero-tap live emission, scheduling-invariant coordinates, q
     const dupCap = EnvCapability.define("test/wave2-site-precision", {
       symbols: (symbol, z) => ({
         "fetch-item": symbol.rosetta`fetch-item: incrementing source`(
-          { input: [z.number], output: [z.number], provenance: "source" },
+          { input: [z.number], output: [z.number] },
           async function (this: CallCtx, _n: number) {
             nextVal += 1;
             return nextVal * 100;
@@ -520,21 +520,21 @@ describe("Wave 2 — Zero-tap live emission, scheduling-invariant coordinates, q
     const cap = EnvCapability.define("test/wave2-sigma", {
       symbols: (symbol, z) => ({
         "fetch-view": symbol.rosetta`fetch-view: cacheClass view source`(
-          { input: [z.number], output: [z.number], provenance: "source", cacheClass: "view" },
+          { input: [z.number], output: [z.number], cacheClass: "view" },
           async function (this: CallCtx, _k: number) {
             viewCounter += 1;
             return viewCounter;
           },
         ),
         "fetch-raw": symbol.rosetta`fetch-raw: undeclared source`(
-          { input: [z.number], output: [z.number], provenance: "source" },
+          { input: [z.number], output: [z.number] },
           async function (this: CallCtx, _k: number) {
             rawCounter += 1;
             return rawCounter;
           },
         ),
         "write-out!": symbol.rosetta`write-out!: side effect sink`(
-          { input: [z.string], output: [z.undefinedResult], provenance: "sink" },
+          { input: [z.string], output: [] },
           async function (this: CallCtx, tag: string) {
             sideEffects.push(tag);
             return undefined;

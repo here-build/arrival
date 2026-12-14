@@ -53,12 +53,7 @@
 import { describe, expect, it } from "vitest";
 import listsPack from "../lists.js";
 import { EXPECTED_FAILURES } from "../../../__tests__/scheme-compliance/chibi/registries.js";
-import {
-  PurityError,
-  DefineForwardReferenceError,
-  DefineLocalityError,
-  ProvenanceRoleShapeError,
-} from "../../../errors.js";
+import { PurityError, DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
 import { DoorProcedure } from "../../../values/primitives/ACallable.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { BASE_PACKS } from "../../base-packs.js";
@@ -212,7 +207,6 @@ describe("ROW 4 — FV law: N/A structurally (no symbol.define body exists to wa
     expect(caught).toBeUndefined();
     expect(caught).not.toBeInstanceOf(DefineLocalityError);
     expect(caught).not.toBeInstanceOf(DefineForwardReferenceError);
-    expect(caught).not.toBeInstanceOf(ProvenanceRoleShapeError);
   });
 
   it("exports() derives exactly the 22-name surface from spec.symbols alone (the prelude half of the union is vacuous)", async () => {

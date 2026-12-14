@@ -42,6 +42,7 @@ import {
 import { AValue } from "../values/primitives/AValue.js";
 import { _linkRosettaExitHook } from "../values/primitives/ARosettaProcedure.js";
 import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
+import { ArrivalError, rawRaisedValues } from "../errors.js";
 import { isCrossingRaise, raiseMessage } from "../membrane/crossing-raise.js";
 import type { RunContext, RunEmission } from "../run/RunContext.js";
 import type { SchemeValue } from "../values/types.js";
@@ -91,6 +92,9 @@ const rootCalls = new WeakMap<RunEmission, Map<number, number>>();
 
 /** Per-run provenance point stamp counter when running without EvalTrace (`inv.id`). */
 const runStampCounters = new WeakMap<RunContext, number>();
+/** Per-run untraced stamp counter for crossings inside untraced scopes (e.g. capability `symbol.define`) while EvalTrace is active (> DEFAULT_TRACE_CAP, < SENTINEL_BASE). */
+const untracedStampCounters = new WeakMap<RunContext, number>();
+const UNTRACED_STAMP_BASE = 1 << 20;
 
 /** Root logical fork/step counter per run; synced up to `claimInstanceOrdinal(emission) + 1` in `mintId` so resumed live forks never collide with seeded ordinals. */
 const rootLogicalSteps = new WeakMap<RunContext, number>();
@@ -107,13 +111,30 @@ export function claimRunStampId(runCtx: RunContext): number {
   return next;
 }
 
+/** Claim a unique stamp id that cannot collide with EvalTrace's low integer invocation ids (`0..DEFAULT_TRACE_CAP`). */
+export function claimUntracedStampId(runCtx: RunContext): number {
+  const next = (untracedStampCounters.get(runCtx) ?? UNTRACED_STAMP_BASE) + 1;
+  untracedStampCounters.set(runCtx, next);
+  return next;
+}
+
 /** Advance run-local stamp counter past recorded playback stamps while staying below `SENTINEL_BASE = 1 << 30` (`replay.ts`) so sentinel stamps never push live stamps into the sentinel band. */
 export function bumpRunStampCounter(runCtx: RunContext, stampIds: readonly number[]): void {
   let cur = runStampCounters.get(runCtx) ?? 0;
+  let untracedCur = untracedStampCounters.get(runCtx) ?? UNTRACED_STAMP_BASE;
   for (const id of stampIds) {
-    if (id < 1 << 29 && id > cur) cur = id;
+    if (id < 1 << 29) {
+      if (id > UNTRACED_STAMP_BASE) {
+        if (id > untracedCur) untracedCur = id;
+      } else if (id > cur) {
+        cur = id;
+      }
+    }
   }
   if (cur > (runStampCounters.get(runCtx) ?? 0)) runStampCounters.set(runCtx, cur);
+  if (untracedCur > (untracedStampCounters.get(runCtx) ?? UNTRACED_STAMP_BASE)) {
+    untracedStampCounters.set(runCtx, untracedCur);
+  }
 }
 
 export function flushEmission(emission: RunEmission): Promise<void> {
@@ -296,6 +317,45 @@ export interface RosettaExitMeta {
   readonly mintsPoint?: boolean;
 }
 
+const crossingRaiseRecords = new WeakMap<object, { readonly recordId: RecordId }>();
+const emissionHandledCallbacks = new WeakMap<RunEmission, (id: RecordId) => void>();
+
+/** Associate a thrown crossing-raise error object (and its unwrapped cause, if any) with its emitted `RecordId`. */
+export function bindCrossingRaiseRecord(error: unknown, recordId: RecordId): void {
+  if (error === null || typeof error !== "object") return;
+  const entry = { recordId };
+  crossingRaiseRecords.set(error, entry);
+  if (error instanceof ArrivalError && error.cause !== undefined && typeof error.cause === "object") {
+    crossingRaiseRecords.set(error.cause, entry);
+  }
+}
+
+/** Register a per-emission callback invoked when a raised crossing is caught and handled cleanly. */
+export function registerEmissionHandledCallback(emission: RunEmission, fn: (id: RecordId) => void): void {
+  emissionHandledCallbacks.set(emission, fn);
+}
+
+/** Notify the active emission that `error` (from a raised crossing) was caught and recovered from. */
+export function markCrossingRaiseHandled(runCtx: RunContext, error: unknown): void {
+  const emission = runCtx.emission;
+  if (emission === undefined || runCtx.silent) return;
+  const cb = emissionHandledCallbacks.get(emission);
+  if (cb === undefined || error === null || typeof error !== "object") return;
+  let bound = crossingRaiseRecords.get(error);
+  if (bound === undefined && error instanceof ArrivalError) {
+    if (error.cause !== undefined && typeof error.cause === "object") {
+      bound = crossingRaiseRecords.get(error.cause);
+    }
+    if (bound === undefined) {
+      const raw = rawRaisedValues.get(error);
+      if (raw !== null && typeof raw === "object") {
+        bound = crossingRaiseRecords.get(raw);
+      }
+    }
+  }
+  if (bound !== undefined) cb(bound.recordId);
+}
+
 export function emitCrossingMint(opts: {
   readonly runCtx: RunContext;
   readonly id: RecordId;
@@ -389,13 +449,15 @@ export function notePotentialRosettaExit(
   const settleRaised = (error: unknown): void => {
     // Only a HOST crossing's throw is a recorded raise; validation/abort errors mint nothing.
     if (!isCrossingRaise(error)) return;
+    const id = started ?? mintId(emission, window, runCtx);
+    bindCrossingRaiseRecord(error, id);
     trackEmission(
       emission,
       emitMint({
         store: emission.store,
         payloads: emission.payloads,
         regionId: emission.regionId,
-        id: started ?? mintId(emission, window, runCtx),
+        id,
         ...recordMeta,
         value: raiseMessage(error),
         stampIds: [],

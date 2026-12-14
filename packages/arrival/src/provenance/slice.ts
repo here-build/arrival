@@ -27,6 +27,9 @@ import {
 } from "@here.build/arrival-syntax";
 import invariant from "tiny-invariant";
 
+import type { SourceLocation } from "../errors.js";
+import { AValue } from "../values/primitives/AValue.js";
+import { tf } from "../values/tagless-final.js";
 import { scopeId, siteIdOf } from "./scope-id.js";
 import { clauseElements, isPair, isSymbol, kindOf, symName, symSourceName, walkQuasi } from "./surface.js";
 import type { EvalTrace, Invocation } from "./trace.js";
@@ -436,11 +439,30 @@ function finalizeSlice(ordered: unknown[], points: number[]): Slice {
   return { program, points, scopeIds: ordered.map((n) => scopeId(n)), formNodes: ordered };
 }
 
+function sameLocation(a: SourceLocation, b: SourceLocation): boolean {
+  return a.source === b.source && a.line === b.line && a.col === b.col;
+}
+
+/** Extract `<defName>` from a capability `symbol.define` site (`op@<cap>#<defName>:<line>:<col>`). */
+function defineNameFromSite(site: string): string | undefined {
+  const atIdx = site.indexOf("@");
+  if (atIdx === -1) return undefined;
+  const tail = site.slice(atIdx + 1);
+  const posMatch = /:(\d+:\d+)$/.exec(tail);
+  if (posMatch === null) return undefined;
+  const sourcePart = tail.slice(0, posMatch.index);
+  const hashIdx = sourcePart.lastIndexOf("#");
+  if (hashIdx === -1) return undefined;
+  const defName = sourcePart.slice(hashIdx + 1);
+  return defName.length > 0 ? defName : undefined;
+}
+
 function collectKeptSites(
   nodes: readonly unknown[],
   keptRootSites: Set<string>,
   keptSubSites: Set<string>,
   keptSubSiteIds: Set<string>,
+  keptSymbols: Set<string>,
 ): void {
   const seen = new Set<unknown>();
   const walk = (n: unknown): void => {
@@ -465,9 +487,23 @@ function collectKeptSites(
   };
   for (const root of nodes) {
     if (root === null || root === undefined) continue;
-    if (isPair(root)) keptRootSites.add(scopeId(root));
-    walk(root);
+    const rootSid = siteIdOf(root);
+    if (rootSid !== undefined) keptSubSiteIds.add(rootSid);
+    if (root instanceof AValue && root.location !== undefined) keptRootSites.add(scopeId(root));
+    const lowered = root instanceof AValue ? (root[tf("lower")]?.() ?? undefined) : undefined;
+    const effective = lowered ?? root;
+    if (isPair(effective)) keptRootSites.add(scopeId(effective));
+    if (effective instanceof AValue && effective.location !== undefined) keptRootSites.add(scopeId(effective));
+    walk(effective);
+    for (const sym of referencedSymbols(effective)) keptSymbols.add(sym);
   }
+}
+
+const SITE_WITH_SOURCE_RE = /^([^@]+)@.+:(\d+:\d+(?:#.*)?)$/;
+
+function stripSiteSource(site: string): string {
+  const match = SITE_WITH_SOURCE_RE.exec(site);
+  return match ? `${match[1]}@${match[2]}` : site;
 }
 
 /** Trace-free reverse-chain slicer matching Σ mints by `rootSite` (when present) else `siteId` / `site`. */
@@ -481,12 +517,16 @@ export function buildSliceFromForms(opts: {
   const keptRootSites = new Set<string>();
   const keptSubSites = new Set<string>();
   const keptSubSiteIds = new Set<string>();
+  const keptSymbols = new Set<string>();
   collectKeptSites(
     outputNode == null ? ordered : [...ordered, outputNode],
     keptRootSites,
     keptSubSites,
     keptSubSiteIds,
+    keptSymbols,
   );
+  const keptNormRootSites = new Set([...keptRootSites].map(stripSiteSource));
+  const keptNormSubSites = new Set([...keptSubSites].map(stripSiteSource));
 
   const points: number[] = [];
   const seenPoints = new Set<number>();
@@ -495,10 +535,17 @@ export function buildSliceFromForms(opts: {
     const site = "record" in rawMint ? rawMint.record.site : rawMint.site;
     const siteId = "record" in rawMint ? rawMint.record.siteId : rawMint.siteId;
     const rootSite = "record" in rawMint ? rawMint.record.rootSite : rawMint.rootSite;
+    const defName = site === undefined ? undefined : defineNameFromSite(site);
+    const defineMatched = defName !== undefined && keptSymbols.has(defName);
     const matched =
       rootSite === undefined
-        ? (siteId !== undefined && keptSubSiteIds.has(siteId)) || (site !== undefined && keptSubSites.has(site))
-        : keptRootSites.has(rootSite);
+        ? (siteId !== undefined && keptSubSiteIds.has(siteId)) ||
+          (site !== undefined && (keptSubSites.has(site) || keptNormSubSites.has(stripSiteSource(site)))) ||
+          defineMatched
+        : keptRootSites.has(rootSite) ||
+          keptSubSites.has(rootSite) ||
+          keptNormRootSites.has(stripSiteSource(rootSite)) ||
+          keptNormSubSites.has(stripSiteSource(rootSite));
     if (!matched) continue;
     for (const id of stampIds) {
       if (!seenPoints.has(id)) {
@@ -538,11 +585,25 @@ export function buildSlice(trace: EvalTrace, outputNode: unknown): Slice {
 
   // points = the provenance-point reads whose producing form is in the slice OR in the output form,
   // emitted in chronological `invocationLog` enter order.
+  const loweredOutput = outputNode instanceof AValue ? (outputNode[tf("lower")]?.() ?? undefined) : undefined;
+  const outputLoc = outputNode instanceof AValue ? outputNode.location : undefined;
+  const outputScope =
+    outputNode instanceof AValue && outputNode.location !== undefined ? scopeId(outputNode) : undefined;
   const points: number[] = [];
   for (const inv of trace.invocationLog) {
     if (!inv.isProvenancePoint) continue;
     const root = rootOf(inv).node;
-    if (kept.has(root) || root === outputNode) points.push(inv.id);
+    const rootLoc = root instanceof AValue ? root.location : undefined;
+    if (
+      kept.has(root) ||
+      root === outputNode ||
+      (loweredOutput !== undefined && root === loweredOutput) ||
+      (rootLoc !== undefined &&
+        ((outputScope !== undefined && scopeId(root) === outputScope) ||
+          (outputLoc !== undefined && sameLocation(rootLoc, outputLoc))))
+    ) {
+      points.push(inv.id);
+    }
   }
 
   return finalizeSlice(ordered, points);

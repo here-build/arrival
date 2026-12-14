@@ -31,6 +31,8 @@ export { ABytevector } from "../values/primitives/ABytevector.js";
 export { APair } from "../values/primitives/APair.js";
 export { AVector } from "../values/primitives/AVector.js";
 export { ADict, type DictLiteralNode } from "../values/primitives/ADict.js";
+export { AJSObject } from "../membrane/AJSObject.js";
+export { AJSArray } from "../membrane/AJSArray.js";
 export { EOF } from "../values/primitives/EOF.js";
 
 // Number system: AExact (rationals) and AInexact (floats/complex). Number literals are read

@@ -5,6 +5,7 @@ import {
   assertCacheClassShape,
   assertResourcePathContractShape,
   contractMayCarryCallable,
+  type SymbolProvenanceMeta,
 } from "../../common/symbols/_bake.js";
 import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { inferenceEnv } from "../../env/inference-env.js";
@@ -93,7 +94,7 @@ function makeWave2Cap() {
         },
       ),
       "rosetta-cmp": symbol.rosetta`rosetta-cmp: comparator oracle`(
-        { input: [z.string, z.string], output: [z.boolean] },
+        { input: [z.string, z.string], output: [z.boolean], effectful: false },
         function (this: CallCtx, a: string, b: string) {
           return a > b;
         },
@@ -459,13 +460,40 @@ describe("Wave 2.1 — Membrane nested callable detection, dynamic unwrapping & 
   });
 });
 
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
 describe("Wave 2.1 — lineage.ts, lineage-auto-bindings.ts & wireframe/loops.ts count demand", () => {
   const C: Classifier = {
-    roleOf: (op) =>
+    metaOf: (op) =>
       ["src-a", "src-b", "src-c", "fetch-item", "fetch-list", "src-p", "src-t"].includes(op)
-        ? "source"
+        ? SOURCE_META
         : ["map", "filter", "vector-map"].includes(op)
-          ? "fan"
+          ? FAN_META
           : undefined,
   };
 
@@ -519,13 +547,13 @@ describe("Wave 2.1 — lineage.ts, lineage-auto-bindings.ts & wireframe/loops.ts
     const baseNames = new Set(["length", "car", ">"]);
     const isBaseName = (n: string): boolean => baseNames.has(n);
     const Cwf: Classifier = {
-      roleOf: (op) =>
+      metaOf: (op) =>
         ["src-p", "fetch-list", "src-b", "src-c", "src-t"].includes(op)
-          ? "source"
+          ? SOURCE_META
           : op === "emit!"
-            ? "sink"
+            ? SINK_META
             : op === "map" || op === "filter"
-              ? "fan"
+              ? FAN_META
               : undefined,
     };
 

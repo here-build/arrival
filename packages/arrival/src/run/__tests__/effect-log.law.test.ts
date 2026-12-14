@@ -32,13 +32,10 @@ const num = (n: number) => new AExact(n);
 /** A sink def around a spy impl — mirrors run-cache.law.test.ts's `viewDef` shape. */
 function sinkDef(name: string) {
   let fires = 0;
-  const def = symbol.rosetta`${name}: `(
-    { input: [z.number], output: [z.undefinedResult], provenance: "sink" },
-    async function (this: CallCtx, _n: number) {
-      fires++;
-      return undefined;
-    },
-  );
+  const def = symbol.rosetta`${name}: `({ input: [z.number], output: [] }, async function (this: CallCtx, _n: number) {
+    fires++;
+    return undefined;
+  });
   return { def, fires: () => fires };
 }
 
@@ -119,7 +116,7 @@ describe("EffectLog — the burst arm at the wrapper (W1)", () => {
     const cap = EnvCapability.define("test/effect-log", {
       symbols: (symbol, z) => ({
         "fire!": symbol.rosetta`fire!: an effect`(
-          { input: [z.number], output: [z.undefinedResult], provenance: "sink" },
+          { input: [z.number], output: [] },
           function (this: CallCtx, _n: number) {
             fires++;
             return undefined;

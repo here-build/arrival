@@ -89,10 +89,18 @@ export interface FreeVarsOptions {
   readonly rewrites?: ReadonlyMap<unknown, unknown>;
   /** The cons cell holding `form` itself, when `form` is a bare-name occurrence. */
   readonly formCell?: unknown;
+  /** The `(container, index)` literal element holding `form`, when `form` came from `[...]` / `{...}`. */
+  readonly formElement?: { readonly container: unknown; readonly index: number };
 }
 
 /** Free names in first-encounter order (drives wire param order). */
 export function freeVars(form: unknown, opts: FreeVarsOptions = {}): Set<string> {
+  if (
+    opts.formElement !== undefined &&
+    opts.elementCuts?.get(opts.formElement.container)?.has(opts.formElement.index)
+  ) {
+    return new Set<string>();
+  }
   const out = new Set<string>();
   const seen = new Set<unknown>();
 

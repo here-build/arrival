@@ -42,12 +42,9 @@ describe("assembleHarvestedPrelude — grant tool defs → lens prelude", () => 
       return "";
     },
   );
-  const setTimer = symbol.rosetta`set-timer: start a timer`(
-    { input: [z.number], output: [z.undefinedResult] },
-    function () {
-      return undefined;
-    },
-  );
+  const setTimer = symbol.rosetta`set-timer: start a timer`({ input: [z.number], output: [] }, function () {
+    return undefined;
+  });
   const entries = [
     ["get_route", getRoute],
     ["set_timer", setTimer],

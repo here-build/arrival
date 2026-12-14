@@ -4,7 +4,7 @@
 
 import * as z from "../scheme-zod/index.js";
 import { CallCtx } from "../../run/CallCtx.js";
-import { parseNameDoc, resolveMethod, type TaglessSymbolDef } from "./_bake.js";
+import { parseNameDoc, PURE_PIPE_META, resolveMethod, type TaglessSymbolDef } from "./_bake.js";
 import { tf, type TaglessOp } from "../../values/tagless-final.js";
 import { attachOffendingValue, TaglessProtocolError } from "../../errors.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
@@ -39,7 +39,7 @@ export function tagless(tpl: TemplateStringsArray, ...sub: unknown[]): ANativePr
     // @ts-expect-error tagless-final is complicated
     return fn.call(receiver, ...leading, runCtx);
   };
-  // No Contract param, provenance always pipe; acc-chain via withCallbackRoles.
+  // No Contract param, pure pipe by default (`effectful: false`, `all-pipe`).
   return new ANativeProcedure({
     name,
     arity: { min: 0, max: null },
@@ -48,11 +48,12 @@ export function tagless(tpl: TemplateStringsArray, ...sub: unknown[]): ANativePr
       name,
       doc,
       in: z.array(z.schemeValue),
-      out: z.schemeValue,
+      out: z.pipe(z.schemeValue),
       run,
-      provenance: "pipe",
+      effectful: false,
+      provenanceMeta: PURE_PIPE_META,
     } satisfies TaglessSymbolDef,
     impl: (args, callCtx) => run.call(callCtx, ...args),
-    provenanceRole: "pipe",
+    provenanceMeta: PURE_PIPE_META,
   });
 }

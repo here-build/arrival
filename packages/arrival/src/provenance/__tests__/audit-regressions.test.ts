@@ -13,6 +13,7 @@
 import { describe, expect, it } from "vitest";
 import { z as zod } from "zod";
 import { EnvCapability } from "../../common/capability.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
 import { inferenceEnv } from "../../env/inference-env.js";
 import { execState, parse } from "../../eval/generator-exec.js";
@@ -20,13 +21,13 @@ import { toJS } from "../../membrane/rosetta.js";
 import { collapseProvenance } from "../provenance-collapse.js";
 import { deepProvenance } from "../deep-provenance.js";
 import { EvalTrace } from "../trace.js";
-import type { Classifier, DeclaredRole } from "../lineage.js";
-import { buildWireframe } from "../wireframe/builder.js";
+import type { Classifier } from "../lineage.js";
+import { buildWireframe, type WireframeBuildOptions } from "../wireframe/builder.js";
 import { freeVars } from "../wireframe/free-vars.js";
 import { unboundSlots } from "../wireframe/validate.js";
 import { replayGraphEgress, replayProgramWithPlayback } from "../replay.js";
-import { recordRun, playbackOf, recordWireframe } from "../../__tests__/provenance/q16-harness.js";
-import { CORPUS_BASE_NAMES, CORPUS_ROLES } from "../../__tests__/provenance/w1-corpus.js";
+import { recordRun, playbackOf } from "../../__tests__/provenance/q16-harness.js";
+import { CORPUS_BASE_NAMES } from "../../__tests__/provenance/w1-corpus.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { AString } from "../../values/primitives/AString.js";
@@ -34,17 +35,51 @@ import { AString } from "../../values/primitives/AString.js";
 const stamped = (s: string, ...points: number[]) => new AString(s, new Set(points));
 const sorted = (set: ReadonlySet<number>) => [...set].sort((a, b) => a - b);
 
-const ROLES: Record<string, DeclaredRole> = {
-  ...CORPUS_ROLES,
-  "src-a": "source",
-  "src-b": "source",
-  "fetch-item": "source",
-  "emit!": "sink",
-  map: "fan",
-  filter: "fan",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const C: Classifier = { roleOf: (op) => ROLES[op] };
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "src-a": SOURCE_META,
+  "src-b": SOURCE_META,
+  "fetch-item": SOURCE_META,
+  "fetch-x": SOURCE_META,
+  "fetch-y": SOURCE_META,
+  "get-config": SOURCE_META,
+  "emit!": SINK_META,
+  map: FAN_META,
+  filter: FAN_META,
+};
+const C: Classifier = { metaOf: (op) => METAS[op] };
 const isBaseName = (n: string): boolean => CORPUS_BASE_NAMES.has(n);
+
+function wfOptsFor(sources: Record<string, unknown>): WireframeBuildOptions {
+  return {
+    classifier: { metaOf: (op) => (op in sources ? SOURCE_META : METAS[op]) },
+    isBaseName,
+  };
+}
 
 const CFG = { prefix: "cfg:" };
 
@@ -54,7 +89,7 @@ function makeTrackedCaps(name: string): readonly EnvCapability[] {
     resources: () => ({ tag: "res:" }),
     symbols: (symbol, z) => ({
       "fetch-item": symbol.rosetta`fetch-item: string source`(
-        { input: [z.string], output: [z.string], provenance: "source" },
+        { input: [z.string], output: [z.string] },
         function (x: string) {
           const cfg = this.configuration as { prefix?: string } | undefined;
           const res = this.resources as { tag?: string } | undefined;
@@ -200,14 +235,14 @@ describe("Cluster 3 — Wireframe free-vars, builder, validator, and replay", ()
       (tag-all "p" "a" "b")
     `;
     const sources = { "src-a": "str" } as const;
-    const wfOpts = recordWireframe(sources);
+    const wfOpts = wfOptsFor(sources);
     const forms = await parse(code);
     const prog = buildWireframe(forms, wfOpts);
     expect(unboundSlots(prog)).toEqual([]);
     expect(prog.templates.get("tag-all")?.params).toEqual(["prefix"]);
     expect(prog.templates.get("tag-all")?.rest).toBe("items");
 
-    const run = await recordRun(inferenceEnv, code, sources);
+    const run = await recordRun(inferenceEnv, code, sources, { wireframe: wfOpts });
     const replayed = await replayGraphEgress({ program: prog, frozen: run.frozen });
     expect(replayed.value).toEqual(run.egress);
     const playedBack = await replayProgramWithPlayback({
@@ -225,13 +260,13 @@ describe("Cluster 3 — Wireframe free-vars, builder, validator, and replay", ()
       (enrich "item")
     `;
     const sources = { "src-a": "str", "src-b": "str" } as const;
-    const wfOpts = recordWireframe(sources);
+    const wfOpts = wfOptsFor(sources);
     const forms = await parse(code);
     const prog = buildWireframe(forms, wfOpts);
     expect(unboundSlots(prog)).toEqual([]);
     expect(prog.templates.get("enrich")?.captures).toEqual(["shared"]);
 
-    const run = await recordRun(inferenceEnv, code, sources);
+    const run = await recordRun(inferenceEnv, code, sources, { wireframe: wfOpts });
     const replayed = await replayGraphEgress({ program: prog, frozen: run.frozen });
     expect(replayed.value).toEqual(run.egress);
     const playedBack = await replayProgramWithPlayback({

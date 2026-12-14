@@ -11,6 +11,7 @@ import { type CallCtx } from "../../run/CallCtx.js";
 import {
   assertContractAxes,
   type ContourContract,
+  isVoidOutput,
   normalizeInputVector,
   normalizeVector,
   parseNameDoc,
@@ -20,6 +21,7 @@ import {
   type VectorSpec,
 } from "./_bake.js";
 import { assertNoResourcePathProducers } from "../../run/resource-paths.js";
+import { wrapContourImpl } from "./native-source.js";
 
 /** Native host fn over scheme values. Slot bans on ContourContract (`_bake.ts` §1.7). */
 function native(tpl: TemplateStringsArray, ...sub: unknown[]) {
@@ -32,14 +34,14 @@ function native(tpl: TemplateStringsArray, ...sub: unknown[]) {
     assertNoResourcePathProducers(name, "native", contract as { queries?: unknown; effects?: unknown });
     const inSchema = normalizeInputVector(contract.input, contract.inputRest);
     const outSchema = normalizeVector(contract.output);
-    const provenance = contract.provenance ?? "pipe";
+    const voidOut = isVoidOutput(contract.output);
+    const effectful = contract.effectful ?? true;
     const cacheClass = contract.cacheClass;
-    const callbackRoles = assertContractAxes(name, "native", {
+    const provenanceMeta = assertContractAxes(name, "native", {
       inSchema,
       outSchema,
-      provenance,
+      effectful,
       cacheClass,
-      declaredCallbackRoles: contract.callbackRoles,
     });
     // Spine adoption (docs/environments.md §CONTRACT): z.listAlike borrowed arrays / boxed
     // vectors projected before impl runs — native has no validation, and .car on a raw
@@ -58,6 +60,13 @@ function native(tpl: TemplateStringsArray, ...sub: unknown[]) {
               adoptArgs(args),
             );
           };
+    const wrappedImpl = wrapContourImpl({
+      op: name,
+      outSchema,
+      provenanceMeta,
+      voidOut,
+      rawImpl: (args, callCtx) => hostImpl.apply(callCtx, args as SchemeValue[]) as SchemeValue,
+    });
     return new ANativeProcedure({
       name,
       arity: { min: 0, max: null },
@@ -71,18 +80,17 @@ function native(tpl: TemplateStringsArray, ...sub: unknown[]) {
         type: contract.type,
         preludeOnly: contract.preludeOnly,
         requiresConfig: contract.requiresConfig,
-        provenance,
+        effectful,
+        provenanceMeta,
         cacheClass,
-        callbackRoles,
         emit: contract.emit,
         narrows: contract.narrows,
         refPolicy: contract.refPolicy,
         metadata: opts.metadata,
       } satisfies NativeSymbolDef,
-      impl: (args, callCtx) => hostImpl.apply(callCtx, args as SchemeValue[]) as SchemeValue,
-      provenanceRole: provenance,
+      impl: wrappedImpl,
+      provenanceMeta,
       cacheClass,
-      callbackRoles,
     });
   };
 }

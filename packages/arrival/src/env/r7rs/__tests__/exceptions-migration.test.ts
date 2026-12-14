@@ -51,12 +51,21 @@ describe("scheme/r7rs/exceptions — bake-time FV law + assembly (§2.1/§2.3)",
   });
 });
 
-describe("scheme/r7rs/exceptions — derived provenance role (§1.4 spot-check)", () => {
-  it("raise/raise-continuable/with-exception-handler/error all derive `pipe` — none reaches a port (handler-stack manipulation + host Error construction are the only effects, neither is a classified port)", async () => {
+describe("scheme/r7rs/exceptions — derived provenanceMeta (§1.4 spot-check)", () => {
+  it("raise/raise-continuable/with-exception-handler/error all derive effectful: false, sink: false, and void / all-pipe outputOrigin", async () => {
     const env = await freshEnv();
-    for (const name of ["raise", "raise-continuable", "with-exception-handler", "error"]) {
-      const bound = env.get(name, { throwError: false }) as { provenanceRole?: string } | undefined;
-      expect(bound?.provenanceRole, `${name}.provenanceRole`).toBe("pipe");
+    for (const [name, expectedOrigin] of [
+      ["raise", "void"],
+      ["raise-continuable", "all-pipe"],
+      ["with-exception-handler", "all-pipe"],
+      ["error", "void"],
+    ] as const) {
+      const bound = env.get(name, { throwError: false }) as
+        | { provenanceMeta?: { effectful: boolean; outputOrigin: string; sink: boolean } }
+        | undefined;
+      expect(bound?.provenanceMeta?.effectful, `${name}.provenanceMeta.effectful`).toBe(false);
+      expect(bound?.provenanceMeta?.sink, `${name}.provenanceMeta.sink`).toBe(false);
+      expect(bound?.provenanceMeta?.outputOrigin, `${name}.provenanceMeta.outputOrigin`).toBe(expectedOrigin);
     }
   });
 });

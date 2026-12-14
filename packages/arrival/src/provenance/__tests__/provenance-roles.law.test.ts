@@ -1,759 +1,1474 @@
 /**
- * LAW (staged) — V1/V2/V4 role-vocabulary rows (docs/PROVENANCE.md §2 "Declaration
- * vocabulary").
+ * LAW — Schema-first provenance model (`SymbolProvenanceMeta` derived from contract schemas + `effectful`).
  *
- * V3 (opaque quarantine drift alarm) is DELIBERATELY NOT duplicated here — its
- * counted-walk machinery lives in the sibling `opaque-quarantine.law.test.ts`.
+ * Replaces the retired 7-role enum (`ProvenanceRole`, `CallbackRole`, `withCallbackRoles`,
+ * `declaresAccChain`, `ProvenanceRoleShapeError`, `transparent`, `loop`).
  *
- * V1 — the declared `provenance` role field + its drift-alarm door.
- * V2 — the classifier consumes declared roles ONLY (heuristics deleted).
- * V2-Q4 — callback roles extracted from the contract (z.lambda position + return
- *   shape), declaration override where shape underdetermines, the drift-door
- *   extension, and the fold acc-chain marker.
- * V4 — cone-traversal termination over cyclic `binder{cycles}` (loop) nodes.
- * Q7 — program-prelude PURE-only membership: a fetch-wrapping helper, direct AND
- *   transitive, is refused with a teaching door. The positive half lives in
- *   `wireframe-agreement.law.test.ts`.
- *
- * The older per-env `pure` registry is gone: `RosettaSpec.pure` remains a type-level
- * field, not a queryable registry; live mint/forward is `Contract.provenance` at bake
- * time. A rosetta fn defaults to `"source"`; declare `"pipe"` when it genuinely
- * propagates input provenance.
+ * Covers:
+ *   (a) Default-source & `z.pipe(...)` on `rosetta` and `native` (including `gensym` auto-mint + playback);
+ *   (b) Mixed / partial-genesis output (`z.dict({ kept: z.pipe(z.dynamic), fresh: z.number })` and
+ *       multi-value tuple `[z.pipe(z.string), z.string]`);
+ *   (c) `output: []` × `effectful` 2×2 matrix (deferred `sink` vs pure void `for-each` vs
+ *       read-only `source` vs hybrid effect with return);
+ *   (d) `z.lambda` / `z.procedure` options: `parallelizing: true`, `outOfTime: false`
+ *       (`RegionEscapeError`) vs `outOfTime: true` (late call allowed, tracks recorded,
+ *       `RunDisposedError` after `disposeRunContext`), `effectful` refine (`ContractPurityError`)
+ *       & contagious propagation;
+ *   (e) Capability `symbol.define` templates (`DefineTemplate` instead of `opaque`) &
+ *       `ContractPurityError` drift check;
+ *   (f) Classifier declaration-only purity, cyclic `binder{cycles:true}` termination, and
+ *       prelude membership (`PreludeMembershipError`).
  */
-import type { CallCtx } from "../../run/CallCtx.js";
 import { describe, it, expect } from "vitest";
-import { parse } from "../../eval/generator-exec.js";
+import { parse, execState } from "../../eval/generator-exec.js";
 import {
   classify,
   fullCone,
   countCone,
   fieldCone,
+  isEffectfulExpr,
+  validateCallbackEffects,
   type Classifier,
-  type DeclaredRole,
 } from "../../provenance/lineage.js";
 import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
+import * as provSurface from "../../provenance/index.js";
+import { unboundSlots } from "../../provenance/wireframe/validate.js";
+import { classifyProgramPrelude, assertPreludeEligible } from "../../provenance/prelude.js";
+import { defaultWireframeBuildOptions, resumeExec } from "../../provenance/replay.js";
+import { SigmaStore } from "../../provenance/store/sigma.js";
+import { foldRegionStream } from "../../provenance/store/fold.js";
+import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import * as z from "../../common/scheme-zod/index.js";
 import * as symbol from "../../common/symbols/index.js";
 import {
-  type ProvenanceRole,
-  declaresAccChain,
-  withCallbackRoles,
-  type CallbackRoles,
+  PURE_PIPE_META,
   type RosettaSymbolDef,
   type SequenceSymbolDef,
+  type SymbolProvenanceMeta,
   type TaglessGuardSymbolDef,
   type TaglessSymbolDef,
 } from "../../common/symbols/_bake.js";
 import { EnvCapability } from "../../common/capability.js";
-import type { NativeSymbolDef } from "../../values/primitives/ANativeProcedure.js";
-import { ProvenanceRoleShapeError, PreludeMembershipError } from "../../errors.js";
-import { classifyProgramPrelude, assertPreludeEligible } from "../../provenance/prelude.js";
+import { ANativeProcedure, type NativeSymbolDef } from "../../values/primitives/ANativeProcedure.js";
+import { ContractPurityError, PreludeMembershipError, RegionEscapeError, RunDisposedError } from "../../errors.js";
+import { ResourcePathRoleConflictError } from "../../run/resource-paths.js";
 import { applyCapability, freshEnv } from "../../__tests__/_fresh-env.js";
-import { theVoid } from "../../values/primitives/AVoid.js";
-import srfi1 from "../../env/srfi/srfi-1.js";
-import srfi95 from "../../env/srfi/srfi-95.js";
+import { makeCallCtx, type CallCtx } from "../../run/CallCtx.js";
+import { RunContext, type RunEmission } from "../../run/RunContext.js";
+import { MemoryEffectLog } from "../../run/effect-log.js";
+import { disposeRunContext } from "../../run/run-lifecycle.js";
+import { withDynamicCallSite } from "../../eval/dynamic-call-site.js";
+import { EvalTrace } from "../../provenance/trace.js";
+import { type InvocationLike } from "../../membrane/rosetta.js";
+import { ARosettaProcedure } from "../../values/primitives/ARosettaProcedure.js";
+import { AString } from "../../values/primitives/AString.js";
+import { AExact } from "../../values/primitives/AExact.js";
+import type { AInexact } from "../../values/primitives/AInexact.js";
+import { ASymbol } from "../../values/primitives/ASymbol.js";
+import { ADict } from "../../values/primitives/ADict.js";
+import { AValue, EMPTY_PROVENANCE, pointProvenance } from "../../values/primitives/AValue.js";
+import { AVoid, theVoid } from "../../values/primitives/AVoid.js";
+import { tf } from "../../values/tagless-final.js";
+import type { SchemeValue } from "../../values/types.js";
+import core from "../../env/core/core.js";
 import lists from "../../env/r7rs/lists.js";
 import strings from "../../env/r7rs/strings.js";
 import vectors from "../../env/r7rs/vectors.js";
-import binding from "../../env/r7rs/binding.js";
-import equality from "../../env/r7rs/equality.js";
+import srfi1 from "../../env/srfi/srfi-1.js";
+import srfi95 from "../../env/srfi/srfi-95.js";
 import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
 
-/** Test-only cast: pull a minted value's `.contract` (typed `unknown` on the class — see
- *  ACallable.ts) back to its known CONTRACT shape. Stage A2: the factories mint the
- *  runtime A-value directly now; the def they used to RETURN rides `.contract` on it. */
 function contractOf<T>(v: { contract: unknown }): T {
   return v.contract as T;
 }
 
-/** Resolved callback roles off a pack's REAL exported def (the data plane Q3/Q8a read) —
- *  same `.spec.symbols` access idiom as the `*-contract-precision.test.ts` files. */
-function rolesOf(pack: { spec: { symbols?: unknown } }, name: string): CallbackRoles | undefined {
-  const d = harvestContracts(pack.spec.symbols)[name];
-  if (d === undefined) throw new Error(`pack has no symbol named ${name}`);
-  return "callbackRoles" in d ? d.callbackRoles : undefined;
+function metaOfPack(pack: { spec: { symbols?: unknown } }, name: string): SymbolProvenanceMeta {
+  const d = harvestContracts(pack.spec.symbols)[name] as { provenanceMeta?: SymbolProvenanceMeta } | undefined;
+  if (d?.provenanceMeta === undefined) throw new Error(`pack symbol ${name} missing provenanceMeta`);
+  return d.provenanceMeta;
 }
 
-describe("V1 — declared provenance role (§2 CHOSEN: one role per symbol declaration)", () => {
-  it(
-    "every symbol declaration carries exactly one `provenance` role from " +
-      "{pipe, fan, source, sink, transparent, loop, opaque} — pipe default for " +
-      "native/sequence/tagless kinds, source default for rosetta",
-    async () => {
-      // KIND DEFAULTS — no `provenance` in the contract; the factory resolves the
-      // kind's default before the def is returned (`contract.provenance ?? "pipe"` /
-      // `?? "source"` in native.ts/rosetta.ts/sequence.ts; tagless.ts/taglessGuard.ts
-      // hardcode "pipe" — no `Contract` channel exists to override it at all).
-      // Stage A2: `contractOf` pulls the baked CONTRACT (`.provenance: ProvenanceRole`)
-      // off the minted value — reading `.provenance` DIRECTLY on the value would instead
-      // hit `AValue`'s OWN `provenance: ReadonlySet<number>` field (the lineage-marker
-      // set every scheme value carries), a same-named but semantically unrelated field.
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-default-native: `(
-            { input: [z.schemeValue], output: [z.schemeValue] },
-            function (this: CallCtx, v) {
-              return v;
-            },
-          ),
-        ).provenance,
-      ).toBe("pipe");
-      expect(
-        contractOf<RosettaSymbolDef>(
-          symbol.rosetta`v1-default-rosetta: `({ input: [z.string], output: [z.string] }, function (this: CallCtx, s) {
-            return s;
-          }),
-        ).provenance,
-      ).toBe("source");
-      expect(
-        contractOf<SequenceSymbolDef>(
-          symbol.sequence`v1-default-sequence: `(
-            { input: [z.schemeValue], output: [z.schemeValue] },
-            (args) => args[0],
-          ),
-        ).provenance,
-      ).toBe("pipe");
-      expect(contractOf<TaglessSymbolDef>(symbol.tagless`v1-default-tagless: `).provenance).toBe("pipe");
-      expect(contractOf<TaglessGuardSymbolDef>(symbol.taglessGuard`v1-default-taglessguard: `).provenance).toBe("pipe");
-
-      // THE SEVEN-ROLE VOCABULARY — every member is a real, declarable role;
-      // exercised where `assertProvenanceRoleShape` (_bake.ts) constrains the shape
-      // (sink/transparent need a truly zero-item output vector; fan needs a
-      // z.lambda input arm — the two SHAPE-decidable checks) and freely where it
-      // doesn't (pipe/source/loop/opaque carry no shape constraint at all).
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-role-pipe: `(
-            { input: [z.schemeValue], output: [z.schemeValue], provenance: "pipe" },
-            function (this: CallCtx, v) {
-              return v;
-            },
-          ),
-        ).provenance,
-      ).toBe("pipe");
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-role-fan: `(
-            { input: [z.lambda, z.schemeValue], output: [z.schemeValue], provenance: "fan" },
-            function (this: CallCtx, f, v) {
-              return v;
-            },
-          ),
-        ).provenance,
-      ).toBe("fan");
-      expect(
-        contractOf<RosettaSymbolDef>(
-          symbol.rosetta`v1-role-source: `(
-            { input: [z.string], output: [z.string], provenance: "source" },
-            function (this: CallCtx, s) {
-              return s;
-            },
-          ),
-        ).provenance,
-      ).toBe("source");
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-role-loop: `(
-            { input: [z.schemeValue], output: [z.schemeValue], provenance: "loop" },
-            function (this: CallCtx, v) {
-              return v;
-            },
-          ),
-        ).provenance,
-      ).toBe("loop");
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-role-opaque: `(
-            { input: [z.schemeValue], output: [z.schemeValue], provenance: "opaque" },
-            function (this: CallCtx, v) {
-              return v;
-            },
-          ),
-        ).provenance,
-      ).toBe("opaque");
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-role-sink: `(
-            { input: [z.schemeValue], output: [], provenance: "sink" },
-            function (this: CallCtx): [] {
-              return [];
-            },
-          ),
-        ).provenance,
-      ).toBe("sink");
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-role-transparent: `(
-            { input: [z.schemeValue], output: [], provenance: "transparent" },
-            function (this: CallCtx): [] {
-              return [];
-            },
-          ),
-        ).provenance,
-      ).toBe("transparent");
-
-      // TYPE-LEVEL: `Contract.provenance` types as `ProvenanceRole | undefined` — a
-      // string outside the seven-member union is a COMPILE error, never a runtime
-      // guess. Left commented (a live `@ts-expect-error` line would itself need to
-      // stay a type error forever to keep passing, which is more fragile than the
-      // comment) — the type declaration below is the load-bearing proof:
-      // symbol.native`v1-role-bogus: `({ input: [z.schemeValue], output: [z.schemeValue], provenance: "bogus" }, (v) => v);
-      //                                                                        ^ not assignable to ProvenanceRole
-      const _exhaustive: ProvenanceRole[] = ["pipe", "fan", "source", "sink", "transparent", "loop", "opaque"];
-      expect(_exhaustive).toHaveLength(7);
+function invocationWithId(id: number): { invocation: InvocationLike; marked: () => boolean } {
+  let didMark = false;
+  const invocation: InvocationLike = {
+    id,
+    isProvenancePoint: false,
+    markProvenancePoint() {
+      didMark = true;
+      this.isProvenancePoint = true;
     },
-  );
+  };
+  return { invocation, marked: () => didMark };
+}
 
-  it.todo(
-    "the two ad-hoc booleans `fanout?`/`pure?` are GONE, not merely deprecated — " +
-      'no declaration surface accepts them any more (§2 EXCLUDED: "degenerate two-word ' +
-      'fragment of this vocabulary; each had exactly two readers")',
-    // RESIDUAL FINDING (do not flip without either (a) retiring the retired surface
-    // below, or (b) narrowing this row's title to the `symbol.*` declaration surface
-    // it actually verifies):
-    //
-    // `fanout?` is fully gone — no live type anywhere carries that field.
-    //
-    // `pure?` is NOT gone. `RosettaSpec.pure` (src/common/scheme-env.ts) is still
-    // a LIVE type-level field on the cross-package spec. Live mint/forward is
-    // `Contract.provenance` at bake time (`mintsPoint` when not `"pipe"`).
-    // (The static-side `rosettaPureOf` per-env registry is DELETED — write-only
-    // after Q2/Q3.)
-    // `common/capability.ts`'s
-    // own `SymbolDeclaration` doc names this explicitly as a permanent (not
-    // migration-remnant) arm: "Gone from `foundations/arrival/**` itself, but
-    // load-bearing OUTSIDE it: McpEnvCapability's whole inline-annotation design …
-    // and every downstream capability (here.build's saas/server/{arrival,mcp}",
-    // inhuman's saas/mcp, and other downstream catalogs) still authors verbs
-    // this way." `provenance/lineage-classifier-from-env.ts`'s own header independently
-    // confirms: "The pure-flag
-    // runtime API is a SEPARATE, not-yet-migrated registration path outside Q2/Q3's
-    // declared-role vocabulary — ops registered that way carry no `.provenanceRole`."
-    //
-    // So the row is TRUE for the `symbol.*` (Q2) baked-declaration surface within
-    // this package's own env packs, and FALSE as a whole-codebase claim ("no
-    // declaration surface accepts them any more"). Writing a test against the
-    // narrower, actually-landed claim would silently launder the wider claim the
-    // title makes — reported instead per the task's residual-finding instruction.
-  );
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
 
-  it(
-    "declaration-completeness: every bound symbol that reaches the classifier has a " +
-      "declared role — an undeclared symbol is a build-time error, never a silent " +
-      "default-to-opaque",
-    async () => {
-      // The baked TYPE makes omission impossible: every callable-kind def
-      // (`NativeSymbolDef`/`RosettaSymbolDef`/`SequenceSymbolDef`/`TaglessSymbolDef`/
-      // `TaglessGuardSymbolDef`) declares `readonly provenance: ProvenanceRole` —
-      // non-optional — and every factory resolves the kind default BEFORE returning
-      // the def (see the previous row). There is no path to a baked value with a
-      // missing role: "build-time error" cashes out as "the type does not admit the
-      // omission," never a runtime silent default — and never, in particular, a
-      // silent default TO `"opaque"` (which is its own explicit role, reached only
-      // when actually declared).
-      // Stage A2: each factory now mints the runtime A-value directly — `contractOf`
-      // pulls the baked CONTRACT (still non-optional `provenance`) back off it.
-      const defs: { provenance: ProvenanceRole }[] = [
-        contractOf(
-          symbol.native`v1-complete-native: `(
-            { input: [z.schemeValue], output: [z.schemeValue] },
-            function (this: CallCtx, v) {
-              return v;
-            },
-          ),
-        ),
-        contractOf(
-          symbol.rosetta`v1-complete-rosetta: `({ input: [z.string], output: [z.string] }, function (this: CallCtx, s) {
-            return s;
-          }),
-        ),
-        contractOf(
-          symbol.sequence`v1-complete-sequence: `(
-            { input: [z.schemeValue], output: [z.schemeValue] },
-            (args) => args[0],
-          ),
-        ),
-        contractOf(symbol.tagless`v1-complete-tagless: `),
-        contractOf(symbol.taglessGuard`v1-complete-taglessguard: `),
-      ];
-      for (const def of defs) {
-        expect(typeof def.provenance).toBe("string");
-        expect(def.provenance).not.toBe("opaque");
-      }
+const SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
 
-      // Live classifier read: an UNDECLARED op (`roleOf` answers `undefined` — an
-      // unbound name, or a plain user-defined Scheme lambda) resolves through
-      // `classify()` to the exact SAME node KIND as an explicitly declared `pipe`
-      // role — `lineage.ts`'s `classifyWith` shares ONE arm for "role === pipe or
-      // undefined" (see its own comment there). Never a silent fall to `opaque`,
-      // which is its own separate branch reached only when `roleOf` explicitly
-      // answers `"opaque"`.
-      const C: Classifier = { roleOf: (op) => (op === "declared-pipe" ? "pipe" : undefined) };
-      const [undeclaredAst] = await parse(`(totally-undeclared-op x)`);
-      const [declaredPipeAst] = await parse(`(declared-pipe x)`);
-      const undeclaredNode = classify(undeclaredAst, C);
-      const declaredNode = classify(declaredPipeAst, C);
-      expect(undeclaredNode.kind).not.toBe("opaque");
-      expect(undeclaredNode.kind).toBe(declaredNode.kind);
-    },
-  );
+const FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
 
-  it(
-    "drift-alarm door (assembly-time): a declared role inconsistent with its contract " +
-      "shape (e.g. declared `pipe` but the z.lambda position/return shape implies `fan`) " +
-      "trips the door at assembly time — CONTRADICTIONS only, never silent (§2 LIMIT: " +
-      '"catches CONTRADICTIONS, not lies: a JS body that fans while declared pipe is ' +
-      'consistent-but-wrong; contract shape cannot see JS bodies")',
-    () => {
-      // The TWO shape-decidable contradictions `assertProvenanceRoleShape` actually
-      // checks (_bake.ts) — both fire at BAKE (assembly) time, before any call site
-      // exists:
-      //
-      // 1. sink/transparent claim "no egress wire" — a contract whose normalized
-      //    output vector carries a real return schema contradicts that.
-      expect(() =>
-        symbol.native`v1-drift-sink-egress: sink declaring a real return`(
-          { input: [z.schemeValue], output: [z.schemeValue], provenance: "sink" },
-          function (this: CallCtx, v) {
-            return v;
-          },
-        ),
-      ).toThrow(ProvenanceRoleShapeError);
-      expect(() =>
-        symbol.native`v1-drift-transparent-egress: transparent declaring a real return`(
-          { input: [z.schemeValue], output: [z.schemeValue], provenance: "transparent" },
-          function (this: CallCtx, v) {
-            return v;
-          },
-        ),
-      ).toThrow(ProvenanceRoleShapeError);
-      // Consistent counterpart — a truly zero-item output vector passes.
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-drift-sink-ok: sink with no egress wire`(
-            { input: [z.schemeValue], output: [], provenance: "sink" },
-            function (this: CallCtx): [] {
-              return [];
-            },
-          ),
-        ).provenance,
-      ).toBe("sink");
+// ═══════════════════════════════════════════════════════════════════════════
+// (a) Default-source & z.pipe(...) on rosetta and native + gensym playback
+// ═══════════════════════════════════════════════════════════════════════════
 
-      // 2. `fan` claims "apply this proc across elements" — a contract whose input
-      //    vector has no z.lambda arm has no proc to apply.
-      expect(() =>
-        symbol.native`v1-drift-fan-no-lambda: fan with no proc to apply`(
-          { input: [z.schemeValue], output: [z.schemeValue], provenance: "fan" },
-          function (this: CallCtx, v) {
-            return v;
-          },
-        ),
-      ).toThrow(ProvenanceRoleShapeError);
-      // Consistent counterpart — a lambda arm present passes.
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`v1-drift-fan-ok: fan with a proc to apply`(
-            { input: [z.lambda, z.schemeValue], output: [z.schemeValue], provenance: "fan" },
-            function (this: CallCtx, f, v) {
-              return v;
-            },
-          ),
-        ).provenance,
-      ).toBe("fan");
+describe("(a) Default-source & z.pipe(...) on rosetta and native (incl. gensym)", () => {
+  it("derives SymbolProvenanceMeta directly from output schema and effectful across all symbol factories", () => {
+    const defNative = contractOf<NativeSymbolDef>(
+      symbol.native`a-default-native: `(
+        { input: [z.schemeValue], output: [z.schemeValue] },
+        function (this: CallCtx, v) {
+          return v;
+        },
+      ),
+    );
+    expect(defNative.provenanceMeta).toEqual({
+      effectful: true,
+      outputOrigin: "all-source",
+      sink: false,
+      callables: [],
+      parallelizing: false,
+      outOfTime: false,
+    });
 
-      // The row's own parenthetical example — "declared `pipe` but the z.lambda
-      // position … shape implies `fan`" — is EXACTLY the case the cited §2 LIMIT
-      // rules out: a contract carrying a z.lambda arm declared `pipe` (sort/find/
-      // member-shaped — a real callback present, host role legitimately pipe) does
-      // NOT trip the door. The alarm has only the two checks above; there is no
-      // third "shape looks fan-ish" guess for a `pipe` declaration to contradict.
-      // Verified below as a NON-throw — the machinery is not bent to make it throw.
-      expect(() =>
-        symbol.native`v1-drift-pipe-with-lambda: pipe host, real lambda arg — not a contradiction`(
-          { input: [z.lambda, z.schemeValue], output: [z.schemeValue], provenance: "pipe" },
-          function (this: CallCtx, f, v) {
-            return v;
-          },
-        ),
-      ).not.toThrow();
-    },
-  );
+    const pipeNative = contractOf<NativeSymbolDef>(
+      symbol.native`a-pipe-native: `(
+        { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
+        function (this: CallCtx, v) {
+          return v;
+        },
+      ),
+    );
+    expect(pipeNative.provenanceMeta).toEqual(PURE_PIPE_META);
 
-  it(
-    "declaration kinds LOWER 1:1 to graph node kinds (one vocabulary, two layers): " +
-      "`loop` → `binder{cycles}`; `sink`/`transparent` are declaration-layer facts " +
-      "lowering to graph shapes, never a second parallel vocabulary (§2 EXCLUDED, panel C11)",
-    async () => {
-      const C: Classifier = {
-        roleOf: (op) =>
-          op === "declared-loop"
-            ? "loop"
-            : op === "declared-sink"
-              ? "sink"
-              : op === "declared-transparent"
-                ? "transparent"
-                : undefined,
-      };
+    const defRosetta = contractOf<RosettaSymbolDef>(
+      symbol.rosetta`a-default-rosetta: `({ input: [z.string], output: [z.string] }, function (this: CallCtx, s) {
+        return s;
+      }),
+    );
+    expect(defRosetta.provenanceMeta).toEqual({
+      effectful: true,
+      outputOrigin: "all-source",
+      sink: false,
+      callables: [],
+      parallelizing: false,
+      outOfTime: false,
+    });
 
-      const [loopAst] = await parse(`(declared-loop x)`);
-      const loopNode = classify(loopAst, C);
-      expect(loopNode.kind).toBe("binder");
-      if (loopNode.kind === "binder") expect(loopNode.cycles).toBe(true);
+    const pipeRosetta = contractOf<RosettaSymbolDef>(
+      symbol.rosetta`a-pipe-rosetta: `(
+        { input: [z.string], output: [z.pipe(z.string)], effectful: false },
+        function (this: CallCtx, s) {
+          return s;
+        },
+      ),
+    );
+    expect(pipeRosetta.provenanceMeta).toEqual(PURE_PIPE_META);
 
-      const [sinkAst] = await parse(`(declared-sink x)`);
-      expect(classify(sinkAst, C).kind).toBe("sink");
+    const pipeSeq = contractOf<SequenceSymbolDef>(
+      symbol.sequence`a-pipe-seq: `(
+        { input: [z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
+        (args) => args[0],
+      ),
+    );
+    expect(pipeSeq.provenanceMeta).toEqual(PURE_PIPE_META);
 
-      const [transparentAst] = await parse(`(declared-transparent x)`);
-      expect(classify(transparentAst, C).kind).toBe("transparent");
+    expect(contractOf<TaglessSymbolDef>(symbol.tagless`a-tagless: `).provenanceMeta).toEqual(PURE_PIPE_META);
+    expect(contractOf<TaglessGuardSymbolDef>(symbol.taglessGuard`a-guard: `).provenanceMeta).toEqual(PURE_PIPE_META);
+  });
 
-      // ONE vocabulary, not two: `DeclaredRole` (lineage.ts) and `ProvenanceRole`
-      // (_bake.ts) are the SAME seven-member string union, declared independently
-      // (lineage.ts stays dependency-light — no `common/` coupling) but required by
-      // both files' own header comments to stay in lock-step. This line compiles
-      // iff the two unions have identical membership — a drift would be a `tsc`
-      // error here, not a runtime surprise.
-      const roles: readonly (DeclaredRole & ProvenanceRole)[] = [
-        "pipe",
-        "fan",
-        "source",
-        "sink",
-        "transparent",
-        "loop",
-        "opaque",
-      ];
-      expect(roles).toHaveLength(7);
-    },
-  );
-});
-
-describe("V2 — declaration-driven classifier (§2; Q3)", () => {
-  it(
-    "the classifier reads ONLY the declared `provenance` role — the `isRosettaIn` " +
-      "heuristic and the `.fanout` duck-read off a bound function are DELETED, not " +
-      'merely bypassed (§2 EXCLUDED: "the key-taxonomy violation the P7 corollary ' +
-      'exists to kill; every static interpreter reads the declared field")',
-    async () => {
-      // Names picked to defeat any residual name-based guess — a "pure"-sounding name
-      // declared `source`, and a name with no source-y hint declared `pipe`. If
-      // classify() still consulted a name list (the retired heuristic) rather than
-      // the declared role alone, one of these would misclassify.
-      const C: Classifier = {
-        roleOf: (op) => (op === "totally-pure-sounding" ? "source" : op === "clearly-a-mint" ? "pipe" : undefined),
-      };
-      const [mintAst] = await parse(`(totally-pure-sounding p)`);
-      expect(classify(mintAst, C).kind).toBe("source");
-      const [pipeAst] = await parse(`(clearly-a-mint p)`);
-      expect(classify(pipeAst, C).kind).toBe("pipe");
-
-      // The retired seam, structurally: `classifierFromEnv` used to accept a
-      // caller-supplied `sources: ReadonlySet<string>` second parameter (the
-      // heuristic this row retires) — it is now arity-1, reading the bound value's
-      // declared `.provenanceRole` alone (`provenance/lineage-classifier-from-env.ts`).
-      expect(classifierFromEnv.length).toBe(1);
-    },
-  );
-
-  it(
-    "named-let and `do` loops classify as `loop` (lowering to `binder{cycles}`), " +
-      "not `opaque` — this is the exact corpus row `laws/opaque-quarantine.law.test.ts` " +
-      'used to mark "opaque today (pending Q3\'s binder rewrite)": `(let loop ((a v1)) a)` ' +
-      "flipped off that corpus's opaque count when this landed",
-    async () => {
-      const C: Classifier = { roleOf: () => undefined };
-
-      const [namedLetAst] = await parse(`(let loop ((a v1)) a)`);
-      const namedLet = classify(namedLetAst, C);
-      expect(namedLet.kind).toBe("binder");
-      if (namedLet.kind === "binder") {
-        expect(namedLet.cycles).toBe(true);
-        expect(namedLet.op).toBe("named-let");
-      }
-
-      const [doAst] = await parse(`(do ((i 0 (+ i 1))) ((= i 3) i))`);
-      const doNode = classify(doAst, C);
-      expect(doNode.kind).toBe("binder");
-      if (doNode.kind === "binder") {
-        expect(doNode.cycles).toBe(true);
-        expect(doNode.op).toBe("do");
-      }
-    },
-  );
-
-  it(
-    "callback roles are extracted from the contract (z.lambda position + return shape) " +
-      "into element-transformer / control / effect / accumulator, with declaration " +
-      "override only where the contract underdetermines (§2 CHOSEN)",
-    () => {
-      // SHAPE-EXTRACTED (no declaration on either def):
-      // map/vector-map — fan host + value egress ⇒ element-transformer (the fan default).
-      expect(rolesOf(lists, "map")).toEqual(["element-transformer"]);
-      expect(rolesOf(vectors, "vector-map")).toEqual(["element-transformer"]);
-      // the for-each family — void-family host egress ⇒ effect (shape-DECIDED: the
-      // callback's product has no egress wire to ride).
-      expect(rolesOf(lists, "for-each")).toEqual(["effect"]);
-      expect(rolesOf(strings, "string-for-each")).toEqual(["effect"]);
-      expect(rolesOf(vectors, "vector-for-each")).toEqual(["effect"]);
-
-      // DECLARED where shape underdetermines (or merely defaults):
-      // filter — shape-identical to map (fan + value egress ⇒ the element-transformer
-      // DEFAULT), overridden to `control`: the pred is the length-changing selector
-      // (§2 R2's PROVENANCED verb; the merged selector+decision one-color ruling).
-      expect(rolesOf(srfi1, "filter")).toEqual(["control"]);
-      // find/member/assoc — pipe hosts, value egress: underdetermined ⇒ declared
-      // `control` (boolean selectors deciding WHICH element egresses). member/assoc's
-      // compare is lambda arm 0 despite sitting at input position 2 — roles align with
-      // LAMBDA arms, not input positions.
-      expect(rolesOf(srfi1, "find")).toEqual(["control"]);
-      expect(rolesOf(lists, "member")).toEqual(["control"]);
-      expect(rolesOf(lists, "assoc")).toEqual(["control"]);
-      // sort — pipe host, value egress, `z.lambda.optional()` at input position 1:
-      // the optional wrapper still counts as a lambda arm, and the ordering comparator
-      // is declared `control` (the host-schedule op of spec §5).
-      expect(rolesOf(srfi95, "sort")).toEqual(["control"]);
-      // string-map — pipe host (never a declared fan), value egress: underdetermined ⇒
-      // declared element-transformer (proc's return BECOMES the output character).
-      expect(rolesOf(strings, "string-map")).toEqual(["element-transformer"]);
-
-      // UNDERDETERMINED + UNDECLARED = honest holes, never guesses:
-      // call-with-values was the classic two-lambda underdetermined host — multi-return
-      // is now a purity door (no contract/callbackRoles). procedure?'s subject arg is
-      // z.schemeValue (the callable question rides the type-guard `type:` override, not the
-      // schema) — no z.lambda arm in the contract ⇒ no callbackRoles field content,
-      // exactly the cons rule below.
-      expect(rolesOf(binding, "call-with-values")).toBeUndefined(); // door — no arms
-      expect(rolesOf(equality, "procedure?")).toBeUndefined();
-
-      // No z.lambda arm at all ⇒ no callbackRoles field content (undefined, not []).
-      expect(rolesOf(lists, "cons")).toBeUndefined();
-    },
-  );
-});
-
-describe("V2-Q4 — callback-role drift door + acc chain + stamp path (§2/§3; Q4)", () => {
-  it(
-    "drift-door extension: a declaration CONTRADICTING decidable shape throws " +
-      "ProvenanceRoleShapeError at bake (void-egress arms are DECIDED `effect`; a role " +
-      "for a phantom callback is a decidable contradiction) — while overriding a mere " +
-      "DEFAULT passes (under-trigger, never guess)",
-    () => {
-      // Contradicting a DECIDED arm: void-family egress decides `effect`; declaring the
-      // arm an element-transformer is a shape-visible lie → door.
-      expect(() =>
-        symbol.native`q4-bad-effect: declared transformer under void egress`(
-          { input: [z.lambda], output: [z.undefinedResult], callbackRoles: ["element-transformer"] },
-          function (this: CallCtx) {
-            return theVoid;
-          },
-        ),
-      ).toThrow(ProvenanceRoleShapeError);
-      // Agreeing with the DECIDED arm passes — declaration may restate shape.
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`q4-ok-effect: declared effect under void egress`(
-            { input: [z.lambda], output: [z.undefinedResult], callbackRoles: ["effect"] },
-            function (this: CallCtx) {
-              return theVoid;
-            },
-          ),
-        ).callbackRoles,
-      ).toEqual(["effect"]);
-      // Phantom callback: roles declared with NO z.lambda arm to carry them → door.
-      expect(() =>
-        symbol.native`q4-phantom: roles with no lambda arm`(
-          { input: [z.string], output: [z.string], callbackRoles: ["control"] },
-          function (this: CallCtx, s) {
+  it("runtime: default-source rosetta mints a fresh point, while z.pipe + effectful:false forwards input provenance", async () => {
+    const cap = EnvCapability.define("law/default-vs-pipe", {
+      symbols: (sym, sz) => ({
+        "src-echo": sym.rosetta`src-echo: default source`(
+          { input: [sz.string], output: [sz.string] },
+          function (this: CallCtx, s: string) {
             return s;
           },
         ),
-      ).toThrow(ProvenanceRoleShapeError);
-      // MORE roles than lambda arms → door (same phantom-callback contradiction).
-      expect(() =>
-        symbol.native`q4-excess: two roles, one lambda arm`(
-          { input: [z.lambda, z.schemeValue], output: [z.schemeValue], callbackRoles: ["control", "control"] },
-          function (this: CallCtx, f, v) {
-            return v;
+        "pipe-echo": sym.rosetta`pipe-echo: pure pipe`(
+          { input: [sz.string], output: [sz.pipe(sz.string)], effectful: false },
+          function (this: CallCtx, s: string) {
+            return s;
           },
         ),
-      ).toThrow(ProvenanceRoleShapeError);
-      // Overriding the fan DEFAULT (element-transformer) to control does NOT door —
-      // filter's exact shape; the default yields to declaration.
-      expect(
-        contractOf<NativeSymbolDef>(
-          symbol.native`q4-fan-override: fan default overridden to control`(
-            {
-              input: [z.lambda, z.schemeValue],
-              output: [z.schemeValue],
-              provenance: "fan",
-              callbackRoles: ["control"],
-            },
-            function (this: CallCtx, f, v) {
-              return v;
-            },
-          ),
-        ).callbackRoles,
-      ).toEqual(["control"]);
-    },
-  );
+      }),
+    });
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
 
-  it(
-    "fold declares the acc chain: srfi-1 `reduce` carries the DECLARED `accumulator` arm " +
-      "(via `withCallbackRoles` — a tagless def's contract is shapeless by construction, " +
-      "so declaration is the ONLY channel), and `declaresAccChain` reads it as data — the " +
-      "chained track-composition source (§3: `egress(Tᵢ) → ingress(Tᵢ₊₁)` is the only " +
-      "sanctioned inter-track edge)",
-    () => {
-      expect(rolesOf(srfi1, "reduce")).toEqual(["accumulator"]);
-      expect(declaresAccChain(rolesOf(srfi1, "reduce"))).toBe(true);
-      // Parallel-composition hosts do NOT declare an acc chain.
-      expect(declaresAccChain(rolesOf(lists, "map"))).toBe(false);
-      expect(declaresAccChain(rolesOf(srfi1, "filter"))).toBe(false);
-      expect(declaresAccChain(undefined)).toBe(false);
-      // withCallbackRoles stamps the roles onto the minted value (+ its `.contract`) in
-      // place — Stage A2's mutate-in-place sugar (the shapeless tagless contract has no
-      // Contract param to thread a declaration through).
-      const marked = withCallbackRoles(symbol.tagless`q4-fold: synthetic fold`, ["accumulator"]);
-      expect(contractOf<TaglessSymbolDef>(marked).callbackRoles).toEqual(["accumulator"]);
-      expect(declaresAccChain(contractOf<TaglessSymbolDef>(marked).callbackRoles)).toBe(true);
-    },
-  );
+    const srcProc = env.get("src-echo") as ARosettaProcedure;
+    const pipeProc = env.get("pipe-echo") as ARosettaProcedure;
+    const runCtx = new RunContext({ eagerStamps: true });
+    const tagged = new AString("hello", new Set([99]));
 
-  it(
-    "the resolved CallbackRole[] rides the BOUND callable via the same stamp path as the " +
-      "top-level role (capability.ts) — Q3/Q8a read `.callbackRoles` off `env.get(op)` as " +
-      "data, uniformly across native/sequence/tagless/rosetta kinds",
-    async () => {
-      const env = await freshEnv();
-      const read = (op: string): CallbackRoles | undefined =>
-        (env.get(op) as { callbackRoles?: CallbackRoles }).callbackRoles;
-      // sequence kind (filter — declared override), tagless kind (reduce — withCallbackRoles),
-      // native kind (for-each — shape-decided effect).
-      expect(read("filter")).toEqual(["control"]);
-      expect(read("reduce")).toEqual(["accumulator"]);
-      expect(read("for-each")).toEqual(["effect"]);
-      expect(read("sort")).toEqual(["control"]);
-      // A def with no lambda arms binds with NO callbackRoles stamped.
-      expect(read("cons")).toBeUndefined();
-      // The stamp seam is the REAL EnvCapability binder end-to-end for a fresh synthetic
-      // def too (the kwargs-runtime fixture convention) — fan default rides the binding.
-      await applyCapability(env, [
-        EnvCapability.define("test/q4-stamp", {
-          symbols: (symbol, z) => ({
-            "q4-stamp": symbol.native`q4-stamp: synthetic fan`(
-              { input: [z.lambda, z.schemeValue], output: [z.schemeValue], provenance: "fan" },
-              function (this: CallCtx, f, v) {
-                return v;
-              },
-            ),
-          }),
-        }),
-      ]);
-      expect(read("q4-stamp")).toEqual(["element-transformer"]);
-    },
-  );
+    const srcCall = invocationWithId(101);
+    const srcOut = (await withDynamicCallSite(runCtx, srcCall.invocation, () =>
+      srcProc[tf("apply")]([tagged], makeCallCtx(runCtx, srcCall.invocation)),
+    )) as AString;
+    expect([...srcOut.provenance]).toEqual([101]);
+    expect(srcCall.marked()).toBe(true);
+
+    const pipeCall = invocationWithId(202);
+    const pipeOut = (await withDynamicCallSite(runCtx, pipeCall.invocation, () =>
+      pipeProc[tf("apply")]([tagged], makeCallCtx(runCtx, pipeCall.invocation)),
+    )) as AString;
+    expect([...pipeOut.provenance]).toEqual([99]);
+    expect(pipeCall.marked()).toBe(false);
+  });
+
+  it("gensym carries default-source outputOrigin ('all-source', effectful: false), auto-mints a stamp/record, and replays identically on playback", async () => {
+    const gensymMeta = metaOfPack(core, "gensym");
+    expect(gensymMeta.outputOrigin).toBe("all-source");
+    expect(gensymMeta.effectful).toBe(false);
+    expect(gensymMeta.sink).toBe(false);
+
+    const sigma = new SigmaStore();
+    const regionId = "law-gensym-playback";
+    const code = `(let ((g (gensym "tag"))) (symbol->string g))`;
+
+    const first = await resumeExec({ source: code, sigma, regionId });
+    const firstStr = first.value as string;
+    expect(firstStr).toContain("tag");
+
+    const mints = await sigma.readMintsByCoordinate(regionId);
+    const gensymMints = mints.filter((m) => m.record.op === "gensym");
+    expect(gensymMints).toHaveLength(1);
+    expect(gensymMints[0]!.payload.stampIds.length).toBeGreaterThan(0);
+
+    // Second resumeExec over the same SigmaStore replays the recorded gensym payload verbatim.
+    const replayed = await resumeExec({ source: code, sigma, regionId });
+    expect(replayed.value).toBe(firstStr);
+    // No duplicate gensym mint was emitted on replay.
+    const mintsAfter = await sigma.readMintsByCoordinate(regionId);
+    expect(mintsAfter.filter((m) => m.record.op === "gensym")).toHaveLength(1);
+  });
 });
 
-describe("V4 — cone-traversal termination over cyclic binder nodes (§1; Q8a′)", () => {
-  it(
-    "fullCone/countCone/fieldCone over a `binder{cycles: true}` node TERMINATES — a " +
-      "cyclic loop-carried dependency never sends the walker into unbounded recursion " +
-      "(the widening interplay Q8a′'s risk register names explicitly)",
-    async () => {
-      const C: Classifier = { roleOf: (op) => (op === "src" ? "source" : undefined) };
-      // A nested named-let (loop-in-loop, the outer's recur called from inside the
-      // inner's arm) — deep and finite, but exactly the shape the risk register
-      // worries about. `walk()`'s own header already argues WHY this terminates:
-      // classify() never expands a call site into its callee's body, so no
-      // `LineageNode` object can reach itself through `.children`/`.child` — a
-      // `binder` is exactly as acyclic as `merge`/`opaque`'s children array. This
-      // row exercises that argument against a REAL nested-loop tree rather than
-      // taking the file's own reasoning on faith.
-      const [ast] = await parse(
-        `(let outer ((i 0))
-           (if (> i 3)
-               i
-               (let inner ((j 0))
-                 (if (> j 3)
-                     (outer (+ i 1))
-                     (inner (+ j (src)))))))`,
-      );
-      const node = classify(ast, C);
-      expect(node.kind).toBe("binder");
-      const bindings = { src: [1, 2, 3] };
-      // Returning AT ALL (rather than hanging / stack-overflowing) is the
-      // termination assertion; the concrete ids pin it's not a vacuous no-op walk.
-      expect(fullCone(node, bindings)).toEqual([1, 2, 3]);
-      expect(countCone(node, bindings)).toEqual([1, 2, 3]);
-      // A field demand crossing a `binder` is a DEMAND BARRIER (walk()'s shared
-      // merge/opaque/sink/binder case) — the full cone, same as fullCone above,
-      // not an empty prune.
-      expect(fieldCone(node, bindings, { field: "whatever" })).toEqual([1, 2, 3]);
-    },
-  );
+// ═══════════════════════════════════════════════════════════════════════════
+// (b) Mixed / partial-genesis output (dict field pipe & multi-value tuple)
+// ═══════════════════════════════════════════════════════════════════════════
 
-  it(
-    "loop wireframing lands template referents BEFORE emission can key records against " +
-      "them — a loop-heavy program never emits a record with no template (Q8a′ is a " +
-      "HARD gate before Q11a for exactly this reason)",
-    async () => {
-      const forms = await parse("(emit! (let loop ((i 0)) (if (> i 3) (fetch-item i) (loop (+ i 1)))))");
-      const C: Classifier = {
-        roleOf: (op) => (op === "emit!" ? "sink" : op === "fetch-item" ? "source" : undefined),
-      };
-      const p = buildWireframe(forms, { classifier: C, isBaseName: (n) => ["+", ">"].includes(n) });
-      const binder = p.main.nodes.find((n) => n.kind === "binder");
-      expect(binder).toBeDefined();
-      if (binder?.kind !== "binder") throw new Error("expected a binder node");
-      // The TEMPLATE REFERENT exists — a private interior graph with real nodes,
-      // never a deferred stub — at BUILD time, before any record (Q11a, not yet
-      // landed) could key against it.
-      expect(binder.interior.nodes.length).toBeGreaterThan(0);
-      expect(binder.params).toEqual(["i"]);
-    },
-  );
+describe("(b) Mixed / partial-genesis output (`z.dict` field pipe & multi-value tuple)", () => {
+  it("z.dict({ kept: z.pipe(z.dynamic), fresh: z.number }) yields outputOrigin:'mixed', and dict field pipe forwards input provenance on `kept` while minting on `fresh`", async () => {
+    const cap = EnvCapability.define("law/mixed-dict", {
+      symbols: (sym, sz) => ({
+        "dyn-dict": sym.rosetta`dyn-dict: partial-genesis dict with dynamic kept`(
+          {
+            input: [sz.string],
+            output: [sz.dict({ kept: sz.pipe(sz.dynamic), fresh: sz.number })],
+          },
+          function (this: CallCtx, s: string) {
+            return { kept: (() => s) as unknown as SchemeValue, fresh: s.length };
+          },
+        ),
+        "enrich-dict": sym.rosetta`enrich-dict: partial-genesis dict`(
+          {
+            input: [sz.string],
+            output: [sz.dict({ kept: sz.pipe(sz.string), fresh: sz.number })],
+          },
+          function (this: CallCtx, s: string) {
+            return { kept: s, fresh: s.length };
+          },
+        ),
+      }),
+    });
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+
+    const dynProc = env.get("dyn-dict") as ARosettaProcedure;
+    expect(dynProc.provenanceMeta?.outputOrigin).toBe("mixed");
+
+    const proc = env.get("enrich-dict") as ARosettaProcedure;
+    expect(proc.provenanceMeta?.outputOrigin).toBe("mixed");
+
+    const runCtx = new RunContext({ eagerStamps: true });
+    const { invocation, marked } = invocationWithId(555);
+    const input = new AString("abc", new Set([77]));
+    const out = (await withDynamicCallSite(runCtx, invocation, () =>
+      proc[tf("apply")]([input], makeCallCtx(runCtx, invocation)),
+    )) as ADict;
+
+    expect(marked()).toBe(true);
+    expect(out).toBeInstanceOf(ADict);
+    expect([...(out.get("kept") as AValue).provenance]).toEqual([77]);
+    expect([...(out.get("fresh") as AValue).provenance]).toEqual([555]);
+
+    const [ast] = await parse(`(enrich-dict x)`);
+    expect(classify(ast, classifierFromEnv(env)).kind).toBe("source");
+  });
+
+  it("multi-value tuple [z.pipe(z.string), z.string] yields outputOrigin:'mixed', forwarding slot 0 and minting slot 1", async () => {
+    const cap = EnvCapability.define("law/mixed-tuple", {
+      symbols: (sym, sz) => ({
+        "split-pair": sym.rosetta`split-pair: partial-genesis multi-return`(
+          {
+            input: [sz.string],
+            output: [sz.pipe(sz.string), sz.string],
+          },
+          function (this: CallCtx, s: string): [string, string] {
+            return [s, `${s}:fresh`];
+          },
+        ),
+      }),
+    });
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+
+    const proc = env.get("split-pair") as ARosettaProcedure;
+    expect(proc.provenanceMeta?.outputOrigin).toBe("mixed");
+
+    const runCtx = new RunContext({ eagerStamps: true });
+    const { invocation, marked } = invocationWithId(666);
+    const input = new AString("seed", new Set([88]));
+    const out = (await withDynamicCallSite(runCtx, invocation, () =>
+      proc[tf("apply")]([input], makeCallCtx(runCtx, invocation)),
+    )) as unknown as readonly AValue[];
+
+    expect(marked()).toBe(true);
+    expect(out).toHaveLength(2);
+    expect([...out[0]!.provenance]).toEqual([88]);
+    expect([...out[1]!.provenance]).toEqual([666]);
+  });
 });
 
-describe("Q7 — program prelude: PURE-only membership, the REJECTED direction (§1 CHOSEN round 2 A3, narrowed round 3 M1; Q7)", () => {
-  it(
-    "a define wrapping a fetch-role (source) rosetta is refused prelude membership — " +
-      "directly (its own body crosses the port) AND transitively (a caller that never " +
-      "touches the port itself, but REFERENCES the port-reaching helper by name, is " +
-      "itself port-reaching — §1's fixpoint over the top-level call graph) — " +
-      "`assertPreludeEligible` throws a teaching door naming the port (errors-as-doors; " +
-      '§1 EXCLUDED "port-reaching defines in the prelude — name indirection would ' +
-      "smuggle sources into 'pure' wire bodies\")",
-    async () => {
-      const C: Classifier = { roleOf: (op) => (op === "fetch-thing" ? "source" : undefined) };
-      const forms = await parse(
-        `(define (helper) (fetch-thing "https://example.invalid"))
-         (define (caller) (helper))
-         (define (uninvolved) 42)`,
-      );
-      const membership = classifyProgramPrelude(forms, C);
+// ═══════════════════════════════════════════════════════════════════════════
+// (c) output: [] × effectful 2×2 matrix
+// ═══════════════════════════════════════════════════════════════════════════
 
-      // Direct: helper's own body crosses the declared source port.
-      expect(membership.wireframe.has("helper")).toBe(true);
-      expect(membership.pure.has("helper")).toBe(false);
-      // Transitive: caller's body only references `helper` by name (classify() alone
-      // cannot see through the call — the gap this module's fixpoint closes).
-      expect(membership.wireframe.has("caller")).toBe(true);
-      expect(membership.pure.has("caller")).toBe(false);
-      // A genuinely unrelated define stays pure — the rejection doesn't over-taint.
-      expect(membership.pure.has("uninvolved")).toBe(true);
-      expect(membership.wireframe.has("uninvolved")).toBe(false);
+describe("(c) `output: []` × `effectful` 2×2 matrix", () => {
+  it("covers all 4 cells: deferred sink, pure void, read-only source, and hybrid effect-with-return", async () => {
+    const calls: string[] = [];
+    const cap = EnvCapability.define("law/matrix-2x2", {
+      symbols: (sym, sz) => ({
+        "deferred-sink!": sym.rosetta`deferred-sink!: void + effectful -> sink`(
+          { input: [sz.string], output: [], effectful: true },
+          function (this: CallCtx, s: string) {
+            calls.push(`sink:${s}`);
+          },
+        ),
+        "pure-void": sym.rosetta`pure-void: void + effectful:false -> NOT sink`(
+          { input: [sz.string], output: [], effectful: false },
+          function (this: CallCtx, s: string) {
+            calls.push(`pure-void:${s}`);
+          },
+        ),
+        "readonly-src": sym.rosetta`readonly-src: non-void + effectful:false -> source`(
+          { input: [sz.string], output: [sz.string], effectful: false, queries: (s) => [["ro", s]] },
+          function (this: CallCtx, s: string) {
+            calls.push(`ro:${s}`);
+            return `ro:${s}`;
+          },
+        ),
+        "hybrid-src!": sym.rosetta`hybrid-src!: non-void + effectful:true -> hybrid source`(
+          {
+            input: [sz.string],
+            output: [sz.string],
+            effectful: true,
+            queries: (s) => [["hyb", s]],
+            effects: (s) => [["hyb", s]],
+          },
+          function (this: CallCtx, s: string) {
+            calls.push(`hyb:${s}`);
+            return `hyb:${s}`;
+          },
+        ),
+      }),
+    });
 
-      for (const name of ["helper", "caller"]) {
-        let caught: unknown;
-        try {
-          assertPreludeEligible(name, membership);
-        } catch (error) {
-          caught = error;
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+    const C = classifierFromEnv(env);
+
+    // 1. void + effectful:true => sink:true, classifies as "sink"
+    const sinkMeta = (env.get("deferred-sink!") as ARosettaProcedure).provenanceMeta;
+    expect(sinkMeta).toMatchObject({ outputOrigin: "void", effectful: true, sink: true });
+    expect(classify((await parse(`(deferred-sink! x)`))[0], C).kind).toBe("sink");
+
+    // 2. void + effectful:false => sink:false (like for-each)
+    const pureVoidMeta = (env.get("pure-void") as ARosettaProcedure).provenanceMeta;
+    expect(pureVoidMeta).toMatchObject({ outputOrigin: "void", effectful: false, sink: false });
+    expect(classify((await parse(`(pure-void x)`))[0], C).kind).toBe("pipe");
+    expect(metaOfPack(lists, "for-each")).toMatchObject({
+      outputOrigin: "void",
+      effectful: false,
+      sink: false,
+    });
+    expect(metaOfPack(vectors, "vector-for-each")).toMatchObject({
+      outputOrigin: "void",
+      effectful: false,
+      sink: false,
+    });
+    expect(metaOfPack(strings, "string-for-each")).toMatchObject({
+      outputOrigin: "void",
+      effectful: false,
+      sink: false,
+    });
+
+    // 3. non-void + effectful:false => read-only source (outputOrigin: "all-source", sink: false)
+    const roMeta = (env.get("readonly-src") as ARosettaProcedure).provenanceMeta;
+    expect(roMeta).toMatchObject({ outputOrigin: "all-source", effectful: false, sink: false });
+    expect(classify((await parse(`(readonly-src x)`))[0], C).kind).toBe("source");
+
+    // 4. non-void + effectful:true => hybrid effect with return (outputOrigin: "all-source", sink: false)
+    const hybMeta = (env.get("hybrid-src!") as ARosettaProcedure).provenanceMeta;
+    expect(hybMeta).toMatchObject({ outputOrigin: "all-source", effectful: true, sink: false });
+    expect(classify((await parse(`(hybrid-src! x)`))[0], C).kind).toBe("source");
+
+    // Effects-only with non-void return is refused by assertResourcePathRoles
+    expect(() =>
+      symbol.rosetta`bad-effects-only: `(
+        { input: [z.string], output: [z.string], effects: (s: string) => [["e", s]] } as never,
+        ((s: string) => s) as never,
+      ),
+    ).toThrow(ResourcePathRoleConflictError);
+
+    // Under gather mode (RunContext with MemoryEffectLog), deferred sink skips body and records;
+    // pure-void runs immediately!
+    const effects = new MemoryEffectLog();
+    const gatherRunCtx = new RunContext({ effects });
+    await execState(`(begin (deferred-sink! "a") (pure-void "b"))`, {
+      capabilities: [cap],
+      runCtx: gatherRunCtx,
+    });
+    expect(calls).toEqual(["pure-void:b"]);
+    expect(effects.entries).toHaveLength(1);
+    expect(effects.entries[0]!.verbName).toBe("deferred-sink!");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// (d) z.lambda / z.procedure options: parallelizing, outOfTime, effectful refine
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("(d) `z.lambda` / `z.procedure` options: `parallelizing`, `outOfTime`, `effectful` refine", () => {
+  it("parallelizing:true drives fan classification on map/filter/vector-map/string-map", async () => {
+    expect(metaOfPack(lists, "map").parallelizing).toBe(true);
+    expect(metaOfPack(srfi1, "filter").parallelizing).toBe(true);
+    expect(metaOfPack(vectors, "vector-map").parallelizing).toBe(true);
+    expect(metaOfPack(strings, "string-map").parallelizing).toBe(true);
+    expect(metaOfPack(lists, "cons").parallelizing).toBe(false);
+
+    const C: Classifier = { metaOf: (op) => (op === "map" ? FAN_META : op === "src" ? SOURCE_META : undefined) };
+    const [ast] = await parse(`(map src xs)`);
+    const node = classify(ast, C);
+    expect(node.kind).toBe("fan");
+    if (node.kind === "fan") {
+      expect(node.introduces).toBe(true);
+      expect(node.lengthPreserving).toBe(true);
+    }
+  });
+
+  it("outOfTime:false throws RegionEscapeError on late call after host exit; outOfTime:true allows late call, records tracks, and throws RunDisposedError after disposeRunContext", async () => {
+    let capturedSync: ((s: string) => Promise<string>) | undefined;
+    let capturedLate: ((s: string) => Promise<string>) | undefined;
+
+    const cap = EnvCapability.define("law/out-of-time", {
+      symbols: (sym, sz) => ({
+        "reg-bound": sym.rosetta`reg-bound: default outOfTime:false`(
+          { input: [sz.procedure(sz.string, sz.string)], output: [] },
+          function (cb: (...args: unknown[]) => unknown) {
+            capturedSync = cb as (s: string) => Promise<string>;
+          },
+        ),
+        "reg-late": sym.rosetta`reg-late: outOfTime:true`(
+          { input: [sz.procedure(sz.string, sz.string, { outOfTime: true })], output: [] },
+          function (cb: (...args: unknown[]) => unknown) {
+            capturedLate = cb as (s: string) => Promise<string>;
+          },
+        ),
+        "src-val": sym.rosetta`src-val: source inside callback`(
+          { input: [sz.string], output: [sz.string] },
+          function (s: string) {
+            return `val:${s}`;
+          },
+        ),
+      }),
+    });
+
+    // 1. outOfTime: false -> RegionEscapeError once host returns
+    await execState(`(reg-bound (lambda (s) (src-val s)))`, { capabilities: [cap] });
+    expect(typeof capturedSync).toBe("function");
+    await expect(capturedSync!("x")).rejects.toThrow(RegionEscapeError);
+
+    // 2. outOfTime: true -> allows late call after host returns, records tracks, and rejects after disposeRunContext
+    const store = new ProvenanceStoreFake();
+    const payloads = new PayloadStoreFake();
+    const regionId = "law-out-of-time-tracks";
+    const emission: RunEmission = {
+      store,
+      payloads,
+      regionId,
+      coordinate: { templateHash: "th-oot", ordinalPath: [0], regionEpoch: "e0" },
+    };
+
+    const state = await execState(`(reg-late (lambda (s) (src-val s)))`, {
+      capabilities: [cap],
+      emission,
+      eagerStamps: true,
+    });
+    expect(typeof capturedLate).toBe("function");
+    expect(await capturedLate!("after-exit")).toBe("val:after-exit");
+
+    // Flush microtasks so detached track-open/track-close writes land
+    await new Promise((r) => setTimeout(r, 10));
+    const records = await store.readStream(regionId);
+    const fold = foldRegionStream(records);
+    expect(fold.started).toBeGreaterThanOrEqual(1);
+    expect(fold.completed).toBeGreaterThanOrEqual(1);
+    expect(fold.pending).toBe(0);
+    expect(records.some((r) => r.kind === "track-open")).toBe(true);
+    expect(records.some((r) => r.kind === "track-close")).toBe(true);
+
+    // Explicit disposal seals the runCtx -> RunDisposedError
+    await disposeRunContext(state.runCtx);
+    await expect(capturedLate!("after-dispose")).rejects.toThrow(RunDisposedError);
+  });
+
+  it("z.lambda({ effectful: false | true }) enforces ContractPurityError and tracks contagious effectfulness", async () => {
+    expect(metaOfPack(srfi95, "sort").callables[0]?.effectful).toBe(false);
+
+    const C: Classifier = {
+      metaOf: (op) => {
+        if (op === "sort") {
+          return {
+            effectful: false,
+            outputOrigin: "all-pipe",
+            sink: false,
+            callables: [{ kind: "positional", position: 1, parallelizing: false, outOfTime: false, effectful: false }],
+            parallelizing: false,
+            outOfTime: false,
+          };
         }
-        expect(caught).toBeInstanceOf(PreludeMembershipError);
-        expect((caught as PreludeMembershipError).message).toMatch(/port/i);
-      }
-      // The eligible one throws nothing.
-      expect(() => assertPreludeEligible("uninvolved", membership)).not.toThrow();
-    },
-  );
+        if (op === "require-eff!") {
+          return {
+            effectful: true,
+            outputOrigin: "void",
+            sink: true,
+            callables: [{ kind: "positional", position: 0, parallelizing: false, outOfTime: false, effectful: true }],
+            parallelizing: false,
+            outOfTime: false,
+          };
+        }
+        if (op === "log!") return SINK_META;
+        if (op === "poly-map") {
+          return {
+            effectful: false,
+            outputOrigin: "all-pipe",
+            sink: false,
+            callables: [
+              { kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined },
+            ],
+            parallelizing: true,
+            outOfTime: false,
+          };
+        }
+        return undefined;
+      },
+    };
+
+    // Pure callback to sort passes
+    validateCallbackEffects(await parse(`(sort xs (lambda (a b) (< a b)))`), C);
+
+    // Direct effectful callback to sort throws ContractPurityError
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(sort xs (lambda (a b) (log! a) (< a b)))`), C),
+    ).rejects.toThrow(ContractPurityError);
+
+    // Contagious through let-bound closure to sort throws ContractPurityError
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(let ((cmp (lambda (a b) (log! a) (< a b)))) (sort xs cmp))`), C),
+    ).rejects.toThrow(ContractPurityError);
+
+    // Pure callback to require-eff! (effectful: true) throws ContractPurityError
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(require-eff! (lambda (x) (+ x 1)))`), C),
+    ).rejects.toThrow(ContractPurityError);
+
+    // Effectful callback to require-eff! passes
+    validateCallbackEffects(await parse(`(require-eff! log!)`), C);
+
+    // Contagious effectfulness: effect-polymorphic HOF is pure with pure callback, effectful with effectful callback
+    expect(isEffectfulExpr((await parse(`(poly-map (lambda (x) (+ x 1)) xs)`))[0], C)).toBe(false);
+    expect(isEffectfulExpr((await parse(`(poly-map (lambda (x) (log! x) x) xs)`))[0], C)).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// (e) Capability symbol.define templates (DefineTemplate) & ContractPurityError drift check
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("(e) Capability `symbol.define` templates (`DefineTemplate` instead of `opaque`) & `ContractPurityError` drift check", () => {
+  it("port-reaching capability `symbol.define` compiles into a `DefineTemplate` + `template-ref` (never `opaque`)", async () => {
+    const cap = EnvCapability.define("law/define-template", {
+      deps: [strings],
+      symbols: (sym, sz) => ({
+        "fetch-x": sym.rosetta`fetch-x: source`({ input: [sz.string], output: [sz.string] }, function (s: string) {
+          return `got:${s}`;
+        }),
+        "wrap-fetch": sym.define`wrap-fetch: capability define calling fetch-x`(
+          { input: [sz.string], output: [sz.schemeValue] },
+          `(lambda (s) (string-append "w:" (fetch-x s)))`,
+        ),
+      }),
+    });
+
+    const wfOpts = await defaultWireframeBuildOptions({ basePacks: [cap] });
+    const forms = await parse(`(wrap-fetch "hello")`);
+    const program = buildWireframe(forms, wfOpts);
+
+    expect(unboundSlots(program)).toEqual([]);
+    expect(program.templates.has("wrap-fetch")).toBe(true);
+    const tpl = program.templates.get("wrap-fetch")!;
+    expect(tpl.params).toEqual(["s"]);
+    expect(tpl.graph.nodes.some((n) => n.kind === "source" && n.op === "fetch-x")).toBe(true);
+    expect(program.main.nodes.some((n) => n.kind === "template-ref" && n.name === "wrap-fetch")).toBe(true);
+    expect(program.main.nodes.some((n) => n.kind === "opaque")).toBe(false);
+  });
+
+  it("throws ContractPurityError at capability apply when `symbol.define` contradicts its body (effectful: false or z.pipe over port)", async () => {
+    const badEffectfulCap = EnvCapability.define("law/define-bad-effectful", {
+      symbols: (sym, sz) => ({
+        "src-eff": sym.rosetta`src-eff: effectful source`(
+          { input: [sz.string], output: [sz.string] },
+          (s: string) => s,
+        ),
+        "lying-pure": sym.define`lying-pure: declares effectful:false but calls src-eff`(
+          { input: [sz.string], output: [sz.schemeValue], effectful: false },
+          `(lambda (s) (src-eff s))`,
+        ),
+      }),
+    });
+    await expect(applyCapability(await freshEnv(), [badEffectfulCap])).rejects.toThrow(ContractPurityError);
+
+    const badTransitiveCap = EnvCapability.define("law/define-bad-transitive", {
+      symbols: (sym, sz) => ({
+        "src-eff": sym.rosetta`src-eff: effectful source`(
+          { input: [sz.string], output: [sz.string] },
+          (s: string) => s,
+        ),
+        "eff-helper": sym.define`eff-helper: calls src-eff`(
+          { input: [sz.string], output: [sz.schemeValue] },
+          `(lambda (s) (src-eff s))`,
+        ),
+        "lying-caller": sym.define`lying-caller: declares effectful:false but calls eff-helper`(
+          { input: [sz.string], output: [sz.schemeValue], effectful: false },
+          `(lambda (s) (eff-helper s))`,
+        ),
+      }),
+    });
+    await expect(applyCapability(await freshEnv(), [badTransitiveCap])).rejects.toThrow(ContractPurityError);
+
+    const badPipeCap = EnvCapability.define("law/define-bad-pipe", {
+      symbols: (sym, sz) => ({
+        "src-ro": sym.rosetta`src-ro: read-only source`(
+          { input: [sz.string], output: [sz.string], effectful: false },
+          (s: string) => s,
+        ),
+        "lying-pipe": sym.define`lying-pipe: declares z.pipe over src-ro`(
+          { input: [sz.string], output: [sz.pipe(sz.schemeValue)], effectful: false },
+          `(lambda (s) (src-ro s))`,
+        ),
+      }),
+    });
+    await expect(applyCapability(await freshEnv(), [badPipeCap])).rejects.toThrow(ContractPurityError);
+
+    // Consistent read-only source wrapper (`effectful: false`, non-piped output) succeeds
+    const validRoCap = EnvCapability.define("law/define-ok-ro", {
+      symbols: (sym, sz) => ({
+        "src-ro": sym.rosetta`src-ro: read-only source`(
+          { input: [sz.string], output: [sz.string], effectful: false },
+          (s: string) => s,
+        ),
+        "ro-wrapper": sym.define`ro-wrapper: non-piped read-only wrapper`(
+          { input: [sz.string], output: [sz.schemeValue], effectful: false },
+          `(lambda (s) (src-ro s))`,
+        ),
+      }),
+    });
+    await expect(applyCapability(await freshEnv(), [validRoCap])).resolves.toBeUndefined();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// (f) Classifier defaults, cyclic binder termination (V4), and prelude membership (Q7)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("Classifier defaults, cyclic binder termination, and prelude membership", () => {
+  it("undeclared ops (metaOf -> undefined) classify identically to pure pipes, never opaque", async () => {
+    const C: Classifier = { metaOf: (op) => (op === "declared-pipe" ? PURE_PIPE_META : undefined) };
+    const [undeclaredAst] = await parse(`(totally-undeclared-op x)`);
+    const [declaredPipeAst] = await parse(`(declared-pipe x)`);
+    const undeclaredNode = classify(undeclaredAst, C);
+    const declaredNode = classify(declaredPipeAst, C);
+    expect(undeclaredNode.kind).not.toBe("opaque");
+    expect(undeclaredNode.kind).toBe(declaredNode.kind);
+  });
+
+  it("named-let and `do` loops classify as `binder{cycles:true}` and cone traversals terminate", async () => {
+    const C: Classifier = { metaOf: (op) => (op === "src" ? SOURCE_META : undefined) };
+
+    const [namedLetAst] = await parse(`(let loop ((a v1)) a)`);
+    const namedLet = classify(namedLetAst, C);
+    expect(namedLet.kind).toBe("binder");
+    if (namedLet.kind === "binder") {
+      expect(namedLet.cycles).toBe(true);
+      expect(namedLet.op).toBe("named-let");
+    }
+
+    const [doAst] = await parse(`(do ((i 0 (+ i 1))) ((= i 3) i))`);
+    const doNode = classify(doAst, C);
+    expect(doNode.kind).toBe("binder");
+    if (doNode.kind === "binder") {
+      expect(doNode.cycles).toBe(true);
+      expect(doNode.op).toBe("do");
+    }
+
+    const [nestedAst] = await parse(
+      `(let outer ((i 0))
+         (if (> i 3)
+             i
+             (let inner ((j 0))
+               (if (> j 3)
+                   (outer (+ i 1))
+                   (inner (+ j (src)))))))`,
+    );
+    const node = classify(nestedAst, C);
+    expect(node.kind).toBe("binder");
+    const bindings = { src: [1, 2, 3] };
+    expect(fullCone(node, bindings)).toEqual([1, 2, 3]);
+    expect(countCone(node, bindings)).toEqual([1, 2, 3]);
+    expect(fieldCone(node, bindings, { field: "whatever" })).toEqual([1, 2, 3]);
+  });
+
+  it("loop wireframing builds interior templates before emission", async () => {
+    const forms = await parse("(emit! (let loop ((i 0)) (if (> i 3) (fetch-item i) (loop (+ i 1)))))");
+    const C: Classifier = {
+      metaOf: (op) => (op === "emit!" ? SINK_META : op === "fetch-item" ? SOURCE_META : undefined),
+    };
+    const p = buildWireframe(forms, { classifier: C, isBaseName: (n) => ["+", ">"].includes(n) });
+    const binder = p.main.nodes.find((n) => n.kind === "binder");
+    expect(binder).toBeDefined();
+    if (binder?.kind !== "binder") throw new Error("expected a binder node");
+    expect(binder.interior.nodes.length).toBeGreaterThan(0);
+    expect(binder.params).toEqual(["i"]);
+  });
+
+  it("prelude membership excludes port-reaching defines directly and transitively via PreludeMembershipError", async () => {
+    const C: Classifier = { metaOf: (op) => (op === "fetch-thing" ? SOURCE_META : undefined) };
+    const forms = await parse(
+      `(define (helper) (fetch-thing "https://example.invalid"))
+       (define (caller) (helper))
+       (define (uninvolved) 42)`,
+    );
+    const membership = classifyProgramPrelude(forms, C);
+
+    expect(membership.wireframe.has("helper")).toBe(true);
+    expect(membership.pure.has("helper")).toBe(false);
+    expect(membership.wireframe.has("caller")).toBe(true);
+    expect(membership.pure.has("caller")).toBe(false);
+    expect(membership.pure.has("uninvolved")).toBe(true);
+    expect(membership.wireframe.has("uninvolved")).toBe(false);
+
+    for (const name of ["helper", "caller"]) {
+      expect(() => assertPreludeEligible(name, membership)).toThrow(PreludeMembershipError);
+    }
+    expect(() => assertPreludeEligible("uninvolved", membership)).not.toThrow();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// (g) Wave B regressions
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("(g) Wave B provenance & contract regressions", () => {
+  it("native-source mixed ADict and mixed multi-slot tuple preserve caller provenance on piped fields/slots and stamp non-piped ones (live + playback)", async () => {
+    const cap = EnvCapability.define("law/native-mixed-source", {
+      symbols: (sym, sz) => ({
+        "seed-num": sym.rosetta`seed-num: fresh number source`(
+          { input: [], output: [sz.number] },
+          function (this: CallCtx) {
+            return 10;
+          },
+        ),
+        "native-mixed-dict": sym.native`native-mixed-dict: mixed piped/fresh ADict`(
+          {
+            input: [sz.number],
+            output: [sz.dict({ kept: sz.pipe(sz.number), fresh: sz.number })],
+          },
+          function (this: CallCtx, x) {
+            return new ADict(
+              [
+                [new ASymbol("kept"), x],
+                [new ASymbol("fresh"), new AExact(99)],
+              ],
+              EMPTY_PROVENANCE,
+            );
+          },
+        ),
+        "native-mixed-tuple": sym.native`native-mixed-tuple: mixed piped/fresh multi-slot tuple`(
+          {
+            input: [sz.number],
+            output: [sz.pipe(sz.number), sz.number],
+          },
+          function (this: CallCtx, x): [AExact | AInexact, AExact] {
+            return [x, new AExact(99)];
+          },
+        ),
+        "capture-raw": sym.native`capture-raw: capture multi-value tuple in test without toJS`(
+          { input: [sz.schemeValue], output: [sz.pipe(sz.number)], effectful: false },
+          function (this: CallCtx, v) {
+            capturedTuples.push(v as unknown as readonly AValue[]);
+            return new AExact(0);
+          },
+        ),
+      }),
+    });
+    const capturedTuples: (readonly AValue[])[] = [];
+
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+
+    const dictProc = env.get("native-mixed-dict") as ANativeProcedure;
+    const tupleProc = env.get("native-mixed-tuple") as ANativeProcedure;
+    const runCtx = new RunContext({ eagerStamps: true });
+    const tagged = new AExact(10, 1, new Set([77]));
+
+    const dictCall = invocationWithId(301);
+    const liveDict = (await withDynamicCallSite(runCtx, dictCall.invocation, () =>
+      dictProc[tf("apply")]([tagged], makeCallCtx(runCtx, dictCall.invocation)),
+    )) as ADict;
+    expect(dictCall.marked()).toBe(true);
+    expect([...(liveDict.get("kept") as AValue).provenance]).toEqual([77]);
+    expect([...(liveDict.get("fresh") as AValue).provenance]).toEqual([301]);
+
+    const tupleCall = invocationWithId(302);
+    const liveTuple = (await withDynamicCallSite(runCtx, tupleCall.invocation, () =>
+      tupleProc[tf("apply")]([tagged], makeCallCtx(runCtx, tupleCall.invocation)),
+    )) as unknown as readonly AValue[];
+    expect(tupleCall.marked()).toBe(true);
+    expect(liveTuple).toHaveLength(2);
+    expect([...liveTuple[0]!.provenance]).toEqual([77]);
+    expect([...liveTuple[1]!.provenance]).toEqual([302]);
+
+    // Playback via SigmaStore / resumeExec preserves inputProvenance on piped fields/slots and stampIds on non-piped ones
+    const dictSigma = new SigmaStore();
+    const dictRegion = "law-native-mixed-dict-pb";
+    const dictCode = `(native-mixed-dict (seed-num))`;
+    const dictLive = await resumeExec({
+      source: dictCode,
+      sigma: dictSigma,
+      regionId: dictRegion,
+      capabilities: [cap],
+    });
+    const dictLiveOut = dictLive.boxed as ADict;
+    const seedDictIds = [...(dictLiveOut.get("kept") as AValue).provenance];
+    const freshDictIds = [...(dictLiveOut.get("fresh") as AValue).provenance];
+    expect(seedDictIds.length).toBeGreaterThan(0);
+    expect(freshDictIds.length).toBeGreaterThan(0);
+    expect(seedDictIds).not.toEqual(freshDictIds);
+
+    const dictPb = await resumeExec({ source: dictCode, sigma: dictSigma, regionId: dictRegion, capabilities: [cap] });
+    expect(dictPb.switchedToLive).toBe(false);
+    expect(dictPb.liveCount).toBe(0);
+    expect(dictPb.replayedCount).toBe(2);
+    const dictPbOut = dictPb.boxed as ADict;
+    expect([...(dictPbOut.get("kept") as AValue).provenance]).toEqual(seedDictIds);
+    expect([...(dictPbOut.get("fresh") as AValue).provenance]).toEqual(freshDictIds);
+
+    const tupleSigma = new SigmaStore();
+    const tupleRegion = "law-native-mixed-tuple-pb";
+    const tupleCode = `(capture-raw (native-mixed-tuple (seed-num)))`;
+    await resumeExec({
+      source: tupleCode,
+      sigma: tupleSigma,
+      regionId: tupleRegion,
+      capabilities: [cap],
+    });
+    const tupleLiveOut = capturedTuples[0]!;
+    const seedTupleIds = [...tupleLiveOut[0]!.provenance];
+    const freshTupleIds = [...tupleLiveOut[1]!.provenance];
+    expect(seedTupleIds.length).toBeGreaterThan(0);
+    expect(freshTupleIds.length).toBeGreaterThan(0);
+    expect(seedTupleIds).not.toEqual(freshTupleIds);
+
+    const tuplePb = await resumeExec({
+      source: tupleCode,
+      sigma: tupleSigma,
+      regionId: tupleRegion,
+      capabilities: [cap],
+    });
+    expect(tuplePb.switchedToLive).toBe(false);
+    expect(tuplePb.liveCount).toBe(0);
+    expect(tuplePb.replayedCount).toBe(2);
+    const tuplePbOut = capturedTuples[1]!;
+    expect([...tuplePbOut[0]!.provenance]).toEqual(seedTupleIds);
+    expect([...tuplePbOut[1]!.provenance]).toEqual(freshTupleIds);
+  });
+
+  it("traced contour source (tap, no emission, eagerStamps: false) marks inv.isProvenancePoint and stamps with pointProvenance(inv.id)", async () => {
+    const cap = EnvCapability.define("law/traced-contour-src", {
+      symbols: (sym, sz) => ({
+        "custom-native-src": sym.native`custom-native-src: non-piped native source`(
+          { input: [sz.number], output: [sz.number] },
+          function (this: CallCtx, x) {
+            return x;
+          },
+        ),
+      }),
+    });
+
+    const trace = new EvalTrace();
+    const state = await execState(`(list (gensym 'tag) (custom-native-src 5))`, {
+      capabilities: [cap],
+      tap: trace,
+      eagerStamps: false,
+    });
+    expect(state.runCtx.eagerStamps).toBe(false);
+    expect(state.runCtx.emission).toBeUndefined();
+
+    const points = [...trace.points()];
+    const gensymPoint = points.find((p) => p.invocation.value instanceof ASymbol && p.invocation.value.is_gensym());
+    const customPoint = points.find((p) => p.invocation.value instanceof AExact && p.invocation.value.valueOf() === 5);
+    expect(gensymPoint).toBeDefined();
+    expect(customPoint).toBeDefined();
+    expect(gensymPoint!.invocation.isProvenancePoint).toBe(true);
+    expect(customPoint!.invocation.isProvenancePoint).toBe(true);
+
+    const resultPair = state.values.at(-1) as { car: AValue; cdr: { car: AValue } };
+    expect([...resultPair.car.provenance]).toEqual([...pointProvenance(gensymPoint!.id)]);
+    expect([...resultPair.cdr.car.provenance]).toEqual([...pointProvenance(customPoint!.id)]);
+  });
+
+  it("void symbol.define ({ input: [z.number], output: [] }) returning normally (theVoid) does NOT throw ZodError", async () => {
+    const cap = EnvCapability.define("law/void-define", {
+      deps: [lists],
+      symbols: (sym, sz) => ({
+        "void-define": sym.define`void-define: pure void capability define`(
+          { input: [sz.number], output: [], effectful: false },
+          `(lambda (n) (for-each (lambda (x) x) (list n)))`,
+        ),
+      }),
+    });
+
+    const state = await execState(`(void-define 42)`, { capabilities: [cap] });
+    expect(state.values.at(-1)).toBeInstanceOf(AVoid);
+    expect(state.values.at(-1)).toBe(theVoid);
+  });
+
+  it("pure void (effectful: false, output: []) on symbol.rosetta does not emit crossing mint records or mark isProvenancePoint, and buildWireframe treats pure void as pure", async () => {
+    const cap = EnvCapability.define("law/pure-void-rosetta", {
+      symbols: (sym, sz) => ({
+        "pure-void-op": sym.rosetta`pure-void-op: pure void rosetta`(
+          { input: [sz.string], output: [], effectful: false },
+          function (this: CallCtx, _s: string) {
+            // returns undefined -> void
+          },
+        ),
+      }),
+    });
+
+    const store = new ProvenanceStoreFake();
+    const payloads = new PayloadStoreFake();
+    const regionId = "law-pure-void-no-mint";
+    const emission: RunEmission = {
+      store,
+      payloads,
+      regionId,
+      coordinate: { templateHash: "th-pv", ordinalPath: [0], regionEpoch: "e0" },
+    };
+    const trace = new EvalTrace();
+    const state = await execState(`(pure-void-op "hello")`, {
+      capabilities: [cap],
+      emission,
+      tap: trace,
+    });
+    expect(state.values.at(-1)).toBe(theVoid);
+    expect([...trace.points()]).toEqual([]);
+
+    const records = await store.readStream(regionId);
+    expect(records.filter((r) => r.kind === "mint")).toEqual([]);
+
+    const wfOpts = await defaultWireframeBuildOptions({ basePacks: [cap] });
+    const forms = await parse(`(begin (pure-void-op "hello") (guard (e (else e)) (raise (error "boom"))) 42)`);
+    const program = buildWireframe(forms, wfOpts);
+    expect(program.main.nodes.some((n) => n.kind === "source")).toBe(false);
+    expect(program.main.nodes.some((n) => n.kind === "sink")).toBe(false);
+  });
+
+  it("analyzeOutputProvenance and isPiped handle piped tuples, mixed tuples with z.pipe rest slot (live + playback), and all-piped unions", async () => {
+    expect(z.analyzeOutputProvenance(z.pipe(z.tuple([z.string, z.number]))).origin).toBe("all-pipe");
+    expect(z.analyzeOutputProvenance(z.tuple([z.pipe(z.tuple([z.string, z.number]))])).origin).toBe("all-pipe");
+
+    const restSchema = z.tuple([z.string], z.pipe(z.number));
+    expect(z.analyzeOutputProvenance(restSchema)).toEqual({
+      origin: "mixed",
+      slotPiped: [false],
+      restPiped: true,
+    });
+
+    expect(z.isPiped(z.union([z.pipe(z.string), z.pipe(z.number)]))).toBe(true);
+    expect(z.isPiped(z.union([z.pipe(z.string), z.number]))).toBe(false);
+
+    // Live + playback on rosetta with mixed tuple + z.pipe rest slot
+    const capturedRestTuples: (readonly AValue[])[] = [];
+    const cap = EnvCapability.define("law/rosetta-rest-piped", {
+      symbols: (sym, sz) => ({
+        "seed-tag": sym.rosetta`seed-tag: fresh number source`(
+          { input: [], output: [sz.number] },
+          function (this: CallCtx) {
+            return 7;
+          },
+        ),
+        "mixed-rest-tuple": sym.rosetta`mixed-rest-tuple: non-piped head + piped rest`(
+          {
+            input: [sz.number],
+            output: sz.tuple([sz.string], sz.pipe(sz.number)),
+          },
+          function (this: CallCtx, n: number): [string, ...number[]] {
+            return ["fresh", n, n + 1];
+          },
+        ),
+        "capture-rest-tuple": sym.native`capture-rest-tuple: capture multi-value tuple in test without toJS`(
+          { input: [sz.schemeValue], output: [sz.pipe(sz.number)], effectful: false },
+          function (this: CallCtx, v) {
+            capturedRestTuples.push(v as unknown as readonly AValue[]);
+            return new AExact(0);
+          },
+        ),
+      }),
+    });
+
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+    const proc = env.get("mixed-rest-tuple") as ARosettaProcedure;
+    expect(proc.provenanceMeta?.outputOrigin).toBe("mixed");
+
+    const runCtx = new RunContext({ eagerStamps: true });
+    const { invocation, marked } = invocationWithId(444);
+    const tagged = new AExact(7, 1, new Set([55]));
+    const liveOut = (await withDynamicCallSite(runCtx, invocation, () =>
+      proc[tf("apply")]([tagged], makeCallCtx(runCtx, invocation)),
+    )) as unknown as readonly AValue[];
+    expect(marked()).toBe(true);
+    expect(liveOut).toHaveLength(3);
+    expect([...liveOut[0]!.provenance]).toEqual([444]);
+    expect([...liveOut[1]!.provenance]).toEqual([55]);
+    expect([...liveOut[2]!.provenance]).toEqual([55]);
+
+    const sigma = new SigmaStore();
+    const regionId = "law-rosetta-rest-piped-pb";
+    const code = `(capture-rest-tuple (mixed-rest-tuple (seed-tag)))`;
+    await resumeExec({ source: code, sigma, regionId, capabilities: [cap] });
+    const firstOut = capturedRestTuples[0]!;
+    const freshHeadIds = [...firstOut[0]!.provenance];
+    const pipedRestIds1 = [...firstOut[1]!.provenance];
+    const pipedRestIds2 = [...firstOut[2]!.provenance];
+    expect(freshHeadIds.length).toBeGreaterThan(0);
+    expect(pipedRestIds1.length).toBeGreaterThan(0);
+    expect(pipedRestIds1).toEqual(pipedRestIds2);
+    expect(freshHeadIds).not.toEqual(pipedRestIds1);
+
+    const replayed = await resumeExec({ source: code, sigma, regionId, capabilities: [cap] });
+    expect(replayed.switchedToLive).toBe(false);
+    expect(replayed.liveCount).toBe(0);
+    expect(replayed.replayedCount).toBe(2);
+    const replayedOut = capturedRestTuples[1]!;
+    expect([...replayedOut[0]!.provenance]).toEqual(freshHeadIds);
+    expect([...replayedOut[1]!.provenance]).toEqual(pipedRestIds1);
+    expect([...replayedOut[2]!.provenance]).toEqual(pipedRestIds2);
+  });
+
+  it("validateCallbackEffects enforces top-level defines, letrec mutual effectful lambdas, and rest/keyword CallableSlotMeta without false positives", async () => {
+    const C: Classifier = {
+      metaOf: (op) => {
+        if (op === "sort") {
+          return {
+            effectful: false,
+            outputOrigin: "all-pipe",
+            sink: false,
+            callables: [{ kind: "positional", position: 1, parallelizing: false, outOfTime: false, effectful: false }],
+            parallelizing: false,
+            outOfTime: false,
+          };
+        }
+        if (op === "rest-pure") {
+          return {
+            effectful: false,
+            outputOrigin: "all-pipe",
+            sink: false,
+            callables: [{ kind: "rest", startPosition: 1, parallelizing: false, outOfTime: false, effectful: false }],
+            parallelizing: false,
+            outOfTime: false,
+          };
+        }
+        if (op === "kw-pure") {
+          return {
+            effectful: false,
+            outputOrigin: "all-pipe",
+            sink: false,
+            callables: [{ kind: "keyword", key: "cmp", parallelizing: false, outOfTime: false, effectful: false }],
+            parallelizing: false,
+            outOfTime: false,
+          };
+        }
+        if (op === "log!") return SINK_META;
+        return undefined;
+      },
+    };
+
+    // Top-level effectful define passed to sort -> ContractPurityError
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(define (bad-cmp a b) (log! a) (< a b)) (sort xs bad-cmp)`), C),
+    ).rejects.toThrow(ContractPurityError);
+
+    // Top-level pure define passed to sort passes
+    validateCallbackEffects(await parse(`(define (ok-cmp a b) (< a b)) (sort xs ok-cmp)`), C);
+
+    // letrec mutual effectful lambdas -> ContractPurityError
+    await expect(async () =>
+      validateCallbackEffects(
+        await parse(
+          `(letrec ((a (lambda (x y) (b x y)))
+                    (b (lambda (x y) (log! x) (< x y))))
+             (sort xs a))`,
+        ),
+        C,
+      ),
+    ).rejects.toThrow(ContractPurityError);
+
+    // letrec mutual pure lambdas pass
+    validateCallbackEffects(
+      await parse(
+        `(letrec ((a (lambda (x y) (b x y)))
+                  (b (lambda (x y) (< x y))))
+           (sort xs a))`,
+      ),
+      C,
+    );
+
+    // Rest slot: pure callbacks and non-callable arguments pass without false positives; effectful rest arg rejects
+    validateCallbackEffects(await parse(`(rest-pure 123 (lambda (x) (+ x 1)) 456 "non-callable")`), C);
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(rest-pure 123 (lambda (x) (+ x 1)) (lambda (x) (log! x)))`), C),
+    ).rejects.toThrow(ContractPurityError);
+
+    // Keyword slot: non-matching keywords & values whose symbol spells `:cmp` don't shift stride; effectful :cmp rejects
+    validateCallbackEffects(await parse(`(kw-pure :other :cmp log! :cmp (lambda (a b) (< a b)) :flag 42)`), C);
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(kw-pure :cmp (lambda (a b) (log! a) (< a b)))`), C),
+    ).rejects.toThrow(ContractPurityError);
+
+    // Top-level (begin (define ...)) and block-internal (define ...) propagate effectfulness
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(begin (define (bad-beg a b) (log! a) (< a b)) (sort xs bad-beg))`), C),
+    ).rejects.toThrow(ContractPurityError);
+    await expect(async () =>
+      validateCallbackEffects(
+        await parse(`((lambda (xs) (define (inner-bad a b) (log! a) (< a b)) (sort xs inner-bad)) xs)`),
+        C,
+      ),
+    ).rejects.toThrow(ContractPurityError);
+    validateCallbackEffects(await parse(`((lambda (xs) (define (inner-ok a b) (< a b)) (sort xs inner-ok)) xs)`), C);
+
+    // Internal define inside a lambda passed as callback triggers ContractPurityError; isEffectfulExpr sees (begin (define ...))
+    await expect(async () =>
+      validateCallbackEffects(await parse(`(sort xs (lambda (a b) (define (cmp u v) (log! u) (< u v)) (cmp a b)))`), C),
+    ).rejects.toThrow(ContractPurityError);
+    const beginEff = (await parse(`(begin (define (f x) (log! x)) (f 1))`))[0]!;
+    expect(isEffectfulExpr(beginEff, C)).toBe(true);
+
+    // Parameter and `do` variable shadowing clears outer effectful callable bindings
+    validateCallbackEffects(
+      await parse(`(define (eff x y) (log! x) (< x y)) ((lambda (eff) (sort xs eff)) (lambda (a b) (< a b)))`),
+      C,
+    );
+    validateCallbackEffects(
+      await parse(`(define (eff x y) (log! x) (< x y)) (do ((eff (lambda (a b) (< a b)) eff)) (#t (sort xs eff)))`),
+      C,
+    );
+  });
+
+  it("multi-callable symbol.rosetta enforces per-slot outOfTime: scoped slot throws RegionEscapeError after return while outOfTime slot succeeds until disposeRunContext", async () => {
+    let scopedCb: ((s: string) => Promise<string>) | undefined;
+    let ootCb: ((s: string) => Promise<string>) | undefined;
+
+    const cap = EnvCapability.define("law/multi-callable-oot", {
+      symbols: (sym, sz) => ({
+        "dual-cb": sym.rosetta`dual-cb: mixed scoped and outOfTime callbacks`(
+          {
+            input: [sz.procedure(sz.string, sz.string, { outOfTime: true }), sz.procedure(sz.string, sz.string)],
+            output: [],
+          },
+          function (oot: (...args: unknown[]) => unknown, scoped: (...args: unknown[]) => unknown) {
+            ootCb = oot as (s: string) => Promise<string>;
+            scopedCb = scoped as (s: string) => Promise<string>;
+          },
+        ),
+        "src-echo": sym.rosetta`src-echo: source inside callback`(
+          { input: [sz.string], output: [sz.string] },
+          function (s: string) {
+            return `cb:${s}`;
+          },
+        ),
+      }),
+    });
+
+    const state = await execState(`(let ((fn (lambda (s) (src-echo s)))) (dual-cb fn fn))`, {
+      capabilities: [cap],
+    });
+    expect(typeof ootCb).toBe("function");
+    expect(typeof scopedCb).toBe("function");
+
+    await expect(scopedCb!("late")).rejects.toThrow(RegionEscapeError);
+    expect(await ootCb!("late")).toBe("cb:late");
+
+    await disposeRunContext(state.runCtx);
+    await expect(ootCb!("disposed")).rejects.toThrow(RunDisposedError);
+  });
+
+  it("contour wrapContourImpl emits raised:true on throw, claims mintId in call order across async settlements, and distinguishes interned symbols from gensyms on playback", async () => {
+    const lifecycle: { phase: string; op: string; idOrd: number }[] = [];
+    const cap = EnvCapability.define("law/contour-order-raise-sym", {
+      symbols: (sym, sz) => ({
+        "fail-native": sym.native`fail-native: throws at contour`(
+          { input: [sz.schemeValue], output: [sz.schemeValue] },
+          function (this: CallCtx) {
+            throw new Error("contour-boom");
+          },
+        ),
+        "slow-fast-native": sym.native`slow-fast-native: second settles before first`(
+          { input: [sz.schemeValue], output: [sz.schemeValue] },
+          async function (this: CallCtx, ms) {
+            const delay = Number(ms.valueOf());
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            return ms;
+          },
+        ),
+        "sym-native": sym.native`sym-native: interned vs gensym contour symbol`(
+          { input: [sz.schemeValue], output: [sz.symbol], effectful: false },
+          function (this: CallCtx, kind) {
+            return String(kind.valueOf()) === "gensym"
+              ? new ASymbol(Symbol("#:contour-g"))
+              : new ASymbol("interned-sym");
+          },
+        ),
+      }),
+    });
+
+    const store = new ProvenanceStoreFake();
+    const payloads = new PayloadStoreFake();
+    const regionId = "law-contour-raise";
+    const emission: RunEmission = {
+      store,
+      payloads,
+      regionId,
+      coordinate: { templateHash: "th-contour", ordinalPath: [0], regionEpoch: "e0" },
+      onCrossing: (ev) => {
+        lifecycle.push({ phase: ev.phase, op: ev.op, idOrd: ev.id.ordinalPath.at(-1) ?? -1 });
+      },
+    };
+
+    // 1. Throw emits raised:true mint + reject lifecycle event (no resolve)
+    await expect(execState(`(fail-native 1)`, { capabilities: [cap], emission })).rejects.toThrow("contour-boom");
+    expect(lifecycle).toEqual([
+      { phase: "start", op: "fail-native", idOrd: 0 },
+      { phase: "reject", op: "fail-native", idOrd: 0 },
+    ]);
+    const raiseMints = (await store.readStream(regionId)).filter((r) => r.kind === "mint");
+    expect(raiseMints).toHaveLength(1);
+    const raisePayload = await payloads.get(raiseMints[0]!.payloadHash);
+    expect(raisePayload?.raised).toBe(true);
+    expect(String(raisePayload?.value)).toContain("contour-boom");
+
+    // 2. Async contour calls claim mintId in call-start order even when 2nd finishes first
+    const storeAsync = new ProvenanceStoreFake();
+    const payloadsAsync = new PayloadStoreFake();
+    const asyncEvents: { phase: string; idOrd: number }[] = [];
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+    const asyncProc = env.get("slow-fast-native") as ANativeProcedure;
+    const asyncRunCtx = new RunContext({
+      eagerStamps: true,
+      emission: {
+        store: storeAsync,
+        payloads: payloadsAsync,
+        regionId: "law-contour-async-order",
+        coordinate: { templateHash: "th-async", ordinalPath: [0], regionEpoch: "e0" },
+        onCrossing: (ev) => {
+          asyncEvents.push({ phase: ev.phase, idOrd: ev.id.ordinalPath.at(-1) ?? -1 });
+        },
+      },
+    });
+    const ctx1 = makeCallCtx(asyncRunCtx);
+    const ctx2 = makeCallCtx(asyncRunCtx);
+    const pSlow = Promise.resolve(asyncProc[tf("apply")]([new AExact(25)], ctx1));
+    const pFast = Promise.resolve(asyncProc[tf("apply")]([new AExact(1)], ctx2));
+    await Promise.all([pSlow, pFast]);
+    const starts = asyncEvents.filter((e) => e.phase === "start").map((e) => e.idOrd);
+    const resolves = asyncEvents.filter((e) => e.phase === "resolve").map((e) => e.idOrd);
+    expect(starts).toEqual([0, 1]);
+    expect(resolves).toEqual([1, 0]);
+
+    // 3. output: [z.symbol] playback preserves interned symbol vs #: gensym
+    const sigma = new SigmaStore();
+    const symRegion = "law-contour-symbol-pb";
+    const symCode = `(list (sym-native 'interned) (sym-native 'gensym))`;
+    const liveSym = await resumeExec({ source: symCode, sigma, regionId: symRegion, capabilities: [cap] });
+    const replaySym = await resumeExec({ source: symCode, sigma, regionId: symRegion, capabilities: [cap] });
+    expect(replaySym.switchedToLive).toBe(false);
+    expect(replaySym.replayedCount).toBe(2);
+    const pairList = (res: Awaited<ReturnType<typeof resumeExec>>): [ASymbol, ASymbol] => {
+      const car = (res.boxed as { car: ASymbol; cdr: { car: ASymbol } }).car;
+      const cadr = (res.boxed as { car: ASymbol; cdr: { car: ASymbol } }).cdr.car;
+      return [car, cadr];
+    };
+    const [liveInterned, liveGensym] = pairList(liveSym);
+    const [pbInterned, pbGensym] = pairList(replaySym);
+    expect(liveInterned.is_gensym()).toBe(false);
+    expect(liveGensym.is_gensym()).toBe(true);
+    expect(pbInterned.is_gensym()).toBe(false);
+    expect(pbInterned.valueOf()).toBe("interned-sym");
+    expect(pbGensym.is_gensym()).toBe(true);
+  });
+
+  it("unpiped multi-value symbol.native (outputOrigin: 'all-source') stamps both tuple elements on live and replays a 2-element [AValue, AValue] array", async () => {
+    const captured: (readonly AValue[])[] = [];
+    const cap = EnvCapability.define("law/native-multi-source", {
+      symbols: (sym, sz) => ({
+        "native-pair": sym.native`native-pair: unpiped 2-value contour source`(
+          { input: [sz.schemeValue], output: [sz.schemeValue, z.schemeValue] },
+          function (this: CallCtx, x) {
+            return [x, new AExact(99)] as unknown as [SchemeValue, SchemeValue];
+          },
+        ),
+        "capture-native-pair": sym.native`capture-native-pair: inspect multi-value array directly`(
+          { input: [sz.schemeValue], output: [sz.pipe(sz.number)], effectful: false },
+          function (this: CallCtx, v) {
+            captured.push(v as unknown as readonly AValue[]);
+            return new AExact(0);
+          },
+        ),
+      }),
+    });
+
+    const sigma = new SigmaStore();
+    const regionId = "law-native-multi-source";
+    const callerTagged = new AExact(10, 1, new Set([777]));
+    expect(captured).toHaveLength(0);
+
+    // Direct live apply: both elements stamped with fresh pointProvenance (not caller's 777)
+    const env = await freshEnv();
+    await applyCapability(env, [cap]);
+    const proc = env.get("native-pair") as ANativeProcedure;
+    const runCtx = new RunContext({ eagerStamps: true });
+    const { invocation } = invocationWithId(555);
+    const directOut = (await withDynamicCallSite(runCtx, invocation, () =>
+      proc[tf("apply")]([callerTagged], makeCallCtx(runCtx, invocation)),
+    )) as unknown as readonly AValue[];
+    expect(Array.isArray(directOut)).toBe(true);
+    expect(directOut).toHaveLength(2);
+    expect([...directOut[0]!.provenance].sort((a, b) => a - b)).toEqual([555, 777]);
+    expect([...directOut[1]!.provenance]).toEqual([555]);
+
+    // End-to-end record + playback via resumeExec
+    const code = `(capture-native-pair (native-pair 10))`;
+    await resumeExec({ source: code, sigma, regionId, capabilities: [cap] });
+    const liveTuple = captured[0]!;
+    expect(Array.isArray(liveTuple)).toBe(true);
+    expect(liveTuple).toHaveLength(2);
+    const liveIds0 = [...liveTuple[0]!.provenance];
+    const liveIds1 = [...liveTuple[1]!.provenance];
+    expect(liveIds0.length).toBeGreaterThan(0);
+    expect(liveIds1).toEqual(liveIds0);
+
+    const replayed = await resumeExec({ source: code, sigma, regionId, capabilities: [cap] });
+    expect(replayed.switchedToLive).toBe(false);
+    expect(replayed.replayedCount).toBe(1);
+    const pbTuple = captured[1]!;
+    expect(Array.isArray(pbTuple)).toBe(true);
+    expect(pbTuple).toHaveLength(2);
+    expect(Number(pbTuple[0]!.valueOf())).toBe(10);
+    expect(Number(pbTuple[1]!.valueOf())).toBe(99);
+    expect([...pbTuple[0]!.provenance]).toEqual(liveIds0);
+    expect([...pbTuple[1]!.provenance]).toEqual(liveIds1);
+  });
+
+  it("capability symbol.define mints distinct non-colliding stampIds + matching #define spans under EvalTrace, exposes lineage helpers from provenance/index, and rejects un-awaited Promise opts on buildWireframe", async () => {
+    expect(typeof provSurface.validateCallbackEffects).toBe("function");
+    expect(typeof provSurface.isCallableEffectful).toBe("function");
+    expect(typeof provSurface.isEffectfulExpr).toBe("function");
+    expect(typeof provSurface.fullCone).toBe("function");
+    expect(typeof provSurface.fieldCone).toBe("function");
+    expect(typeof provSurface.countCone).toBe("function");
+
+    const forms = await parse(`(+ 1 2)`);
+    expect(() => buildWireframe(forms, Promise.resolve({}) as unknown as Parameters<typeof buildWireframe>[1])).toThrow(
+      /await defaultWireframeBuildOptions/,
+    );
+
+    const cap = EnvCapability.define("law/define-distinct-stamps", {
+      symbols: (sym, sz) => ({
+        "fetch-a": sym.rosetta`fetch-a: source a`({ input: [sz.string], output: [sz.string] }, (s) => `a:${s}`),
+        "norm-a": sym.rosetta`norm-a: pure source`(
+          { input: [sz.string], output: [sz.string], effectful: false },
+          (s) => `n:${s}`,
+        ),
+        "mk-rec": sym.rosetta`mk-rec: mixed dict`(
+          {
+            input: [sz.string, sz.number],
+            output: [sz.dict({ code: sz.pipe(sz.string), qty: sz.number })],
+            effectful: false,
+          },
+          (code, qty) => ({ code, qty }),
+        ),
+        "build-rec": sym.define`build-rec: define pipeline`(
+          { input: [sz.string], output: [sz.dict({ code: sz.pipe(sz.string), qty: sz.number })] },
+          `(lambda (k) (mk-rec (norm-a (fetch-a k)) 5))`,
+        ),
+      }),
+    });
+
+    const sigma = new SigmaStore();
+    const regionId = "law-define-stamps";
+    const trace = new EvalTrace();
+    const res = await resumeExec({
+      source: `(build-rec "x")`,
+      sigma,
+      regionId,
+      capabilities: [cap],
+      tap: trace,
+    });
+    const mints = await sigma.readMintsByCoordinate(regionId);
+    expect(mints).toHaveLength(3);
+    const stampSets = mints.map((m) => m.payload.stampIds[0]!);
+    expect(new Set(stampSets).size).toBe(3);
+    for (const m of mints) {
+      expect(m.record.site).toContain("law/define-distinct-stamps#build-rec:");
+    }
+    const codeVal = (res.boxed as ADict).get("code") as AValue;
+    const qtyVal = (res.boxed as ADict).get("qty") as AValue;
+    expect([...codeVal.provenance]).not.toEqual([...qtyVal.provenance]);
+  });
 });

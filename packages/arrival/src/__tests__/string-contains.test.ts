@@ -61,4 +61,47 @@ describe("string-contains — SRFI-13 index-or-#f", () => {
     expect(js(miss)).toBe(false);
     expect(js(zero)).toBe(0); // index 0 — truthy in Scheme, #f is the only false
   });
+
+  it("honors optional SRFI-13 start1/end1/start2/end2 bounds in code-point coordinates", async () => {
+    const env = inferenceEnv.child("string-contains-bounds") as EnvWithInternals<ResolvingAmbient>;
+    const [second] = await execOverFrame('(string-contains "ab-ab-ab" "ab" 1)', { env });
+    const [third] = await execOverFrame('(string-contains "ab-ab-ab" "ab" 4)', { env });
+    const [pastEnd] = await execOverFrame('(string-contains "ab-ab-ab" "ab" 7)', { env });
+    const [atLen] = await execOverFrame('(string-contains "ab" "ab" 2)', { env });
+    const [bounded] = await execOverFrame('(string-contains "ab-ab-ab" "ab" 1 4)', { env });
+    const [subSlice] = await execOverFrame('(string-contains "hello world" "xxworldyy" 0 11 2 7)', { env });
+    const [emoji] = await execOverFrame('(string-contains "😀ab😀ab" "ab" 2)', { env });
+    const [predHit] = await execOverFrame('(string-contains? "ab-ab" "ab" 3)', { env });
+    const [predMiss] = await execOverFrame('(string-contains? "ab-cd" "ab" 1)', { env });
+    expect(js(second)).toBe(3);
+    expect(js(third)).toBe(6);
+    expect(js(pastEnd)).toBe(false);
+    expect(js(atLen)).toBe(false);
+    expect(js(bounded)).toBe(false);
+    expect(js(subSlice)).toBe(6);
+    expect(js(emoji)).toBe(4);
+    expect(js(predHit)).toBe(true);
+    expect(js(predMiss)).toBe(false);
+  });
+
+  it("terminates cleanly in an iterative find-all loop using start1", async () => {
+    const env = inferenceEnv.child("string-contains-loop") as EnvWithInternals<ResolvingAmbient>;
+    const results = await execOverFrame(
+      `(define s "xx-r1ovw4-yy-r1ovw4")
+       (define (where pat)
+         (let loop ((from 0))
+           (define p (string-contains s pat from))
+           (if (not p) '() (cons p (loop (+ p 1))))))
+       (where "r1ovw4")`,
+      { env },
+    );
+    expect(js(results.at(-1))).toEqual([3, 13]);
+  });
+
+  it("rejects out-of-range bounds", async () => {
+    const env = inferenceEnv.child("string-contains-range") as EnvWithInternals<ResolvingAmbient>;
+    await expect(execOverFrame('(string-contains "abc" "a" -1)', { env })).rejects.toThrow(/out of range/);
+    await expect(execOverFrame('(string-contains "abc" "a" 4)', { env })).rejects.toThrow(/out of range/);
+    await expect(execOverFrame('(string-contains "abc" "a" 2 1)', { env })).rejects.toThrow(/out of range/);
+  });
 });

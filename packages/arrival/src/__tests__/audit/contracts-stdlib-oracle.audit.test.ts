@@ -12,8 +12,8 @@ import { AValue } from "../../values/primitives/AValue.js";
 describe("Audit 2.1: common/symbols/* contract preservation", () => {
   it("positive: symbol.native preserves doc and emit on contract", () => {
     const emit = (() => null) as never;
-    const def = symbol.native`demo: sample doc`({ input: [], output: [], emit }, function (): [] {
-      return [];
+    const def = symbol.native`demo: sample doc`({ input: [], output: [], emit }, function (): void {
+      return;
     });
     const contract = contractOf(def) as { doc?: string; emit?: unknown } | undefined;
     expect(contract?.doc).toBe("sample doc");
@@ -82,10 +82,7 @@ describe("Audit 2.3: R7RS stdlib async comparator, memq, guard, provenance", () 
         { input: [], output: [zod.dynamic] },
         () => [1, 2, 3],
       ),
-      "audit/tainted": sym.rosetta`audit/tainted: tainted string`(
-        { input: [], output: [zod.string], provenance: "source" },
-        () => "abcdef",
-      ),
+      "audit/tainted": sym.rosetta`audit/tainted: tainted string`({ input: [], output: [zod.string] }, () => "abcdef"),
     }),
   });
 

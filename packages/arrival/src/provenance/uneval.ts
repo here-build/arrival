@@ -52,6 +52,9 @@ export interface WireEmission {
   /** The cons cell that HOLDS `expr` when `expr` is itself a bare-name occurrence cut
    *  (`(emit! src-a)` — the wire body is just the symbol). */
   readonly exprCell?: unknown;
+  /** The `(container, index)` literal element that HOLDS `expr` when `expr` came from
+   *  `[...]` or `{...}` projection (`(:fn {:fn define-fn})`). */
+  readonly exprElement?: { readonly container: unknown; readonly index: number };
   /** PURE program-prelude define names (the prelude-membership partition) — referenced BY NAME. */
   readonly preludeNames: ReadonlySet<string>;
   /** Port-reaching define names — must NEVER survive into a wire body as a free
@@ -149,8 +152,14 @@ function collectCuts(e: WireEmission): CollectedCut[] {
     }
   }
   const exprCellId = e.exprCell === undefined ? undefined : e.occurrenceCuts?.get(e.exprCell);
-  if (exprCellId === undefined) walk(e.expr);
-  else found.push({ kind: "node", key: e.exprCell, node: exprCellId });
+  const exprElId =
+    e.exprElement === undefined ? undefined : e.elementCuts?.get(e.exprElement.container)?.get(e.exprElement.index);
+  if (exprCellId !== undefined) found.push({ kind: "node", key: e.exprCell, node: exprCellId });
+  else if (exprElId !== undefined && e.exprElement !== undefined) {
+    found.push({ kind: "element", container: e.exprElement.container, index: e.exprElement.index, node: exprElId });
+  } else {
+    walk(e.expr);
+  }
   return found;
 }
 
@@ -196,7 +205,12 @@ function framedFreeVars(e: WireEmission): Set<string> {
     elementCuts: e.elementCuts,
     rewrites: e.rewrites,
   };
-  return foldFramesFreeVars(freeVars(e.expr, { ...opts, formCell: e.exprCell }), e.frames, 0, opts);
+  return foldFramesFreeVars(
+    freeVars(e.expr, { ...opts, formCell: e.exprCell, formElement: e.exprElement }),
+    e.frames,
+    0,
+    opts,
+  );
 }
 
 /** Prune dead bindings backwards from `e.expr`, always preserving `pinned` synthetic frames verbatim. */
@@ -208,7 +222,7 @@ export function pruneDeadFrames(e: WireEmission): readonly WireFrame[] {
     elementCuts: e.elementCuts,
     rewrites: e.rewrites,
   };
-  let need = freeVars(e.expr, { ...opts, formCell: e.exprCell });
+  let need = freeVars(e.expr, { ...opts, formCell: e.exprCell, formElement: e.exprElement });
   const keptReversed: WireFrame[] = [];
 
   for (let i = e.frames.length - 1; i >= 0; i--) {
@@ -365,10 +379,13 @@ export function unevalWire(e: WireEmission): EmittedWire {
     elementCutNames.get(container)?.get(index);
   const rewrite = (n: unknown): unknown => pruned.rewrites?.get(n);
 
-  let body =
-    pruned.exprCell !== undefined && cutNames.has(pruned.exprCell)
-      ? cutNames.get(pruned.exprCell)!
-      : writeFormWith(pruned.expr, sub, subCell, subElement, rewrite);
+  let rootCut: string | undefined;
+  if (pruned.exprCell !== undefined && cutNames.has(pruned.exprCell)) {
+    rootCut = cutNames.get(pruned.exprCell);
+  } else if (pruned.exprElement !== undefined) {
+    rootCut = subElement(pruned.exprElement.container, pruned.exprElement.index);
+  }
+  let body = rootCut ?? writeFormWith(pruned.expr, sub, subCell, subElement, rewrite);
   for (let i = pruned.frames.length - 1; i >= 0; i--) {
     const frame = pruned.frames[i];
     const binds = frame.entries

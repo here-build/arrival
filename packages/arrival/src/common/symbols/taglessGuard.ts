@@ -3,7 +3,7 @@
 
 import * as z from "../scheme-zod/index.js";
 import { CallCtx } from "../../run/CallCtx.js";
-import { parseNameDoc, resolveMethod, type TaglessGuardSymbolDef } from "./_bake.js";
+import { parseNameDoc, PURE_PIPE_META, resolveMethod, type TaglessGuardSymbolDef } from "./_bake.js";
 import { tf, type TaglessOp } from "../../values/tagless-final.js";
 import { mintVerdict } from "../../values/op-helpers.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
@@ -26,7 +26,7 @@ export function taglessGuard(tpl: TemplateStringsArray, ...sub: unknown[]): ANat
     const verdict = await fn.call(receiver, ...leading, runCtx);
     return mintVerdict(runCtx, [receiver, ...leading], typeof verdict === "boolean" ? verdict : Boolean(verdict));
   };
-  // No Contract param — always "pipe".
+  // No Contract param — always pure pipe.
   return new ANativeProcedure({
     name,
     arity: { min: 0, max: null },
@@ -35,11 +35,12 @@ export function taglessGuard(tpl: TemplateStringsArray, ...sub: unknown[]): ANat
       name,
       doc,
       in: z.array(z.schemeValue),
-      out: z.schemeValue,
+      out: z.pipe(z.schemeValue),
       run,
-      provenance: "pipe",
+      effectful: false,
+      provenanceMeta: PURE_PIPE_META,
     } satisfies TaglessGuardSymbolDef,
     impl: (args, callCtx) => run.call(callCtx, ...args),
-    provenanceRole: "pipe",
+    provenanceMeta: PURE_PIPE_META,
   });
 }

@@ -16,22 +16,31 @@
 import { describe, expect, it, beforeAll } from "vitest";
 import { parse } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
-import type { Classifier, DeclaredRole } from "../lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import type { Classifier } from "../lineage.js";
 import { buildWireframe } from "../wireframe/builder.js";
 import { collapseProvenance } from "../provenance-collapse.js";
 import { replayGraphEgress, type ReplayedValue } from "../replay.js";
 import { walkGraphReplay } from "../replay-walk.js";
 import { freezeMints, recordRun } from "../../__tests__/provenance/q16-harness.js";
 
-const ROLES: Record<string, DeclaredRole> = {
-  "fetch-item": "source",
-  "fetch-a": "source",
-  "fetch-b": "source",
-  "src-c": "source",
-  "src-d": "source",
-  "src-e": "source",
+const SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
 };
-const CLASSIFIER: Classifier = { roleOf: (op) => ROLES[op] };
+const METAS: Record<string, SymbolProvenanceMeta> = {
+  "fetch-item": SOURCE_META,
+  "fetch-a": SOURCE_META,
+  "fetch-b": SOURCE_META,
+  "src-c": SOURCE_META,
+  "src-d": SOURCE_META,
+  "src-e": SOURCE_META,
+};
+const CLASSIFIER: Classifier = { metaOf: (op) => METAS[op] };
 const BASE = new Set(["*", "positive?", "if"]);
 const isBaseName = (n: string): boolean => BASE.has(n);
 
@@ -46,7 +55,12 @@ describe("walkGraphReplay — equivalence with replayGraphEgress", () => {
   it("a straight-line single-source wire: draining the walk yields the SAME value+cone as the whole-graph call", async () => {
     const CODE = "(* (fetch-item) 2)";
     const program = await wf(CODE);
-    const run = await recordRun(inferenceEnv, CODE, { "fetch-item": "num" });
+    const run = await recordRun(
+      inferenceEnv,
+      CODE,
+      { "fetch-item": "num" },
+      { wireframe: { classifier: CLASSIFIER, isBaseName } },
+    );
 
     const stepped: unknown[] = [];
     const gen = walkGraphReplay({ program, frozen: freezeMints(run.mints) });
@@ -66,7 +80,12 @@ describe("walkGraphReplay — equivalence with replayGraphEgress", () => {
   it("a port-coupled mux: draining the walk yields the SAME value+cone as the whole-graph call, and steps observe both the selector and the taken arm", async () => {
     const CODE = "(if (positive? (fetch-item)) (src-c) (src-d))";
     const program = await wf(CODE);
-    const run = await recordRun(inferenceEnv, CODE, { "fetch-item": "num", "src-c": "num", "src-d": "num" });
+    const run = await recordRun(
+      inferenceEnv,
+      CODE,
+      { "fetch-item": "num", "src-c": "num", "src-d": "num" },
+      { wireframe: { classifier: CLASSIFIER, isBaseName } },
+    );
 
     const steps: unknown[] = [];
     const gen = walkGraphReplay({ program, frozen: freezeMints(run.mints) });
@@ -94,13 +113,18 @@ describe("walkGraphReplay — genuine pull-driven laziness", () => {
     // test is isolating).
     const CODE = "(if (positive? (fetch-a)) (if (positive? (fetch-b)) (src-c) (src-d)) (src-e))";
     const program = await wf(CODE);
-    const run = await recordRun(inferenceEnv, CODE, {
-      "fetch-a": "num",
-      "fetch-b": "num",
-      "src-c": "num",
-      "src-d": "num",
-      "src-e": "num",
-    });
+    const run = await recordRun(
+      inferenceEnv,
+      CODE,
+      {
+        "fetch-a": "num",
+        "fetch-b": "num",
+        "src-c": "num",
+        "src-d": "num",
+        "src-e": "num",
+      },
+      { wireframe: { classifier: CLASSIFIER, isBaseName } },
+    );
 
     const drivingFrozen = freezeMints(run.mints);
     const gen = walkGraphReplay({ program, frozen: drivingFrozen });

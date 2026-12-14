@@ -18,7 +18,7 @@
  *    op present only in the wireframe cone, so the row can assert the superset is
  *    non-vacuous (not accidentally equal).
  */
-import type { DeclaredRole } from "../../provenance/lineage.js";
+import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import type { SourceShape } from "./w1-harness.js";
 
 export type GeneratorClass =
@@ -44,18 +44,36 @@ export interface CorpusEntry {
   readonly extraInWireframe?: readonly string[];
 }
 
-// The declared-role vocabulary every corpus row shares (Q3's shape, synthetic here
-// exactly like wireframe-agreement.law.test.ts's own top-level `ROLES`/`CLASSIFIER` —
+// The declared-metadata vocabulary every corpus row shares (synthetic here
+// exactly like wireframe-agreement.law.test.ts's own top-level `METAS`/`CLASSIFIER` —
 // this is a SUPERSET covering every op the corpus below uses).
-export const CORPUS_ROLES: Record<string, DeclaredRole> = {
-  "src-a": "source",
-  "src-b": "source",
-  "fetch-item": "source",
-  "fetch-x": "source",
-  "fetch-y": "source",
-  "get-config": "source",
-  map: "fan",
-  filter: "fan",
+export const CORPUS_SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+export const CORPUS_FAN_META: SymbolProvenanceMeta = {
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: [{ kind: "positional", position: 0, parallelizing: true, outOfTime: false, effectful: undefined }],
+  parallelizing: true,
+  outOfTime: false,
+};
+
+export const CORPUS_META: Record<string, SymbolProvenanceMeta> = {
+  "src-a": CORPUS_SOURCE_META,
+  "src-b": CORPUS_SOURCE_META,
+  "fetch-item": CORPUS_SOURCE_META,
+  "fetch-x": CORPUS_SOURCE_META,
+  "fetch-y": CORPUS_SOURCE_META,
+  "get-config": CORPUS_SOURCE_META,
+  map: CORPUS_FAN_META,
+  filter: CORPUS_FAN_META,
 };
 
 export const CORPUS_BASE_NAMES: ReadonlySet<string> = new Set([

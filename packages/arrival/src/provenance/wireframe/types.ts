@@ -1,21 +1,19 @@
 /**
- * THE PROSPECTIVE TEMPLATE GRAPH's data model. One vocabulary, two layers
- * (declaration kinds LOWER 1:1 to graph node kinds): nodes are exactly the
- * DESIGNATED entities — membrane-crossing ports (`source`/`sink`/`transparent`),
- * PORT-COUPLED muxes (a mux whose selector cone reaches a port — a pure-selector
- * mux collapses INTO its wire), fan instantiation points (region hosts — ONE node
- * from G), binders (loop shapes; interior topology is `loops.ts`'s), template-refs
- * (call sites of port-reaching top-level defines — "its call sites reference its
- * template subgraph"), and the program's out-port. Everything BETWEEN nodes is a
- * WIRE: a closed, lambda-lifted arrival lambda, serialized as re-parseable source
- * — never a JS closure ("not serializable, not content-addressable, retain
- * ambient references").
+ * THE PROSPECTIVE TEMPLATE GRAPH's data model. One vocabulary, two layers:
+ * nodes are exactly the DESIGNATED entities — membrane-crossing ports
+ * (`source`/`sink`), PORT-COUPLED muxes (a mux whose selector cone reaches a port
+ * — a pure-selector mux collapses INTO its wire), fan instantiation points
+ * (region hosts — ONE node from G), binders (loop shapes; interior topology is
+ * `loops.ts`'s), template-refs (call sites of port-reaching defines — "its call
+ * sites reference its template subgraph"), and the program's out-port. Everything
+ * BETWEEN nodes is a WIRE: a closed, lambda-lifted arrival lambda, serialized as
+ * re-parseable source — never a JS closure ("not serializable, not
+ * content-addressable, retain ambient references").
  *
  * Identity/keying: nodes and wires carry `span` = `scopeId(surface form)` — the same
  * reader-`Pair` span identity the trace keys on. Content hashes (template-hash /
  * site-hash) and ordinal-path keying are layered over these spans (`hash.ts`).
  */
-import type { CallbackRoles } from "../../common/symbols/_bake.js";
 import type { PreludeMembership } from "../prelude.js";
 
 /** Which input of a node a wire feeds: `arg0…argN` (port/template-ref operands),
@@ -94,13 +92,10 @@ export type WirePathStep =
   | { readonly kind: "key"; readonly key: string };
 
 export type WireframeNode =
-  /** Rosetta-in mint port — provenance is born here (`source`). */
+  /** Rosetta-in / non-piped mint port — provenance is born here (`source`). */
   | { readonly kind: "source"; readonly op: string; readonly span: string; readonly siteId?: string }
   /** Effect/output port — "a port with no egress wire" (`sink`). */
   | { readonly kind: "sink"; readonly op: string; readonly span: string; readonly siteId?: string }
-  /** Membrane crossing that neither mints nor stamps (`transparent`) — still a
-   *  designated crossing FACT, hence a node, though cone-inert. */
-  | { readonly kind: "transparent"; readonly op: string; readonly span: string; readonly siteId?: string }
   /** PORT-COUPLED mux only: its selector cone reaches a port, so its decision
    *  is genuine runtime information (a decision record). A pure-selector mux
    *  never becomes a node — it collapses into its wire and γ rederives it. */
@@ -128,10 +123,8 @@ export type WireframeNode =
       /** Free lexical variables of `template` the ENCLOSING graph supplies, first-encounter
        *  order; each has exactly one wire at slot `capture:<name>` (sealed at region open, I2). */
       readonly captures: readonly string[];
-      /** Contract-extracted callback roles for the HOST verb, when supplied. */
-      readonly callbackRoles?: CallbackRoles;
     }
-  /** Loop/recursive binder (named-let / do / declared `loop` role) — lands the
+  /** Loop/recursive binder (`named-let` / `do` / `while`) — lands the
    *  INTERIOR: the loop body's own PRIVATE wireframe graph, built the same way
    *  a fan's `template` is (the I5 pattern — its own `GraphBuilder`, never
    *  spliced into the enclosing graph). `params`
@@ -139,11 +132,9 @@ export type WireframeNode =
    *  program ingress from the enclosing graph's point of view: the binder NODE's
    *  own ingress wires (`arg0..argN`, ordinary wires from the ENCLOSING graph)
    *  carry only the INITIAL values; every subsequent iteration rebinds `params`
-   *  from a `recur` node's ingress inside `interior` — the BACKEDGE. A declared-
-   *  `loop`-role op with no known recursive shape (dead code today — no live
-   *  declaration uses the role, `../lineage.js`'s `DeclaredRole` doc) gets
-   *  `params: []` and an empty `interior`: no recursive structure to wireframe,
-   *  so its operands wire as ordinary ingress instead (`buildArgNode`'s path). */
+   *  from a `recur` node's ingress inside `interior` — the BACKEDGE. A loop
+   *  binder with no recognized recursive shape gets `params: []` and an empty
+   *  `interior`, so its operands wire as ordinary ingress instead (`buildArgNode`'s path). */
   | {
       readonly kind: "binder";
       readonly op: string;
@@ -172,7 +163,7 @@ export type WireframeNode =
         | {
             readonly kind: "port";
             readonly op: string;
-            readonly role: "source" | "sink" | "transparent" | "opaque" | "fan" | "loop";
+            readonly role: "source" | "sink" | "opaque" | "fan";
           };
       /** Free lexical variables of `template` the ENCLOSING graph supplies (first-encounter
        *  order); one `capture:<name>` wire each. Empty for ref closures. */
