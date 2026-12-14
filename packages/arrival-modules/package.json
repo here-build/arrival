@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-modules",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "(require …) for Arrival — the loader capability, path jail, and builtin .scm/.json/.ndjson/.txt resolvers. File-type extension packs export from ./yaml, ./toml, and ./handlebars (plus ./handlebars/runtime); their parsers are optional peerDependencies.",
   "keywords": [
     "arrival",
