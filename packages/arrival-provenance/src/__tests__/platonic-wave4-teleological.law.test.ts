@@ -30,21 +30,21 @@ function makeCapability(counter: { calls: number }) {
   return EnvCapability.define("wave4-teleological/ports", {
     symbols: (symbol, sz) => ({
       "evidence-read": symbol.rosetta`evidence-read: deterministic Rosetta-IN source`(
-        { input: [sz.string], output: [sz.string], provenance: "source" },
+        { input: [sz.string], output: [sz.string] },
         function (this: CallCtx, q: string) {
           counter.calls += 1;
           return `SRC:${q}`;
         },
       ),
       "check-flag": symbol.rosetta`check-flag: deterministic boolean predicate source`(
-        { input: [sz.string], output: [sz.boolean], provenance: "source" },
+        { input: [sz.string], output: [sz.boolean] },
         function (this: CallCtx, flag: string) {
           counter.calls += 1;
           return flag === "yes";
         },
       ),
       "fetch-rec": symbol.rosetta`fetch-rec: deterministic record source`(
-        { input: [sz.string], output: [sz.dynamic], provenance: "source" },
+        { input: [sz.string], output: [sz.dynamic] },
         function (this: CallCtx, tag: string) {
           counter.calls += 1;
           return { label: `L:${tag}`, extra: 99 };

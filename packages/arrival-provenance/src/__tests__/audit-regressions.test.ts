@@ -18,20 +18,20 @@ function makeCap() {
   return EnvCapability.define("test/audit-provenance", {
     symbols: (symbol, z) => ({
       infer: symbol.rosetta`infer: returns a record with keep, score, and name`(
-        { input: [z.string], output: [z.dynamic], provenance: "source" },
+        { input: [z.string], output: [z.dynamic] },
         function (tag: string) {
           const keep = tag.startsWith("keep");
           return { keep, score: keep ? 0.9 : 0.1, name: `name:${tag}` };
         },
       ),
       "infer-list": symbol.rosetta`infer-list: returns a single-element list of records`(
-        { input: [z.string], output: [z.dynamic], provenance: "source" },
+        { input: [z.string], output: [z.dynamic] },
         function (tag: string) {
           return [{ name: `item:${tag}`, verdict: tag }];
         },
       ),
       "check-item": symbol.rosetta`check-item: provenance-point predicate`(
-        { input: [z.dynamic], output: [z.boolean], provenance: "source" },
+        { input: [z.dynamic], output: [z.boolean] },
         function (x: unknown) {
           const raw =
             typeof (x as { valueOf?: () => unknown })?.valueOf === "function"

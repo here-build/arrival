@@ -70,7 +70,6 @@ function hasKeywordField(n: LineageNode): boolean {
     case "field":
       return "field" in n.step || hasKeywordField(n.child);
     case "pipe":
-    case "transparent":
       return hasKeywordField(n.child);
     case "closure":
       return hasKeywordField(n.body);
@@ -102,7 +101,6 @@ function collectFieldNodes(n: LineageNode, out: LineageNode[] = []): LineageNode
       collectFieldNodes(n.child, out);
       break;
     case "pipe":
-    case "transparent":
       collectFieldNodes(n.child, out);
       break;
     case "closure":
@@ -562,17 +560,34 @@ export function inlineSourcesByOp(roots: readonly Invocation[], consumer: number
   return out;
 }
 
+type ClassifierMeta = NonNullable<ReturnType<Classifier["metaOf"]>>;
+
+const TRACE_SOURCE_META: ClassifierMeta = Object.freeze({
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: Object.freeze([]),
+  parallelizing: false,
+  outOfTime: false,
+});
+
+const TRACE_FAN_META: ClassifierMeta = Object.freeze({
+  effectful: false,
+  outputOrigin: "all-pipe",
+  sink: false,
+  callables: Object.freeze([]),
+  parallelizing: true,
+  outOfTime: false,
+});
+
 /**
  * A `Classifier` derived from the TRACE — no env, no caller-supplied source list. The source ops
- * (`roleOf(op) === "source"`) are exactly the head-symbols of the run's provenance-point
- * invocations: under points-by-default, a rosetta mints iff it is a point, so the trace's
- * points ARE the sources that actually fired (http/sql/db included; new sources automatic) — this
- * is a fact READ OFF THE TRACE (what actually crossed the membrane at runtime), not a
- * caller-injected heuristic (`provenance/lineage-classifier-from-env.ts` reads the same
- * declaration-driven spirit off the env instead). `classify` never consults a
- * `pure` predicate, and `opaque` does not change which `field` nodes `collectFieldNodes` finds
- * (a member-read is recognized before the opaque cut, and opaque + pipe/undefined both descend
- * children) — so this classifier never needs to answer either. This is what lets the dag self-serve
+ * (`metaOf(op).outputOrigin === "all-source"`) are exactly the head-symbols of the run's
+ * provenance-point invocations: under schema-first provenance, a rosetta mints unless declared
+ * pure pipe, so the trace's points ARE the sources that actually fired (http/sql/db included;
+ * new sources automatic) — this is a fact READ OFF THE TRACE (what actually crossed the membrane
+ * at runtime), not a caller-injected heuristic (`provenance/lineage-classifier-from-env.ts` reads
+ * the same declaration-driven spirit off the env instead). This is what lets the dag self-serve
  * the carrier — the SOLE `:fields` source — with nothing wired in
  * (no env source-registry seam exists).
  */
@@ -584,7 +599,7 @@ export function classifierFromTrace(trace: EvalTrace): Classifier {
     if (head !== null) sources.add(head);
   }
   return {
-    roleOf: (op) => (sources.has(op) ? "source" : FANOUT_OPS.has(op) ? "fan" : undefined),
+    metaOf: (op) => (sources.has(op) ? TRACE_SOURCE_META : FANOUT_OPS.has(op) ? TRACE_FAN_META : undefined),
   };
 }
 

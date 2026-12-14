@@ -15,7 +15,8 @@ import { parseSyntax } from "@here.build/arrival-syntax";
 import { describe, expect, it, vi } from "vitest";
 
 import { lastTopLevelForm } from "../analysis.js";
-import { EvalTrace } from "../index.js";
+import { EvalTrace, traceToRegions } from "../index.js";
+import { resumeExec, SigmaStore } from "@here.build/arrival/provenance";
 import { arrivalReflectCapability } from "../reflect/capability.js";
 import {
   REFLECT_VERBS,
@@ -27,6 +28,7 @@ import {
   howOf,
   parseFieldPathArg,
   whereOf,
+  whyOf,
 } from "../reflect/handle-provenance.js";
 import { ResultHandle, is_result_handle, type AttestedField, type AttestedLeaf } from "../reflect/result-handle.js";
 import { WireUnsafeError, assertWireSafe, isWireSafe } from "../reflect/wire-safe.js";
@@ -69,7 +71,7 @@ function makeHandleCapability(handle: ResultHandle): EnvCapability<Record<string
   return EnvCapability.define(`test/wave4-handle-${seq++}`, {
     symbols: (sym, schema) => ({
       "audit/handle": sym.rosetta`audit/handle: fixture handle`(
-        { input: [], output: [schema.instance(ResultHandle)], provenance: "pipe" },
+        { input: [], output: [schema.pipe(schema.instance(ResultHandle))], effectful: false },
         () => handle,
       ),
     }),
@@ -664,6 +666,99 @@ describe("Wave 4 — 5. howOf, whereOf, blastOf, groundedOf(:at), and S-expr for
         expect(parsed.diagnostics).toEqual([]);
         expect(parsed.forms).toHaveLength(1);
       }
+    }
+  });
+
+  it("whyOf/whereOf support optional :at FieldPath (JS and Scheme verbs), dagOf/blastOf connect capability symbol.define edges, and traceToRegions retains rejected fan iterations", async () => {
+    const cap = EnvCapability.define("test/wave4-define-edges", {
+      symbols: (sym, schema) => ({
+        "fetch-k": sym.rosetta`fetch-k: source k`({ input: [schema.string], output: [schema.string] }, (s: string) =>
+          s.toUpperCase(),
+        ),
+        "norm-k": sym.rosetta`norm-k: source transform`(
+          { input: [schema.string], output: [schema.string], effectful: false },
+          (s: string) => `K:${s}`,
+        ),
+        "pair-rec": sym.rosetta`pair-rec: mixed dict`(
+          {
+            input: [schema.string, schema.number],
+            output: [schema.dict({ code: schema.pipe(schema.string), total: schema.number })],
+            effectful: false,
+          },
+          (code: string, total: number) => ({ code, total }),
+        ),
+        "build-rec": sym.define`build-rec: define helper`(
+          { input: [schema.string], output: [schema.dict({ code: schema.pipe(schema.string), total: schema.number })] },
+          `(lambda (raw) (pair-rec (norm-k (fetch-k raw)) 99))`,
+        ),
+      }),
+    });
+
+    const sigma = new SigmaStore();
+    const regionId = "test-wave4-define-edges";
+    const source = `(build-rec "x")`;
+    const run = await resumeExec({ source, sigma, regionId, capabilities: [cap] });
+    const h = ResultHandle.fromSigma({
+      value: run.value,
+      sigma,
+      regionId,
+      source,
+      basePacks: [cap],
+      capabilities: { boxedValue: run.boxed },
+    });
+    const coldH = ResultHandle.fromSigma({ value: run.value, sigma, regionId, source, basePacks: [cap] });
+    expect(await whyOf(coldH, undefined, ["code"])).toHaveLength(1);
+
+    const dag = await dagOf(h);
+    expect(dag).toContain("(-> ");
+    const normMatch = /\(node "(norm-k@test\/wave4-define-edges#build-rec:[^"]+)"/.exec(dag);
+    expect(normMatch).not.toBeNull();
+    const normBlast = await blastOf(h, normMatch![1]!);
+    expect(normBlast.some((id) => id.startsWith("pair-rec@"))).toBe(true);
+
+    const whyCode = await whyOf(h, undefined, ["code"]);
+    const whyTotal = await whyOf(h, undefined, ["total"]);
+    expect(whyCode).toHaveLength(1);
+    expect(whyTotal).toHaveLength(1);
+    expect(whyCode).not.toEqual(whyTotal);
+
+    const whereCode = await whereOf(h, undefined, ["code"]);
+    const whereTotal = await whereOf(h, undefined, ["total"]);
+    expect(whereCode[0]).toMatch(/^norm-k@/);
+    expect(whereTotal[0]).toMatch(/^pair-rec@/);
+
+    const hCap = makeHandleCapability(h);
+    const [schemeWhereCode, schemeWhyCode] = await exec(
+      `(where (audit/handle) :at :code)\n(why (audit/handle) :at :code)`,
+      { capabilities: [arrivalReflectCapability, hCap] },
+    );
+    expect(schemeWhereCode).toEqual(whereCode);
+    expect(schemeWhyCode).toEqual(whyCode);
+
+    // Rejected crossing inside parallel map (caught by guard) stays visible in traceToRegions
+    const errCap = EnvCapability.define("test/wave4-fan-reject", {
+      symbols: (sym, schema) => ({
+        "read-one": sym.rosetta`read-one: throws on b`(
+          { input: [schema.string], output: [schema.number] },
+          async (k: string) => {
+            if (k === "b") throw new Error("boom-b");
+            return 1;
+          },
+        ),
+      }),
+    });
+    const fanTrace = new EvalTrace();
+    await execState(`(map (lambda (k) (guard (e (else -1)) (read-one k))) '("a" "b" "c"))`, {
+      capabilities: [errCap],
+      tap: fanTrace,
+    });
+    const rg = traceToRegions(fanTrace);
+    const fanout = rg.roots.find((r) => r.kind === "fanout");
+    expect(fanout).toBeDefined();
+    if (fanout && fanout.kind === "fanout") {
+      expect(fanout.iterations).toHaveLength(3);
+      const states = fanout.iterations.flatMap((it) => it.filter((n) => n.kind === "leaf").map((n) => n.state));
+      expect(states.filter((s) => s === "rejected")).toHaveLength(1);
     }
   });
 });

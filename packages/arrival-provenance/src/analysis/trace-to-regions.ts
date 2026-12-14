@@ -485,11 +485,11 @@ export function leafFor(inv: PlainInv): Extract<Region, { kind: "leaf" }> {
     label: head,
     scope: site.scope,
     nodeKind: DIRECT_INFER_HEADS.has(headOf(inv)) ? "direct" : "prompt",
-    meta: inv.metadata,
-    value: inv.value,
+    ...(inv.metadata === undefined ? {} : { meta: inv.metadata }),
+    ...(inv.value === undefined ? {} : { value: inv.value }),
     state: inv.state,
-    error: inv.error,
-    cached: inv.cached,
+    ...(inv.error === undefined ? {} : { error: inv.error }),
+    ...(inv.cached === undefined ? {} : { cached: inv.cached }),
   };
 }
 
@@ -1065,6 +1065,7 @@ export function regionsAt(inv: PlainInv, ctx: RegionWalkCtx): Region[] {
     const arm = lastRegionId(inner);
     if (arm !== undefined) ctx.knotArm.push({ knot: inv.id, arm });
     for (const from of inputs) ctx.knotInputs.push({ knot: inv.id, from });
+    const condition = conditionOf(inv, ctx.valueById, wired);
     return [
       ...testRegions,
       {
@@ -1072,7 +1073,7 @@ export function regionsAt(inv: PlainInv, ctx: RegionWalkCtx): Region[] {
         id: inv.id,
         label: headOf(inv),
         scope: scopeId(inv.node),
-        condition: conditionOf(inv, ctx.valueById, wired),
+        ...(condition === undefined ? {} : { condition }),
       },
       ...inner,
     ];

@@ -6,7 +6,7 @@
 // is too large to trace, `teleological()` throws a "provenance unavailable" door — the handle's VALUE
 // is unaffected, so discovery keeps operating on the data.
 
-import { parseSync, type EnvCapability, type SchemeValue } from "@here.build/arrival";
+import { deepProvenance, parseSync, type EnvCapability, type SchemeValue } from "@here.build/arrival";
 import {
   FrozenMints,
   ReplayScopeError,
@@ -19,7 +19,6 @@ import {
   symSourceName,
   writeForm,
   type EvalTrace,
-  type PlainInv,
   type SigmaMintEntry,
 } from "@here.build/arrival/provenance";
 import { encodeSchemeString, formatBarSymbol, formatCharLiteral, formatSchemeNumber } from "@here.build/arrival-syntax";
@@ -29,8 +28,11 @@ import { groundingVerdict, sourceStringLiterals, type VerdictLeaf } from "../ver
 import {
   ABool,
   ACharacter,
+  ADict,
   AExact,
   AInexact,
+  AJSArray,
+  AJSObject,
   ANil,
   AString,
   ASymbol,
@@ -165,6 +167,15 @@ export function decodeSchemeFieldPathArgs(verb: string, rest: readonly unknown[]
   throw new TypeError(`(${verb} h ...) accepts at most 2 extra arguments (:at <path>), got ${rest.length}.`);
 }
 
+/** Strict `:at <path>` optional trailing-arg parser for `why` and `where` (rejects bare positional extras). */
+export function decodeOptionalAtPath(verb: string, rest: readonly unknown[]): FieldPath | undefined {
+  if (rest.length === 0) return undefined;
+  if (rest.length === 2 && keywordNameOf(rest[0]) === ":at") {
+    return decodeSchemeFieldPath(verb, rest[1], true);
+  }
+  throw new TypeError(`(${verb} h ...) accepts either (${verb} h) or (${verb} h :at <path>).`);
+}
+
 /**
  * Parse the wire-safe `:at` argument carried on `REFLECT_VERBS[…].fn` — accepts either JSON
  * (`"score"`, `0`, `["scores", 0]`, `[]`) or Scheme syntax (`:score`, `#:score`, `()`,
@@ -255,10 +266,94 @@ function renderFlowGraphSexpr(g: FlowGraph): string {
   return `(dag\n  (nodes\n${g.nodes.map(node).join("\n")})\n  (edges\n${g.edges.map(edge).join("\n")}))`;
 }
 
-/** why-provenance / lineage: the provenance-point ids the value depends on (the evidence reads). */
-export async function whyOf(h: ResultHandle, signal?: AbortSignal): Promise<number[]> {
+async function navigateBoxedField(boxed: unknown, path: FieldPath): Promise<unknown> {
+  let cur: unknown = boxed;
+  for (const seg of path) {
+    if (cur == null) return undefined;
+    if (typeof seg === "string") {
+      if (cur instanceof ADict) {
+        cur = cur.get(seg);
+        continue;
+      }
+      if (cur instanceof AJSObject) {
+        if (!cur.has(seg)) return undefined;
+        cur = await cur.get(seg);
+        continue;
+      }
+      if (typeof cur === "object" && !Array.isArray(cur) && !(cur instanceof AValue)) {
+        cur = (cur as Record<string, unknown>)[seg];
+        continue;
+      }
+      return undefined;
+    }
+    if (cur instanceof AVector || cur instanceof AJSArray) {
+      cur = cur.__vector__[seg];
+      continue;
+    }
+    if (Array.isArray(cur)) {
+      cur = cur[seg];
+      continue;
+    }
+    if (cur instanceof APair) {
+      let node: unknown = cur;
+      let idx = seg;
+      while (idx > 0 && node instanceof APair) {
+        node = node.cdr;
+        idx -= 1;
+      }
+      cur = idx === 0 && node instanceof APair ? node.car : undefined;
+      continue;
+    }
+    return undefined;
+  }
+  return cur;
+}
+
+function legacyBoxedRoot(
+  h: ResultHandle,
+  view: { readonly trace: { readonly invocationLog: readonly { readonly value?: unknown }[] } },
+): unknown {
+  const raw = leafSourceValue(h);
+  if (raw instanceof AValue) return raw;
+  const fromLog = view.trace.invocationLog.at(-1)?.value;
+  return fromLog ?? raw;
+}
+
+function sitesForStampIds(ids: readonly number[], siteById: ReadonlyMap<number, string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    const site = siteById.get(id);
+    if (site !== undefined && !seen.has(site)) {
+      seen.add(site);
+      out.push(site);
+    }
+  }
+  return out;
+}
+
+function siteMapFromMints(mints: readonly SigmaMintEntry[]): Map<number, string> {
+  const siteByStamp = new Map<number, string>();
+  for (const m of mints) {
+    if (m.record.site === undefined) continue;
+    for (const id of m.payload.stampIds) {
+      if (!siteByStamp.has(id)) siteByStamp.set(id, m.record.site);
+    }
+  }
+  return siteByStamp;
+}
+
+/** why-provenance / lineage: the provenance-point ids the value (or addressed `:at` field) depends on. */
+export async function whyOf(h: ResultHandle, signal?: AbortSignal, path?: FieldPath): Promise<number[]> {
   if (signal?.aborted) throw abortReasonOf(signal) as Error;
   const view = await h.teleological(signal);
+  if (path !== undefined && path.length > 0) {
+    const root = isWireframeTeleologicalView(view)
+      ? await ensureStampedBoxedResult(h, view, await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord))
+      : legacyBoxedRoot(h, view);
+    const target = await navigateBoxedField(root, path);
+    return target === undefined ? [] : [...deepProvenance(target)];
+  }
   if (isWireframeTeleologicalView(view)) {
     const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
     return buildSliceFromForms({ forms: view.forms, outputNode: view.outputNode, mints }).points;
@@ -267,29 +362,20 @@ export async function whyOf(h: ResultHandle, signal?: AbortSignal): Promise<numb
 }
 
 /** where-provenance / location: `scopeId` (`head@line:col`) matching `dagOf`/`blastOf`. */
-export async function whereOf(h: ResultHandle, signal?: AbortSignal): Promise<string[]> {
+export async function whereOf(h: ResultHandle, signal?: AbortSignal, path?: FieldPath): Promise<string[]> {
   if (signal?.aborted) throw abortReasonOf(signal) as Error;
   const view = await h.teleological(signal);
   if (isWireframeTeleologicalView(view)) {
     const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
+    const siteByStamp = siteMapFromMints(mints);
+    if (path !== undefined && path.length > 0) {
+      const boxed = await ensureStampedBoxedResult(h, view, mints);
+      const target = await navigateBoxedField(boxed, path);
+      return target === undefined ? [] : sitesForStampIds([...deepProvenance(target)], siteByStamp);
+    }
     const slice = buildSliceFromForms({ forms: view.forms, outputNode: view.outputNode, mints });
     if (slice.points.length > 0) {
-      const siteByStamp = new Map<number, string>();
-      for (const m of mints) {
-        if (m.record.site === undefined) continue;
-        for (const id of m.payload.stampIds) {
-          if (!siteByStamp.has(id)) siteByStamp.set(id, m.record.site);
-        }
-      }
-      const out: string[] = [];
-      const seen = new Set<string>();
-      for (const id of slice.points) {
-        const site = siteByStamp.get(id);
-        if (site !== undefined && !seen.has(site)) {
-          seen.add(site);
-          out.push(site);
-        }
-      }
+      const out = sitesForStampIds(slice.points, siteByStamp);
       if (out.length > 0) return out;
     }
     const combined = [...slice.scopeIds];
@@ -299,21 +385,17 @@ export async function whereOf(h: ResultHandle, signal?: AbortSignal): Promise<st
     return [...new Set(combined)];
   }
   const { trace, outputNode } = view;
+  const siteByInvId = new Map<number, string>();
+  for (const inv of snapshotTrace(trace).invocations) {
+    siteByInvId.set(inv.id, effectivePointSite(inv).scope);
+  }
+  if (path !== undefined && path.length > 0) {
+    const target = await navigateBoxedField(legacyBoxedRoot(h, view), path);
+    return target === undefined ? [] : sitesForStampIds([...deepProvenance(target)], siteByInvId);
+  }
   const slice = buildSlice(trace, outputNode);
   if (slice.points.length > 0) {
-    const byId = new Map<number, PlainInv>();
-    for (const inv of snapshotTrace(trace).invocations) byId.set(inv.id, inv);
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const id of slice.points) {
-      const inv = byId.get(id);
-      if (!inv) continue;
-      const siteId = effectivePointSite(inv).scope;
-      if (!seen.has(siteId)) {
-        seen.add(siteId);
-        out.push(siteId);
-      }
-    }
+    const out = sitesForStampIds(slice.points, siteByInvId);
     if (out.length > 0) return out;
   }
   const combined = [...slice.scopeIds];
@@ -449,6 +531,7 @@ async function ensureStampedBoxedResult(
 ): Promise<unknown> {
   const raw = leafSourceValue(h);
   if (view.eagerStamps === true && raw instanceof AValue) return raw;
+  if (raw instanceof AValue && deepProvenance(raw).size > 0) return raw;
   if (mints.length === 0 && raw instanceof AValue) return raw;
   if (view.forms.length === 0 && view.source.trim().length === 0) return raw;
   if (view.boxedResult !== undefined) return view.boxedResult;
@@ -653,17 +736,19 @@ export interface ReflectVerb {
 export const REFLECT_VERBS: readonly ReflectVerb[] = [
   {
     name: "why",
-    type: "(h: ResultHandle): list",
+    type: "(h: ResultHandle, at?: field-path): list",
     args: [],
-    description: "Lineage: the evidence/infer reads the value depended on (why-provenance).",
-    fn: (h, s) => whyOf(h, s),
+    description:
+      "Lineage: the evidence/infer reads the value (or optional :at field path) depended on (why-provenance).",
+    fn: (h, s, at) => whyOf(h, s, parseFieldPathArg(at)),
   },
   {
     name: "where",
-    type: "(h: ResultHandle): list",
+    type: "(h: ResultHandle, at?: field-path): list",
     args: [],
-    description: "Source locations (head@line:col) of the derivation (where-provenance).",
-    fn: (h, s) => whereOf(h, s),
+    description:
+      "Source locations (head@line:col) of the derivation, whole value or optional :at field path (where-provenance).",
+    fn: (h, s, at) => whereOf(h, s, parseFieldPathArg(at)),
   },
   {
     name: "how",

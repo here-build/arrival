@@ -485,7 +485,7 @@ describe("Wave 3.2 — trace-to-regions and TraceRegionFold", () => {
 });
 
 describe("Wave 3.2 — carrier-fields and trace-to-lineage", () => {
-  it("traverses binder/transparent/sink, respects lambda parameter shadowing, and handles bracket let*", async () => {
+  it("traverses binder/pipe/sink, respects lambda parameter shadowing, and handles bracket let*", async () => {
     const { trace: shadowTrace } = await runAnalysis(
       `
       (let* ((a (infer-rec "k"))

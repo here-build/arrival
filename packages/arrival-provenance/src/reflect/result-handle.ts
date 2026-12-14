@@ -292,6 +292,7 @@ export interface ResultHandleFromSigmaOptions {
   readonly sigma: SigmaStore;
   readonly regionId: RegionId;
   readonly source: string;
+  readonly sourceName?: string;
   readonly forms?: readonly SchemeValue[];
   readonly outputNode?: unknown;
   readonly rootCoord?: OrdinalPath;
@@ -338,7 +339,7 @@ export class ResultHandle {
         if (opts.forms !== undefined && opts.forms.length > 0) {
           forms = opts.forms;
         } else if (opts.source.trim().length > 0) {
-          forms = await parse(opts.source);
+          forms = await parse(opts.source, opts.sourceName);
         } else {
           forms = [];
         }

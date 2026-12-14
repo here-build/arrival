@@ -350,8 +350,10 @@ covers the provenance / v02-G1 side.
 
 ### The rosetta points-by-default flip (D-v02-5, `14739d70c3`)
 
-A rosetta mints a provenance point **by default** (data is born at the membrane crossing); `pure: true` is
-the opt-out (a transform/pipe that forwards/unions, mints nothing). The runtime now honors the
+> **Superseded declaration surface (schema-first provenance, `packages/arrival/docs/PROVENANCE.md` §2):** The `pure: true` boolean and retired `ProvenanceRole` enum described below were later unified into two orthogonal contract axes: `Contract.effectful?: boolean` (default `true`) and `z.pipe(schema)` on output slots (`OutputOrigin`: non-piped outputs default to `"all-source"` across `rosetta`, `native`, `sequence`, and `define`, while `z.pipe(schema)` marks forwarded/piped outputs). The default-source safety guarantee of D-v02-5 — forgetting to opt out yields an extra point rather than a silent laundering hole — is preserved intact by the schema-first model (`output: [z.pipe(...)]` + `effectful: false` is now the forwarding opt-out).
+
+A rosetta mints a provenance point **by default** (data is born at the membrane crossing); in the D-v02-5 iteration, `pure: true` was
+the opt-out (a transform/pipe that forwards/unions, mints nothing). The runtime honored the
 already-documented + already-static default — `mintsPoint = pure !== true` (`rosetta.ts:363`), the mint at
 `rosetta.ts:436-442`, deep-stamped onto every constructed AValue via `jsToScheme` (`rosetta.ts:445`).
 Replaces the legacy `provenancePoint` opt-in. The failure mode is now SAFE: a forgotten `pure` = an extra
@@ -434,8 +436,7 @@ they can't drift — one cut, two readings.
   _named_ location), not access-type or invocation. Named fields pin; positional forwards (the index is
   the z-stack/fan axis). Resolves E1, dissolves E4. Built: `fieldResolve` forwards `{index}` like `{car}`;
   the index node stays for the viz/z-stack.
-- **D-v02-5 = ROSETTA POINTS BY DEFAULT (the flip, `14739d70c3`).** A rosetta mints by default (`pure` is
-  the opt-out); `mintsPoint = pure !== true`. Dissolves E5 (http/sql sources automatically). **Required
+- **D-v02-5 = ROSETTA POINTS BY DEFAULT (the flip, `14739d70c3`).** A rosetta mints by default (historically `pure: true` was the opt-out via `mintsPoint = pure !== true`; now superseded by schema-first provenance where non-piped outputs default to `source` and `z.pipe(schema)` + `effectful: false` is the forwarding opt-out). Dissolves E5 (http/sql sources automatically). **Required
   marking five effectful control forms `pure: true`** (`declare/expose`, `mcp/declare`,
   `require/extension`, `require/register-extension`, `approval/await`) so they don't spuriously mint —
   **`approval/await`'s was security-relevant** (a non-pure approval would launder the approved value's

@@ -78,9 +78,21 @@ function isStrictlyAfterSpan(candidateSpan: string, anchorSpan: string): boolean
   return a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
 }
 
+function stripSourcePrefix(site: string): string {
+  const atIdx = site.indexOf("@");
+  if (atIdx === -1) return site;
+  const tail = site.slice(atIdx + 1);
+  const posMatch = /:(\d+:\d+)$/.exec(tail);
+  if (posMatch === null) return site;
+  const sourcePart = tail.slice(0, posMatch.index);
+  if (sourcePart.length === 0 || sourcePart.includes("#")) return site;
+  return `${site.slice(0, atIdx)}@${posMatch[1]}`;
+}
+
 interface MintIndex {
   readonly bySiteId: Map<string, SigmaMintEntry[]>;
   readonly bySite: Map<string, SigmaMintEntry[]>;
+  readonly byNormalizedSite: Map<string, SigmaMintEntry[]>;
   readonly unmatched: Set<SigmaMintEntry>;
 }
 
@@ -94,18 +106,30 @@ function addMintBucket(map: Map<string, SigmaMintEntry[]>, key: string | undefin
 function indexMints(mints: readonly SigmaMintEntry[]): MintIndex {
   const bySiteId = new Map<string, SigmaMintEntry[]>();
   const bySite = new Map<string, SigmaMintEntry[]>();
+  const byNormalizedSite = new Map<string, SigmaMintEntry[]>();
   for (const m of mints) {
     addMintBucket(bySiteId, m.record.siteId, m);
     addMintBucket(bySite, m.record.site, m);
+    if (m.record.site !== undefined) {
+      addMintBucket(byNormalizedSite, stripSourcePrefix(m.record.site), m);
+    }
   }
-  return { bySiteId, bySite, unmatched: new Set<SigmaMintEntry>(mints) };
+  return { bySiteId, bySite, byNormalizedSite, unmatched: new Set<SigmaMintEntry>(mints) };
 }
 
 function lookupMints(index: MintIndex, site: string, siteId?: string): readonly SigmaMintEntry[] {
-  const byId = siteId === undefined ? undefined : index.bySiteId.get(siteId);
-  const entries = byId ?? index.bySite.get(site) ?? [];
-  for (const e of entries) index.unmatched.delete(e);
-  return entries;
+  let entries = siteId === undefined ? undefined : index.bySiteId.get(siteId);
+  entries ??= index.bySite.get(site);
+  if (entries === undefined || entries.length === 0) {
+    const norm = index.byNormalizedSite.get(stripSourcePrefix(site));
+    if (norm !== undefined && norm.length > 0) {
+      const firstSite = norm[0]?.record.site;
+      if (norm.every((e) => e.record.site === firstSite)) entries = norm;
+    }
+  }
+  const resolved = entries ?? [];
+  for (const e of resolved) index.unmatched.delete(e);
+  return resolved;
 }
 
 interface GraphWalkContext {
@@ -575,7 +599,6 @@ function evalNodeByKind(
       break;
     }
     case "recur":
-    case "transparent":
     case "port": {
       if (wires) {
         for (const wire of wires.values()) mergeProducers(result, env.evalWire(wire));
