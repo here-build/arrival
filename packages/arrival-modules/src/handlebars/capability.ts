@@ -33,8 +33,8 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
           // the rosetta escape hatch, not a real codec.
           input: [z.string, z.dynamic],
           type: "(source: string, args: unknown): string",
-          output: [z.string],
-          provenance: "pipe",
+          output: [z.pipe(z.string)],
+          effectful: false,
           emit: runtimeEmit("template/handlebars"),
         },
         function (source, args) {
@@ -45,7 +45,7 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
     // Registered scheme verb: contents boxed, return IS the module value — a lambda
     // (CALLABLE RULE). Eval the pretreat here so require does not unwrap a JS bag.
     "ext/handlebars/resolve": symbol.native`ext/handlebars/resolve: pretreat .hbs to a scheme lambda`(
-      { input: [z.union([z.string, z.bytevector])], output: [z.schemeValue] },
+      { input: [z.union([z.string, z.bytevector])], output: [z.pipe(z.schemeValue)], effectful: false },
       async function (contents) {
         const resolver = runResolverOf(this, "ext/handlebars/resolve");
         const [form] = await parse(hbsContentsToSchemeSource(contentsToText(contents)));
@@ -55,8 +55,8 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
     "handlebars/parse": symbol.rosetta`handlebars/parse: compiles a handlebars template source once (cached by source)`(
       {
         input: [z.string],
-        output: [z.instance(CompiledTemplate)],
-        provenance: "pipe",
+        output: [z.pipe(z.instance(CompiledTemplate))],
+        effectful: false,
         type: "(source: string): CompiledTemplate",
         emit: runtimeEmit("handlebars/parse"),
       },
@@ -67,8 +67,8 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
     "handlebars/run": symbol.rosetta`handlebars/run: renders a previously compiled handlebars template with args`(
       {
         input: [z.instance(CompiledTemplate), z.dynamic],
-        output: [z.string],
-        provenance: "pipe",
+        output: [z.pipe(z.string)],
+        effectful: false,
         type: "(compiled: CompiledTemplate, args: unknown): string",
         emit: runtimeEmit("handlebars/run"),
       },

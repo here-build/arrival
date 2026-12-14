@@ -192,7 +192,8 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
         symbol.native`require: loads a module by specifier and returns its value or spills its defines into the environment`(
           {
             input: [z.schemeValue],
-            output: [z.schemeValue],
+            output: [z.pipe(z.schemeValue)],
+            effectful: false,
             // ANY-OF: callable with either fs or loader; both absent ⇒ DoorProcedure naming the pair.
             requiresConfig: [["fs", "loader"]],
           },
@@ -316,7 +317,8 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
         symbol.native`require/extension: applies a host-registered extension pack (by :name) to the current env`(
           {
             input: [z.schemeValue],
-            output: [z.schemeValue],
+            output: [],
+            effectful: false,
             // Absent registry ⇒ door naming extensionRegistry (same posture as require's fs/loader).
             requiresConfig: ["extensionRegistry"],
           },
@@ -327,7 +329,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
           // of C', and D's OWN defines are copied into the run's persistent
           // prelude-define frame after apply — an extension's prelude defines ARE
           // main-phase bindings ("invocation survives, reference does not"; §PRELUDE).
-          async function (...args: unknown[]): Promise<SchemeVal> {
+          async function (...args: unknown[]): Promise<typeof theVoid> {
             const resources = this.resources as LoaderRunResources | undefined;
             invariant(
               resources !== undefined,

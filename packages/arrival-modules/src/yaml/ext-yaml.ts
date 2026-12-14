@@ -33,7 +33,7 @@ export const arrivalYamlCapability = EnvCapability.define("yaml", {
   deps: [arrivalLoaderCapability],
   symbols: (symbol, z) => ({
     "yaml/parse": symbol.native`yaml/parse: parse .yaml/.yml contents to Scheme data with .json parity`(
-      { input: [z.union([z.string, z.bytevector])], output: [z.schemeValue] },
+      { input: [z.union([z.string, z.bytevector])], output: [z.pipe(z.schemeValue)], effectful: false },
       function (contents) {
         return dataToScheme(normalizeToJson(parseYaml(contentsToText(contents))));
       },

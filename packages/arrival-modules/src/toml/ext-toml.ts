@@ -31,7 +31,7 @@ export const arrivalTomlCapability = EnvCapability.define("toml", {
   deps: [arrivalLoaderCapability],
   symbols: (symbol, z) => ({
     "toml/parse": symbol.native`toml/parse: parse .toml contents to Scheme data with .json parity`(
-      { input: [z.union([z.string, z.bytevector])], output: [z.schemeValue] },
+      { input: [z.union([z.string, z.bytevector])], output: [z.pipe(z.schemeValue)], effectful: false },
       function (contents) {
         return dataToScheme(normalizeToJson(parseToml(contentsToText(contents))));
       },
