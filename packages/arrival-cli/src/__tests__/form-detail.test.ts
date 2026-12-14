@@ -12,13 +12,13 @@ function makeInspectCapability() {
   return EnvCapability.define("cli-form-detail-test/ports", {
     symbols: (symbol, sz) => ({
       step: symbol.rosetta`step: recorded inspection test step`(
-        { input: [sz.string], output: [sz.string], provenance: "source" },
+        { input: [sz.string], output: [sz.string] },
         function (this: CallCtx, s: string) {
           return `S:${s}`;
         },
       ),
       failstep: symbol.rosetta`failstep: rejecting inspection test step`(
-        { input: [sz.string], output: [sz.string], provenance: "source" },
+        { input: [sz.string], output: [sz.string] },
         function (this: CallCtx, s: string) {
           throw new Error(`boom:${s}`);
         },

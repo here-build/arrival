@@ -11,7 +11,7 @@ function makeInspectCapability() {
   return EnvCapability.define("cli-run-export-test/ports", {
     symbols: (symbol, sz) => ({
       step: symbol.rosetta`step: recorded inspection test step`(
-        { input: [sz.string], output: [sz.string], provenance: "source" },
+        { input: [sz.string], output: [sz.string] },
         function (this: CallCtx, s: string) {
           return `S:${s}`;
         },
