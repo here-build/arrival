@@ -1,7 +1,7 @@
 /**
- * The declared-role vocabulary `buildPlan` / `attachDataflow` read (`runCtx.vocabulary`: values
- * carry `.provenanceRole` / `.callbackRoles`). A `LexicalScope` does not see it, so it is taken
- * from a throwaway run context built over the same capabilities the program will run with.
+ * The vocabulary `buildPlan` / `attachDataflow` read (`runCtx.vocabulary`: values carry
+ * `.provenanceMeta`). A `LexicalScope` does not see it, so it is taken from a throwaway run
+ * context built over the same capabilities the program will run with.
  */
 import { disposeRunContext, type EnvCapability, execState, LexicalScope } from "@here.build/arrival";
 

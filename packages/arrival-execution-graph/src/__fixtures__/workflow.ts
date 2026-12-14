@@ -240,17 +240,17 @@ class World {
     return EnvCapability.define("execution-graph-story/workflow", {
       symbols: (symbol: any, sz: any) => ({
         "agent/ask": symbol.rosetta`agent/ask: create a disposable worker and wait for its required response`(
-          { input: [sz.dynamic, sz.string], inputRest: sz.dynamic, output: [sz.dynamic], provenance: "source" },
+          { input: [sz.dynamic, sz.string], inputRest: sz.dynamic, output: [sz.dynamic] },
           agent("agent/ask"),
         ),
         "agent/call":
           symbol.rosetta`agent/call: create a disposable worker and wait for it to finish, with or without a response`(
-            { input: [sz.dynamic, sz.string], inputRest: sz.dynamic, output: [sz.string], provenance: "source" },
+            { input: [sz.dynamic, sz.string], inputRest: sz.dynamic, output: [sz.string] },
             agent("agent/call"),
           ),
         "bot/ask":
           symbol.rosetta`bot/ask: wait for a standing bot's response; finishing without a response is an error`(
-            { input: [sz.dynamic], inputRest: sz.dynamic, output: [sz.dynamic], provenance: "source" },
+            { input: [sz.dynamic], inputRest: sz.dynamic, output: [sz.dynamic] },
             (spec: unknown, message: unknown) => {
               const bot = str(spec);
               const turn = (this.botTurns.get(bot) ?? 0) + 1;
@@ -259,7 +259,7 @@ class World {
             },
           ),
         "bot/call": symbol.rosetta`bot/call: wait for a standing bot to respond or finish without a response`(
-          { input: [sz.foldName, sz.string], output: [sz.string], provenance: "source" },
+          { input: [sz.foldName, sz.string], output: [sz.string] },
           (bot: string, message: string) => {
             const turn = (this.botTurns.get(bot) ?? 0) + 1;
             this.botTurns.set(bot, turn);
@@ -267,7 +267,7 @@ class World {
           },
         ),
         "user/ask": symbol.rosetta`user/ask: ask the user and wait for the answer`(
-          { input: [sz.string], inputRest: sz.dynamic, output: [sz.dynamic], provenance: "source" },
+          { input: [sz.string], inputRest: sz.dynamic, output: [sz.dynamic] },
           (question: string) => {
             // Re-asks count per topic, not per wording: "…is not a work email. What's your work email?"
             this.enter(runKey);
@@ -278,24 +278,26 @@ class World {
           },
         ),
         "mcp/tool": symbol.rosetta`mcp/tool: invoke a live MCP tool; connection and tool are data`(
-          { input: [sz.foldName, sz.foldName], inputRest: sz.dynamic, output: [sz.dynamic], provenance: "source" },
+          { input: [sz.foldName, sz.foldName], inputRest: sz.dynamic, output: [sz.dynamic] },
           (server: string, tool: string, ...rest: unknown[]) => {
             const args = kwargs(rest);
             return park(`${server}.${tool}`, (run) => mcpAnswer(server, tool, args, run));
           },
         ),
         "meta-reactivity/added": symbol.native`meta-reactivity/added: items whose identity is new at this access`(
-          { input: [], inputRest: sz.schemeValue, output: [sz.schemeValue], provenance: "pipe" },
+          { input: [], inputRest: sz.schemeValue, output: [sz.pipe(sz.schemeValue)], effectful: false },
           diff("added"),
         ),
         "meta-reactivity/removed": symbol.native`meta-reactivity/removed: items whose identity left this access`(
-          { input: [], inputRest: sz.schemeValue, output: [sz.schemeValue], provenance: "pipe" },
+          { input: [], inputRest: sz.schemeValue, output: [sz.pipe(sz.schemeValue)], effectful: false },
           diff("removed"),
         ),
         "self/notify":
           symbol.rosetta`self/notify: send an update from this program or worker request without completing it`(
-            { input: [sz.string], output: [sz.undefinedResult], provenance: "source" },
-            (message: string) => park(`self/notify ${message}`, () => undefined),
+            { input: [sz.string], output: [] },
+            async function (message: string) {
+              await park(`self/notify ${message}`, () => undefined);
+            },
           ),
       }),
     });

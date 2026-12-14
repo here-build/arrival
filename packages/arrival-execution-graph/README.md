@@ -48,6 +48,26 @@ const run = execState(program, {
 
 Before a run (or with `mode="potential"`) the graph shows the plan alone.
 
+### Zero-trace live/post-run projection (`SigmaExecutionCapture` + `SigmaProgressProjector`)
+
+For production UIs without `EvalTrace` overhead, hydrate `SigmaProgressProjector` from `SigmaStore`:
+
+```ts
+import { flushEmission, SigmaStore } from "@here.build/arrival/provenance";
+import { SigmaExecutionCapture, SigmaProgressProjector, toRenderGraph } from "@here.build/arrival-execution-graph";
+
+const sigma = new SigmaStore();
+const capture = new SigmaExecutionCapture(sigma, regionId, { rootCoord: [0], symbols });
+const emission = capture.emission({ templateHash: "v1", ordinalPath: [0], regionEpoch: "e0" }, wf.closureSites);
+const projector = new SigmaProgressProjector(plan, capture, { symbols });
+
+// ...run execState(source, { emission, ... })...
+await flushEmission(emission);
+await capture.syncFromSigma([0]);
+projector.settle("resolved");
+const renderGraph = toRenderGraph(plan, projector);
+```
+
 `renderNode` replaces a step box's **contents**; the box chrome, state tags, ports and edges stay
 the graph's. It receives `{ symbol, input, output, state, mode, instance }`. `DefaultStepContent`
 is the default.
@@ -105,8 +125,16 @@ defaults following `prefers-color-scheme`. The defaults sit in `:where()`, so an
   value), a fan callback computed from step results (`(map (if c f g) xs)`), and a call
   `apply`ing a designated symbol. `unavailable` (no edges at all) is shown only if arrival's
   wireframe throws.
-- **`callback ×?` hosts.** A host function that takes a lambda without a declared callback role
-  draws it as a `×?` frame: it may run any number of times, and its steps take the host's state.
+- **`callback ×?` hosts.** Render-only callback roles (`CallbackRole = "element-transformer" | "control" | "effect" | "accumulator"`)
+  can be attached explicitly via `opts.metadata: executionGraphCallbackRoles([...])` (keyed by
+  `EXECUTION_GRAPH_ROLE_KEY`; `executionGraphCallbackRoles`, `EXECUTION_GRAPH_ROLE_KEY`, and `CallbackRole`
+  are all exported from `@here.build/arrival-execution-graph`). When `EXECUTION_GRAPH_ROLE_KEY` metadata
+  is absent, the graph falls back automatically via `STDLIB_RENDER_ROLES` (`filter`, `find`, `sort`,
+  `take-while`, `drop-while`, `member`, `assoc` → `"control"`; `reduce`, `reduce-right`, `fold-right`,
+  `vector-fold`, `vector-fold-right` → `"accumulator"`) and then `provenanceMeta` (`outputOrigin === "void"`
+  → `"effect"`, else `parallelizing` → `"element-transformer"`). A host function that takes a lambda
+  without a declared or derived callback role draws it as a `×?` frame: it may run any number of times,
+  and its steps take the host's state.
 - **Macros the plan does not expand** (`->`, `->>`, `~>`, `~>>`, `cut`, unknown macros): their
   steps are hosted. A call the expansion makes lands on its step once it runs (several calls of
   one symbol are matched in threading order); until then, and for any frame inside the macro use,

@@ -22,7 +22,7 @@
  * `${hostSpan}#arg<k>`.
  */
 
-import { type LexicalScope, type SchemeValue, z } from "@here.build/arrival";
+import { type LexicalScope, type SchemeValue, type SymbolProvenanceMeta, z } from "@here.build/arrival";
 import { scopeId, writeForm } from "@here.build/arrival/provenance";
 
 import {
@@ -43,6 +43,7 @@ import {
   symName,
 } from "./datum.js";
 import type { CallbackRole, FrameKind, Plan, PlanFrame, PlanItem, PlanKey, PlanStep, Vocabulary } from "./plan.js";
+import { resolveRenderCallbackRole } from "./render-roles.js";
 
 export interface BuildPlanInput {
   readonly forms: readonly SchemeValue[];
@@ -235,6 +236,7 @@ class Walker {
   readonly root = new Env(undefined);
   private readonly globals = new Map<string, { index: number; slot: Slot }[]>();
   private readonly macros = new Set<string>();
+  private readonly templateFns = new Map<string, Fn>();
   private readonly reach = new Map<object, boolean>();
   private readonly reaching = new Set<object>();
 
@@ -343,6 +345,18 @@ class Walker {
     let designated: string | undefined;
     if (this.symbols.has(name)) designated = name;
     else if (own !== undefined && this.symbols.has(own)) designated = own;
+    if (designated === undefined && entry !== null && typeof entry === "object") {
+      const tpl = (entry as { defineTemplateForm?: unknown }).defineTemplateForm;
+      if (isPair(tpl) && nameIs(tpl.car, "define")) {
+        const cached = this.templateFns.get(name);
+        if (cached !== undefined) return cached;
+        const parsed = this.defineSlot(tpl, this.root);
+        if (parsed !== undefined && parsed.slot.kind === "fn") {
+          this.templateFns.set(name, parsed.slot);
+          return parsed.slot;
+        }
+      }
+    }
     return { kind: "global", name, designated, entry };
   }
 
@@ -681,7 +695,7 @@ class Walker {
    *  readable contract every procedure operand counts, its role taken in operand order. */
   private callbacks(host: Global, ops: readonly Operand[], ctx: Ctx): Callback[] {
     const out: Callback[] = [];
-    const lambdaAt = lambdaPositions(host.entry);
+    const lambdaAt = lambdaPositions(host.name, host.entry);
     let role = 0;
     for (const [index, op] of ops.entries()) {
       if (lambdaAt !== undefined && lambdaAt(index) === undefined) continue;
@@ -731,17 +745,16 @@ class Walker {
       ctx,
       host.name,
     );
-    const entry = host.entry as
-      | { provenanceRole?: string; callbackRoles?: readonly (string | null | undefined)[] }
-      | undefined;
+    const entry = host.entry as { provenanceMeta?: SymbolProvenanceMeta } | undefined;
+    const parallelizing = entry?.provenanceMeta?.parallelizing ?? false;
     let first = true;
     const before = ctx.out.children.length;
     for (const cb of callbacks) {
       if (!cb.reaches) continue;
-      const role = entry?.callbackRoles?.[cb.roleIndex] ?? undefined;
+      const role = resolveRenderCallbackRole(host.name, host.entry, cb.roleIndex);
       const span = first ? site : `${site}#${cb.index}`;
       first = false;
-      const frame = hostFrame(host.name, site, span, ctx.path, entry?.provenanceRole, role);
+      const frame = hostFrame(host.name, site, span, ctx.path, parallelizing, role);
       this.walkCallback(cb, frame, `${site}#arg${cb.index}`, `${ctx.path}${span}▸`, ctx);
       if (hasSteps(frame)) ctx.out.children.push(frame);
     }
@@ -1166,23 +1179,23 @@ interface Arm {
   readonly walk: (ctx: Ctx) => void;
 }
 
-/** The frame of one callback of a host call. A declared `accumulator` chains (`loop`); a `fan`
- *  host with a declared role runs it per element (`par`); anything undeclared is a `callback`. */
+/** The frame of one callback of a host call. A resolved `accumulator` chains (`loop`); a
+ *  `parallelizing` host with a resolved role runs it per element (`par`); anything else is a `callback`. */
 function hostFrame(
   host: string,
   site: string,
   span: string,
   path: string,
-  hostRole: string | undefined,
-  role: string | undefined,
+  parallelizing: boolean,
+  role: CallbackRole | undefined,
 ): Frame {
   let kind: FrameKind = "callback";
   if (role === "accumulator") kind = "loop";
-  else if (hostRole === "fan" && role !== undefined) kind = "par";
+  else if (parallelizing && role !== undefined) kind = "par";
   return newFrame(kind, path, span, host, {
     host,
     hostSite: site,
-    ...(kind !== "callback" && role !== undefined ? { role: role as CallbackRole } : {}),
+    ...(kind !== "callback" && role !== undefined ? { role } : {}),
   });
 }
 
@@ -1203,30 +1216,45 @@ function settleRecursion(entry: Entry): void {
   }
 }
 
+function isLambdaSchema(schema: unknown): boolean {
+  if (schema === undefined || schema === null) return false;
+  const name = z.lookupName(schema);
+  if (name === "lambda" || name === "procedure") return true;
+  let def: Record<string, unknown> | undefined;
+  try {
+    def = z.defOf(schema);
+  } catch {
+    return false;
+  }
+  if (def?.innerType !== undefined) return isLambdaSchema(def.innerType);
+  if (def?.type === "union" && Array.isArray(def.options)) {
+    return def.options.some(isLambdaSchema);
+  }
+  return false;
+}
+
 /** Which operand positions the host's contract declares as `z.lambda`: position → index in
- *  lambda order (the `callbackRoles` index), or `undefined` for a non-lambda position. The
+ *  lambda order (the render-role arm index), or `undefined` for a non-lambda position. The
  *  whole result is `undefined` when the contract does not say — no contract, or a tagless
- *  shape that carries declared `callbackRoles` but no lambda arm. */
-function lambdaPositions(entry: unknown): ((k: number) => number | undefined) | undefined {
-  const callable = entry as { contract?: { in?: unknown }; callbackRoles?: unknown } | undefined;
+ *  shape that resolves a render callback role but has no lambda arm. */
+function lambdaPositions(op: string, entry: unknown): ((k: number) => number | undefined) | undefined {
+  const callable = entry as { contract?: { in?: unknown } } | undefined;
   const shape = callable?.contract?.in;
   if (shape === undefined) return undefined;
-  let def: Record<string, unknown> | undefined;
+  let def: z.ZodDefView | undefined;
   try {
     def = z.defOf(shape);
   } catch {
     return undefined;
   }
-  let items: unknown[];
-  if (def?.type === "tuple" && Array.isArray(def.items)) items = def.items as unknown[];
+  let items: readonly unknown[];
+  if (def?.type === "tuple" && Array.isArray(def.items)) items = def.items;
   else if (def?.type === "array") items = [];
   else return undefined;
   const tail = def.type === "tuple" ? def.rest : def.element;
-  const isLambda = (schema: unknown): boolean =>
-    schema !== undefined && schema !== null && z.lookupName(schema) === "lambda";
-  const fixed = items.map(isLambda);
-  const restLambda = isLambda(tail);
-  if (!fixed.includes(true) && !restLambda && callable?.callbackRoles !== undefined) return undefined;
+  const fixed = items.map(isLambdaSchema);
+  const restLambda = isLambdaSchema(tail);
+  if (!fixed.includes(true) && !restLambda && resolveRenderCallbackRole(op, entry, 0) !== undefined) return undefined;
   return (k) => {
     if (k < fixed.length) return fixed[k] ? fixed.slice(0, k).filter(Boolean).length : undefined;
     return restLambda ? fixed.filter(Boolean).length + (k - fixed.length) : undefined;

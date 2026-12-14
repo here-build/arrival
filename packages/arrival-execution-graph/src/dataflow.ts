@@ -20,7 +20,7 @@
  * here.
  */
 
-import { parse, type SchemeValue } from "@here.build/arrival";
+import { parse, type SchemeValue, type SymbolProvenanceMeta } from "@here.build/arrival";
 import {
   buildWireframe,
   type Classifier,
@@ -59,6 +59,7 @@ import {
   type Vocabulary,
   type WireShape,
 } from "./plan.js";
+import { resolveRenderCallbackRole } from "./render-roles.js";
 
 export interface DataflowInput {
   /** The forms `buildPlan` walked — spans must agree. */
@@ -67,28 +68,71 @@ export interface DataflowInput {
   readonly vocabulary: Vocabulary;
 }
 
+const DESIGNATED_SOURCE_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "all-source",
+  sink: false,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
+const DESIGNATED_SINK_META: SymbolProvenanceMeta = {
+  effectful: true,
+  outputOrigin: "void",
+  sink: true,
+  callables: [],
+  parallelizing: false,
+  outOfTime: false,
+};
+
 interface VocabularyEntry {
-  readonly provenanceRole?: string;
-  readonly callbackRoles?: ReturnType<NonNullable<WireframeBuildOptions["callbackRolesOf"]>>;
+  readonly provenanceMeta?: SymbolProvenanceMeta;
+  readonly defineTemplateForm?: unknown;
 }
 
-/** The view is relative to the user's designation: declared `fan`/`loop` structure is kept for
- *  every op, a designated op is a `source` (or its declared `sink`), every other declared
- *  membrane role is demoted to a pipe. */
+/** The view is relative to the user's designation: declared `parallelizing` (`fan`) structure
+ *  is kept for every op, a designated op is a `source` (or its declared `sink`), every other
+ *  declared op is demoted to a pure pipe. Capability `symbol.define` templates that reach
+ *  designated symbols are marked port-bearing so callers in value `define`s stay on wireframe. */
 function wireframeOptions({ symbols, vocabulary }: DataflowInput): WireframeBuildOptions {
   const entry = (op: string) => vocabulary.get(op) as VocabularyEntry | undefined;
+  const reachingCache = new Map<string, boolean>();
+  const visiting = new Set<string>();
+  const reachesDesignated = (op: string): boolean => {
+    if (symbols.has(op)) return true;
+    const cached = reachingCache.get(op);
+    if (cached !== undefined) return cached;
+    if (visiting.has(op)) return false;
+    const tpl = entry(op)?.defineTemplateForm;
+    if (tpl === undefined) {
+      reachingCache.set(op, false);
+      return false;
+    }
+    visiting.add(op);
+    const hits = [...symbolsIn(tpl)].some((s) => reachesDesignated(s));
+    visiting.delete(op);
+    reachingCache.set(op, hits);
+    return hits;
+  };
   const classifier: Classifier = {
-    roleOf(op) {
-      const role = entry(op)?.provenanceRole;
-      if (role === "fan" || role === "loop") return role;
-      if (symbols.has(op)) return role === "sink" ? "sink" : "source";
+    metaOf(op) {
+      const meta = entry(op)?.provenanceMeta;
+      if (meta?.parallelizing) return meta;
+      if (symbols.has(op)) {
+        const isSink = meta !== undefined && (meta.sink || (meta.effectful && meta.outputOrigin === "void"));
+        return isSink ? DESIGNATED_SINK_META : DESIGNATED_SOURCE_META;
+      }
+      if (entry(op)?.defineTemplateForm !== undefined && reachesDesignated(op)) {
+        return meta ?? DESIGNATED_SOURCE_META;
+      }
       return undefined;
     },
   };
   return {
     classifier,
     isBaseName: (name) => vocabulary.has(name) || /^c[ad]+r$/.test(name),
-    callbackRolesOf: (op) => entry(op)?.callbackRoles,
+    defineFormOf: (op) => entry(op)?.defineTemplateForm as SchemeValue | undefined,
   };
 }
 
@@ -557,6 +601,7 @@ class Join {
     private readonly symbols: ReadonlySet<string>,
     private readonly wireForms: ReadonlyMap<string, unknown>,
     private readonly forms: readonly unknown[],
+    private readonly vocabulary: Vocabulary,
   ) {}
 
   run(): void {
@@ -605,10 +650,12 @@ class Join {
   }
 
   /** How a template-ref lands in the plan: an inlined call (or tail-recursion loop) that opens
-   *  the template, a collapsed recursive stub, or a recursion site of an enclosing loop. */
+   *  the template, a collapsed recursive stub, a designated capability `symbol.define` step,
+   *  or a recursion site of an enclosing loop. */
   private templateRef(ctx: Context, node: Extract<WireframeNode, { kind: "template-ref" }>) {
     const item = this.item(ctx, node);
     if (isFrame(item)) return item.recursive ? { stub: item } : { call: item };
+    if (item?.kind === "step") return { step: item };
     const loop = this.recurLoop(ctx, node.span);
     return loop ? { recur: loop } : {};
   }
@@ -637,6 +684,9 @@ class Join {
     }
     if (node.kind === "template-ref") return this.openTemplate(ctx, node);
     if (node.kind === "guard" && isFrame(item)) this.guardHops(item);
+    if ((node.kind === "source" || node.kind === "sink") && isFrame(item)) {
+      return this.openHostCallbacks(ctx, node, index, item);
+    }
     if (node.kind !== "fan") return [];
     if (!isFrame(item)) {
       return node.template ? this.unopened(node.template, `${node.op} ${node.span}`) : [];
@@ -705,6 +755,16 @@ class Join {
     return [{ graph: template.graph, path: `${at.call.key}▸`, owner: at.call }];
   }
 
+  /** True when the plan collapsed the callback frame into a single bare designated `#arg<k>` step. */
+  private isBareCallbackFrame(frame: PlanFrame): boolean {
+    return (
+      frame.children.length === 1 &&
+      frame.children[0]?.kind === "step" &&
+      frame.children[0].span.startsWith(`${frame.span}#arg`) &&
+      this.symbols.has(frame.children[0].symbol)
+    );
+  }
+
   /** A fan's callback: its lifted template, a named procedure's template, or a bare step. A
    *  callback that is not a lambda literal or a prelude name arrives on the fan's `fn` wire as a
    *  closure: a define's or a port's name, or a lambda (which opens its own interior). */
@@ -715,25 +775,72 @@ class Join {
     item: PlanFrame,
   ): Context[] {
     this.claimed.add(item.key);
-    const role = node.callbackRoles?.[0] ?? undefined;
+    const role = resolveRenderCallbackRole(node.op, this.vocabulary.get(node.op), 0);
+    if (this.isBareCallbackFrame(item)) {
+      this.bareCallback(item, role);
+      return [];
+    }
     if (node.template) return [{ graph: node.template, path: ctx.path, owner: item, ...(role ? { role } : {}) }];
     const fn = node.fnOp ?? this.fnRef(ctx, index);
     if (fn === undefined) return [];
     const template = this.program.templates.get(fn);
-    if (template) {
-      // The skeleton inlines a named callback under the host's prefix; read it off the plan.
-      const paths = [`${item.key}▸`, ctx.path];
-      const path =
-        paths.find((p) =>
-          template.graph.nodes.some((n) => {
-            const k = n.kind === "port" || n.kind === "recur" ? undefined : this.plan.byKey.get(p + n.span);
-            return k !== undefined && this.isAncestor(item, k.key);
-          }),
-        ) ?? paths[0]!;
-      return [{ graph: template.graph, path, owner: item, ...(role ? { role } : {}) }];
-    }
+    if (template) return this.openNamedCallback(ctx, item, template.graph, role);
     if (this.symbols.has(fn)) this.bareCallback(item, role);
     return [];
+  }
+
+  /** Open a named callback's template under its host frame (`par`, `loop`, or `callback`). */
+  private openNamedCallback(
+    ctx: Context,
+    owner: PlanFrame,
+    graph: WireframeGraph,
+    role: string | undefined,
+  ): Context[] {
+    // The skeleton inlines a named callback under the host's prefix; read it off the plan.
+    const paths = [`${owner.key}▸`, ctx.path];
+    const path =
+      paths.find((p) =>
+        graph.nodes.some((n) => {
+          const k = n.kind === "port" || n.kind === "recur" ? undefined : this.plan.byKey.get(p + n.span);
+          return k !== undefined && this.isAncestor(owner, k.key);
+        }),
+      ) ?? paths[0]!;
+    return [{ graph, path, owner, ...(role ? { role } : {}) }];
+  }
+
+  /** Open named/bare callbacks on a non-`parallelizing` HOF (`loop` or `callback` frame) whose
+   *  wireframe node is `source` / `sink`. Lambda-literal callbacks open via `openClosure`. */
+  private openHostCallbacks(
+    ctx: Context,
+    node: Extract<WireframeNode, { kind: "source" | "sink" }>,
+    index: number,
+    firstFrame: PlanFrame,
+  ): Context[] {
+    this.claimed.add(firstFrame.key);
+    const out: Context[] = [];
+    let cbIdx = 0;
+    for (const w of ctx.graph.wires) {
+      if (w.consumer.node !== index) continue;
+      const argIdx = operandIndex(w.consumer.slot, "arg");
+      if (argIdx === undefined || !this.isClosureWire(ctx, w)) continue;
+      const ref = this.liveRefs(w, false)[0];
+      const cbNode = ref?.kind === "node" ? ctx.graph.nodes.at(ref.node) : undefined;
+      if (cbNode?.kind !== "closure" || !cbNode.ref) {
+        cbIdx++;
+        continue;
+      }
+      const frame = cbIdx === 0 ? firstFrame : this.plan.byKey.get(`${ctx.path}${node.span}#${argIdx}`);
+      const roleIndex = cbIdx++;
+      if (!isFrame(frame)) continue;
+      this.claimed.add(frame.key);
+      const role = resolveRenderCallbackRole(node.op, this.vocabulary.get(node.op), roleIndex);
+      const fn = cbNode.ref.kind === "define" ? cbNode.ref.name : cbNode.ref.op;
+      const template = this.program.templates.get(fn);
+      if (this.isBareCallbackFrame(frame)) this.bareCallback(frame, role);
+      else if (template) out.push(...this.openNamedCallback(ctx, frame, template.graph, role));
+      else if (this.symbols.has(fn)) this.bareCallback(frame, role);
+    }
+    return out;
   }
 
   /** The name a fan's `fn` wire passes: the define or port a ref closure names. */
@@ -774,6 +881,9 @@ class Join {
   private paramPort(frame: PlanFrame, k: number): PlanPort {
     const param = frame.params.at(k);
     if (param !== undefined) return `in:${param}`;
+    if (frame.params.length === 0 && k === 0 && (frame.frame === "par" || this.isBareCallbackFrame(frame))) {
+      return `in:source${k}`;
+    }
     this.notes.add(`${frame.key} has no param for operand ${k}; its ingress is named source${k}`);
     return `in:source${k}`;
   }
@@ -802,11 +912,15 @@ class Join {
       }
       case "source":
       case "sink":
-      case "transparent":
       case "opaque": {
         if (!item) return undefined;
         const k = operandIndex(slot, "arg") ?? 0;
-        if (item.kind === "frame") return this.ingress(item, k);
+        if (item.kind === "frame") {
+          if (this.isClosureWire(ctx, wire)) return "elided";
+          const dataIndex = this.nonClosureOperandIndex(ctx, c, k);
+          if (dataIndex >= item.params.length && this.liveRefs(wire, false).length === 0) return "elided";
+          return this.ingress(item, dataIndex);
+        }
         return { to: { key: item.key, port: `in:${stepSlot(item, k)}` }, scope: this.outside(item.key), kind: "data" };
       }
       case "fan":
@@ -829,32 +943,41 @@ class Join {
 
   /** A guard/try: the protected body into its `out`; clause `k`'s test into the clause branch's
    *  `control`, its value into that branch's `out` inside arm `k` (a catch-all handler: the
-   *  on-raise branch's). */
+   *  on-raise branch's). When `guard/raise` & `guard/handler` were pruned (pure handler with no
+   *  designated steps), `selector*`/`arm*` wires are cleanly elided. */
   private guardTarget(
     guard: PlanFrame,
     slot: string,
-  ): { to: End; scope: PlanFrame; kind: PlanEdge["kind"] } | undefined {
+  ): { to: End; scope: PlanFrame; kind: PlanEdge["kind"] } | "elided" | undefined {
     if (slot === "body") return { to: { key: guard.key, port: "out" }, scope: guard, kind: "data" };
+    if (operandIndex(slot, "selector") === undefined && operandIndex(slot, "arm") === undefined) return undefined;
     const { raise, clauses } = this.guardParts(guard);
     const branch = clauses ?? raise;
-    if (!branch) return undefined;
+    if (!branch) return "elided";
     if (operandIndex(slot, "selector") !== undefined) {
       return { to: { key: branch.key, port: "control" }, scope: branch, kind: "control" };
     }
-    const k = operandIndex(slot, "arm");
-    if (k === undefined) return undefined;
+    const k = operandIndex(slot, "arm")!;
     const arm = branch.children[clauses ? k : 0];
     return { to: { key: branch.key, port: "out" }, scope: isFrame(arm) ? arm : branch, kind: "data" };
   }
 
-  /** Operand `k` of a call to a program procedure: the inlined call (or recursion stub), or —
-   *  for a tail recursion site — the next iteration of its loop. */
+  /** Operand `k` of a call to a program procedure: the inlined call (or recursion stub), a
+   *  designated capability `symbol.define` step, or — for a tail recursion site — the next
+   *  iteration of its loop. */
   private callTarget(
     ctx: Context,
     node: Extract<WireframeNode, { kind: "template-ref" }>,
     k: number,
   ): { to: End; scope: PlanFrame; kind: PlanEdge["kind"] } | undefined {
     const at = this.templateRef(ctx, node);
+    if (at.step) {
+      return {
+        to: { key: at.step.key, port: `in:${stepSlot(at.step, k)}` },
+        scope: this.outside(at.step.key),
+        kind: "data",
+      };
+    }
     const frame = at.call ?? at.stub;
     if (frame) return this.ingress(frame, k);
     if (!at.recur) return undefined;
@@ -876,6 +999,25 @@ class Join {
   /** The frame enclosing `key` — where free variables of a wire into it are looked up. */
   private outside(key: PlanKey): PlanFrame {
     return this.parent(key) ?? this.plan.root;
+  }
+
+  /** True when a wire's live refs point solely to `closure` node(s). */
+  private isClosureWire(ctx: Context, wire: Wire): boolean {
+    const refs = this.liveRefs(wire, false);
+    return refs.length > 0 && refs.every((r) => r.kind === "node" && ctx.graph.nodes.at(r.node)?.kind === "closure");
+  }
+
+  /** Data-operand index on a HOF `source`/`sink` node after skipping preceding closure operands. */
+  private nonClosureOperandIndex(ctx: Context, consumerNode: number, k: number): number {
+    const closureSlots = new Set<number>();
+    for (const w of ctx.graph.wires) {
+      if (w.consumer.node !== consumerNode) continue;
+      const idx = operandIndex(w.consumer.slot, "arg");
+      if (idx !== undefined && idx < k && this.isClosureWire(ctx, w)) {
+        closureSlots.add(idx);
+      }
+    }
+    return k - closureSlots.size;
   }
 
   /** Operand `k` into a frame's param port. */
@@ -1248,6 +1390,7 @@ class Join {
     }
     if (node.kind === "template-ref") {
       const at = this.templateRef(ctx, node);
+      if (at.step) return [{ key: at.step.key, port: "out" }];
       const frame = at.call ?? at.stub;
       if (frame) return [{ key: frame.key, port: "out" }];
       // A recursion site the skeleton made a tail `recur`: its value is the loop's result.
@@ -1437,7 +1580,7 @@ export async function attachDataflow(plan: Plan, input: DataflowInput): Promise<
       ],
     };
   }
-  const join = new Join(plan, program, input.symbols, await readWires(program), input.forms);
+  const join = new Join(plan, program, input.symbols, await readWires(program), input.forms, input.vocabulary);
   join.run();
   const edges = join.finish();
   const total = [...join.dropped.values()].reduce((a, b) => a + b, 0);

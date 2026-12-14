@@ -6,14 +6,15 @@
  * Two sources fill one model. The control skeleton (`build-plan.ts`) is a lexical walk —
  * order, guards, iteration discipline and tail-ness live nowhere else. The dataflow
  * (`dataflow.ts`) is arrival's prospective wireframe joined to the skeleton by span.
- * Frame kinds come from syntax and from arrival's declarations (host role + callback role,
- * PROVENANCE.md §3); where the declarations are silent the plan says so (`callback`) rather
- * than consult a table of names.
+ * Frame kinds come from syntax and from arrival's provenance metadata + local render roles;
+ * where the declarations are silent the plan says so (`callback`) rather than guess.
  *
  * The contract the plan, dataflow, progress and render-graph layers share: types, plus the
  * one parent accessor. Keys are opaque — structure is read from `parentOf` and `path`, never
  * from a key's spelling.
  */
+
+import type { CallbackRole } from "./render-roles.js";
 
 /** `${callPath}${span}`. `span` is `scopeId(form)` (`head@line:col`, or
  *  `head@source:line:col` for a sourced parse); `callPath` is `${callSiteSpan}▸` per enclosing
@@ -21,8 +22,8 @@
 
 export type PlanKey = string;
 
-/** Declared-role lookup for builtins and capability verbs: `runCtx.vocabulary`, whose values
- *  carry `.provenanceRole` and `.callbackRoles`. A `LexicalScope` does not see these. */
+/** Vocabulary lookup for builtins and capability verbs: `runCtx.vocabulary`, whose values
+ *  carry `.provenanceMeta`. A `LexicalScope` does not see these. */
 export type Vocabulary = ReadonlyMap<string, unknown>;
 
 /**
@@ -64,8 +65,8 @@ export interface PlanStep {
   readonly via?: "apply" | "callback" | "macro";
 }
 
-/** A host's declared callback role (arrival `CallbackRole`). */
-export type CallbackRole = "element-transformer" | "control" | "effect" | "accumulator";
+/** A host's resolved callback render role. */
+export type { CallbackRole } from "./render-roles.js";
 
 export interface PlanFrame {
   readonly kind: "frame";

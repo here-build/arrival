@@ -48,6 +48,7 @@ export interface SigmaCrossingRecord {
   readonly output?: unknown;
   readonly error?: unknown;
   readonly cached?: boolean;
+  readonly handled?: boolean;
 }
 
 function recordKeyOf(id: RecordId, op: string): string {
@@ -149,6 +150,7 @@ export class SigmaExecutionCapture {
       const existing = this.#records.get(key);
       if (record.seq > this.#seqCounter) this.#seqCounter = record.seq;
       const isRejected = payload.raised === true;
+      const handled = isRejected && this.sigma.isRaisedHandled(this.regionId, record.id);
       this.#records.set(key, {
         id: record.id,
         seq: existing?.seq ?? record.seq,
@@ -161,6 +163,7 @@ export class SigmaExecutionCapture {
         hasOutput: !isRejected,
         ...(isRejected ? { error: payload.value } : { output: payload.value }),
         ...(existing?.cached === true ? { cached: true } : {}),
+        ...(handled ? { handled: true } : {}),
       });
     }
     this.#revision.set(this.#revision.get() + 1);
@@ -217,21 +220,67 @@ interface IndexedPlanStep {
   readonly ancestors: readonly PlanFrame[];
 }
 
-function indexPlanSteps(root: PlanFrame): Map<string, IndexedPlanStep[]> {
+interface PlanStepIndex {
+  readonly bySpan: Map<string, IndexedPlanStep[]>;
+  readonly byNormalizedSpan: Map<string, IndexedPlanStep[]>;
+  readonly byCallbackHost: Map<string, IndexedPlanStep[]>;
+  readonly byNormalizedCallbackHost: Map<string, IndexedPlanStep[]>;
+  readonly bySymbol: Map<string, IndexedPlanStep[]>;
+}
+
+const SPAN_WITH_SOURCE_RE = /^([^@]+)@.+:(\d+:\d+(?:#.*)?)$/;
+const LINE_COL_SUFFIX_RE = /^(.+):\d+:\d+$/;
+const ARG_SUFFIX_RE = /#arg\d+$/;
+
+function stripSourcePrefix(span: string): string {
+  const match = SPAN_WITH_SOURCE_RE.exec(span);
+  return match ? `${match[1]}@${match[2]}` : span;
+}
+
+function stripArgSuffix(span: string): string {
+  return span.replace(ARG_SUFFIX_RE, "");
+}
+
+function capDefineName(site: string): string | undefined {
+  const at = site.indexOf("@");
+  if (at === -1) return undefined;
+  const afterAt = site.slice(at + 1);
+  const hash = afterAt.lastIndexOf("#");
+  if (hash === -1) return undefined;
+  return LINE_COL_SUFFIX_RE.exec(afterAt.slice(hash + 1))?.[1];
+}
+
+function pushIndexed(map: Map<string, IndexedPlanStep[]>, key: string, entry: IndexedPlanStep): void {
+  const list = map.get(key) ?? [];
+  list.push(entry);
+  map.set(key, list);
+}
+
+function indexPlanSteps(root: PlanFrame): PlanStepIndex {
   const bySpan = new Map<string, IndexedPlanStep[]>();
+  const byNormalizedSpan = new Map<string, IndexedPlanStep[]>();
+  const byCallbackHost = new Map<string, IndexedPlanStep[]>();
+  const byNormalizedCallbackHost = new Map<string, IndexedPlanStep[]>();
+  const bySymbol = new Map<string, IndexedPlanStep[]>();
   const walk = (frame: PlanFrame, ancestors: readonly PlanFrame[]): void => {
     for (const child of frame.children) {
       if (child.kind === "step") {
-        const list = bySpan.get(child.span) ?? [];
-        list.push({ step: child, ancestors });
-        bySpan.set(child.span, list);
+        const entry: IndexedPlanStep = { step: child, ancestors };
+        pushIndexed(bySpan, child.span, entry);
+        pushIndexed(byNormalizedSpan, stripSourcePrefix(child.span), entry);
+        if (child.via === "callback" || ARG_SUFFIX_RE.test(child.span)) {
+          const hostSpan = stripArgSuffix(child.span);
+          pushIndexed(byCallbackHost, `${hostSpan}\0${child.symbol}`, entry);
+          pushIndexed(byNormalizedCallbackHost, `${stripSourcePrefix(hostSpan)}\0${child.symbol}`, entry);
+        }
+        pushIndexed(bySymbol, child.symbol, entry);
       } else {
         walk(child, [...ancestors, child]);
       }
     }
   };
   walk(root, []);
-  return bySpan;
+  return { bySpan, byNormalizedSpan, byCallbackHost, byNormalizedCallbackHost, bySymbol };
 }
 
 function isAbortLike(error: unknown, signal: AbortSignal | undefined): boolean {
@@ -293,7 +342,7 @@ export class SigmaProgressProjector implements ProgressLike {
 
   readonly #signal: AbortSignal | undefined;
   readonly #designated: ReadonlySet<string>;
-  readonly #stepsBySpan: Map<string, IndexedPlanStep[]>;
+  readonly #stepIndex: PlanStepIndex;
   readonly #recordByStep = new WeakMap<StepInstanceLike, SigmaCrossingRecord>();
 
   constructor(plan: Plan, capture: SigmaExecutionCapture, options: SigmaProgressOptions = {}) {
@@ -310,13 +359,12 @@ export class SigmaProgressProjector implements ProgressLike {
     };
     collect(plan.root);
     this.#designated = symbols;
-    this.#stepsBySpan = indexPlanSteps(plan.root);
+    this.#stepIndex = indexPlanSteps(plan.root);
     this.update();
   }
 
   settle(outcome: RunOutcome): this {
-    this.outcome = outcome;
-    return this;
+    return this.update(outcome);
   }
 
   update(outcome?: RunOutcome): this {
@@ -400,12 +448,58 @@ export class SigmaProgressProjector implements ProgressLike {
     const pickIndexedStep = (candidates: readonly IndexedPlanStep[], rec: SigmaCrossingRecord): IndexedPlanStep => {
       if (candidates.length === 1) return candidates[0]!;
       if (rec.rootSite !== undefined) {
-        const rootMatch = candidates.find((c) => c.ancestors.some((a) => a.span === rec.rootSite));
+        const rootMatch = candidates.find(
+          (c) => c.step.span === rec.rootSite || c.ancestors.some((a) => a.span === rec.rootSite),
+        );
         if (rootMatch !== undefined) return rootMatch;
+        const normRoot = stripSourcePrefix(rec.rootSite);
+        const normMatch = candidates.find(
+          (c) =>
+            stripSourcePrefix(c.step.span) === normRoot ||
+            c.ancestors.some((a) => stripSourcePrefix(a.span) === normRoot),
+        );
+        if (normMatch !== undefined) return normMatch;
       }
       const idx = spanCursor.get(rec.site ?? rec.op) ?? 0;
       spanCursor.set(rec.site ?? rec.op, idx + 1);
       return candidates[idx % candidates.length]!;
+    };
+
+    const findCandidates = (rec: SigmaCrossingRecord): readonly IndexedPlanStep[] | undefined => {
+      if (rec.site !== undefined) {
+        const exact = this.#stepIndex.bySpan.get(rec.site);
+        if (exact !== undefined && exact.length > 0) return exact;
+
+        const defineName = capDefineName(rec.site);
+        if (defineName !== undefined) {
+          if (rec.rootSite !== undefined) {
+            const byRoot =
+              this.#stepIndex.bySpan.get(rec.rootSite) ??
+              this.#stepIndex.byNormalizedSpan.get(stripSourcePrefix(rec.rootSite));
+            if (byRoot !== undefined && byRoot.length > 0) return byRoot;
+          }
+          const byDefineSymbol = this.#stepIndex.bySymbol.get(defineName);
+          if (byDefineSymbol !== undefined && byDefineSymbol.length > 0) return byDefineSymbol;
+        }
+
+        const normalized = this.#stepIndex.byNormalizedSpan.get(stripSourcePrefix(rec.site));
+        if (normalized !== undefined && normalized.length > 0) return normalized;
+
+        const cbHost = this.#stepIndex.byCallbackHost.get(`${rec.site}\0${rec.op}`);
+        if (cbHost !== undefined && cbHost.length > 0) return cbHost;
+
+        const normCbHost = this.#stepIndex.byNormalizedCallbackHost.get(`${stripSourcePrefix(rec.site)}\0${rec.op}`);
+        if (normCbHost !== undefined && normCbHost.length > 0) return normCbHost;
+      }
+
+      if (rec.rootSite !== undefined) {
+        const byRoot =
+          this.#stepIndex.bySpan.get(rec.rootSite) ??
+          this.#stepIndex.byNormalizedSpan.get(stripSourcePrefix(rec.rootSite));
+        if (byRoot !== undefined && byRoot.length > 0) return byRoot;
+      }
+
+      return undefined;
     };
 
     const resolveBodyFor = (
@@ -484,7 +578,7 @@ export class SigmaProgressProjector implements ProgressLike {
 
     for (const rec of this.capture.records()) {
       this.counters.invocations++;
-      const candidates = rec.site === undefined ? undefined : this.#stepsBySpan.get(rec.site);
+      const candidates = findCandidates(rec);
       if (candidates !== undefined && candidates.length > 0) {
         const picked = pickIndexedStep(candidates, rec);
         const body = resolveBodyFor(picked.ancestors, picked.step, rec);
@@ -536,6 +630,22 @@ export class SigmaProgressProjector implements ProgressLike {
     return "resolved";
   }
 
+  #allRejectedHandledInFrame(frame: FrameInstanceLike): boolean {
+    for (const body of frame.bodies) {
+      for (const item of body.items) {
+        if (item.kind === "step") {
+          const rec = this.#recordByStep.get(item);
+          if (rec !== undefined && this.#effectiveRecord(rec) === "rejected" && rec.handled !== true) {
+            return false;
+          }
+        } else if (!this.#allRejectedHandledInFrame(item)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   stateOf(x: InstanceLike | BodyLike): LiveState {
     if (!("kind" in x)) {
       const owner = x.owner;
@@ -562,10 +672,19 @@ export class SigmaProgressProjector implements ProgressLike {
       return "skipped";
     }
     if (x.bodies.length === 0) return this.isSettled(x) ? "resolved" : "pending";
-    return foldStates(
+    const folded = foldStates(
       x.bodies.map((b) => this.stateOf(b)),
       this.isSettled(x),
     );
+    if (
+      folded === "rejected" &&
+      x.frame === "seq" &&
+      (x.plan.label === "guard" || x.plan.label === "try") &&
+      (this.outcome === "resolved" || this.#allRejectedHandledInFrame(x))
+    ) {
+      return "resolved";
+    }
+    return folded;
   }
 
   isSettled(x: BodyLike | FrameInstanceLike): boolean {

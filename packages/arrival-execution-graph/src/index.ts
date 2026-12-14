@@ -30,4 +30,5 @@ export {
   type SigmaProgressOptions,
 } from "./sigma-progress.js";
 export { type RenderGraphOptions, retainedSpans, toRenderGraph } from "./render-graph.js";
+export { type CallbackRole, EXECUTION_GRAPH_ROLE_KEY, executionGraphCallbackRoles } from "./render-roles.js";
 export type { PathStep, Plan, Vocabulary, WireShape } from "./plan.js";
