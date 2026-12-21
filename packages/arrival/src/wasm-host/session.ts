@@ -135,6 +135,9 @@ export interface CrossingLifecycleEventLite {
 export interface ExecOptions {
   readonly stepBudget?: number;
   readonly maxSteps?: number;
+  readonly sliceSteps?: number;
+  readonly budgetMs?: number;
+  readonly signal?: AbortSignal;
   readonly provArmed?: boolean;
   readonly strict?: boolean;
   readonly perFormResults?: boolean;
@@ -214,6 +217,10 @@ interface StepOutcomeYieldReadField {
   readonly key: string;
 }
 
+interface StepOutcomeYieldTimeSlice {
+  readonly kind: "yieldTimeSlice";
+}
+
 interface StepOutcomeError {
   readonly kind: "error";
   readonly error: {
@@ -231,6 +238,7 @@ type StepOutcome =
   | StepOutcomeYieldHostCall
   | StepOutcomeYieldHostProcCall
   | StepOutcomeYieldReadField
+  | StepOutcomeYieldTimeSlice
   | StepOutcomeError;
 
 interface ResumeStepOutcomeDone {
@@ -1852,6 +1860,137 @@ function parseErrorCodeAndMessage(err: unknown): { code: string; message: string
   return { code: "E-HOST-ERROR", message: String(err) };
 }
 
+const DEFAULT_SLICE_STEPS = 25_000;
+const FINALLY_GRACE_MS = 250;
+const MACRO_YIELD_INTERVAL_MS = 5;
+
+interface BoundHit {
+  readonly code: "E-ABORTED" | "E-BUDGET-EXCEEDED";
+  readonly message: string;
+  readonly error: unknown;
+}
+
+class ExecBoundRejected {
+  constructor(readonly hit: BoundHit) {}
+}
+
+function abortReasonOf(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("aborted", "AbortError");
+}
+
+function budgetExceededOf(budgetMs: number): BudgetExceededError {
+  return new BudgetExceededError(`execution budget exceeded (${budgetMs}ms)`);
+}
+
+function raceExecBound<T>(
+  value: PromiseLike<T> | T,
+  signal: AbortSignal | undefined,
+  deadline: number | undefined,
+  budgetMs: number | undefined,
+  unwinding: boolean,
+): Promise<T> {
+  if (signal === undefined && deadline === undefined) {
+    return Promise.resolve(value);
+  }
+  if (!unwinding && signal?.aborted) {
+    void Promise.resolve(value).catch(() => {});
+    return Promise.reject(
+      new ExecBoundRejected({ code: "E-ABORTED", message: "aborted", error: abortReasonOf(signal) }),
+    );
+  }
+  const remainingMs = deadline === undefined ? undefined : deadline - performance.now();
+  if (remainingMs !== undefined && remainingMs <= 0) {
+    void Promise.resolve(value).catch(() => {});
+    return Promise.reject(
+      new ExecBoundRejected({
+        code: "E-BUDGET-EXCEEDED",
+        message: `execution budget exceeded (${budgetMs}ms)`,
+        error: budgetExceededOf(budgetMs ?? 0),
+      }),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (!unwinding && signal !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const onAbort = (): void => {
+      if (settled || signal === undefined) return;
+      settled = true;
+      cleanup();
+      reject(new ExecBoundRejected({ code: "E-ABORTED", message: "aborted", error: abortReasonOf(signal) }));
+    };
+    if (!unwinding && signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (remainingMs !== undefined) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new ExecBoundRejected({
+            code: "E-BUDGET-EXCEEDED",
+            message: `execution budget exceeded (${budgetMs}ms)`,
+            error: budgetExceededOf(budgetMs ?? 0),
+          }),
+        );
+      }, remainingMs);
+    }
+    Promise.resolve(value).then(
+      (v) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(v);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function splitExecWireOpts(opts: ExecOptions): {
+  readonly wireOpts: Record<string, unknown>;
+  readonly onCrossing: ExecOptions["onCrossing"];
+  readonly signal: AbortSignal | undefined;
+  readonly budgetMs: number | undefined;
+} {
+  const { onCrossing, signal, budgetMs, sliceSteps, ...rest } = opts;
+  const wireOpts: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rest)) {
+    if (v !== undefined) wireOpts[k] = v;
+  }
+  const effectiveSlice =
+    sliceSteps !== undefined ? sliceSteps : signal !== undefined || budgetMs !== undefined ? DEFAULT_SLICE_STEPS : undefined;
+  if (effectiveSlice !== undefined) {
+    wireOpts.sliceSteps = effectiveSlice;
+  }
+  return { wireOpts, onCrossing, signal, budgetMs };
+}
+
+function checkPreflightBound(signal: AbortSignal | undefined, budgetMs: number | undefined): number | undefined {
+  if (signal?.aborted) {
+    throw abortReasonOf(signal);
+  }
+  if (budgetMs === undefined) return undefined;
+  if (budgetMs <= 0) {
+    throw budgetExceededOf(budgetMs);
+  }
+  return performance.now() + budgetMs;
+}
+
 /**
  * High-level TypeScript session host wrapping `WasmEngineSession`, `HostSlab`,
  * TS `EnvCapability[]` adapters, and `ValueExtension` registries.
@@ -1960,17 +2099,88 @@ export class RustExecSession {
     initialOutcome: StepOutcome,
     sourceCode?: string,
     onCrossingOpt?: (event: CrossingLifecycleEventLite) => void,
+    signal?: AbortSignal,
+    deadline?: number,
+    budgetMs?: number,
   ): Promise<unknown[]> {
     let outcome = initialOutcome;
     let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
     const onCrossing = onCrossingOpt ?? this.onCrossing;
     const hasObserver = onCrossing !== undefined;
+    let lastMacroYield = performance.now();
+    let unwinding = false;
+    let finallyDeadline: number | undefined;
+    let terminalBound: BoundHit | undefined;
+
+    const checkBound = (): BoundHit | null => {
+      if (!unwinding) {
+        if (signal?.aborted) {
+          return { code: "E-ABORTED", message: "aborted", error: abortReasonOf(signal) };
+        }
+        if (deadline !== undefined && performance.now() > deadline) {
+          return {
+            code: "E-BUDGET-EXCEEDED",
+            message: `execution budget exceeded (${budgetMs}ms)`,
+            error: budgetExceededOf(budgetMs ?? 0),
+          };
+        }
+        return null;
+      }
+      if (finallyDeadline !== undefined && performance.now() > finallyDeadline) {
+        return terminalBound ?? { code: "E-ABORTED", message: "aborted", error: new DOMException("aborted", "AbortError") };
+      }
+      return null;
+    };
+
+    const triggerBound = (hit: BoundHit): boolean => {
+      if (!unwinding) {
+        unwinding = true;
+        terminalBound = hit;
+        finallyDeadline = performance.now() + FINALLY_GRACE_MS;
+        outcome = this.wasmSession.abortActive(hit.code, hit.message, true) as StepOutcome;
+        return false;
+      }
+      this.wasmSession.abortActive(
+        terminalBound?.code ?? hit.code,
+        terminalBound?.message ?? hit.message,
+        false,
+      );
+      return true;
+    };
 
     while (
       outcome.kind === "yieldHostCall" ||
       outcome.kind === "yieldHostProcCall" ||
-      outcome.kind === "yieldReadField"
+      outcome.kind === "yieldReadField" ||
+      outcome.kind === "yieldTimeSlice"
     ) {
+      if (outcome.kind === "yieldTimeSlice") {
+        const hit = checkBound();
+        if (hit !== null) {
+          if (triggerBound(hit)) {
+            throw terminalBound!.error;
+          }
+          continue;
+        }
+        const now = performance.now();
+        if (now - lastMacroYield >= MACRO_YIELD_INTERVAL_MS) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          lastMacroYield = performance.now();
+        } else {
+          await Promise.resolve();
+        }
+        const postYieldHit = checkBound();
+        if (postYieldHit !== null) {
+          if (triggerBound(postYieldHit)) {
+            throw terminalBound!.error;
+          }
+          continue;
+        }
+        outcome = this.wasmSession.continueSlice() as StepOutcome;
+        continue;
+      }
+
+      const activeDeadline = unwinding ? finallyDeadline : deadline;
       if (outcome.kind === "yieldHostCall") {
         const fnEntry = this.hostFns.get(outcome.hostFnId);
         if (!fnEntry) {
@@ -1996,9 +2206,30 @@ export class RustExecSession {
             : outcome.args.map((arg) =>
                 decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
               );
-          const rawResult = await fnEntry.invoke(decodedArgs);
+          const rawResult = await raceExecBound(
+            fnEntry.invoke(decodedArgs),
+            signal,
+            activeDeadline,
+            budgetMs,
+            unwinding,
+          );
           encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
         } catch (error) {
+          if (error instanceof ExecBoundRejected) {
+            if (hasObserver) {
+              onCrossing({
+                kind: "reject",
+                op: fnEntry.name,
+                capName: fnEntry.capName,
+                hostFnId: fnEntry.hostFnId,
+                durationMs: performance.now() - t0,
+              });
+            }
+            if (triggerBound(error.hit)) {
+              throw terminalBound!.error;
+            }
+            continue;
+          }
           if (hasObserver) {
             onCrossing({
               kind: "reject",
@@ -2039,9 +2270,21 @@ export class RustExecSession {
             const decodedArgs = args.map((arg) =>
               decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
             );
-            rawResult = await (fn as (...a: unknown[]) => unknown)(...decodedArgs);
+            rawResult = await raceExecBound(
+              (fn as (...a: unknown[]) => unknown)(...decodedArgs),
+              signal,
+              activeDeadline,
+              budgetMs,
+              unwinding,
+            );
           } else if (this.invokeRemoteHostProc) {
-            rawResult = await this.invokeRemoteHostProc(realmId, handleId, args);
+            rawResult = await raceExecBound(
+              this.invokeRemoteHostProc(realmId, handleId, args),
+              signal,
+              activeDeadline,
+              budgetMs,
+              unwinding,
+            );
           } else {
             throw new Error(
               `Cross-realm HostProc call for realmId=${realmId}, handleId=${handleId} has no invokeRemoteHostProc handler`,
@@ -2050,6 +2293,12 @@ export class RustExecSession {
           const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true, this);
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
+          if (error instanceof ExecBoundRejected) {
+            if (triggerBound(error.hit)) {
+              throw terminalBound!.error;
+            }
+            continue;
+          }
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
           if (errCode === "E-HOST-ERROR") {
             lastHostError = { error, message };
@@ -2063,7 +2312,13 @@ export class RustExecSession {
           if (handle.realmId === this.slab.realmId) {
             fieldValue = this.slab.readField(handle.handleId, key);
           } else if (this.readRemoteField) {
-            fieldValue = await this.readRemoteField(handle.realmId, handle.handleId, key);
+            fieldValue = await raceExecBound(
+              this.readRemoteField(handle.realmId, handle.handleId, key),
+              signal,
+              activeDeadline,
+              budgetMs,
+              unwinding,
+            );
           } else {
             throw new Error(
               `Cross-realm field read for realmId=${handle.realmId}, handleId=${handle.handleId}, key=${key} has no readRemoteField handler`,
@@ -2072,6 +2327,12 @@ export class RustExecSession {
           const encoded = encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
+          if (error instanceof ExecBoundRejected) {
+            if (triggerBound(error.hit)) {
+              throw terminalBound!.error;
+            }
+            continue;
+          }
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
           if (errCode === "E-HOST-ERROR") {
             lastHostError = { error, message };
@@ -2079,6 +2340,10 @@ export class RustExecSession {
           outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
         }
       }
+    }
+
+    if (terminalBound !== undefined) {
+      throw terminalBound.error;
     }
 
     if (outcome.kind === "error") {
@@ -2096,25 +2361,19 @@ export class RustExecSession {
 
   private async runTrampoline(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
     this.assertAlive();
-    const { onCrossing, ...rest } = opts;
-    const wireOpts: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rest)) {
-      if (v !== undefined) wireOpts[k] = v;
-    }
+    const { wireOpts, onCrossing, signal, budgetMs } = splitExecWireOpts(opts);
+    const deadline = checkPreflightBound(signal, budgetMs);
     const outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
-    return this.driveOutcome(outcome, code, onCrossing);
+    return this.driveOutcome(outcome, code, onCrossing, signal, deadline, budgetMs);
   }
 
   /** Evaluate Scheme source directly inside the session's active turn frame (standalone or re-entrant inside a suspended host call) so top-level defines and macros spill into the caller. */
   async execInFrame(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
     this.assertAlive();
-    const { onCrossing, ...rest } = opts;
-    const wireOpts: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rest)) {
-      if (v !== undefined) wireOpts[k] = v;
-    }
+    const { wireOpts, onCrossing, signal, budgetMs } = splitExecWireOpts(opts);
+    const deadline = checkPreflightBound(signal, budgetMs);
     const outcome = this.wasmSession.startExecInFrame(code, wireOpts) as StepOutcome;
-    const rawValues = await this.driveOutcome(outcome, code, onCrossing);
+    const rawValues = await this.driveOutcome(outcome, code, onCrossing, signal, deadline, budgetMs);
     return rawValues.map((v) =>
       decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
     );

@@ -866,13 +866,13 @@ fn pinned_counterexamples_partition_losslessly_and_never_panic() {
     }
 }
 
-// ── Differential harvest check from packages/arrival/src/reader/__tests__/polyglot/ ──
+// ── Differential harvest check from crates/arrival-core/tests/reader_polyglot.rs ──
 
 #[test]
 fn polyglot_harvested_inputs_partition_losslessly_without_panic() {
-    let polyglot_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/arrival/src/reader/__tests__/polyglot");
-    let entries = fs::read_dir(&polyglot_dir).expect("polyglot dir should exist");
+    let polyglot_file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../arrival-core/tests/reader_polyglot.rs");
+    let text = fs::read_to_string(&polyglot_file).expect("reader_polyglot.rs should exist");
     let mut count = 0usize;
     let lex_opts = LexOptions {
         attach_trivia: true,
@@ -884,23 +884,16 @@ fn polyglot_harvested_inputs_partition_losslessly_without_panic() {
         ..Default::default()
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.ends_with(".test.ts") || name.ends_with(".spec.ts")) {
-            continue;
-        }
-        let text = fs::read_to_string(&path).unwrap();
-        let mut search = text.as_str();
-        while let Some(idx) = search.find("input:") {
-            let after = search[idx + 6..].trim_start();
-            search = &search[idx + 6..];
-            let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-                continue;
-            };
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
             let mut literal = String::new();
             let mut escaped = false;
-            for ch in after[1..].chars() {
+            while i < bytes.len() {
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
                 if escaped {
                     literal.push(match ch {
                         'n' => '\n',
@@ -911,17 +904,21 @@ fn polyglot_harvested_inputs_partition_losslessly_without_panic() {
                     escaped = false;
                 } else if ch == '\\' {
                     escaped = true;
-                } else if ch == quote {
+                } else if ch == '"' {
                     break;
                 } else {
                     literal.push(ch);
                 }
             }
-            let lex = lex_scheme(&literal, &lex_opts);
-            let rebuilt: String = lex.tokens.iter().map(|t| t.raw.as_str()).collect();
-            assert_eq!(rebuilt, literal, "lossless partition failed in {name} for {literal:?}");
-            let _ = parse_syntax(&literal, &parse_opts);
-            count += 1;
+            if literal.contains('(') || literal.contains('[') || literal.contains('{') {
+                let lex = lex_scheme(&literal, &lex_opts);
+                let rebuilt: String = lex.tokens.iter().map(|t| t.raw.as_str()).collect();
+                assert_eq!(rebuilt, literal, "lossless partition failed for {literal:?}");
+                let _ = parse_syntax(&literal, &parse_opts);
+                count += 1;
+            }
+        } else {
+            i += 1;
         }
     }
     assert!(count > 40, "expected >40 harvested polyglot inputs, got {count}");

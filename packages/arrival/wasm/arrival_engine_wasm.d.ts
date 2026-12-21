@@ -8,6 +8,12 @@ export class WasmEngineSession {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Abort the active trampoline with an uncatchable `E-BUDGET-EXCEEDED` / `E-ABORTED` error.
+     * When `run_finally` is true, `finally` blocks still unwind (bypassing `catch`/`guard`);
+     * when false, the active frame is discarded immediately and live state is restored.
+     */
+    abortActive(code: string, message: string, run_finally: boolean): any;
+    /**
      * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
      * and continue the active `resumeExec` session.
      */
@@ -17,6 +23,10 @@ export class WasmEngineSession {
      * the active `resumeExec` session.
      */
     commitResumeLiveError(code: string, message: string): any;
+    /**
+     * Continue stepping an active trampoline after a `yieldTimeSlice` outcome.
+     */
+    continueSlice(): any;
     /**
      * Release `SessionSlab`, mark active regions disposed, and close the session.
      */
@@ -189,8 +199,10 @@ export interface InitOutput {
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
+    readonly wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
     readonly wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmenginesession_continueSlice: (a: number) => [number, number, number];
     readonly wasmenginesession_dispose: (a: number) => void;
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
     readonly wasmenginesession_hermeticApplyWire: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];

@@ -15,6 +15,34 @@ export class WasmEngineSession {
         wasm.__wbg_wasmenginesession_free(ptr, 0);
     }
     /**
+     * Abort the active trampoline with an uncatchable `E-BUDGET-EXCEEDED` / `E-ABORTED` error.
+     * When `run_finally` is true, `finally` blocks still unwind (bypassing `catch`/`guard`);
+     * when false, the active frame is discarded immediately and live state is restored.
+     * @param {string} code
+     * @param {string} message
+     * @param {boolean} run_finally
+     * @returns {any}
+     */
+    abortActive(code, message, run_finally) {
+        const val3 = +run_finally;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmenginesession_abortActive(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
      * and continue the active `resumeExec` session.
      * @param {any} value_json
@@ -50,6 +78,17 @@ export class WasmEngineSession {
             throw e;
         }
         const ret = wasm.wasmenginesession_commitResumeLiveError(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Continue stepping an active trampoline after a `yieldTimeSlice` outcome.
+     * @returns {any}
+     */
+    continueSlice() {
+        const ret = wasm.wasmenginesession_continueSlice(this.__wbg_ptr);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

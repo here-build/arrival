@@ -560,7 +560,7 @@ async function acquireRustSession(
   const { RustExecSession } = await import("../wasm-host/session.js");
   const baseScope = options.scope ?? LexicalScope.fresh();
   const runCtxOwned = options.runCtx === undefined;
-  const runCtx = options.runCtx ?? new RunContext({ strict: options.strict ?? false });
+  const runCtx = options.runCtx ?? new RunContext({ strict: options.strict ?? false, signal: options.signal });
   const session = await RustExecSession.create({
     capabilities: options.capabilities,
     config: options.config,
@@ -606,10 +606,14 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
   if (canUseRustExecState(code, options)) {
     validateBeforeRustExec(code, options, "execState");
     const { session, baseScope, runCtx, runCtxOwned } = await acquireRustSession(options);
+    const callBound = armCall(runCtx, options.signal, options.budgetMs);
+    const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
     let succeeded = false;
     try {
       const rawValues = await session.execState(code, {
         ...(options.strict === undefined ? {} : { strict: options.strict }),
+        ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
+        ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
         perFormResults: true,
         boxedResults: true,
       });
@@ -619,7 +623,11 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
         scope: baseScope,
         runCtx,
       };
+    } catch (error) {
+      callBound.fail();
+      throw error;
     } finally {
+      callBound.release();
       if (!succeeded && runCtxOwned) await disposeRunContext(runCtx);
     }
   }
@@ -934,8 +942,6 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): cod
     options.display === undefined &&
     options.silent === undefined &&
     options.eagerStamps === undefined &&
-    options.signal === undefined &&
-    options.budgetMs === undefined &&
     (extendedMode
       ? !hasRustIncompatibleCapability(options.capabilities)
       : options.scope === undefined &&
@@ -1042,18 +1048,29 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
   }
   if (canUseRustEngine(code, options)) {
     validateBeforeRustExec(code, options, "exec");
+    if (options.scope === undefined && options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("aborted", "AbortError");
+    }
     if (options.scope !== undefined) {
       const { session, runCtx, runCtxOwned } = await acquireRustSession(options);
+      const callBound = armCall(runCtx, options.signal, options.budgetMs);
+      const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
       let succeeded = false;
       try {
         const values = await session.exec(code, {
           ...(options.strict === undefined ? {} : { strict: options.strict }),
+          ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
+          ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
           perFormResults: true,
         });
         const out = applyOutputContract(values, options.output);
         succeeded = true;
         return out;
+      } catch (error) {
+        callBound.fail();
+        throw error;
       } finally {
+        callBound.release();
         if (!succeeded && runCtxOwned) await disposeRunContext(runCtx);
       }
     }
@@ -1065,6 +1082,8 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
     try {
       const values = await session.exec(code, {
         ...(options.strict === undefined ? {} : { strict: options.strict }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
         perFormResults: true,
       });
       return applyOutputContract(values, options.output);

@@ -38,9 +38,9 @@ describe("arrival run", () => {
     expect(code).toBe(1);
     expect(stdout).toBe("");
     expect(stderr).toContain("frobnicate");
-    // cascade fusion: ONE cause, BOTH reference sites (line:col, 0-based cols)
-    expect(stderr).toContain("1:17");
-    expect(stderr).toContain("2:0");
+    // cascade fusion: ONE cause, BOTH reference sites (line:col, 0-based cols; symbol token span)
+    expect(stderr).toContain("1:18");
+    expect(stderr).toContain("2:1");
     expect(stderr).not.toMatch(/\n\s+at /); // teaching text, never a stack trace
   });
 

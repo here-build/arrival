@@ -1180,8 +1180,31 @@ impl Evaluator {
         }
     }
 
+    /// Schedule an uncatchable host error (`BudgetExceeded` / `Aborted`) on the active
+    /// trampoline so `try`/`catch`, `guard`, and `with-exception-handler` are bypassed
+    /// while `finally` blocks still unwind cleanly.
+    pub fn raise_uncatchable(&mut self, err: ArrivalError) {
+        self.control = Control::Raise(RaisedValue::Host(err));
+    }
+
     /// Run the flat stackless trampoline until completion, error, host yield, or step budget.
     pub fn step_until_yield(&mut self, max_steps: Option<u64>) -> StepOutcome {
+        self.step_loop(max_steps, None)
+            .expect("step_loop without slice_steps never returns None")
+    }
+
+    /// Run the flat stackless trampoline for at most `slice_steps` steps. Returns `None`
+    /// when the slice expires with the trampoline still active so the host can check
+    /// wall-clock budgets / `AbortSignal` and resume via another call to `step_slice`.
+    pub fn step_slice(&mut self, slice_steps: u64, max_steps: Option<u64>) -> Option<StepOutcome> {
+        self.step_loop(max_steps, Some(slice_steps))
+    }
+
+    fn step_loop(
+        &mut self,
+        max_steps: Option<u64>,
+        slice_steps: Option<u64>,
+    ) -> Option<StepOutcome> {
         let mut local_steps: u64 = 0;
         let mut ctrl = std::mem::replace(
             &mut self.control,
@@ -1192,7 +1215,7 @@ impl Evaluator {
         loop {
             if let Control::Idle(outcome) = ctrl {
                 self.control = Control::Idle(outcome.clone());
-                return outcome;
+                return Some(outcome);
             }
 
             if let Some(limit) = max_steps
@@ -1202,7 +1225,7 @@ impl Evaluator {
                     "step limit exceeded ({limit} steps in this slice)"
                 ));
                 self.control = Control::Idle(StepOutcome::Err(err.clone()));
-                return StepOutcome::Err(err);
+                return Some(StepOutcome::Err(err));
             }
             if let Some(total_limit) = total_budget
                 && self.total_steps >= total_limit
@@ -1211,7 +1234,13 @@ impl Evaluator {
                     "total execution budget exceeded ({total_limit} steps)"
                 ));
                 self.control = Control::Idle(StepOutcome::Err(err.clone()));
-                return StepOutcome::Err(err);
+                return Some(StepOutcome::Err(err));
+            }
+            if let Some(slice) = slice_steps
+                && local_steps >= slice
+            {
+                self.control = ctrl;
+                return None;
             }
 
             local_steps = local_steps.saturating_add(1);
@@ -1228,7 +1257,7 @@ impl Evaluator {
                 Control::Raise(raised) => self.step_raise(raised),
                 Control::Idle(outcome) => {
                     self.control = Control::Idle(outcome.clone());
-                    return outcome;
+                    return Some(outcome);
                 }
             };
         }
@@ -3697,10 +3726,15 @@ impl Evaluator {
     }
 
     fn step_raise(&mut self, raised: RaisedValue) -> Control {
-        let has_outer_guard = self
-            .frames
-            .iter()
-            .any(|f| matches!(f, Frame::Guard { .. }));
+        let is_uncatchable = matches!(
+            &raised,
+            RaisedValue::Host(ArrivalError::BudgetExceeded { .. } | ArrivalError::Aborted { .. })
+        );
+        let has_outer_guard = !is_uncatchable
+            && self
+                .frames
+                .iter()
+                .any(|f| matches!(f, Frame::Guard { .. }));
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::Guard {
@@ -3711,6 +3745,9 @@ impl Evaluator {
                     tail,
                 } => {
                     self.handlers = saved_handlers;
+                    if is_uncatchable {
+                        continue;
+                    }
                     let scheme_val = match &raised {
                         RaisedValue::Scheme(v) => *v,
                         RaisedValue::Host(err) => self.host_error_to_scheme(err),
@@ -3734,7 +3771,9 @@ impl Evaluator {
                     if has_outer_guard {
                         continue;
                     }
-                    if let (Some(var), Some(cbody)) = (catch_var, catch_body) {
+                    if !is_uncatchable
+                        && let (Some(var), Some(cbody)) = (catch_var, catch_body)
+                    {
                         let scheme_val = match &raised {
                             RaisedValue::Scheme(v) => *v,
                             RaisedValue::Host(err) => self.host_error_to_scheme(err),
@@ -3779,7 +3818,9 @@ impl Evaluator {
                     handler_for_continuable: false,
                 } => {
                     // Check if a fiber-local handler was pushed for this dynamic extent.
-                    if let Some((&handler, rest)) = self.handlers.split_last() {
+                    if !is_uncatchable
+                        && let Some((&handler, rest)) = self.handlers.split_last()
+                    {
                         let rest_vec = rest.to_vec();
                         let scheme_val = match &raised {
                             RaisedValue::Scheme(v) => *v,

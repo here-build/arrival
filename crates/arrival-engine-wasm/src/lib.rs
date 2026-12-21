@@ -149,6 +149,8 @@ struct ExecOptionsJson {
     #[serde(default)]
     max_steps: Option<u64>,
     #[serde(default)]
+    slice_steps: Option<u64>,
+    #[serde(default)]
     prov_armed: bool,
     #[serde(default)]
     strict: bool,
@@ -267,6 +269,7 @@ enum StepOutcomeJson {
         handle: ReadFieldHandleJson,
         key: String,
     },
+    YieldTimeSlice,
     Error {
         error: WasmErrorJson,
     },
@@ -1551,6 +1554,8 @@ fn extract_wire_params(wire_expr: &str, ingress: &BTreeMap<String, JsonValue>) -
 struct ActiveEval {
     evaluator: Evaluator,
     max_steps: Option<u64>,
+    slice_steps: Option<u64>,
+    slice_steps_used: u64,
     per_form: bool,
     boxed_results: bool,
     include_prov: bool,
@@ -1748,6 +1753,8 @@ impl EngineSessionCore {
         self.eval_stack.push(ActiveEval {
             evaluator: eval,
             max_steps: opts.max_steps,
+            slice_steps: opts.slice_steps.filter(|&s| s > 0),
+            slice_steps_used: 0,
             per_form: opts.per_form_results,
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
@@ -1815,6 +1822,8 @@ impl EngineSessionCore {
         self.eval_stack.push(ActiveEval {
             evaluator: eval,
             max_steps: opts.max_steps,
+            slice_steps: opts.slice_steps.filter(|&s| s > 0),
+            slice_steps_used: 0,
             per_form: false,
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
@@ -1960,6 +1969,51 @@ impl EngineSessionCore {
         self.drive_active()
     }
 
+    fn continue_slice(&mut self) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        if self.eval_stack.is_empty() {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-STATE",
+                "continue_slice called when no evaluator is active",
+            ));
+        }
+        self.drive_active()
+    }
+
+    fn abort_active(
+        &mut self,
+        code: &str,
+        message: &str,
+        run_finally: bool,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let Some(mut active) = self.eval_stack.pop() else {
+            return Ok(StepOutcomeJson::Done { values: Vec::new() });
+        };
+        if let Some(rec) = active.recording.as_mut() {
+            rec.pending = None;
+        }
+        let err = if code == "E-BUDGET-EXCEEDED" {
+            ArrivalError::budget_exceeded(message)
+        } else {
+            ArrivalError::Aborted {
+                message: message.to_string(),
+                span: None,
+                hint: None,
+            }
+        };
+        if !run_finally {
+            let (a, e) = active.evaluator.into_arena_and_envs();
+            self.restore_live_state(a, e);
+            return Ok(StepOutcomeJson::Error {
+                error: WasmErrorJson::from_arrival(&err),
+            });
+        }
+        active.evaluator.raise_uncatchable(err);
+        self.eval_stack.push(active);
+        self.drive_active()
+    }
+
     fn drive_active(&mut self) -> Result<StepOutcomeJson, ArrivalError> {
         let Some(mut active) = self.eval_stack.pop() else {
             return Err(ArrivalError::door_with_code(
@@ -1968,7 +2022,23 @@ impl EngineSessionCore {
             ));
         };
 
-        match active.evaluator.step_until_yield(active.max_steps) {
+        let outcome = if let Some(slice) = active.slice_steps {
+            let remaining_max = active
+                .max_steps
+                .map(|m| m.saturating_sub(active.slice_steps_used));
+            match active.evaluator.step_slice(slice, remaining_max) {
+                Some(out) => out,
+                None => {
+                    active.slice_steps_used = active.slice_steps_used.saturating_add(slice);
+                    self.eval_stack.push(active);
+                    return Ok(StepOutcomeJson::YieldTimeSlice);
+                }
+            }
+        } else {
+            active.evaluator.step_until_yield(active.max_steps)
+        };
+
+        match outcome {
             StepOutcome::Done(values) => {
                 let js_values: Vec<JsonValue> = values
                     .iter()
@@ -2569,6 +2639,33 @@ impl WasmEngineSession {
         let outcome = self
             .inner
             .resume_with_error(code, message)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Continue stepping an active trampoline after a `yieldTimeSlice` outcome.
+    #[wasm_bindgen(js_name = "continueSlice")]
+    pub fn continue_slice(&mut self) -> Result<JsValue, JsValue> {
+        let outcome = self
+            .inner
+            .continue_slice()
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Abort the active trampoline with an uncatchable `E-BUDGET-EXCEEDED` / `E-ABORTED` error.
+    /// When `run_finally` is true, `finally` blocks still unwind (bypassing `catch`/`guard`);
+    /// when false, the active frame is discarded immediately and live state is restored.
+    #[wasm_bindgen(js_name = "abortActive")]
+    pub fn abort_active(
+        &mut self,
+        code: &str,
+        message: &str,
+        run_finally: bool,
+    ) -> Result<JsValue, JsValue> {
+        let outcome = self
+            .inner
+            .abort_active(code, message, run_finally)
             .map_err(|e| arrival_err_to_js(&e))?;
         to_js(&outcome)
     }
