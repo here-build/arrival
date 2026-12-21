@@ -14,8 +14,10 @@
  * Field names are matched leniently — schema-free models rename output fields
  * (`lowers_to`, `program`/`canonical`) between runs.
  */
-import { parseSexprs, nodeEq, schemeToSugarcoat, type Node } from "../sugarcoat-render.js";
-import { readSugarcoat } from "../sugarcoat-read.js";
+import { type Node, parseSexprs } from "@here.build/arrival-syntax";
+
+import { nodeEq } from "../helpers.js";
+import { readSugarcoat, schemeToSugarcoat } from "../wasm-bridge.js";
 
 export type HarvestProgram = {
   title?: string;

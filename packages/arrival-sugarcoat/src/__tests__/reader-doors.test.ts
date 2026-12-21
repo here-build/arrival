@@ -3,7 +3,7 @@
  * rule broken and point at the exit — not the nearest symptom.
  */
 import { describe, it, expect } from "vitest";
-import { readSugarcoat } from "../sugarcoat-read.js";
+import { readSugarcoat } from "../index.js";
 
 describe("curly close-check names the real problem", () => {
   it("unknown infix operator is named, with the operator vocabulary", () => {

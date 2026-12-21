@@ -5,9 +5,7 @@
  * kwargs, rest, parse error).
  */
 import { describe, expect, it } from "vitest";
-import { paramHints, paramHintsSugarcoat } from "../param-hints.js";
-import { sugarcoatToScheme } from "../sugarcoat-read.js";
-import { schemeToSugarcoat } from "../sugarcoat-render.js";
+import { paramHints, paramHintsSugarcoat, schemeToSugarcoat, sugarcoatToScheme } from "../index.js";
 
 /** The char immediately at a hint's pos — should be the first char of its arg. */
 const charAt = (src: string, pos: number): string => src[pos];

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { boundNameHints, tidyBoundNames } from "../names.js";
-import { schemeToSugarcoat } from "../sugarcoat-render.js";
+import { schemeToSugarcoat } from "../index.js";
 
 const tidy = (scheme: string): string => tidyBoundNames(scheme);
 const sugarcoat = (scheme: string): string => schemeToSugarcoat(scheme).trim();

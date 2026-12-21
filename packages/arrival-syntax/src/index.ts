@@ -1,11 +1,25 @@
 // @here.build/arrival-syntax — R7RS/polyglot Scheme lexer, CST/AST forest & normalizer (Rust/Wasm-backed).
 
-export type { DecodeFailure, DecodeResult, SymbolSegment } from "./decode.js";
 export { ArrivalSyntaxError, type Span, type SyntaxDiagnostic } from "./errors.js";
-export { type Dialect, type LexOptions, type LexResult, type Token, TokenFlags, TokenKind } from "./lexer.js";
 export { type LineCol, LineIndex } from "./line-index.js";
-export type { NormalizePolyglotOptions } from "./normalize.js";
-export type { AtomNode, ListNode, ListOpen, Node, ParseSyntaxOptions, ParseSyntaxResult } from "./parse-syntax.js";
+export {
+  type AtomNode,
+  type DecodeFailure,
+  type DecodeResult,
+  type Dialect,
+  type LexOptions,
+  type LexResult,
+  type ListNode,
+  type ListOpen,
+  type Node,
+  type NormalizePolyglotOptions,
+  type ParseSyntaxOptions,
+  type ParseSyntaxResult,
+  type SymbolSegment,
+  type Token,
+  TokenFlags,
+  TokenKind,
+} from "./types.js";
 export {
   balanceSchemePrefix,
   closeSuffix,
@@ -39,6 +53,7 @@ export {
   initSyntaxWasm,
   initSyntaxWasmSync,
   isSyntaxWasmReady,
+  requireSyntaxWasm,
   type SyntaxEngineMode,
   type SyntaxWasmApi,
 } from "./wasm-bridge.js";

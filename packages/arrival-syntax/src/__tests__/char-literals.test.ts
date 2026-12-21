@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { parseSexprs } from "../parse.js";
+import { parseSexprs } from "../index.js";
 
 function atomOf(src: string): string {
   const forms = parseSexprs(src);

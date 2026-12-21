@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { printScheme, schemeToSugarcoat, parseSexprs } from "../sugarcoat-render.js";
-import { readSugarcoatExpr, readSugarcoat } from "../sugarcoat-read.js";
+import { printScheme, schemeToSugarcoat, parseSexprs, readSugarcoatExpr, readSugarcoat } from "../index.js";
 
 const read = (sugarcoat: string): string => printScheme(readSugarcoatExpr(sugarcoat));
 const readAll = (sugarcoat: string): string =>

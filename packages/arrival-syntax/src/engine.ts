@@ -1,95 +1,40 @@
-import * as tsDecode from "./decode.js";
-import type { DecodeFailure, DecodeResult, SymbolSegment } from "./decode.js";
-import { ArrivalSyntaxError, type Span, type SyntaxDiagnostic } from "./errors.js";
-import * as tsLexer from "./lexer.js";
-import type { LexOptions, LexResult, Token, TokenKind } from "./lexer.js";
-import * as tsNormalize from "./normalize.js";
-import type { NormalizePolyglotOptions } from "./normalize.js";
-import * as tsParse from "./parse-syntax.js";
-import type { Node, ParseSyntaxOptions, ParseSyntaxResult } from "./parse-syntax.js";
-import { getSyntaxEngineMode, getSyntaxWasmSync, rethrowSyntaxError } from "./wasm-bridge.js";
+import type { Span, SyntaxDiagnostic } from "./errors.js";
+import type {
+  DecodeFailure,
+  DecodeResult,
+  LexOptions,
+  LexResult,
+  Node,
+  NormalizePolyglotOptions,
+  ParseSyntaxOptions,
+  ParseSyntaxResult,
+  SymbolSegment,
+  Token,
+  TokenKind,
+} from "./types.js";
+import { requireSyntaxWasm, rethrowSyntaxError, type SyntaxWasmApi } from "./wasm-bridge.js";
 
-function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
-  const ka = Object.keys(ra).filter((k) => ra[k] !== undefined);
-  const kb = Object.keys(rb).filter((k) => rb[k] !== undefined);
-  if (ka.length !== kb.length) return false;
-  for (const k of ka) {
-    if (!Object.hasOwn(rb, k) || !deepEqual(ra[k], rb[k])) return false;
-  }
-  return true;
-}
+export type {
+  DecodeFailure,
+  DecodeResult,
+  LexOptions,
+  LexResult,
+  Node,
+  NormalizePolyglotOptions,
+  ParseSyntaxOptions,
+  ParseSyntaxResult,
+  SymbolSegment,
+  Token,
+  TokenKind,
+} from "./types.js";
 
-function runOp<T>(name: string, rustFn: () => T, tsFn: () => T): T {
-  const mode = getSyntaxEngineMode();
-  if (mode === "ts") return tsFn();
-  const wasm = getSyntaxWasmSync();
-  if (wasm === null) return tsFn();
-  if (mode === "rust") {
-    try {
-      return rustFn();
-    } catch (error) {
-      rethrowSyntaxError(error);
-    }
-  }
-  // mode === "diff": verify Rust/Wasm output matches TS reference identically.
-  let rustOut: { ok: true; value: T } | { ok: false; err: unknown };
+function callWasm<T>(fn: (wasm: SyntaxWasmApi) => T): T {
+  const wasm = requireSyntaxWasm();
   try {
-    rustOut = { ok: true, value: rustFn() };
+    return fn(wasm);
   } catch (error) {
-    try {
-      rethrowSyntaxError(error);
-    } catch (error) {
-      rustOut = { ok: false, err: error };
-    }
+    rethrowSyntaxError(error);
   }
-  let tsOut: { ok: true; value: T } | { ok: false; err: unknown };
-  try {
-    tsOut = { ok: true, value: tsFn() };
-  } catch (error) {
-    tsOut = { ok: false, err: error };
-  }
-  if (rustOut.ok !== tsOut.ok) {
-    throw new Error(
-      `ARRIVAL_ENGINE=diff mismatch in ${name}: rust=${rustOut.ok ? "ok" : "err"} vs ts=${tsOut.ok ? "ok" : "err"}`,
-    );
-  }
-  if (!rustOut.ok && !tsOut.ok) {
-    const re = rustOut.err;
-    const te = tsOut.err;
-    if (
-      re instanceof ArrivalSyntaxError &&
-      te instanceof ArrivalSyntaxError &&
-      (re.code !== te.code ||
-        re.message !== te.message ||
-        !deepEqual(re.span, te.span) ||
-        re.unterminated !== te.unterminated)
-    ) {
-      throw new Error(
-        `ARRIVAL_ENGINE=diff error mismatch in ${name}:\n  rust: ${re.code} [${re.span.join(",")}] ${re.message}\n  ts:   ${te.code} [${te.span.join(",")}] ${te.message}`,
-      );
-    }
-    throw rustOut.err;
-  }
-  if (rustOut.ok && tsOut.ok) {
-    if (!deepEqual(rustOut.value, tsOut.value)) {
-      throw new Error(
-        `ARRIVAL_ENGINE=diff value mismatch in ${name}:\n  rust: ${JSON.stringify(rustOut.value)}\n  ts:   ${JSON.stringify(tsOut.value)}`,
-      );
-    }
-    return rustOut.value;
-  }
-  throw new Error("unreachable");
 }
 
 export function parseHexScalarEscape(
@@ -97,131 +42,75 @@ export function parseHexScalarEscape(
   startAfterX: number,
   errorCode: string,
 ): { readonly ok: true; readonly value: string; readonly nextIndex: number } | DecodeFailure {
-  return runOp(
-    "parseHexScalarEscape",
-    () =>
-      getSyntaxWasmSync()!.parseHexScalarEscape(src, startAfterX, errorCode) as
+  return callWasm(
+    (wasm) =>
+      wasm.parseHexScalarEscape(src, startAfterX, errorCode) as
         | { readonly ok: true; readonly value: string; readonly nextIndex: number }
         | DecodeFailure,
-    () => tsDecode.parseHexScalarEscape(src, startAfterX, errorCode),
   );
 }
 
 export function decodeHexScalar(hex: string): string | null {
-  return runOp(
-    "decodeHexScalar",
-    () => getSyntaxWasmSync()!.decodeHexScalar(hex) ?? null,
-    () => tsDecode.decodeHexScalar(hex),
-  );
+  return callWasm((wasm) => wasm.decodeHexScalar(hex) ?? null);
 }
 
 export function decodeSchemeString(rawInner: string): DecodeResult {
-  return runOp(
-    "decodeSchemeString",
-    () => getSyntaxWasmSync()!.decodeSchemeString(rawInner) as DecodeResult,
-    () => tsDecode.decodeSchemeString(rawInner),
-  );
+  return callWasm((wasm) => wasm.decodeSchemeString(rawInner) as DecodeResult);
 }
 
 export function decodeSchemeStringTolerant(rawInner: string): string {
-  return runOp(
-    "decodeSchemeStringTolerant",
-    () => getSyntaxWasmSync()!.decodeSchemeStringTolerant(rawInner),
-    () => tsDecode.decodeSchemeStringTolerant(rawInner),
-  );
+  return callWasm((wasm) => wasm.decodeSchemeStringTolerant(rawInner));
 }
 
 export function decodeBarSymbol(rawInner: string): DecodeResult {
-  return runOp(
-    "decodeBarSymbol",
-    () => getSyntaxWasmSync()!.decodeBarSymbol(rawInner) as DecodeResult,
-    () => tsDecode.decodeBarSymbol(rawInner),
-  );
+  return callWasm((wasm) => wasm.decodeBarSymbol(rawInner) as DecodeResult);
 }
 
 export function decodeComposedSymbolSegments(
   raw: string,
 ): { readonly ok: true; readonly segments: readonly SymbolSegment[] } | DecodeFailure {
-  return runOp(
-    "decodeComposedSymbolSegments",
-    () =>
-      getSyntaxWasmSync()!.decodeComposedSymbolSegments(raw) as
+  return callWasm(
+    (wasm) =>
+      wasm.decodeComposedSymbolSegments(raw) as
         | { readonly ok: true; readonly segments: readonly SymbolSegment[] }
         | DecodeFailure,
-    () => tsDecode.decodeComposedSymbolSegments(raw),
   );
 }
 
 export function decodeComposedSymbol(raw: string): DecodeResult {
-  return runOp(
-    "decodeComposedSymbol",
-    () => getSyntaxWasmSync()!.decodeComposedSymbol(raw) as DecodeResult,
-    () => tsDecode.decodeComposedSymbol(raw),
-  );
+  return callWasm((wasm) => wasm.decodeComposedSymbol(raw) as DecodeResult);
 }
 
 export function needsBarQuoting(name: string): boolean {
-  return runOp(
-    "needsBarQuoting",
-    () => getSyntaxWasmSync()!.needsBarQuoting(name),
-    () => tsDecode.needsBarQuoting(name),
-  );
+  return callWasm((wasm) => wasm.needsBarQuoting(name));
 }
 
 export function escapeBarContent(name: string): string {
-  return runOp(
-    "escapeBarContent",
-    () => getSyntaxWasmSync()!.escapeBarContent(name),
-    () => tsDecode.escapeBarContent(name),
-  );
+  return callWasm((wasm) => wasm.escapeBarContent(name));
 }
 
 export function formatBarSymbol(name: string): string {
-  return runOp(
-    "formatBarSymbol",
-    () => getSyntaxWasmSync()!.formatBarSymbol(name),
-    () => tsDecode.formatBarSymbol(name),
-  );
+  return callWasm((wasm) => wasm.formatBarSymbol(name));
 }
 
 export function encodeSchemeString(value: string): string {
-  return runOp(
-    "encodeSchemeString",
-    () => getSyntaxWasmSync()!.encodeSchemeString(value),
-    () => tsDecode.encodeSchemeString(value),
-  );
+  return callWasm((wasm) => wasm.encodeSchemeString(value));
 }
 
 export function formatSchemeNumber(n: number): string {
-  return runOp(
-    "formatSchemeNumber",
-    () => getSyntaxWasmSync()!.formatSchemeNumber(n),
-    () => tsDecode.formatSchemeNumber(n),
-  );
+  return callWasm((wasm) => wasm.formatSchemeNumber(n));
 }
 
 export function formatCharLiteral(ch: string): string {
-  return runOp(
-    "formatCharLiteral",
-    () => getSyntaxWasmSync()!.formatCharLiteral(ch),
-    () => tsDecode.formatCharLiteral(ch),
-  );
+  return callWasm((wasm) => wasm.formatCharLiteral(ch));
 }
 
 export function isWhitespaceCharCode(cc: number): boolean {
-  return runOp(
-    "isWhitespaceCharCode",
-    () => getSyntaxWasmSync()!.isWhitespaceCharCode(cc),
-    () => tsLexer.isWhitespaceCharCode(cc),
-  );
+  return callWasm((wasm) => wasm.isWhitespaceCharCode(cc));
 }
 
 export function isDelimiterCharCode(cc: number): boolean {
-  return runOp(
-    "isDelimiterCharCode",
-    () => getSyntaxWasmSync()!.isDelimiterCharCode(cc),
-    () => tsLexer.isDelimiterCharCode(cc),
-  );
+  return callWasm((wasm) => wasm.isDelimiterCharCode(cc));
 }
 
 const KIND_BY_TAG: readonly TokenKind[] = [
@@ -283,21 +172,20 @@ interface RawLexMeta {
   readonly tokenErrors: readonly [number, string | null, string | null][];
 }
 
-function lexSchemeFast(src: string, opts: LexOptions): LexResult {
-  const wasm = getSyntaxWasmSync()!;
+function lexSchemeFast(wasm: SyntaxWasmApi, src: string, opts: LexOptions): LexResult {
   const buf = wasm.lexSchemePackedEx(src, encodeLexOpts(opts));
   const hasMeta = buf[0] !== 0;
   const count = (buf.length - 1) >>> 2;
-  const tokens = new Array<Token>(count);
+  const tokens: Token[] = [];
   for (let i = 0, p = 1; i < count; i++, p += 4) {
     const start = buf[p + 1]!;
     const end = buf[p + 2]!;
-    tokens[i] = {
+    tokens.push({
       kind: KIND_BY_TAG[buf[p]!]!,
       span: [start, end],
       raw: src.slice(start, end),
       flags: buf[p + 3]!,
-    };
+    });
   }
   if (!hasMeta) {
     return {
@@ -340,81 +228,41 @@ function lexSchemeFast(src: string, opts: LexOptions): LexResult {
 }
 
 export function lexScheme(src: string, opts: LexOptions = {}): LexResult {
-  return runOp(
-    "lexScheme",
-    () => lexSchemeFast(src, opts),
-    () => tsLexer.lexScheme(src, opts),
-  );
+  return callWasm((wasm) => lexSchemeFast(wasm, src, opts));
 }
 
 export function tokenAtOffset(src: string, offset: number): Token | null {
-  return runOp(
-    "tokenAtOffset",
-    () => getSyntaxWasmSync()!.tokenAtOffset(src, offset) as Token | null,
-    () => tsLexer.tokenAtOffset(src, offset),
-  );
+  return callWasm((wasm) => wasm.tokenAtOffset(src, offset) as Token | null);
 }
 
 export function trailingAtomRange(src: string): Span {
-  return runOp(
-    "trailingAtomRange",
-    () => getSyntaxWasmSync()!.trailingAtomRange(src) as Span,
-    () => tsLexer.trailingAtomRange(src),
-  );
+  return callWasm((wasm) => wasm.trailingAtomRange(src) as Span);
 }
 
 export function closeSuffix(src: string): string {
-  return runOp(
-    "closeSuffix",
-    () => getSyntaxWasmSync()!.closeSuffix(src),
-    () => tsLexer.closeSuffix(src),
-  );
+  return callWasm((wasm) => wasm.closeSuffix(src));
 }
 
 export function balanceSchemePrefix(src: string): string {
-  return runOp(
-    "balanceSchemePrefix",
-    () => getSyntaxWasmSync()!.balanceSchemePrefix(src),
-    () => tsLexer.balanceSchemePrefix(src),
-  );
+  return callWasm((wasm) => wasm.balanceSchemePrefix(src));
 }
 
 export function parseSyntax(src: string, opts: ParseSyntaxOptions = {}): ParseSyntaxResult {
-  return runOp(
-    "parseSyntax",
-    () => JSON.parse(getSyntaxWasmSync()!.parseSyntaxJson(src, encodeParseSyntaxOpts(opts))) as ParseSyntaxResult,
-    () => tsParse.parseSyntax(src, opts),
-  );
+  return callWasm((wasm) => JSON.parse(wasm.parseSyntaxJson(src, encodeParseSyntaxOpts(opts))) as ParseSyntaxResult);
 }
 
 export function parseSexprs(src: string): Node[] {
-  return runOp(
-    "parseSexprs",
-    () => JSON.parse(getSyntaxWasmSync()!.parseSexprsJson(src)) as Node[],
-    () => tsParse.parseSexprs(src),
-  );
+  return callWasm((wasm) => JSON.parse(wasm.parseSexprsJson(src)) as Node[]);
 }
 
 export function parseSexprsTolerant(src: string): ParseSyntaxResult {
-  return runOp(
-    "parseSexprsTolerant",
-    () => JSON.parse(getSyntaxWasmSync()!.parseSexprsTolerantJson(src)) as ParseSyntaxResult,
-    () => tsParse.parseSexprsTolerant(src),
-  );
+  return callWasm((wasm) => JSON.parse(wasm.parseSexprsTolerantJson(src)) as ParseSyntaxResult);
 }
 
 export function flipSuffixKey(nd: Node): Node {
-  return runOp(
-    "flipSuffixKey",
-    () => getSyntaxWasmSync()!.flipSuffixKey(nd) as Node,
-    () => tsNormalize.flipSuffixKey(nd),
-  );
+  return callWasm((wasm) => wasm.flipSuffixKey(nd) as Node);
 }
 
 export function normalizePolyglotScheme(forms: readonly Node[], opts: NormalizePolyglotOptions = {}): Node[] {
-  return runOp(
-    "normalizePolyglotScheme",
-    () => getSyntaxWasmSync()!.normalizePolyglotScheme(forms, opts) as Node[],
-    () => tsNormalize.normalizePolyglotScheme(forms, opts),
-  );
+  return callWasm((wasm) => wasm.normalizePolyglotScheme(forms, opts) as Node[]);
 }

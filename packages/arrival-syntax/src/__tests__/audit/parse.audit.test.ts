@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseSexprs } from "../../parse.js";
+import { parseSexprs } from "../../index.js";
 
 describe("Audit 4: arrival-syntax R7RS lexical gaps vs arrival reader", () => {
   it("positive: strips ; line comments and parses a single form", () => {

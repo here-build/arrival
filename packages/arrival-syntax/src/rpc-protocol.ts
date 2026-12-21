@@ -1,8 +1,14 @@
-import type { DecodeResult } from "./decode.js";
 import type { Span } from "./errors.js";
-import type { LexOptions, LexResult, Token } from "./lexer.js";
-import type { NormalizePolyglotOptions } from "./normalize.js";
-import type { Node, ParseSyntaxOptions, ParseSyntaxResult } from "./parse-syntax.js";
+import type {
+  DecodeResult,
+  LexOptions,
+  LexResult,
+  Node,
+  NormalizePolyglotOptions,
+  ParseSyntaxOptions,
+  ParseSyntaxResult,
+  Token,
+} from "./types.js";
 
 /** Minimal structural MessagePort / Worker interface working in Browser Worker, SharedWorker, and Node MessageChannel. */
 export interface MessagePortLike {

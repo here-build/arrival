@@ -1,5 +1,7 @@
-import { readSugarcoat, splitFormsWithBase } from "./sugarcoat-read.js";
-import { type Node, parseSexprs } from "./sugarcoat-render.js";
+import { type Node, parseSexprs } from "@here.build/arrival-syntax";
+
+import { splitFormsWithBase } from "./helpers.js";
+import { readSugarcoat } from "./wasm-bridge.js";
 
 /**
  * Parameter-name inlay hints. For a call to a `(define (f a b c) …)`, place a hint

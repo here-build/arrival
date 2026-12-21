@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { alignSugarcoatScheme } from "../../sugarcoat-align.js";
-import { schemeToSugarcoat, sugarcoatToScheme } from "../../sugarcoat.js";
+import { alignSugarcoatScheme, schemeToSugarcoat, sugarcoatToScheme } from "../../sugarcoat.js";
 
 describe(String.raw`Audit 8: arrival-sugarcoat character literals (#\; #\" #\()`, () => {
   it(String.raw`positive: round-trips ordinary strings and #\a char literal`, () => {

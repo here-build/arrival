@@ -1,38 +1,18 @@
 import {
   ArrivalSyntaxError,
-  getSyntaxEngineMode,
   getSyntaxWasmSync,
+  type Node,
   type Span,
   type SyntaxWasmApi,
 } from "@here.build/arrival-syntax";
 
-import type { SugarcoatAlignment, SugarcoatSpanPair } from "./sugarcoat-align.js";
-import * as tsAlign from "./sugarcoat-align.js";
-import * as tsRead from "./sugarcoat-read.js";
-import { type ReadOpts, SugarcoatSyntaxError } from "./sugarcoat-read.js";
-import * as tsRender from "./sugarcoat-render.js";
-import { DEFAULT_OPTS, type Node, type SugarcoatOpts } from "./sugarcoat-render.js";
-
-function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
-  const ka = Object.keys(ra).filter((k) => ra[k] !== undefined);
-  const kb = Object.keys(rb).filter((k) => rb[k] !== undefined);
-  if (ka.length !== kb.length) return false;
-  for (const k of ka) {
-    if (!Object.hasOwn(rb, k) || !deepEqual(ra[k], rb[k])) return false;
-  }
-  return true;
-}
+import {
+  type ReadOpts,
+  type SugarcoatAlignment,
+  type SugarcoatOpts,
+  type SugarcoatSpanPair,
+  SugarcoatSyntaxError,
+} from "./helpers.js";
 
 interface RawWasmSyntaxError {
   readonly code: string;
@@ -45,6 +25,16 @@ interface RawWasmSyntaxError {
 interface RawWasmSugarcoatError {
   readonly kind: string;
   readonly message: string;
+}
+
+function requireWasm(): SyntaxWasmApi {
+  const wasm = getSyntaxWasmSync();
+  if (wasm === null) {
+    throw new Error(
+      "@here.build/arrival-sugarcoat requires @here.build/arrival-syntax Wasm to be initialized (call initSyntaxWasm() first in browser/worker environments).",
+    );
+  }
+  return wasm;
 }
 
 function rethrowSugarcoatError(err: unknown): never {
@@ -68,90 +58,13 @@ function rethrowSugarcoatError(err: unknown): never {
   throw err;
 }
 
-function summarizeDiffError(err: unknown): string {
-  if (err instanceof ArrivalSyntaxError) {
-    return `${err.code} [${err.span.join(",")}] ${err.message}`;
-  }
-  if (err instanceof Error) {
-    return `${err.name}: ${err.message}`;
-  }
-  return String(err);
-}
-
-function errorsMatch(re: unknown, te: unknown): boolean {
-  if (re instanceof ArrivalSyntaxError && te instanceof ArrivalSyntaxError) {
-    return (
-      re.code === te.code &&
-      re.message === te.message &&
-      deepEqual(re.span, te.span) &&
-      re.unterminated === te.unterminated
-    );
-  }
-  if (re instanceof SugarcoatSyntaxError && te instanceof SugarcoatSyntaxError) {
-    return re.message === te.message;
-  }
-  if (re instanceof Error && te instanceof Error) {
-    return re.name === te.name && re.message === te.message;
-  }
-  return deepEqual(re, te);
-}
-
-function runOp<T>(name: string, rustFn: (wasm: SyntaxWasmApi) => T, tsFn: () => T): T {
-  const mode = getSyntaxEngineMode();
-  if (mode === "ts") return tsFn();
-  const wasm = getSyntaxWasmSync();
-  if (wasm === null) return tsFn();
-  if (mode === "rust") {
-    try {
-      return rustFn(wasm);
-    } catch (error) {
-      rethrowSugarcoatError(error);
-    }
-  }
-  // mode === "diff": verify Rust/Wasm output matches TS reference identically.
-  let rustOut: { ok: true; value: T } | { ok: false; err: unknown };
+function callWasm<T>(fn: (wasm: SyntaxWasmApi) => T): T {
+  const wasm = requireWasm();
   try {
-    rustOut = { ok: true, value: rustFn(wasm) };
+    return fn(wasm);
   } catch (error) {
-    try {
-      rethrowSugarcoatError(error);
-    } catch (normalized) {
-      rustOut = { ok: false, err: normalized };
-    }
+    rethrowSugarcoatError(error);
   }
-  let tsOut: { ok: true; value: T } | { ok: false; err: unknown };
-  try {
-    tsOut = { ok: true, value: tsFn() };
-  } catch (error) {
-    tsOut = { ok: false, err: error };
-  }
-  if (rustOut.ok && !tsOut.ok) {
-    throw new Error(
-      `ARRIVAL_ENGINE=diff mismatch in ${name}: rust=ok(${JSON.stringify(rustOut.value)}) vs ts=err(${summarizeDiffError(tsOut.err)})`,
-    );
-  }
-  if (!rustOut.ok && tsOut.ok) {
-    throw new Error(
-      `ARRIVAL_ENGINE=diff mismatch in ${name}: rust=err(${summarizeDiffError(rustOut.err)}) vs ts=ok(${JSON.stringify(tsOut.value)})`,
-    );
-  }
-  if (!rustOut.ok && !tsOut.ok) {
-    if (!errorsMatch(rustOut.err, tsOut.err)) {
-      throw new Error(
-        `ARRIVAL_ENGINE=diff error mismatch in ${name}:\n  rust: ${summarizeDiffError(rustOut.err)}\n  ts:   ${summarizeDiffError(tsOut.err)}`,
-      );
-    }
-    throw rustOut.err;
-  }
-  if (rustOut.ok && tsOut.ok) {
-    if (!deepEqual(rustOut.value, tsOut.value)) {
-      throw new Error(
-        `ARRIVAL_ENGINE=diff value mismatch in ${name}:\n  rust: ${JSON.stringify(rustOut.value)}\n  ts:   ${JSON.stringify(tsOut.value)}`,
-      );
-    }
-    return rustOut.value;
-  }
-  throw new Error("unreachable");
 }
 
 function serializeSugarcoatOpts(opts: Partial<SugarcoatOpts> | undefined): Record<string, unknown> | undefined {
@@ -215,65 +128,40 @@ function buildAlignment(raw: RawAlignResult): SugarcoatAlignment {
   return { scheme, pairs, toScheme, toSugarcoat };
 }
 
-export function printScheme(nd: Node, col = 0, width = DEFAULT_OPTS.width): string {
-  if (col !== 0 || width !== DEFAULT_OPTS.width) {
-    return tsRender.printScheme(nd, col, width);
-  }
-  return runOp(
-    "printScheme",
-    (wasm) => wasm.printScheme(nd),
-    () => tsRender.printScheme(nd, col, width),
-  );
+export function printScheme(nd: Node): string {
+  return callWasm((wasm) => wasm.printScheme(nd));
 }
 
 export function printSchemeForms(forms: readonly Node[]): string {
-  return runOp(
-    "printSchemeForms",
-    (wasm) => wasm.printSchemeForms(forms),
-    () => forms.map((f) => tsRender.printScheme(f)).join("\n\n"),
-  );
+  return callWasm((wasm) => wasm.printSchemeForms(forms));
 }
 
 export function schemeToSugarcoat(src: string, opts: Partial<SugarcoatOpts> = {}): string {
-  return runOp(
-    "schemeToSugarcoat",
-    (wasm) => wasm.schemeToSugarcoat(src, serializeSugarcoatOpts(opts)),
-    () => tsRender.schemeToSugarcoat(src, opts),
-  );
+  return callWasm((wasm) => wasm.schemeToSugarcoat(src, serializeSugarcoatOpts(opts)));
 }
 
 export function readSugarcoat(text: string, opts: ReadOpts = {}): Node[] {
-  return runOp(
-    "readSugarcoat",
-    (wasm) => JSON.parse(wasm.readSugarcoatJson(text, serializeReadOpts(opts))) as Node[],
-    () => tsRead.readSugarcoat(text, opts),
-  );
+  return callWasm((wasm) => JSON.parse(wasm.readSugarcoatJson(text, serializeReadOpts(opts))) as Node[]);
+}
+
+/** Single fully-delimited expression — throws if `src` does not parse to exactly one form. */
+export function readSugarcoatExpr(src: string, opts: ReadOpts = {}): Node {
+  const forms = readSugarcoat(src, opts);
+  if (forms.length !== 1) {
+    throw new SugarcoatSyntaxError(`expected one expression, got ${forms.length}`);
+  }
+  return forms[0]!;
 }
 
 export function sugarcoatToScheme(sugarcoatText: string, prevScheme: string, opts: ReadOpts = {}): string {
-  return runOp(
-    "sugarcoatToScheme",
-    (wasm) => wasm.sugarcoatToScheme(sugarcoatText, prevScheme, serializeReadOpts(opts)),
-    () => tsRead.sugarcoatToScheme(sugarcoatText, prevScheme, opts),
-  );
+  return callWasm((wasm) => wasm.sugarcoatToScheme(sugarcoatText, prevScheme, serializeReadOpts(opts)));
 }
 
 export function alignSugarcoatScheme(sugarcoatText: string): SugarcoatAlignment | null {
-  const raw = runOp<RawAlignResult | null>(
-    "alignSugarcoatScheme",
-    (wasm) => wasm.alignSugarcoatScheme(sugarcoatText) as RawAlignResult | null,
-    () => {
-      const res = tsAlign.alignSugarcoatScheme(sugarcoatText);
-      return res === null ? null : { scheme: res.scheme, pairs: res.pairs };
-    },
-  );
+  const raw = callWasm((wasm) => wasm.alignSugarcoatScheme(sugarcoatText) as RawAlignResult | null);
   return raw === null ? null : buildAlignment(raw);
 }
 
 export function surfaceNeedsSugarReader(src: string): boolean {
-  return runOp(
-    "surfaceNeedsSugarReader",
-    (wasm) => wasm.surfaceNeedsSugarReader(src),
-    () => tsRender.surfaceNeedsSugarReader(src),
-  );
+  return callWasm((wasm) => wasm.surfaceNeedsSugarReader(src));
 }

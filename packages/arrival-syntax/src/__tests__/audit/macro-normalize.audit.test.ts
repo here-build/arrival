@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { normalizePolyglotScheme } from "../../normalize.js";
-import { parseSexprs } from "../../parse.js";
+import { normalizePolyglotScheme, parseSexprs } from "../../index.js";
 
 describe("Wave 0 — arrival-syntax normalizePolyglotScheme macro preservation", () => {
   it("positive: lowers [1 2] and {:a 1} in ordinary expression position", () => {

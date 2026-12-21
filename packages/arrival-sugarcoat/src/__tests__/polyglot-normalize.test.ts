@@ -17,9 +17,14 @@
 
 import { describe, expect, it } from "vitest";
 
-import { schemeToSugarcoat, printScheme, parseSexprs, normalizePolyglot, nodeEq } from "../sugarcoat-render.js";
-// Registers sugar reader for dual-path schemeToSugarcoat (at-expr / I-expr re-entry).
-import { readSugarcoat } from "../sugarcoat-read.js";
+import {
+  schemeToSugarcoat,
+  printScheme,
+  parseSexprs,
+  normalizePolyglot,
+  nodeEq,
+  readSugarcoat,
+} from "../index.js";
 
 const norm = (src: string): string =>
   normalizePolyglot(parseSexprs(src))

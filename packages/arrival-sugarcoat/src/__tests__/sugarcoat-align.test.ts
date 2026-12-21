@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { alignSugarcoatScheme } from "../sugarcoat-align.js";
-import { schemeToSugarcoat } from "../sugarcoat-render.js";
+import { alignSugarcoatScheme, schemeToSugarcoat } from "../index.js";
 
 /** Translate the position of `needle`'s first char in `sugarcoat` to Scheme and
  *  read back what Scheme token sits there — the round-trip a hover query makes. */

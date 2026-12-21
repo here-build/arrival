@@ -31,9 +31,16 @@
 
 import { describe, expect, it } from "vitest";
 
-import { schemeToSugarcoat, printScheme, parseSexprs, nodeEq, normalizePolyglot } from "../sugarcoat-render.js";
-// Importing the reader registers it with schemeToSugarcoat (I-expr / @{} re-entry).
-import { readSugarcoat, readSugarcoatExpr, sugarcoatToScheme } from "../sugarcoat-read.js";
+import {
+  schemeToSugarcoat,
+  printScheme,
+  parseSexprs,
+  nodeEq,
+  normalizePolyglot,
+  readSugarcoat,
+  readSugarcoatExpr,
+  sugarcoatToScheme,
+} from "../index.js";
 
 const render = (scheme: string): string => schemeToSugarcoat(scheme);
 const canon = (scheme: string): string => printScheme(parseSexprs(scheme)[0]!);

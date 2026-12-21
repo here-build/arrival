@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseSexprs, type Node } from "../parse.js";
+import { type Node, parseSexprs } from "../index.js";
 
 const atom = (n: Node | undefined): string => {
   expect(n && "atom" in n).toBe(true);

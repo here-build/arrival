@@ -38,10 +38,12 @@
  * `lexical-namer` is a workspace dep with zero external deps.
  */
 
+import { type Node, parseSexprs } from "@here.build/arrival-syntax";
 import { type Candidate, resolveLexicalNames, type ScopedEntity, type ScopeSpec } from "@here.build/lexical-namer";
 import pluralize from "pluralize";
 
-import { decodeAccessor, type Node, parseSexprs, printScheme } from "./sugarcoat-render.js";
+import { decodeAccessor } from "./helpers.js";
+import { printScheme } from "./wasm-bridge.js";
 
 // ── Node helpers (the arrival-sugarcoat parse shape) ──────────────────────────────
 type AtomNode = {

@@ -1,18 +1,16 @@
 import * as wasmBindings from "../wasm/arrival_wasm.js";
 import { ArrivalSyntaxError, type Span } from "./errors.js";
 
+/**
+ * Engine mode identifier. `arrival-syntax` itself is Rust/Wasm-only; the wider union is retained
+ * for backwards compatibility with downstream consumers (e.g. `arrival-sugarcoat`).
+ */
 export type SyntaxEngineMode = "rust" | "ts" | "diff";
 
 export type SyntaxWasmApi = typeof wasmBindings;
 
 let initialized = false;
 let initPromise: Promise<SyntaxWasmApi> | null = null;
-
-function readEnvEngine(): SyntaxEngineMode {
-  const raw = typeof process === "undefined" ? undefined : process.env?.ARRIVAL_ENGINE;
-  if (raw === "ts" || raw === "diff" || raw === "rust") return raw;
-  return "rust";
-}
 
 function tryNodeSyncInit(): boolean {
   if (initialized) return true;
@@ -64,8 +62,19 @@ export function getSyntaxWasmSync(): SyntaxWasmApi | null {
   return null;
 }
 
+/** Return the active Wasm bindings (auto-initializing synchronously on Node 22+), or throw if not yet initialized. */
+export function requireSyntaxWasm(): SyntaxWasmApi {
+  const wasm = getSyntaxWasmSync();
+  if (wasm === null) {
+    throw new Error(
+      "arrival-syntax Wasm module is not initialized; call await initSyntaxWasm() or initSyntaxWasmSync(bytes) first.",
+    );
+  }
+  return wasm;
+}
+
 export function getSyntaxEngineMode(): SyntaxEngineMode {
-  return readEnvEngine();
+  return "rust";
 }
 
 export function isSyntaxWasmReady(): boolean {

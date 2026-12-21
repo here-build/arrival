@@ -7,8 +7,9 @@ import {
   type PairStep,
   schemeToSugarcoat,
   printScheme,
-} from "../sugarcoat-render.js";
-import { readSugarcoatExpr, R7RS_ACCESSOR_DEPTH } from "../sugarcoat-read.js";
+  readSugarcoatExpr,
+  R7RS_ACCESSOR_DEPTH,
+} from "../index.js";
 
 const render = (scheme: string): string => schemeToSugarcoat(scheme).trim();
 const read = (sugarcoat: string, accessorDepth?: number): string =>
