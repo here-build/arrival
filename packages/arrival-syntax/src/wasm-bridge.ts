@@ -19,11 +19,20 @@ function tryNodeSyncInit(): boolean {
     // Load Node's `fs` synchronously without a static top-level import so browser/workerd bundles stay clean.
     const req =
       typeof process.getBuiltinModule === "function"
-        ? (process.getBuiltinModule("node:fs") as { readFileSync: (url: URL) => Uint8Array } | undefined)
+        ? (process.getBuiltinModule("node:fs") as { readFileSync: (url: URL | string) => Uint8Array } | undefined)
         : undefined;
     if (!req) return false;
     const wasmUrl = new URL("../wasm/arrival_wasm_bg.wasm", import.meta.url);
-    const bytes = req.readFileSync(wasmUrl);
+    const fsPath =
+      wasmUrl.protocol === "file:"
+        ? wasmUrl
+        : wasmUrl.pathname.startsWith("/@fs/")
+          ? decodeURIComponent(wasmUrl.pathname.slice(4))
+          : null;
+    if (fsPath === null) return false;
+    const rawBytes = req.readFileSync(fsPath);
+    // Copy into a realm-local Uint8Array so jsdom/vm test realms accept the buffer in WebAssembly.Module.
+    const bytes = new Uint8Array(rawBytes);
     wasmBindings.initSync({ module: bytes });
     initialized = true;
     return true;

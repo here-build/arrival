@@ -1,5 +1,6 @@
 // Reader entry — collects the Parser's datum stream. Self-contained leaf: the reader is
 // env-free and evaluator-free, so exec imports it statically with no exec<->reader cycle.
+import { initSyntaxWasm, isSyntaxWasmReady } from "@here.build/arrival-syntax";
 import { Parser } from "./Parser.js";
 import { eof } from "../values/primitives/EOF.js";
 import type { AString } from "../values/primitives/AString.js";
@@ -29,5 +30,7 @@ export const parseSync = (arg: ParseInput, source?: string, strict = false): Sch
   return result;
 };
 
-export const parse = async (arg: ParseInput, source?: string, strict = false): Promise<SchemeValue[]> =>
-  parseSync(arg, source, strict);
+export const parse = async (arg: ParseInput, source?: string, strict = false): Promise<SchemeValue[]> => {
+  if (!isSyntaxWasmReady()) await initSyntaxWasm();
+  return parseSync(arg, source, strict);
+};
