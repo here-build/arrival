@@ -1,0 +1,1062 @@
+//! Polyglot dialect capabilities (Clojure, Racket, Common Lisp, Sugarcoat) plus
+//! opt-in `arrival/schema` (`s/*`) and `arrival/overridable` (`define/overridable`).
+
+use crate::helpers::{
+    add_exact_delta, alloc_number, as_exact_index, as_number, dict_assoc_entries,
+    dict_key_matches, format_datum_display, require_dict, require_proper_list, require_string,
+};
+use arrival_core::{
+    AExact, AInexact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
+};
+use arrival_eval::{CapabilityNode, NativeOutcome, RustCapability};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Hygienic `syntax-rules` prelude for Clojure threading macros (`->`, `->>`, `some->`, `some->>`).
+pub const CLOJURE_MACRO_PRELUDE: &str = r#"
+(define-syntax ->
+  (syntax-rules ()
+    ((-> x) x)
+    ((-> x (fn args ...) rest ...)
+     (-> (fn x args ...) rest ...))
+    ((-> x fn rest ...)
+     (-> (fn x) rest ...))))
+
+(define-syntax ->>
+  (syntax-rules ()
+    ((->> x) x)
+    ((->> x (fn args ...) rest ...)
+     (->> (fn args ... x) rest ...))
+    ((->> x fn rest ...)
+     (->> (fn x) rest ...))))
+
+(define-syntax some->
+  (syntax-rules ()
+    ((some-> x) x)
+    ((some-> x (fn args ...) rest ...)
+     (let ((v x))
+       (if (or (null? v) (eq? v #f))
+           v
+           (some-> (fn v args ...) rest ...))))
+    ((some-> x fn rest ...)
+     (let ((v x))
+       (if (or (null? v) (eq? v #f))
+           v
+           (some-> (fn v) rest ...))))))
+
+(define-syntax some->>
+  (syntax-rules ()
+    ((some->> x) x)
+    ((some->> x (fn args ...) rest ...)
+     (let ((v x))
+       (if (or (null? v) (eq? v #f))
+           v
+           (some->> (fn args ... v) rest ...))))
+    ((some->> x fn rest ...)
+     (let ((v x))
+       (if (or (null? v) (eq? v #f))
+           v
+           (some->> (fn v) rest ...))))))
+"#;
+
+/// Hygienic `syntax-rules` prelude for Racket threading macros (`~>`, `~>>`).
+pub const RACKET_MACRO_PRELUDE: &str = r#"
+(define-syntax ~>
+  (syntax-rules ()
+    ((~> x rest ...) (-> x rest ...))))
+
+(define-syntax ~>>
+  (syntax-rules ()
+    ((~>> x rest ...) (->> x rest ...))))
+"#;
+
+/// Hygienic `syntax-rules` prelude for `define/overridable` (opt-in `arrival/overridable`).
+pub const OVERRIDABLE_MACRO_PRELUDE: &str = r#"
+(define-syntax define/overridable
+  (syntax-rules ()
+    ((define/overridable name type default)
+     (define name (overridable/resolve 'name type default)))))
+"#;
+
+const POLYGLOT_CORE_PRELUDE: &str = r#"
+(define (compose . fns)
+  (if (null? fns)
+      (lambda (x) x)
+      (let loop ((fs (reverse fns)) (acc #f))
+        (if (null? fs)
+            acc
+            (let ((f (car fs)))
+              (loop (cdr fs)
+                    (if acc
+                        (lambda args (f (apply acc args)))
+                        f)))))))
+
+(define (pipe . fns)
+  (apply compose (reverse fns)))
+
+(define (flow x . fns)
+  (let loop ((v x) (fs fns))
+    (if (null? fs)
+        v
+        (loop ((car fs) v) (cdr fs)))))
+
+(define (join sep xs)
+  (string-join xs sep))
+"#;
+
+const CLOJURE_PRELUDE: &str = r#"
+(define comp compose)
+
+(define (partial fn . bound)
+  (lambda more (apply fn (append bound more))))
+
+(define (juxt . fns)
+  (lambda args
+    (map (lambda (f) (apply f args)) fns)))
+
+(define (group-by f coll)
+  (let ((items (if (vector? coll) (vector->list coll) coll)))
+    (let loop ((xs items) (acc (dict)))
+      (if (null? xs)
+          acc
+          (let* ((item (car xs))
+                 (k (f item))
+                 (existing (dict-ref acc k '())))
+            (loop (cdr xs)
+                  (dict-assoc acc k (append existing (list item)))))))))
+
+(define (assoc-in m ks v)
+  (cond ((null? ks) v)
+        ((null? (cdr ks)) (dict-assoc m (car ks) v))
+        (else
+         (let* ((k (car ks))
+                (child (dict-ref m k (dict))))
+           (dict-assoc m k (assoc-in child (cdr ks) v))))))
+
+(define (update-in m ks f . args)
+  (let ((old (get-in m ks)))
+    (assoc-in m ks (apply f (cons old args)))))
+
+(define (mapv f coll)
+  (list->vector (map f (if (vector? coll) (vector->list coll) coll))))
+
+(define (filterv pred coll)
+  (list->vector (filter pred (if (vector? coll) (vector->list coll) coll))))
+
+(define (assoc x y . rest)
+  (cond ((null? rest) (%clj-assoc x y))
+        ((and (null? (cdr rest))
+              (or (null? y) (pair? y))
+              (procedure? (car rest))
+              (not (dict? x)))
+         (let ((cmp (car rest)))
+           (let loop ((cur y))
+             (cond ((null? cur) #f)
+                   ((cmp (caar cur) x) (car cur))
+                   (else (loop (cdr cur)))))))
+        (else (apply %clj-assoc (cons x (cons y rest))))))
+
+(define (string-map f . strs)
+  (if (null? strs)
+      (error "string-map: expected at least one string")
+      (list->string (apply map (cons f (map string->list strs))))))
+
+(define (vector-map f . vecs)
+  (if (null? vecs)
+      (error "vector-map: expected at least one vector")
+      (list->vector (apply map (cons f (map vector->list vecs))))))
+"#;
+
+const LISP_PRELUDE: &str = r#"
+(define (mapcar f . lists)
+  (apply map (cons f lists)))
+
+(define (remove-if pred xs)
+  (filter (lambda (x) (not (pred x))) xs))
+
+(define (remove-if-not pred xs)
+  (filter pred xs))
+"#;
+
+const SUGARCOAT_PRELUDE: &str = r#"
+(define (** base exp) (expt base exp))
+(define (% a b) (remainder a b))
+(define (== a . rest)
+  (let loop ((prev a) (more rest))
+    (cond ((null? more) #t)
+          ((equal? prev (car more)) (loop (car more) (cdr more)))
+          (else #f))))
+(define (!= a b) (not (equal? a b)))
+"#;
+
+const SCHEMA_PRELUDE: &str = r#"
+(define (s/object . fields) (cons "object" fields))
+(define (s/array element) (list "array" element))
+(define (s/enum . values) (cons "enum" values))
+(define (s/optional tag)
+  (if (pair? tag)
+      (cons (string-append (car tag) "/optional") (cdr tag))
+      (string-append tag "/optional")))
+(define (s/field name type . desc)
+  (if (null? desc)
+      (list name type)
+      (list name type (car desc))))
+(define (s/string) "string")
+(define (s/number) "number")
+(define (s/integer) "integer")
+(define (s/boolean) "boolean")
+(define (s/field/string name . rest) (apply s/field (cons name (cons "string" rest))))
+(define (s/field/number name . rest) (apply s/field (cons name (cons "number" rest))))
+(define (s/field/integer name . rest) (apply s/field (cons name (cons "integer" rest))))
+(define (s/field/boolean name . rest) (apply s/field (cons name (cons "boolean" rest))))
+(define (s/field/_composite name . rest)
+  (cond ((= (length rest) 1) (s/field name (car rest)))
+        ((= (length rest) 2) (s/field name (cadr rest) (car rest)))
+        (else (error "s/field/composite: expected (name config) or (name desc config)"))))
+(define (s/field/object . args) (apply s/field/_composite args))
+(define (s/field/array . args) (apply s/field/_composite args))
+(define (s/field/enum . args) (apply s/field/_composite args))
+"#;
+
+pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
+    // polyglot core
+    "compose",
+    "pipe",
+    "flow",
+    "join",
+    // clojure
+    "comp",
+    "partial",
+    "juxt",
+    "group-by",
+    "assoc-in",
+    "update-in",
+    "mapv",
+    "filterv",
+    "string-map",
+    "vector-map",
+    // lisp
+    "mapcar",
+    "remove-if",
+    "remove-if-not",
+    // sugarcoat
+    "**",
+    "%",
+    "==",
+    "!=",
+];
+
+pub(crate) const POLYGLOT_PRELUDE_KEYWORDS: &[&str] = &[
+    "->", "->>", "some->", "some->>", "~>", "~>>",
+];
+
+fn flatten_into(arena: &ValueArena, id: ValueId, out: &mut Vec<ValueId>) {
+    match arena.slot(id).payload {
+        ValuePayload::Nil => {}
+        ValuePayload::Pair { .. } => {
+            let (items, tail) = arena.split_list(id);
+            for item in items {
+                flatten_into(arena, item, out);
+            }
+            if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+                out.push(tail);
+            }
+        }
+        ValuePayload::Vector { .. } => {
+            if let Some(elems) = arena.as_vector(id) {
+                for &elem in elems {
+                    flatten_into(arena, elem, out);
+                }
+            }
+        }
+        _ => out.push(id),
+    }
+}
+
+fn collection_to_vec(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<Vec<ValueId>, ArrivalError> {
+    match arena.slot(id).payload {
+        ValuePayload::Nil => Ok(Vec::new()),
+        ValuePayload::Pair { .. } => require_proper_list(arena, id, op),
+        ValuePayload::Vector { .. } => Ok(arena.as_vector(id).map(|s| s.to_vec()).unwrap_or_default()),
+        other => Err(ArrivalError::type_error(
+            "list or vector",
+            other.kind().as_str(),
+            format!("{op}: expected list or vector, got {}", other.kind().as_str()),
+        )),
+    }
+}
+
+/// `scheme/polyglot` — shared cross-dialect core (`compose`, `pipe`, `flow`, `str`, `join`).
+pub fn polyglot_core_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    RustCapability::define("scheme/polyglot")
+        .deps(deps)
+        .native_pure(
+            "str",
+            0,
+            None,
+            Arc::new(|ctx, args| {
+                let mut out = String::new();
+                for &arg in args {
+                    if matches!(ctx.arena.slot(arg).payload, ValuePayload::Nil) {
+                        continue;
+                    }
+                    out.push_str(&format_datum_display(ctx.arena, arg));
+                }
+                let res = ctx.arena.alloc_string(out);
+                Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            }),
+        )
+        .prelude(POLYGLOT_CORE_PRELUDE)
+        .build()
+}
+
+/// `scheme/polyglot-clojure` — Clojure threading macros and collection idioms.
+pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    let mut b = RustCapability::define("scheme/polyglot-clojure")
+        .deps(deps)
+        .keyword("->")
+        .keyword("->>")
+        .keyword("some->")
+        .keyword("some->>");
+
+    b = b.native_pure(
+        "inc",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| add_exact_delta(ctx, args, 1, "inc")),
+    );
+    b = b.native_pure(
+        "dec",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| add_exact_delta(ctx, args, -1, "dec")),
+    );
+
+    b = b.native_pure(
+        "empty?",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let ok = match ctx.arena.slot(args[0]).payload {
+                ValuePayload::Nil => true,
+                ValuePayload::String(_) => ctx.arena.as_string(args[0]).is_some_and(str::is_empty),
+                ValuePayload::Vector { len, .. } => len == 0,
+                ValuePayload::Dict { len, .. } => len == 0,
+                ValuePayload::Bytevector { len, .. } => len == 0,
+                _ => false,
+            };
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
+        }),
+    );
+
+    b = b.native_pure(
+        "nil?",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let ok = matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
+        }),
+    );
+
+    b = b.native_pure(
+        "some?",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let ok = !matches!(
+                ctx.arena.slot(args[0]).payload,
+                ValuePayload::Nil | ValuePayload::Bool(false)
+            );
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
+        }),
+    );
+
+    b = b.native_pure(
+        "get-in",
+        2,
+        Some(3),
+        Arc::new(|ctx, args| {
+            let keys = collection_to_vec(ctx.arena, args[1], "get-in")?;
+            let not_found = if args.len() == 3 {
+                args[2]
+            } else {
+                ctx.arena.nil()
+            };
+            let mut cur = args[0];
+            for key in keys {
+                match ctx.arena.slot(cur).payload {
+                    ValuePayload::Dict { .. } => {
+                        let found = ctx.arena.as_dict(cur).and_then(|entries| {
+                            entries
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| dict_key_matches(ctx.arena, *k, key))
+                                .map(|(_, v)| *v)
+                        });
+                        match found {
+                            Some(v) => cur = v,
+                            None => return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found))),
+                        }
+                    }
+                    ValuePayload::Vector { .. } => {
+                        let Ok(idx) = as_exact_index(ctx.arena, key, "get-in") else {
+                            return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found)));
+                        };
+                        match ctx.arena.as_vector(cur).and_then(|v| v.get(idx).copied()) {
+                            Some(v) => cur = v,
+                            None => return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found))),
+                        }
+                    }
+                    _ => return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found))),
+                }
+            }
+            Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], cur], cur)))
+        }),
+    );
+
+    b = b.native_pure(
+        "%clj-assoc",
+        2,
+        None,
+        Arc::new(|ctx, args| {
+            // R7RS 2-argument alist lookup: `(assoc key alist)`.
+            if args.len() == 2 {
+                let needle = args[0];
+                let mut cur = args[1];
+                while let Some((car, cdr)) = ctx.arena.as_pair(cur) {
+                    let Some((k, _)) = ctx.arena.as_pair(car) else {
+                        return Err(ArrivalError::type_error(
+                            "pair entry",
+                            ctx.arena.kind(car).as_str(),
+                            "assoc: expected alist pair",
+                        ));
+                    };
+                    if ctx.arena.equal(k, needle) {
+                        return Ok(NativeOutcome::Value(ctx.merge_prov(args, car)));
+                    }
+                    cur = cdr;
+                }
+                if !matches!(ctx.arena.slot(cur).payload, ValuePayload::Nil) {
+                    return Err(ArrivalError::type_error(
+                        "proper alist",
+                        ctx.arena.kind(cur).as_str(),
+                        "assoc: expected proper alist",
+                    ));
+                }
+                return Ok(NativeOutcome::Value(
+                    ctx.merge_prov(args, ctx.arena.bool_val(false)),
+                ));
+            }
+            // Clojure immutable dict update: `(assoc dict k1 v1 k2 v2 ...)`.
+            if (args.len() - 1) % 2 != 0 {
+                return Err(ArrivalError::type_error(
+                    "dict followed by key/value pairs",
+                    format!("{} arguments", args.len()),
+                    "assoc: expected an even number of key/value arguments",
+                ));
+            }
+            let existing = if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
+                Vec::new()
+            } else {
+                require_dict(ctx.arena, args[0], "assoc")?
+            };
+            let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
+            let mut i = 1;
+            while i < args.len() {
+                pairs.push((args[i], args[i + 1]));
+                i += 2;
+            }
+            let updated = dict_assoc_entries(ctx.arena, existing, &pairs);
+            let res = ctx.arena.alloc_dict(&updated, ValueFlags::NONE);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "dissoc",
+        1,
+        None,
+        Arc::new(|ctx, args| {
+            let existing = require_dict(ctx.arena, args[0], "dissoc")?;
+            let remove_keys = &args[1..];
+            let updated: Vec<(ValueId, ValueId)> = existing
+                .into_iter()
+                .filter(|(k, _)| !remove_keys.iter().any(|&rk| dict_key_matches(ctx.arena, *k, rk)))
+                .collect();
+            let res = ctx.arena.alloc_dict(&updated, ValueFlags::NONE);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "merge",
+        0,
+        None,
+        Arc::new(|ctx, args| {
+            let mut acc = Vec::new();
+            for &arg in args {
+                if matches!(ctx.arena.slot(arg).payload, ValuePayload::Nil) {
+                    continue;
+                }
+                let entries = require_dict(ctx.arena, arg, "merge")?;
+                acc = dict_assoc_entries(ctx.arena, acc, &entries);
+            }
+            let res = ctx.arena.alloc_dict(&acc, ValueFlags::NONE);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "keys",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            }
+            let entries = require_dict(ctx.arena, args[0], "keys")?;
+            let ks: Vec<ValueId> = entries.into_iter().map(|(k, _)| k).collect();
+            let res = ctx.arena.alloc_list(&ks);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "vals",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            }
+            let entries = require_dict(ctx.arena, args[0], "vals")?;
+            let vs: Vec<ValueId> = entries.into_iter().map(|(_, v)| v).collect();
+            let res = ctx.arena.alloc_list(&vs);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "range",
+        1,
+        Some(3),
+        Arc::new(|ctx, args| {
+            let (start, end, step) = match args.len() {
+                1 => (
+                    SchemeNumber::Exact(AExact::ZERO),
+                    as_number(ctx.arena, args[0], "range")?,
+                    SchemeNumber::Exact(AExact::ONE),
+                ),
+                2 => (
+                    as_number(ctx.arena, args[0], "range")?,
+                    as_number(ctx.arena, args[1], "range")?,
+                    SchemeNumber::Exact(AExact::ONE),
+                ),
+                _ => (
+                    as_number(ctx.arena, args[0], "range")?,
+                    as_number(ctx.arena, args[1], "range")?,
+                    as_number(ctx.arena, args[2], "range")?,
+                ),
+            };
+            if step.is_zero() {
+                return Err(ArrivalError::type_error(
+                    "non-zero step",
+                    "0",
+                    "range: step must not be zero",
+                ));
+            }
+            let positive = match step {
+                SchemeNumber::Exact(e) => e.is_positive(),
+                SchemeNumber::Inexact(i) => i.is_positive(),
+            };
+            let mut out = Vec::new();
+            let mut cur = start;
+            loop {
+                let cont = match cur.numeric_cmp(end) {
+                    Some(std::cmp::Ordering::Less) => positive,
+                    Some(std::cmp::Ordering::Greater) => !positive,
+                    _ => false,
+                };
+                if !cont {
+                    break;
+                }
+                out.push(alloc_number(ctx.arena, cur));
+                cur = cur.add(step)?;
+            }
+            let res = ctx.arena.alloc_list(&out);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "flatten",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let mut out = Vec::new();
+            flatten_into(ctx.arena, args[0], &mut out);
+            let res = ctx.arena.alloc_list(&out);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "frequencies",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let items = collection_to_vec(ctx.arena, args[0], "frequencies")?;
+            let mut counts: Vec<(ValueId, i64)> = Vec::new();
+            for item in items {
+                if let Some((_, c)) = counts
+                    .iter_mut()
+                    .find(|(k, _)| ctx.arena.equal(*k, item))
+                {
+                    *c += 1;
+                } else {
+                    counts.push((item, 1));
+                }
+            }
+            let entries: Vec<(ValueId, ValueId)> = counts
+                .into_iter()
+                .map(|(k, c)| Ok((k, ctx.alloc_exact_i64(c)?)))
+                .collect::<Result<Vec<_>, ArrivalError>>()?;
+            let res = ctx.arena.alloc_dict(&entries, ValueFlags::NONE);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "interleave",
+        0,
+        None,
+        Arc::new(|ctx, args| {
+            if args.is_empty() {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            }
+            let mut cols = Vec::with_capacity(args.len());
+            for &arg in args {
+                cols.push(collection_to_vec(ctx.arena, arg, "interleave")?);
+            }
+            let min_len = cols.iter().map(Vec::len).min().unwrap_or(0);
+            let mut out = Vec::with_capacity(min_len * cols.len());
+            for i in 0..min_len {
+                for col in &cols {
+                    out.push(col[i]);
+                }
+            }
+            let res = ctx.arena.alloc_list(&out);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "zipmap",
+        2,
+        Some(2),
+        Arc::new(|ctx, args| {
+            let ks = collection_to_vec(ctx.arena, args[0], "zipmap")?;
+            let vs = collection_to_vec(ctx.arena, args[1], "zipmap")?;
+            let pairs: Vec<(ValueId, ValueId)> = ks.into_iter().zip(vs).collect();
+            let entries = dict_assoc_entries(ctx.arena, Vec::new(), &pairs);
+            let res = ctx.arena.alloc_dict(&entries, ValueFlags::NONE);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "nth",
+        2,
+        Some(3),
+        Arc::new(|ctx, args| {
+            let idx = as_exact_index(ctx.arena, args[1], "nth")?;
+            let items = collection_to_vec(ctx.arena, args[0], "nth")?;
+            if let Some(&val) = items.get(idx) {
+                Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)))
+            } else if args.len() == 3 {
+                Ok(NativeOutcome::Value(ctx.merge_prov(args, args[2])))
+            } else {
+                Err(ArrivalError::type_error(
+                    format!("index < {}", items.len()),
+                    idx.to_string(),
+                    format!("nth: index {idx} out of bounds"),
+                ))
+            }
+        }),
+    );
+
+    b = b.native_pure(
+        "rest",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            }
+            let items = collection_to_vec(ctx.arena, args[0], "rest")?;
+            let res = if items.len() <= 1 {
+                ctx.arena.nil()
+            } else {
+                ctx.arena.alloc_list(&items[1..])
+            };
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "conj",
+        2,
+        None,
+        Arc::new(|ctx, args| {
+            let coll = args[0];
+            let additions = &args[1..];
+            let res = match ctx.arena.slot(coll).payload {
+                ValuePayload::Vector { .. } => {
+                    let mut elems = ctx.arena.as_vector(coll).map(|s| s.to_vec()).unwrap_or_default();
+                    elems.extend_from_slice(additions);
+                    ctx.arena.alloc_vector(&elems, ValueFlags::NONE)
+                }
+                ValuePayload::Nil | ValuePayload::Pair { .. } => {
+                    let mut cur = coll;
+                    for &item in additions {
+                        cur = ctx.arena.cons(item, cur);
+                    }
+                    cur
+                }
+                ValuePayload::Dict { .. } => {
+                    let mut entries = require_dict(ctx.arena, coll, "conj")?;
+                    for &item in additions {
+                        let pair_items = collection_to_vec(ctx.arena, item, "conj")?;
+                        if pair_items.len() != 2 {
+                            return Err(ArrivalError::type_error(
+                                "2-element key/value entry",
+                                format!("{} elements", pair_items.len()),
+                                "conj: dict entry must have 2 elements",
+                            ));
+                        }
+                        entries = dict_assoc_entries(
+                            ctx.arena,
+                            entries,
+                            &[(pair_items[0], pair_items[1])],
+                        );
+                    }
+                    ctx.arena.alloc_dict(&entries, ValueFlags::NONE)
+                }
+                other => {
+                    return Err(ArrivalError::type_error(
+                        "list, vector, or dict",
+                        other.kind().as_str(),
+                        "conj: unsupported collection type",
+                    ));
+                }
+            };
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.prelude(CLOJURE_MACRO_PRELUDE);
+    b = b.prelude(CLOJURE_PRELUDE);
+    b.build()
+}
+
+/// `scheme/polyglot-racket` — Racket threading macros and numeric/dict conveniences.
+pub fn polyglot_racket_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    RustCapability::define("scheme/polyglot-racket")
+        .deps(deps)
+        .keyword("~>")
+        .keyword("~>>")
+        .native_pure(
+            "add1",
+            1,
+            Some(1),
+            Arc::new(|ctx, args| add_exact_delta(ctx, args, 1, "add1")),
+        )
+        .native_pure(
+            "sub1",
+            1,
+            Some(1),
+            Arc::new(|ctx, args| add_exact_delta(ctx, args, -1, "sub1")),
+        )
+        .prelude(RACKET_MACRO_PRELUDE)
+        .build()
+}
+
+/// `scheme/polyglot-lisp` — Common Lisp list & numeric aliases.
+pub fn polyglot_lisp_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    RustCapability::define("scheme/polyglot-lisp")
+        .deps(deps)
+        .native_pure(
+            "1+",
+            1,
+            Some(1),
+            Arc::new(|ctx, args| add_exact_delta(ctx, args, 1, "1+")),
+        )
+        .native_pure(
+            "1-",
+            1,
+            Some(1),
+            Arc::new(|ctx, args| add_exact_delta(ctx, args, -1, "1-")),
+        )
+        .prelude(LISP_PRELUDE)
+        .build()
+}
+
+/// `scheme/sugarcoat` — JS/Python-shaped sugar aliases (`**`, `%`, `==`, `!=`).
+pub fn sugarcoat_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    RustCapability::define("scheme/sugarcoat")
+        .deps(deps)
+        .prelude(SUGARCOAT_PRELUDE)
+        .build()
+}
+
+/// Opt-in `arrival/schema` capability providing `s/*` schema constructors.
+pub fn schema_capability() -> RustCapability {
+    RustCapability::define("arrival/schema")
+        .prelude(SCHEMA_PRELUDE)
+        .build()
+}
+
+fn strip_optional(tag: &str) -> (&str, bool) {
+    if let Some(base) = tag.strip_suffix("/optional") {
+        (base, true)
+    } else {
+        (tag, false)
+    }
+}
+
+fn json_to_scheme(arena: &mut ValueArena, val: &serde_json::Value) -> Result<ValueId, ArrivalError> {
+    match val {
+        serde_json::Value::Null => Ok(arena.nil()),
+        serde_json::Value::Bool(b) => Ok(arena.bool_val(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(arena.alloc_exact(AExact::from_int(i)?))
+            } else if let Some(f) = n.as_f64() {
+                Ok(arena.alloc_inexact(AInexact(f)))
+            } else {
+                Err(ArrivalError::type_error(
+                    "JSON number",
+                    n.to_string(),
+                    "cannot represent JSON number",
+                ))
+            }
+        }
+        serde_json::Value::String(s) => Ok(arena.alloc_string(s.clone())),
+        serde_json::Value::Array(items) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                ids.push(json_to_scheme(arena, item)?);
+            }
+            Ok(arena.alloc_list(&ids))
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let key_id = arena.alloc_keyword(k);
+                let val_id = json_to_scheme(arena, v)?;
+                entries.push((key_id, val_id));
+            }
+            Ok(arena.alloc_dict(&entries, ValueFlags::NONE))
+        }
+    }
+}
+
+fn validate_against_schema_tag(
+    arena: &ValueArena,
+    tag_id: ValueId,
+    val_id: ValueId,
+    binding_name: &str,
+) -> Result<(), ArrivalError> {
+    if let Some(tag_str) = arena.as_string(tag_id) {
+        let (base, is_opt) = strip_optional(tag_str);
+        if is_opt && matches!(arena.slot(val_id).payload, ValuePayload::Nil) {
+            return Ok(());
+        }
+        let ok = match base {
+            "string" => matches!(arena.slot(val_id).payload, ValuePayload::String(_)),
+            "number" => matches!(
+                arena.slot(val_id).payload,
+                ValuePayload::Exact(_) | ValuePayload::Inexact(_)
+            ),
+            "integer" => match arena.slot(val_id).payload {
+                ValuePayload::Exact(e) => e.is_integer(),
+                ValuePayload::Inexact(i) => i.is_integer(),
+                _ => false,
+            },
+            "boolean" => matches!(arena.slot(val_id).payload, ValuePayload::Bool(_)),
+            unknown => {
+                return Err(ArrivalError::door_with_code(
+                    "E-TYPE-TAG",
+                    format!("define/overridable {binding_name}: unrecognized type tag '{unknown}'"),
+                ));
+            }
+        };
+        if !ok {
+            return Err(ArrivalError::door_with_code(
+                "E-TYPE-TAG",
+                format!(
+                    "define/overridable {binding_name}: expected {base}, got {}",
+                    arena.format_datum(val_id)
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    if arena.as_pair(tag_id).is_some() {
+        let (items, tail) = arena.split_list(tag_id);
+        if !matches!(arena.slot(tail).payload, ValuePayload::Nil) || items.is_empty() {
+            return Err(ArrivalError::door_with_code(
+                "E-TYPE-TAG",
+                format!("define/overridable {binding_name}: malformed composite type tag"),
+            ));
+        }
+        let head = require_string(arena, items[0], "overridable/resolve")?;
+        let (base, is_opt) = strip_optional(head);
+        if is_opt && matches!(arena.slot(val_id).payload, ValuePayload::Nil) {
+            return Ok(());
+        }
+        match base {
+            "enum" => {
+                let matched = items[1..].iter().any(|&choice| arena.equal(choice, val_id));
+                if !matched {
+                    return Err(ArrivalError::door_with_code(
+                        "E-TYPE-TAG",
+                        format!(
+                            "define/overridable {binding_name}: value {} is not in enum",
+                            arena.format_datum(val_id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            "array" => {
+                let elem_tag = items.get(1).copied().ok_or_else(|| {
+                    ArrivalError::door_with_code(
+                        "E-TYPE-TAG",
+                        format!("define/overridable {binding_name}: s/array requires an element tag"),
+                    )
+                })?;
+                let elems = collection_to_vec(arena, val_id, "overridable/resolve").map_err(|_| {
+                    ArrivalError::door_with_code(
+                        "E-TYPE-TAG",
+                        format!(
+                            "define/overridable {binding_name}: expected array/list, got {}",
+                            arena.format_datum(val_id)
+                        ),
+                    )
+                })?;
+                for elem in elems {
+                    validate_against_schema_tag(arena, elem_tag, elem, binding_name)?;
+                }
+                Ok(())
+            }
+            "object" => {
+                let entries = arena.as_dict(val_id).ok_or_else(|| {
+                    ArrivalError::door_with_code(
+                        "E-TYPE-TAG",
+                        format!(
+                            "define/overridable {binding_name}: expected object/dict, got {}",
+                            arena.format_datum(val_id)
+                        ),
+                    )
+                })?;
+                for &field_spec in &items[1..] {
+                    let fitems = require_proper_list(arena, field_spec, "overridable/resolve")?;
+                    if fitems.len() < 2 {
+                        return Err(ArrivalError::door_with_code(
+                            "E-TYPE-TAG",
+                            format!("define/overridable {binding_name}: malformed s/field entry"),
+                        ));
+                    }
+                    let fname = require_string(arena, fitems[0], "overridable/resolve")?;
+                    let ftag = fitems[1];
+                    let fval = entries
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| dict_key_matches(arena, *k, fitems[0]))
+                        .map(|(_, v)| *v);
+                    match fval {
+                        Some(v) => validate_against_schema_tag(arena, ftag, v, binding_name)?,
+                        None => {
+                            let is_field_opt = arena
+                                .as_string(ftag)
+                                .is_some_and(|s| s.ends_with("/optional"))
+                                || arena
+                                    .as_pair(ftag)
+                                    .and_then(|(h, _)| arena.as_string(h))
+                                    .is_some_and(|s| s.ends_with("/optional"));
+                            if !is_field_opt {
+                                return Err(ArrivalError::door_with_code(
+                                    "E-TYPE-TAG",
+                                    format!(
+                                        "define/overridable {binding_name}: missing required field '{fname}'"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            unknown => Err(ArrivalError::door_with_code(
+                "E-TYPE-TAG",
+                format!("define/overridable {binding_name}: unrecognized composite tag '{unknown}'"),
+            )),
+        }
+    } else {
+        Err(ArrivalError::door_with_code(
+            "E-TYPE-TAG",
+            format!(
+                "define/overridable {binding_name}: unrecognized type tag {}",
+                arena.format_datum(tag_id)
+            ),
+        ))
+    }
+}
+
+/// Opt-in `arrival/overridable` capability with no host overrides configured.
+pub fn overridable_capability() -> RustCapability {
+    overridable_capability_with_params(HashMap::new())
+}
+
+/// Opt-in `arrival/overridable` capability parameterized with host override values.
+pub fn overridable_capability_with_params(
+    params: HashMap<String, serde_json::Value>,
+) -> RustCapability {
+    let schema = CapabilityNode::rust(schema_capability());
+    let params = Arc::new(params);
+    RustCapability::define("arrival/overridable")
+        .dep(schema)
+        .keyword("define/overridable")
+        .native_pure(
+            "overridable/resolve",
+            3,
+            Some(3),
+            Arc::new(move |ctx, args| {
+                let sym = ctx.arena.as_symbol(args[0]).ok_or_else(|| {
+                    ArrivalError::type_error(
+                        "symbol",
+                        ctx.arena.kind(args[0]).as_str(),
+                        "overridable/resolve: binding name must be a symbol",
+                    )
+                })?;
+                let binding_name = ctx.arena.symbol_name(sym).to_owned();
+                let type_tag = args[1];
+                let val = if let Some(json_override) = params.get(&binding_name) {
+                    json_to_scheme(ctx.arena, json_override)?
+                } else {
+                    args[2]
+                };
+                validate_against_schema_tag(ctx.arena, type_tag, val, &binding_name)?;
+                Ok(NativeOutcome::Value(ctx.merge_prov(args, val)))
+            }),
+        )
+        .prelude(OVERRIDABLE_MACRO_PRELUDE)
+        .build()
+}

@@ -1,0 +1,899 @@
+//! Lexical environment frames, Ruling 1a single-assignment discipline,
+//! multi-turn `LexicalScope` sessions, and sealed `CompiledResolutionChain` snapshots.
+
+use crate::capability::{HostFnSpec, NativeDef};
+use arrival_core::{ArrivalError, SymbolId, ValueId};
+use arrival_semantic_model::{CapabilityManifest, DoorMeta};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+
+/// Maximum bindings stored in a linear-scan `Vec` before promoting to a `HashMap`.
+const SMALL_FRAME_THRESHOLD: usize = 16;
+
+/// Fixed inline binding slots stored inside an [`EnvFrame`] without any heap allocation.
+const INLINE_BINDINGS: usize = 4;
+
+/// Sentinel stored in [`PackedCell`] representing an uninitialized `letrec` slot.
+const UNINIT_VALUE_ID: u32 = u32::MAX;
+
+/// Compact index identifying an [`EnvFrame`] inside an [`EnvStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FrameId(pub u32);
+
+/// Fast non-cryptographic hasher tuned for single `u32` [`SymbolId`] keys (zero `unsafe`).
+#[derive(Default)]
+struct SymbolIdHasher(u64);
+
+impl Hasher for SymbolIdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SymbolIdBuildHasher;
+
+impl BuildHasher for SymbolIdBuildHasher {
+    type Hasher = SymbolIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SymbolIdHasher(0)
+    }
+}
+
+/// Fast-path identifier for core pure primitives dispatched directly inside the trampoline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastOp {
+    None,
+    Add,
+    Sub,
+    Mul,
+    Modulo,
+    NumEq,
+    NumLt,
+    NumLe,
+    NumGt,
+    NumGe,
+    ZeroP,
+    EvenP,
+    OddP,
+    NullP,
+    PairP,
+    Car,
+    Cdr,
+    Cons,
+    Not,
+    EqP,
+}
+
+/// Slot state inside an [`EnvFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingCell {
+    /// Reserved for `letrec` / `letrec*` prior to evaluating the initializer expression.
+    Uninitialized,
+    /// Immutable single-assignment binding value.
+    Bound(ValueId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedCell(u32);
+
+impl PackedCell {
+    const UNINIT: Self = Self(UNINIT_VALUE_ID);
+
+    #[inline]
+    fn bound(v: ValueId) -> Self {
+        debug_assert_ne!(v.0, UNINIT_VALUE_ID);
+        Self(v.0)
+    }
+
+    #[inline]
+    fn unpack(self) -> BindingCell {
+        if self.0 == UNINIT_VALUE_ID {
+            BindingCell::Uninitialized
+        } else {
+            BindingCell::Bound(ValueId(self.0))
+        }
+    }
+
+    #[inline]
+    fn as_lookup(self) -> LookupResult {
+        if self.0 == UNINIT_VALUE_ID {
+            LookupResult::Uninitialized
+        } else {
+            LookupResult::Bound(ValueId(self.0))
+        }
+    }
+}
+
+/// Error returned by allocation-free [`EnvFrame::bind_once_raw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindError {
+    Sealed,
+    Duplicate,
+}
+
+/// Result of inspecting a single symbol along a frame chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupResult {
+    Bound(ValueId),
+    Uninitialized,
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+enum FrameStorage {
+    Empty,
+    Inline {
+        len: u8,
+        items: [(SymbolId, PackedCell); INLINE_BINDINGS],
+    },
+    Small(Vec<(SymbolId, BindingCell)>),
+    Map(HashMap<SymbolId, BindingCell, SymbolIdBuildHasher>),
+}
+
+const ZERO_INLINE: (SymbolId, PackedCell) = (SymbolId(0), PackedCell::UNINIT);
+
+/// Single lexical environment frame obeying Ruling 1a (single-assignment, sealable).
+#[derive(Debug, Clone)]
+pub struct EnvFrame {
+    parent: Option<FrameId>,
+    lookup_parent: Option<FrameId>,
+    storage: FrameStorage,
+    sealed: bool,
+}
+
+impl EnvFrame {
+    #[inline]
+    pub fn new(parent: Option<FrameId>) -> Self {
+        Self {
+            parent,
+            lookup_parent: parent,
+            storage: FrameStorage::Empty,
+            sealed: false,
+        }
+    }
+
+    #[inline]
+    fn with_lookup_parent(parent: Option<FrameId>, lookup_parent: Option<FrameId>) -> Self {
+        Self {
+            parent,
+            lookup_parent,
+            storage: FrameStorage::Empty,
+            sealed: false,
+        }
+    }
+
+    #[inline]
+    pub fn parent(&self) -> Option<FrameId> {
+        self.parent
+    }
+
+    #[inline]
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match &self.storage {
+            FrameStorage::Empty => true,
+            FrameStorage::Inline { len, .. } => *len == 0,
+            FrameStorage::Small(v) => v.is_empty(),
+            FrameStorage::Map(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn seal(&mut self) {
+        self.sealed = true;
+    }
+
+    #[inline]
+    fn insert_unchecked_cell(&mut self, name: SymbolId, cell: BindingCell) {
+        match &mut self.storage {
+            FrameStorage::Empty => {
+                if let BindingCell::Bound(v) = cell
+                    && v.0 != UNINIT_VALUE_ID
+                {
+                    let mut items = [ZERO_INLINE; INLINE_BINDINGS];
+                    items[0] = (name, PackedCell::bound(v));
+                    self.storage = FrameStorage::Inline { len: 1, items };
+                } else if matches!(cell, BindingCell::Uninitialized) {
+                    let mut items = [ZERO_INLINE; INLINE_BINDINGS];
+                    items[0] = (name, PackedCell::UNINIT);
+                    self.storage = FrameStorage::Inline { len: 1, items };
+                } else {
+                    self.storage = FrameStorage::Small(vec![(name, cell)]);
+                }
+            }
+            FrameStorage::Inline { len, items } => {
+                let n = *len as usize;
+                let packed = match cell {
+                    BindingCell::Bound(v) if v.0 != UNINIT_VALUE_ID => Some(PackedCell::bound(v)),
+                    BindingCell::Uninitialized => Some(PackedCell::UNINIT),
+                    _ => None,
+                };
+                if let Some(p) = packed
+                    && n < INLINE_BINDINGS
+                {
+                    items[n] = (name, p);
+                    *len += 1;
+                    return;
+                }
+                let mut vec = Vec::with_capacity(n + 1);
+                for &(k, v) in &items[..n] {
+                    vec.push((k, v.unpack()));
+                }
+                vec.push((name, cell));
+                self.storage = FrameStorage::Small(vec);
+            }
+            FrameStorage::Small(vec) => {
+                vec.push((name, cell));
+                if vec.len() > SMALL_FRAME_THRESHOLD {
+                    let mut map = HashMap::with_capacity_and_hasher(
+                        vec.len() * 2,
+                        SymbolIdBuildHasher,
+                    );
+                    for (k, v) in vec.drain(..) {
+                        map.insert(k, v);
+                    }
+                    self.storage = FrameStorage::Map(map);
+                }
+            }
+            FrameStorage::Map(map) => {
+                map.insert(name, cell);
+            }
+        }
+    }
+
+    /// Allocation-free Ruling 1a single-assignment binding.
+    #[inline]
+    pub fn bind_once_raw(&mut self, name: SymbolId, value: ValueId) -> Result<(), BindError> {
+        if self.sealed {
+            return Err(BindError::Sealed);
+        }
+        if self.contains_key(name) {
+            return Err(BindError::Duplicate);
+        }
+        self.insert_unchecked_cell(name, BindingCell::Bound(value));
+        Ok(())
+    }
+
+    /// Ruling 1a single-assignment binding.
+    ///
+    /// # Errors
+    /// Returns [`ArrivalError::RedefinitionError`] if this frame is sealed or already
+    /// contains a binding for `name`.
+    pub fn bind_once(
+        &mut self,
+        name: SymbolId,
+        value: ValueId,
+        name_str: &str,
+    ) -> Result<(), ArrivalError> {
+        match self.bind_once_raw(name, value) {
+            Ok(()) => Ok(()),
+            Err(BindError::Sealed) => Err(ArrivalError::redefinition(name_str)
+                .with_hint("this scope frame is sealed; start a new turn or use a nested let to shadow")),
+            Err(BindError::Duplicate) => Err(ArrivalError::redefinition(name_str)
+                .with_hint("define is single-assignment in the same scope; pick a fresh name or shadow in a nested let / new turn")),
+        }
+    }
+
+    /// Allocation-free reservation of an uninitialized slot for `letrec` / `letrec*`.
+    #[inline]
+    pub fn reserve_slot_raw(&mut self, name: SymbolId) -> Result<(), BindError> {
+        if self.sealed {
+            return Err(BindError::Sealed);
+        }
+        if self.contains_key(name) {
+            return Err(BindError::Duplicate);
+        }
+        self.insert_unchecked_cell(name, BindingCell::Uninitialized);
+        Ok(())
+    }
+
+    /// Reserve an uninitialized slot for `letrec` / `letrec*` mutual recursion.
+    ///
+    /// # Errors
+    /// Returns [`ArrivalError::RedefinitionError`] if the frame is sealed or already defines `name`.
+    pub fn reserve_slot(&mut self, name: SymbolId, name_str: &str) -> Result<(), ArrivalError> {
+        match self.reserve_slot_raw(name) {
+            Ok(()) => Ok(()),
+            Err(BindError::Sealed) => Err(ArrivalError::redefinition(name_str)
+                .with_hint("cannot reserve a binding inside a sealed frame")),
+            Err(BindError::Duplicate) => Err(ArrivalError::redefinition(name_str)
+                .with_hint("duplicate binding name in letrec/letrec*")),
+        }
+    }
+
+    /// Allocation-free fill of a previously reserved `Uninitialized` slot.
+    #[inline]
+    pub fn init_reserved_raw(&mut self, name: SymbolId, value: ValueId) -> Result<(), BindError> {
+        if self.sealed {
+            return Err(BindError::Sealed);
+        }
+        match &mut self.storage {
+            FrameStorage::Empty => Err(BindError::Duplicate),
+            FrameStorage::Inline { len, items } => {
+                let n = *len as usize;
+                for item in &mut items[..n] {
+                    if item.0 == name && item.1 == PackedCell::UNINIT {
+                        if value.0 != UNINIT_VALUE_ID {
+                            item.1 = PackedCell::bound(value);
+                            return Ok(());
+                        }
+                        let mut vec = Vec::with_capacity(n);
+                        for &(k, v) in &items[..n] {
+                            let c = if k == name {
+                                BindingCell::Bound(value)
+                            } else {
+                                v.unpack()
+                            };
+                            vec.push((k, c));
+                        }
+                        self.storage = FrameStorage::Small(vec);
+                        return Ok(());
+                    }
+                }
+                Err(BindError::Duplicate)
+            }
+            FrameStorage::Small(vec) => {
+                for (k, cell) in vec.iter_mut() {
+                    if *k == name && matches!(cell, BindingCell::Uninitialized) {
+                        *cell = BindingCell::Bound(value);
+                        return Ok(());
+                    }
+                }
+                Err(BindError::Duplicate)
+            }
+            FrameStorage::Map(map) => match map.get_mut(&name) {
+                Some(cell @ BindingCell::Uninitialized) => {
+                    *cell = BindingCell::Bound(value);
+                    Ok(())
+                }
+                _ => Err(BindError::Duplicate),
+            },
+        }
+    }
+
+    /// Fill a previously reserved `Uninitialized` slot exactly once.
+    ///
+    /// # Errors
+    /// Returns [`ArrivalError::RedefinitionError`] if the frame is sealed or the slot is not `Uninitialized`.
+    pub fn init_reserved(
+        &mut self,
+        name: SymbolId,
+        value: ValueId,
+        name_str: &str,
+    ) -> Result<(), ArrivalError> {
+        self.init_reserved_raw(name, value)
+            .map_err(|_| ArrivalError::redefinition(name_str))
+    }
+
+    #[inline]
+    pub fn get(&self, name: SymbolId) -> Option<ValueId> {
+        match self.get_cell(name) {
+            LookupResult::Bound(v) => Some(v),
+            LookupResult::Uninitialized | LookupResult::Missing => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_cell(&self, name: SymbolId) -> LookupResult {
+        match &self.storage {
+            FrameStorage::Empty => LookupResult::Missing,
+            FrameStorage::Inline { len, items } => {
+                let n = *len as usize;
+                for &(k, v) in &items[..n] {
+                    if k == name {
+                        return v.as_lookup();
+                    }
+                }
+                LookupResult::Missing
+            }
+            FrameStorage::Small(vec) => {
+                for &(k, v) in vec.iter() {
+                    if k == name {
+                        return match v {
+                            BindingCell::Bound(id) => LookupResult::Bound(id),
+                            BindingCell::Uninitialized => LookupResult::Uninitialized,
+                        };
+                    }
+                }
+                LookupResult::Missing
+            }
+            FrameStorage::Map(map) => match map.get(&name) {
+                Some(BindingCell::Bound(v)) => LookupResult::Bound(*v),
+                Some(BindingCell::Uninitialized) => LookupResult::Uninitialized,
+                None => LookupResult::Missing,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, name: SymbolId) -> bool {
+        !matches!(self.get_cell(name), LookupResult::Missing)
+    }
+
+    /// Iterate over all `(SymbolId, BindingCell)` entries in this frame.
+    pub fn bindings_iter(&self) -> impl Iterator<Item = (SymbolId, BindingCell)> + '_ {
+        enum Iter<'a> {
+            Empty,
+            Inline(std::slice::Iter<'a, (SymbolId, PackedCell)>),
+            Small(std::slice::Iter<'a, (SymbolId, BindingCell)>),
+            Map(std::collections::hash_map::Iter<'a, SymbolId, BindingCell>),
+        }
+        impl Iterator for Iter<'_> {
+            type Item = (SymbolId, BindingCell);
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Iter::Empty => None,
+                    Iter::Inline(it) => it.next().map(|&(k, v)| (k, v.unpack())),
+                    Iter::Small(it) => it.next().copied(),
+                    Iter::Map(it) => it.next().map(|(&k, &v)| (k, v)),
+                }
+            }
+        }
+        match &self.storage {
+            FrameStorage::Empty => Iter::Empty,
+            FrameStorage::Inline { len, items } => Iter::Inline(items[..*len as usize].iter()),
+            FrameStorage::Small(vec) => Iter::Small(vec.iter()),
+            FrameStorage::Map(map) => Iter::Map(map.iter()),
+        }
+    }
+}
+
+/// Arena-like flat store of [`EnvFrame`]s supporting iterative lookup and ancestor-shadowing splits.
+#[derive(Debug, Default, Clone)]
+pub struct EnvStore {
+    frames: Vec<EnvFrame>,
+}
+
+impl EnvStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn collapse_lookup_parent(&self, parent: Option<FrameId>) -> Option<FrameId> {
+        let mut cursor = parent;
+        while let Some(fid) = cursor {
+            let f = &self.frames[fid.0 as usize];
+            if f.sealed && f.is_empty() {
+                cursor = f.lookup_parent;
+            } else {
+                return Some(fid);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn alloc_frame(&mut self, parent: Option<FrameId>) -> FrameId {
+        let lookup_parent = self.collapse_lookup_parent(parent);
+        let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
+        self.frames
+            .push(EnvFrame::with_lookup_parent(parent, lookup_parent));
+        id
+    }
+
+    /// Allocate a frame pre-populated with `(params[i], args[i])` without any `String`
+    /// allocation on the happy path, using inline storage for `<= 4` bindings.
+    #[inline]
+    pub fn alloc_frame_with_bindings(
+        &mut self,
+        parent: Option<FrameId>,
+        params: &[SymbolId],
+        args: &[ValueId],
+    ) -> Result<FrameId, (SymbolId, BindError)> {
+        debug_assert_eq!(params.len(), args.len());
+        let lookup_parent = self.collapse_lookup_parent(parent);
+        let n = params.len();
+        let storage = if n == 0 {
+            FrameStorage::Empty
+        } else if n <= INLINE_BINDINGS {
+            let mut items = [ZERO_INLINE; INLINE_BINDINGS];
+            let mut all_packable = true;
+            for i in 0..n {
+                let sym = params[i];
+                for j in 0..i {
+                    if params[j] == sym {
+                        return Err((sym, BindError::Duplicate));
+                    }
+                }
+                let val = args[i];
+                if val.0 == UNINIT_VALUE_ID {
+                    all_packable = false;
+                    break;
+                }
+                items[i] = (sym, PackedCell::bound(val));
+            }
+            if all_packable {
+                FrameStorage::Inline {
+                    len: n as u8,
+                    items,
+                }
+            } else {
+                let mut vec = Vec::with_capacity(n);
+                for i in 0..n {
+                    vec.push((params[i], BindingCell::Bound(args[i])));
+                }
+                FrameStorage::Small(vec)
+            }
+        } else if n <= SMALL_FRAME_THRESHOLD {
+            let mut vec = Vec::with_capacity(n);
+            for i in 0..n {
+                let sym = params[i];
+                if vec.iter().any(|&(k, _)| k == sym) {
+                    return Err((sym, BindError::Duplicate));
+                }
+                vec.push((sym, BindingCell::Bound(args[i])));
+            }
+            FrameStorage::Small(vec)
+        } else {
+            let mut map = HashMap::with_capacity_and_hasher(n * 2, SymbolIdBuildHasher);
+            for i in 0..n {
+                let sym = params[i];
+                if map.insert(sym, BindingCell::Bound(args[i])).is_some() {
+                    return Err((sym, BindError::Duplicate));
+                }
+            }
+            FrameStorage::Map(map)
+        };
+        let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
+        self.frames.push(EnvFrame {
+            parent,
+            lookup_parent,
+            storage,
+            sealed: false,
+        });
+        Ok(id)
+    }
+
+    /// Seed a new sealed root frame from a [`CompiledResolutionChain`].
+    pub fn alloc_root_from_chain(&mut self, chain: &CompiledResolutionChain) -> FrameId {
+        let bindings = chain.bindings();
+        let mut map = HashMap::with_capacity_and_hasher(
+            bindings.len().saturating_mul(2).max(16),
+            SymbolIdBuildHasher,
+        );
+        for (&sym, &val) in bindings {
+            map.insert(sym, BindingCell::Bound(val));
+        }
+        let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
+        self.frames.push(EnvFrame {
+            parent: None,
+            lookup_parent: None,
+            storage: FrameStorage::Map(map),
+            sealed: true,
+        });
+        id
+    }
+
+    #[inline]
+    pub fn frame(&self, id: FrameId) -> &EnvFrame {
+        &self.frames[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn frame_mut(&mut self, id: FrameId) -> &mut EnvFrame {
+        &mut self.frames[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn seal(&mut self, id: FrameId) {
+        self.frame_mut(id).seal();
+    }
+
+    #[inline]
+    pub fn bind_once_raw(
+        &mut self,
+        frame_id: FrameId,
+        name: SymbolId,
+        value: ValueId,
+    ) -> Result<(), BindError> {
+        self.frame_mut(frame_id).bind_once_raw(name, value)
+    }
+
+    pub fn bind_once(
+        &mut self,
+        frame_id: FrameId,
+        name: SymbolId,
+        value: ValueId,
+        name_str: &str,
+    ) -> Result<(), ArrivalError> {
+        self.frame_mut(frame_id).bind_once(name, value, name_str)
+    }
+
+    #[inline]
+    pub fn reserve_slot_raw(&mut self, frame_id: FrameId, name: SymbolId) -> Result<(), BindError> {
+        self.frame_mut(frame_id).reserve_slot_raw(name)
+    }
+
+    pub fn reserve_slot(
+        &mut self,
+        frame_id: FrameId,
+        name: SymbolId,
+        name_str: &str,
+    ) -> Result<(), ArrivalError> {
+        self.frame_mut(frame_id).reserve_slot(name, name_str)
+    }
+
+    #[inline]
+    pub fn init_reserved_raw(
+        &mut self,
+        frame_id: FrameId,
+        name: SymbolId,
+        value: ValueId,
+    ) -> Result<(), BindError> {
+        self.frame_mut(frame_id).init_reserved_raw(name, value)
+    }
+
+    pub fn init_reserved(
+        &mut self,
+        frame_id: FrameId,
+        name: SymbolId,
+        value: ValueId,
+        name_str: &str,
+    ) -> Result<(), ArrivalError> {
+        self.frame_mut(frame_id)
+            .init_reserved(name, value, name_str)
+    }
+
+    /// Ruling 1a ancestor-shadowing split: seal `current` and allocate a fresh child frame
+    /// inheriting `current` as its parent, so earlier closures bound to `current` never
+    /// observe subsequent definitions.
+    pub fn split_for_shadow(&mut self, current: FrameId) -> FrameId {
+        self.seal(current);
+        self.alloc_frame(Some(current))
+    }
+
+    #[inline]
+    pub fn has_in_frame(&self, frame_id: FrameId, name: SymbolId) -> bool {
+        self.frame(frame_id).contains_key(name)
+    }
+
+    /// True if any strict ancestor of `frame_id` contains `name`.
+    #[inline]
+    pub fn has_in_ancestor(&self, frame_id: FrameId, name: SymbolId) -> bool {
+        let mut cursor = self.frame(frame_id).lookup_parent;
+        while let Some(fid) = cursor {
+            let frame = self.frame(fid);
+            if frame.contains_key(name) {
+                return true;
+            }
+            cursor = frame.lookup_parent;
+        }
+        false
+    }
+
+    /// Iterative lexical lookup walking the collapsed parent pointer chain.
+    #[inline]
+    pub fn lookup_cell(&self, start: FrameId, name: SymbolId) -> LookupResult {
+        let mut cursor = Some(start);
+        while let Some(fid) = cursor {
+            let frame = self.frame(fid);
+            match frame.get_cell(name) {
+                LookupResult::Missing => cursor = frame.lookup_parent,
+                other => return other,
+            }
+        }
+        LookupResult::Missing
+    }
+
+    #[inline]
+    pub fn lookup(&self, start: FrameId, name: SymbolId) -> Option<ValueId> {
+        match self.lookup_cell(start, name) {
+            LookupResult::Bound(v) => Some(v),
+            LookupResult::Uninitialized | LookupResult::Missing => None,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+#[inline]
+fn symbol_bloom_bit(sym: SymbolId) -> u64 {
+    1u64 << (sym.0 & 63)
+}
+
+/// Sealed, flat vocabulary snapshot produced by C3 capability linearization.
+#[derive(Clone)]
+pub struct CompiledResolutionChain {
+    bindings: HashMap<SymbolId, ValueId>,
+    order: Vec<String>,
+    content_hash: u64,
+    manifest: CapabilityManifest,
+    doors: HashMap<SymbolId, DoorMeta>,
+    door_bloom: u64,
+    natives: Vec<NativeDef>,
+    fast_ops: Vec<FastOp>,
+    host_fns: HashMap<u32, HostFnSpec>,
+}
+
+impl std::fmt::Debug for CompiledResolutionChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledResolutionChain")
+            .field("order", &self.order)
+            .field("content_hash", &format_args!("{:#018x}", self.content_hash))
+            .field("binding_count", &self.bindings.len())
+            .field("door_count", &self.doors.len())
+            .field("native_count", &self.natives.len())
+            .field("host_fn_count", &self.host_fns.len())
+            .finish()
+    }
+}
+
+impl CompiledResolutionChain {
+    pub(crate) fn new(
+        bindings: HashMap<SymbolId, ValueId>,
+        order: Vec<String>,
+        content_hash: u64,
+        manifest: CapabilityManifest,
+        doors: HashMap<SymbolId, DoorMeta>,
+        natives: Vec<NativeDef>,
+        host_fns: HashMap<u32, HostFnSpec>,
+    ) -> Self {
+        let mut door_bloom = 0u64;
+        for &sym in doors.keys() {
+            door_bloom |= symbol_bloom_bit(sym);
+        }
+        Self {
+            bindings,
+            order,
+            content_hash,
+            manifest,
+            doors,
+            door_bloom,
+            natives,
+            fast_ops: Vec::new(),
+            host_fns,
+        }
+    }
+
+    pub(crate) fn with_fast_ops(mut self, fast_ops: Vec<FastOp>) -> Self {
+        self.fast_ops = fast_ops;
+        self
+    }
+
+    #[inline]
+    pub fn fast_op(&self, proc_id: u32) -> FastOp {
+        self.fast_ops
+            .get(proc_id as usize)
+            .copied()
+            .unwrap_or(FastOp::None)
+    }
+
+    pub(crate) fn fast_ops(&self) -> &[FastOp] {
+        &self.fast_ops
+    }
+
+    pub(crate) fn natives(&self) -> &[NativeDef] {
+        &self.natives
+    }
+
+    pub(crate) fn host_fns(&self) -> &HashMap<u32, HostFnSpec> {
+        &self.host_fns
+    }
+
+    pub fn lookup(&self, sym: SymbolId) -> Option<ValueId> {
+        self.bindings.get(&sym).copied()
+    }
+
+    pub fn bindings(&self) -> &HashMap<SymbolId, ValueId> {
+        &self.bindings
+    }
+
+    pub fn order(&self) -> &[String] {
+        &self.order
+    }
+
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    pub fn manifest(&self) -> &CapabilityManifest {
+        &self.manifest
+    }
+
+    #[inline]
+    pub fn door_for(&self, sym: SymbolId) -> Option<&DoorMeta> {
+        if (self.door_bloom & symbol_bloom_bit(sym)) == 0 {
+            return None;
+        }
+        self.doors.get(&sym)
+    }
+
+    pub fn doors(&self) -> &HashMap<SymbolId, DoorMeta> {
+        &self.doors
+    }
+
+    #[inline]
+    pub fn native(&self, proc_id: u32) -> Option<&NativeDef> {
+        self.natives.get(proc_id as usize)
+    }
+
+    #[inline]
+    pub fn host_fn(&self, host_fn_id: u32) -> Option<&HostFnSpec> {
+        self.host_fns.get(&host_fn_id)
+    }
+}
+
+/// Multi-turn session handle advancing a sealed frame pointer after each turn with `define`s
+/// (Ruling 1a).
+#[derive(Debug, Clone)]
+pub struct LexicalScope {
+    base_chain: Arc<CompiledResolutionChain>,
+    current_frame: FrameId,
+    turn_count: u64,
+}
+
+/// Alias matching Ruling 1a terminology for multi-turn evaluation sessions.
+pub type SessionScope = LexicalScope;
+
+impl LexicalScope {
+    pub fn new(base_chain: Arc<CompiledResolutionChain>, envs: &mut EnvStore) -> Self {
+        let root_frame = envs.alloc_root_from_chain(&base_chain);
+        Self {
+            base_chain,
+            current_frame: root_frame,
+            turn_count: 0,
+        }
+    }
+
+    pub fn from_frame(base_chain: Arc<CompiledResolutionChain>, current_frame: FrameId) -> Self {
+        Self {
+            base_chain,
+            current_frame,
+            turn_count: 0,
+        }
+    }
+
+    pub fn base_chain(&self) -> &Arc<CompiledResolutionChain> {
+        &self.base_chain
+    }
+
+    pub fn current_frame(&self) -> FrameId {
+        self.current_frame
+    }
+
+    pub fn turn_count(&self) -> u64 {
+        self.turn_count
+    }
+
+    /// Allocate a fresh child frame for the upcoming turn.
+    pub fn begin_turn(&self, envs: &mut EnvStore) -> FrameId {
+        envs.alloc_frame(Some(self.current_frame))
+    }
+
+    /// Finalize a turn: if any `define` executed, seal `turn_frame` and advance the session
+    /// pointer to it (earlier turns' closures remain pinned to their own sealed frames).
+    pub fn commit_turn(&mut self, envs: &mut EnvStore, turn_frame: FrameId, had_defines: bool) {
+        envs.seal(turn_frame);
+        if had_defines {
+            self.current_frame = turn_frame;
+        }
+        self.turn_count = self.turn_count.saturating_add(1);
+    }
+}

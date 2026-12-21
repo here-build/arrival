@@ -1,0 +1,1942 @@
+//! Complete runtime WebAssembly ABI for Arrival Scheme (`wasm32-unknown-unknown`,
+//! zero `unsafe`), exposing:
+//! - [`WasmEngineSession`]: stateful multi-turn interpreter over `base_roster`,
+//!   optional `arrival/overridable` + `arrival/schema`, custom TS `HostCapabilitySpec`
+//!   packs, `ValueExtension` subtypes (`drop-on-derive` & built-in `probabilistic-bool`),
+//!   stackless trampoline suspension/resumption (`yieldHostCall` / `yieldHostProcCall` / `yieldReadField`),
+//!   `SigmaStore` hibernation JSON round-trips, and strict `γ` replay.
+//! - [`WasmSemanticModel`]: incremental red-green `SchemeSemanticModel` wrapper with
+//!   static validation, S/Σ oracle prefix scan, wireframe construction, Mercury TS
+//!   compilation (`run` / `read`), and virtual TypeScript emission.
+//! - Standalone static exports: `baseRosterManifest`, `revolvePlan`,
+//!   `encodeSchemeIdent`, `decodeSchemeIdent`.
+
+#![forbid(unsafe_code)]
+
+use arrival_core::{
+    AExact, AInexact, AlgebraicHooks, ArrivalError, BaseType, EncodedExtension, ExtEntry,
+    ExtPayload, ExtTag, ExtensionRegistry, HostHandle, MAX_SAFE_INT, MIN_SAFE_INT, OriginId,
+    SessionSlab, SigmaCodec, ValueArena, ValueExtension, ValueFlags, ValueId, ValuePayload,
+    expand_program, read_program,
+};
+use arrival_eval::{
+    CapabilityNode, CompiledResolutionChain, EnvStore, Evaluator, HostCapabilitySpec, HostFnSpec,
+    RustCapability, SessionScope, StepOutcome, Vocabulary,
+};
+use arrival_mercury::{
+    CompileRegister, compile_model, compile_model_with_facts, decode_scheme_ident, emit_virtual_ts,
+    encode_scheme_ident,
+};
+use arrival_provenance::{
+    EvidenceTier, MintRecord, OrdinalPath, PlaybackSession, ProvenanceRecord, RecordId,
+    RegionEpoch, RegionId, SigmaStore, TemplateHash, hash_host_args, replay_with_playback,
+    revolve_plan,
+};
+use arrival_semantic_model::{
+    CapabilityManifest, DoorCategory, DoorMeta, NodeId, SchemeSemanticModel,
+    SymbolContractManifest, TypeFacts,
+};
+use arrival_stdlib::{
+    OVERRIDABLE_MACRO_PRELUDE, assemble_base_vocabulary, base_macro_prelude, base_roster_manifest,
+    base_roster_nodes, overridable_capability_with_params, seed_env_frames,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use wasm_bindgen::prelude::*;
+
+fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_maps_as_objects(true)
+        .serialize_missing_as_null(true);
+    value
+        .serialize(&serializer)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn from_js_opt<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<Option<T>, JsValue> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    serde_wasm_bindgen::from_value(value)
+        .map(Some)
+        .map_err(|e| JsValue::from_str(&format!("invalid argument JSON: {e}")))
+}
+
+fn err_js(code: &str, message: impl AsRef<str>) -> JsValue {
+    JsValue::from_str(&format!("[{code}] {}", message.as_ref()))
+}
+
+fn arrival_err_to_js(err: &ArrivalError) -> JsValue {
+    err_js(err.code(), err.message())
+}
+
+// ---------------------------------------------------------------------------
+// JSON wire descriptors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostCapabilitySpecJson {
+    name: String,
+    #[serde(default)]
+    preludes: Vec<String>,
+    #[serde(default)]
+    host_fns: Vec<HostFnSpecJson>,
+    #[serde(default)]
+    doors: Vec<DoorSpecJson>,
+    #[serde(default)]
+    keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostFnSpecJson {
+    host_fn_id: u32,
+    name: String,
+    #[serde(default)]
+    min_arity: u16,
+    #[serde(default)]
+    max_arity: Option<u16>,
+    #[serde(default)]
+    is_rosetta: bool,
+    #[serde(default)]
+    out_of_time: bool,
+    #[serde(default)]
+    manifest: Option<SymbolContractManifest>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoorSpecJson {
+    name: String,
+    category: DoorCategory,
+    reason: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    needs_config: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValueExtensionSpecJson {
+    name: String,
+    base_type: BaseType,
+    #[serde(default)]
+    propagation: ExtensionPropagationJson,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ExtensionPropagationJson {
+    #[default]
+    DropOnDerive,
+    ProbabilisticBool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecOptionsJson {
+    #[serde(default)]
+    step_budget: Option<u64>,
+    #[serde(default)]
+    max_steps: Option<u64>,
+    #[serde(default)]
+    prov_armed: bool,
+    #[serde(default)]
+    region_id: Option<String>,
+    #[serde(default)]
+    record_sigma: Option<bool>,
+    #[serde(default)]
+    template_hash: Option<String>,
+    #[serde(default)]
+    region_epoch: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmErrorJson {
+    code: String,
+    message: String,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span: Option<[u32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+impl WasmErrorJson {
+    fn from_arrival(err: &ArrivalError) -> Self {
+        let kind = match err {
+            ArrivalError::Syntax { .. } => "syntax",
+            ArrivalError::NumericOverflow { .. } => "numericOverflow",
+            ArrivalError::TypeError { .. } => "typeError",
+            ArrivalError::UnboundVariable { .. } => "unboundVariable",
+            ArrivalError::RedefinitionError { .. } => "redefinitionError",
+            ArrivalError::ContractPurityError { .. } => "contractPurityError",
+            ArrivalError::RegionEscapeError { .. } => "regionEscapeError",
+            ArrivalError::RegionIncompleteError { .. } => "regionIncompleteError",
+            ArrivalError::RunDisposedError { .. } => "runDisposedError",
+            ArrivalError::ProhibitedDynamics { .. } => "prohibitedDynamics",
+            ArrivalError::BudgetExceeded { .. } => "budgetExceeded",
+            ArrivalError::Aborted { .. } => "aborted",
+            ArrivalError::SchemeRaise { .. } => "schemeRaise",
+            ArrivalError::Door { .. } => "door",
+        };
+        Self {
+            code: err.code().to_string(),
+            message: err.message().to_string(),
+            kind: kind.to_string(),
+            span: err.span(),
+            hint: err.hint().map(str::to_string),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadFieldHandleJson {
+    realm_id: u16,
+    handle_id: u32,
+    origin_id: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum StepOutcomeJson {
+    Done {
+        values: Vec<JsonValue>,
+    },
+    #[serde(rename_all = "camelCase")]
+    YieldHostCall {
+        host_fn_id: u32,
+        args: Vec<JsonValue>,
+        region_id: u32,
+        is_rosetta: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    YieldHostProcCall {
+        realm_id: u16,
+        handle_id: u32,
+        args: Vec<JsonValue>,
+    },
+    #[serde(rename_all = "camelCase")]
+    YieldReadField {
+        handle: ReadFieldHandleJson,
+        key: String,
+    },
+    Error {
+        error: WasmErrorJson,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayOutcomeJson {
+    values: Vec<JsonValue>,
+    ext_degraded: bool,
+    degraded_extensions: Vec<arrival_provenance::DegradedExtension>,
+    replayed_count: usize,
+    live_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRecordingCall {
+    op: String,
+    coordinate: OrdinalPath,
+    args_hash: String,
+}
+
+#[derive(Debug, Clone)]
+struct RecordingCursor {
+    region_id: RegionId,
+    next_ordinal: i32,
+    template_hash: TemplateHash,
+    region_epoch: RegionEpoch,
+    pending: Option<PendingRecordingCall>,
+}
+
+impl RecordingCursor {
+    fn new(region_id: String, template_hash: Option<String>, region_epoch: Option<String>) -> Self {
+        Self {
+            region_id: RegionId::new(region_id),
+            next_ordinal: 0,
+            template_hash: TemplateHash::new(template_hash.unwrap_or_else(|| "live".to_string())),
+            region_epoch: RegionEpoch::new(region_epoch.unwrap_or_else(|| "ep-1".to_string())),
+            pending: None,
+        }
+    }
+
+    fn next_coordinate(&mut self) -> Result<OrdinalPath, ArrivalError> {
+        let ord = self.next_ordinal;
+        self.next_ordinal = ord
+            .checked_add(1)
+            .ok_or_else(|| ArrivalError::budget_exceeded("recording ordinal counter overflow"))?;
+        Ok(OrdinalPath::root().append(ord))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value <-> JSON conversion (preserving HostHandles, exact ints, extensions)
+// ---------------------------------------------------------------------------
+
+fn host_handle_to_json(handle: HostHandle, kind: &str) -> JsonValue {
+    serde_json::json!({
+        "__hostHandle": {
+            "realmId": handle.realm_id,
+            "handleId": handle.handle_id,
+            "originId": handle.origin_id,
+            "kind": kind,
+        }
+    })
+}
+
+fn value_to_wire_json(arena: &ValueArena, exts: &ExtensionRegistry, id: ValueId) -> JsonValue {
+    let mut active = HashSet::new();
+    value_to_wire_json_with_ext(arena, exts, id, &mut active)
+}
+
+fn value_to_wire_json_with_ext(
+    arena: &ValueArena,
+    exts: &ExtensionRegistry,
+    id: ValueId,
+    active: &mut HashSet<OriginId>,
+) -> JsonValue {
+    let base = value_to_wire_json_inner(arena, exts, id, active);
+    if let Some(entry) = arena.extension_of(id) {
+        let type_name = exts
+            .get(entry.tag)
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let payload = match &entry.payload {
+            ExtPayload::Json(v) => v.clone(),
+            ExtPayload::HostHandle(h) => host_handle_to_json(*h, "opaque"),
+        };
+        serde_json::json!({
+            "value": base,
+            "ext": {
+                "tag": entry.tag.0,
+                "typeName": type_name,
+                "payload": payload,
+            }
+        })
+    } else {
+        base
+    }
+}
+
+fn value_to_wire_json_inner(
+    arena: &ValueArena,
+    exts: &ExtensionRegistry,
+    id: ValueId,
+    active: &mut HashSet<OriginId>,
+) -> JsonValue {
+    let slot = arena.slot(id);
+    match slot.payload {
+        ValuePayload::Nil => JsonValue::Array(Vec::new()),
+        ValuePayload::Void | ValuePayload::Eof => JsonValue::Null,
+        ValuePayload::Bool(b) => JsonValue::Bool(b),
+        ValuePayload::Exact(e) => {
+            if e.denom() == 1 {
+                JsonValue::Number(e.num().into())
+            } else {
+                let f = (e.num() as f64) / (e.denom() as f64);
+                serde_json::Number::from_f64(f)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null)
+            }
+        }
+        ValuePayload::Inexact(i) => serde_json::Number::from_f64(i.0)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        ValuePayload::Char(c) => JsonValue::String(c.to_string()),
+        ValuePayload::Symbol(s) | ValuePayload::Keyword(s) => {
+            JsonValue::String(arena.symbol_name(s).to_owned())
+        }
+        ValuePayload::String(_) => JsonValue::String(arena.as_string(id).unwrap_or_default().to_owned()),
+        ValuePayload::Bytevector { .. } => {
+            let bytes = arena.as_bytevector(id).unwrap_or(&[]);
+            JsonValue::Array(bytes.iter().map(|&b| JsonValue::from(u64::from(b))).collect())
+        }
+        ValuePayload::Pair { .. } => {
+            if !active.insert(slot.origin) {
+                return serde_json::json!({ "__cycle": true });
+            }
+            let (items, tail) = arena.split_list(id);
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(value_to_wire_json_with_ext(arena, exts, item, active));
+            }
+            if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+                out.push(value_to_wire_json_with_ext(arena, exts, tail, active));
+            }
+            active.remove(&slot.origin);
+            JsonValue::Array(out)
+        }
+        ValuePayload::Vector { .. } => {
+            if !active.insert(slot.origin) {
+                return serde_json::json!({ "__cycle": true });
+            }
+            let elems = arena.as_vector(id).unwrap_or(&[]);
+            let mut out = Vec::with_capacity(elems.len());
+            for &el in elems {
+                out.push(value_to_wire_json_with_ext(arena, exts, el, active));
+            }
+            active.remove(&slot.origin);
+            JsonValue::Array(out)
+        }
+        ValuePayload::Dict { .. } => {
+            if !active.insert(slot.origin) {
+                return serde_json::json!({ "__cycle": true });
+            }
+            let entries = arena.as_dict(id).unwrap_or(&[]);
+            let mut map = JsonMap::with_capacity(entries.len());
+            for &(k, v) in entries {
+                let key = match arena.slot(k).payload {
+                    ValuePayload::Keyword(s) | ValuePayload::Symbol(s) => {
+                        arena.symbol_name(s).to_owned()
+                    }
+                    ValuePayload::String(_) => arena.as_string(k).unwrap_or_default().to_owned(),
+                    _ => arena.format_datum(k),
+                };
+                map.insert(key, value_to_wire_json_with_ext(arena, exts, v, active));
+            }
+            active.remove(&slot.origin);
+            JsonValue::Object(map)
+        }
+        ValuePayload::HostObject(h) => host_handle_to_json(h, "object"),
+        ValuePayload::HostArray(h) => host_handle_to_json(h, "array"),
+        ValuePayload::OpaqueHandle(h) => host_handle_to_json(h, "opaque"),
+        ValuePayload::HostProc(h) => host_handle_to_json(h, "proc"),
+        ValuePayload::Lambda(_) | ValuePayload::NativeProc(_) => {
+            serde_json::json!({
+                "__opaque": slot.kind().as_str(),
+                "repr": arena.format_datum(id),
+            })
+        }
+    }
+}
+
+fn try_parse_host_handle(value: &JsonValue) -> Option<(HostHandle, &str)> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let inner = obj.get("__hostHandle")?.as_object()?;
+    let realm_id = u16::try_from(inner.get("realmId")?.as_u64()?).ok()?;
+    let handle_id = u32::try_from(inner.get("handleId")?.as_u64()?).ok()?;
+    let origin_id = u32::try_from(inner.get("originId")?.as_u64()?).ok()?;
+    let kind = inner
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("object");
+    Some((
+        HostHandle {
+            realm_id,
+            handle_id,
+            origin_id,
+        },
+        kind,
+    ))
+}
+
+fn parse_ext_entry(exts: &ExtensionRegistry, ext_json: &JsonValue) -> Result<ExtEntry, ArrivalError> {
+    let obj = ext_json.as_object().ok_or_else(|| {
+        ArrivalError::door_with_code("E-INVALID-EXT", "extension descriptor must be an object")
+    })?;
+
+    let tag = if let Some(name) = obj
+        .get("typeName")
+        .or_else(|| obj.get("name"))
+        .and_then(JsonValue::as_str)
+    {
+        let (t, _) = exts.get_by_name(name).ok_or_else(|| {
+            ArrivalError::door_with_code(
+                "E-UNKNOWN-EXTENSION",
+                format!("unknown extension type '{name}'"),
+            )
+        })?;
+        t
+    } else if let Some(raw_tag) = obj.get("tag").and_then(JsonValue::as_u64) {
+        let tag_u16 = u16::try_from(raw_tag).map_err(|_| {
+            ArrivalError::door_with_code(
+                "E-UNKNOWN-EXTENSION",
+                format!("invalid extension tag {raw_tag}"),
+            )
+        })?;
+        let t = ExtTag(tag_u16);
+        if exts.get(t).is_none() {
+            return Err(ArrivalError::door_with_code(
+                "E-UNKNOWN-EXTENSION",
+                format!("unknown extension tag {tag_u16}"),
+            ));
+        }
+        t
+    } else {
+        return Err(ArrivalError::door_with_code(
+            "E-INVALID-EXT",
+            "extension descriptor must specify 'tag' or 'typeName'",
+        ));
+    };
+
+    let raw_payload = obj.get("payload").cloned().unwrap_or(JsonValue::Null);
+    let payload = if let Some((handle, _)) = try_parse_host_handle(&raw_payload) {
+        ExtPayload::HostHandle(handle)
+    } else {
+        ExtPayload::Json(raw_payload)
+    };
+
+    Ok(ExtEntry { tag, payload })
+}
+
+fn is_singleton(arena: &ValueArena, id: ValueId) -> bool {
+    id == arena.nil()
+        || id == arena.bool_val(true)
+        || id == arena.bool_val(false)
+        || id == arena.void()
+        || id == arena.eof()
+}
+
+fn js_json_to_value(
+    arena: &mut ValueArena,
+    value: &JsonValue,
+    fresh_bool: bool,
+) -> Result<ValueId, ArrivalError> {
+    if let Some((handle, kind)) = try_parse_host_handle(value) {
+        return Ok(match kind {
+            "array" => arena.alloc_host_array(handle),
+            "opaque" => arena.alloc_opaque_handle(handle),
+            "proc" => arena.alloc_host_proc(handle),
+            _ => arena.alloc_host_object(handle),
+        });
+    }
+    match value {
+        JsonValue::Null => Ok(arena.nil()),
+        JsonValue::Bool(b) => Ok(if fresh_bool {
+            arena.alloc_bool_fresh(*b)
+        } else {
+            arena.bool_val(*b)
+        }),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64()
+                && (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i)
+            {
+                return Ok(arena.alloc_exact(AExact::from_int(i)?));
+            }
+            if let Some(u) = n.as_u64()
+                && let Ok(i) = i64::try_from(u)
+                && i <= MAX_SAFE_INT
+            {
+                return Ok(arena.alloc_exact(AExact::from_int(i)?));
+            }
+            if let Some(f) = n.as_f64() {
+                // `serde_wasm_bindgen` routes JS numbers through `visit_f64`; recover exact
+                // integers while preserving `-0.0` and fractional floats as inexact.
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (MIN_SAFE_INT as f64)
+                    && f <= (MAX_SAFE_INT as f64)
+                    && f.to_bits() != (-0.0_f64).to_bits()
+                {
+                    return Ok(arena.alloc_exact(AExact::from_int(f as i64)?));
+                }
+                return Ok(arena.alloc_inexact(AInexact(f)));
+            }
+            Ok(arena.alloc_inexact(AInexact(f64::NAN)))
+        }
+        JsonValue::String(s) => Ok(arena.alloc_string(s.as_str())),
+        JsonValue::Array(items) => {
+            let mut elems = Vec::with_capacity(items.len());
+            for item in items {
+                elems.push(js_json_to_value(arena, item, false)?);
+            }
+            Ok(arena.alloc_vector(&elems, ValueFlags::NONE))
+        }
+        JsonValue::Object(map) => {
+            let mut entries = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let key = arena.alloc_keyword(k);
+                let val = js_json_to_value(arena, v, false)?;
+                entries.push((key, val));
+            }
+            Ok(arena.alloc_dict(&entries, ValueFlags::NONE))
+        }
+    }
+}
+
+fn decode_resumed_value(
+    arena: &mut ValueArena,
+    exts: &ExtensionRegistry,
+    value_json: &JsonValue,
+    explicit_ext: Option<&JsonValue>,
+) -> Result<(ValueId, JsonValue, Option<ExtEntry>), ArrivalError> {
+    // Check `{ value, ext }` wrapper shape when no separate `ext_json` overrides it.
+    let (inner_value, wrapped_ext) = if let Some(obj) = value_json.as_object()
+        && obj.len() == 2
+        && let (Some(inner), Some(ext_obj)) = (obj.get("value"), obj.get("ext"))
+        && ext_obj.is_object()
+    {
+        (inner, Some(ext_obj))
+    } else {
+        (value_json, None)
+    };
+
+    let ext_spec = explicit_ext.or(wrapped_ext);
+    let parsed_ext = match ext_spec {
+        Some(spec) => Some(parse_ext_entry(exts, spec)?),
+        None => None,
+    };
+
+    let needs_fresh = parsed_ext.is_some();
+    let val_id = js_json_to_value(arena, inner_value, needs_fresh)?;
+
+    if let Some(entry) = &parsed_ext {
+        if is_singleton(arena, val_id) {
+            return Err(ArrivalError::door_with_code(
+                "E-EXT-SINGLETON",
+                format!(
+                    "cannot attach extension tag {} onto singleton value kind '{}'",
+                    entry.tag.0,
+                    arena.kind(val_id).as_str()
+                ),
+            ));
+        }
+        arena.attach_extension(val_id, entry.clone());
+    }
+
+    Ok((val_id, inner_value.clone(), parsed_ext))
+}
+
+// ---------------------------------------------------------------------------
+// Capability & extension builders
+// ---------------------------------------------------------------------------
+
+fn build_host_capabilities(specs: Vec<HostCapabilitySpecJson>) -> Vec<HostCapabilitySpec> {
+    specs
+        .into_iter()
+        .map(|spec| {
+            let mut builder = HostCapabilitySpec::define(spec.name);
+            for kw in spec.keywords {
+                builder = builder.keyword(kw);
+            }
+            for prelude in spec.preludes {
+                builder = builder.prelude(prelude);
+            }
+            for hf in spec.host_fns {
+                let manifest = hf
+                    .manifest
+                    .unwrap_or_else(|| SymbolContractManifest::source_fn(&hf.name, true));
+                let fn_spec = HostFnSpec::new(
+                    hf.host_fn_id,
+                    hf.name,
+                    hf.min_arity,
+                    hf.max_arity,
+                    hf.is_rosetta,
+                    manifest,
+                )
+                .with_out_of_time(hf.out_of_time);
+                builder = builder.host_fn(fn_spec);
+            }
+            for door in spec.doors {
+                builder = builder.door(
+                    door.name,
+                    DoorMeta {
+                        category: door.category,
+                        reason: door.reason,
+                        owner: door.owner,
+                        needs_config: door.needs_config,
+                    },
+                );
+            }
+            builder.build()
+        })
+        .collect()
+}
+
+fn build_extension_registry(
+    specs: Vec<ValueExtensionSpecJson>,
+) -> Result<ExtensionRegistry, ArrivalError> {
+    let mut reg = ExtensionRegistry::new();
+    for spec in specs {
+        let ext = match spec.propagation {
+            ExtensionPropagationJson::DropOnDerive => {
+                ValueExtension::drop_on_derive(spec.name, spec.base_type)
+            }
+            ExtensionPropagationJson::ProbabilisticBool => ValueExtension::algebraic(
+                spec.name,
+                spec.base_type,
+                AlgebraicHooks {
+                    unary: Some(Arc::new(|op, payload| {
+                        if op != "not" {
+                            return None;
+                        }
+                        let ExtPayload::Json(obj) = payload else {
+                            return None;
+                        };
+                        let mut next = obj.as_object()?.clone();
+                        if let Some(p) = next.get("p").and_then(JsonValue::as_f64) {
+                            next.insert("p".to_string(), serde_json::json!(1.0 - p));
+                        }
+                        let prev_neg = next
+                            .get("negated")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        next.insert("negated".to_string(), serde_json::json!(!prev_neg));
+                        Some(ExtPayload::Json(JsonValue::Object(next)))
+                    })),
+                    binary: None,
+                },
+                SigmaCodec::json_passthrough(),
+            ),
+        };
+        reg.register(ext)?;
+    }
+    Ok(reg)
+}
+
+fn build_source_with_prelude(source: &str, has_overridable: bool) -> String {
+    let mut full = base_macro_prelude();
+    if has_overridable {
+        full.push('\n');
+        full.push_str(OVERRIDABLE_MACRO_PRELUDE);
+    }
+    full.push('\n');
+    full.push_str(source);
+    full
+}
+
+/// Pre-initialized `BASE_ROSTER` snapshot cached per thread so fresh sessions clone in
+/// O(memory copy) instead of re-linearizing, re-parsing, and re-evaluating 24 stdlib preludes.
+struct BaseTemplate {
+    slab: SessionSlab,
+    envs: EnvStore,
+    chain: Arc<CompiledResolutionChain>,
+    scope: SessionScope,
+}
+
+impl BaseTemplate {
+    fn build() -> Result<Self, ArrivalError> {
+        let mut slab = SessionSlab::new();
+        let mut envs = EnvStore::new();
+        let extensions = Arc::new(ExtensionRegistry::new());
+        let compiled = assemble_base_vocabulary(&[], slab.arena_mut(), &mut envs, &extensions)?;
+        let chain = Arc::new(compiled);
+        let top_frame = arrival_eval::FrameId(envs.frame_count().saturating_sub(1) as u32);
+        let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
+        Ok(Self {
+            slab,
+            envs,
+            chain,
+            scope,
+        })
+    }
+
+    fn clone_state(&self) -> (SessionSlab, EnvStore, Arc<CompiledResolutionChain>, SessionScope) {
+        (
+            self.slab.clone(),
+            self.envs.clone(),
+            Arc::clone(&self.chain),
+            self.scope.clone(),
+        )
+    }
+}
+
+thread_local! {
+    static BASE_TEMPLATE: RefCell<Option<BaseTemplate>> = const { RefCell::new(None) };
+}
+
+fn clone_base_template()
+-> Result<(SessionSlab, EnvStore, Arc<CompiledResolutionChain>, SessionScope), ArrivalError> {
+    BASE_TEMPLATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(tpl) = slot.as_ref() {
+            return Ok(tpl.clone_state());
+        }
+        let tpl = BaseTemplate::build()?;
+        let cloned = tpl.clone_state();
+        *slot = Some(tpl);
+        Ok(cloned)
+    })
+}
+
+fn assemble_session_state(
+    host_caps: Vec<HostCapabilitySpec>,
+    extensions: Arc<ExtensionRegistry>,
+    overridable_params: Option<HashMap<String, JsonValue>>,
+) -> Result<(SessionSlab, EnvStore, Arc<CompiledResolutionChain>, SessionScope), ArrivalError> {
+    let (mut slab, mut envs, base_chain, base_scope) = clone_base_template()?;
+
+    if host_caps.is_empty() && overridable_params.is_none() {
+        return Ok((slab, envs, base_chain, base_scope));
+    }
+
+    let mut extra_roots: Vec<CapabilityNode> = host_caps
+        .iter()
+        .cloned()
+        .map(CapabilityNode::host)
+        .collect();
+    if let Some(params) = &overridable_params {
+        let overridable: Arc<RustCapability> =
+            Arc::new(overridable_capability_with_params(params.clone()));
+        extra_roots.push(CapabilityNode::Rust(overridable));
+    }
+
+    match Vocabulary::extend_from_base(
+        &extra_roots,
+        slab.arena_mut(),
+        &mut envs,
+        &base_chain,
+        base_scope.current_frame(),
+        Arc::clone(&extensions),
+    )? {
+        Some((compiled, top_frame)) => {
+            let chain = Arc::new(compiled);
+            let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
+            Ok((slab, envs, chain, scope))
+        }
+        None => {
+            // Rare case: an extra capability overrides a symbol bound in BASE_ROSTER.
+            // Fall back to full C3 assembly so base preludes see the exact override.
+            let mut full_slab = SessionSlab::new();
+            let mut full_envs = EnvStore::new();
+            let chain = if let Some(params) = overridable_params {
+                let mut roots: Vec<CapabilityNode> =
+                    host_caps.into_iter().map(CapabilityNode::host).collect();
+                let overridable: Arc<RustCapability> =
+                    Arc::new(overridable_capability_with_params(params));
+                roots.push(CapabilityNode::Rust(overridable));
+                roots.extend(base_roster_nodes());
+                let vocab =
+                    Vocabulary::assemble(&roots, full_slab.arena_mut(), Arc::clone(&extensions))?;
+                let compiled = vocab.chain().as_ref().clone();
+                seed_env_frames(&mut full_envs, &compiled, full_slab.arena());
+                Arc::new(compiled)
+            } else {
+                let compiled = assemble_base_vocabulary(
+                    &host_caps,
+                    full_slab.arena_mut(),
+                    &mut full_envs,
+                    &extensions,
+                )?;
+                Arc::new(compiled)
+            };
+            let top_frame = arrival_eval::FrameId(full_envs.frame_count().saturating_sub(1) as u32);
+            let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
+            Ok((full_slab, full_envs, chain, scope))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core session implementation (testable on both native and wasm32)
+// ---------------------------------------------------------------------------
+
+struct EngineSessionCore {
+    slab: SessionSlab,
+    envs: EnvStore,
+    extensions: Arc<ExtensionRegistry>,
+    chain: Arc<CompiledResolutionChain>,
+    scope: SessionScope,
+    evaluator: Option<Evaluator>,
+    sigma: SigmaStore,
+    has_overridable: bool,
+    current_max_steps: Option<u64>,
+    recording: Option<RecordingCursor>,
+    disposed: bool,
+}
+
+impl EngineSessionCore {
+    fn new(
+        host_caps_specs: Vec<HostCapabilitySpecJson>,
+        ext_specs: Vec<ValueExtensionSpecJson>,
+        overridable_params: Option<HashMap<String, JsonValue>>,
+    ) -> Result<Self, ArrivalError> {
+        let has_overridable = overridable_params.is_some();
+        let host_caps = build_host_capabilities(host_caps_specs);
+        let extensions = Arc::new(build_extension_registry(ext_specs)?);
+        let (slab, envs, chain, scope) =
+            assemble_session_state(host_caps, Arc::clone(&extensions), overridable_params)?;
+        Ok(Self {
+            slab,
+            envs,
+            extensions,
+            chain,
+            scope,
+            evaluator: None,
+            sigma: SigmaStore::new(),
+            has_overridable,
+            current_max_steps: None,
+            recording: None,
+            disposed: false,
+        })
+    }
+
+    fn ensure_alive(&self) -> Result<(), ArrivalError> {
+        if self.disposed {
+            return Err(ArrivalError::RunDisposedError {
+                message: "WasmEngineSession has been disposed".to_string(),
+                span: None,
+                hint: Some("create a new WasmEngineSession to execute further turns".to_string()),
+            });
+        }
+        Ok(())
+    }
+
+    fn start_exec(
+        &mut self,
+        source: &str,
+        opts: ExecOptionsJson,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        if self.evaluator.is_some() {
+            return Err(ArrivalError::door_with_code(
+                "E-SESSION-BUSY",
+                "cannot start a new execution while a previous turn is suspended on a host yield",
+            ));
+        }
+
+        let arena = std::mem::take(self.slab.arena_mut());
+        let envs = std::mem::take(&mut self.envs);
+        let mut eval = Evaluator::with_state(
+            arena,
+            envs,
+            Arc::clone(&self.chain),
+            Arc::clone(&self.extensions),
+            opts.prov_armed,
+        );
+        if let Some(budget) = opts.step_budget {
+            eval.set_step_budget(Some(budget));
+        }
+
+        let full_source = build_source_with_prelude(source, self.has_overridable);
+        let raw_forms = match read_program(&full_source, eval.arena_mut()) {
+            Ok(f) => f,
+            Err(err) => {
+                let (a, e) = eval.into_arena_and_envs();
+                *self.slab.arena_mut() = a;
+                self.envs = e;
+                return Ok(StepOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                });
+            }
+        };
+        let expanded = match expand_program(&raw_forms, eval.arena_mut()) {
+            Ok(ex) => ex,
+            Err(err) => {
+                let (a, e) = eval.into_arena_and_envs();
+                *self.slab.arena_mut() = a;
+                self.envs = e;
+                return Ok(StepOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                });
+            }
+        };
+
+        let should_record = opts
+            .record_sigma
+            .unwrap_or(opts.region_id.is_some());
+        self.recording = if should_record {
+            opts.region_id
+                .map(|rid| RecordingCursor::new(rid, opts.template_hash, opts.region_epoch))
+        } else {
+            None
+        };
+        self.current_max_steps = opts.max_steps;
+
+        eval.start_turn(&self.scope, &expanded.forms);
+        self.evaluator = Some(eval);
+        self.drive_active()
+    }
+
+    fn resume_with_value(
+        &mut self,
+        value_json: &JsonValue,
+        ext_json: Option<&JsonValue>,
+        provenance_point: Option<u32>,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let Some(mut eval) = self.evaluator.take() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_with_value called when evaluator is not suspended",
+            ));
+        };
+
+        let decoded = decode_resumed_value(
+            eval.arena_mut(),
+            &self.extensions,
+            value_json,
+            ext_json,
+        );
+        let (mut val_id, inner_json, parsed_ext) = match decoded {
+            Ok(res) => res,
+            Err(err) => {
+                self.evaluator = Some(eval);
+                return Err(err);
+            }
+        };
+
+        if let Some(pt) = provenance_point {
+            eval.set_prov_armed(true);
+            let prov_id = eval.arena_mut().prov.mint(pt);
+            val_id = eval.arena_mut().merge_provenance(val_id, prov_id);
+        }
+
+        if let Some(rec) = self.recording.as_mut()
+            && let Some(pending) = rec.pending.take()
+        {
+            let encoded_ext: Option<EncodedExtension> = match &parsed_ext {
+                Some(entry) => match self.extensions.encode_sigma(entry) {
+                    Ok(enc) => Some(enc),
+                    Err(err) => {
+                        self.evaluator = Some(eval);
+                        return Err(err);
+                    }
+                },
+                None => None,
+            };
+            let record = MintRecord {
+                id: RecordId::new(
+                    rec.template_hash.clone(),
+                    pending.coordinate.clone(),
+                    rec.region_epoch.clone(),
+                ),
+                coordinate: pending.coordinate,
+                op: pending.op,
+                site_id: None,
+                args_hash: pending.args_hash,
+                payload: inner_json,
+                ext: encoded_ext,
+                raised: false,
+                tier: EvidenceTier::Full,
+            };
+            self.sigma
+                .append(&rec.region_id, ProvenanceRecord::Mint(record));
+        }
+
+        if let Err(err) = eval.resume_with_value(val_id) {
+            self.evaluator = Some(eval);
+            return Err(err);
+        }
+
+        self.evaluator = Some(eval);
+        self.drive_active()
+    }
+
+    fn resume_with_error(
+        &mut self,
+        code: &str,
+        message: &str,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let Some(mut eval) = self.evaluator.take() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_with_error called when evaluator is not suspended",
+            ));
+        };
+
+        if let Some(rec) = self.recording.as_mut()
+            && let Some(pending) = rec.pending.take()
+        {
+            let record = MintRecord {
+                id: RecordId::new(
+                    rec.template_hash.clone(),
+                    pending.coordinate.clone(),
+                    rec.region_epoch.clone(),
+                ),
+                coordinate: pending.coordinate,
+                op: pending.op,
+                site_id: None,
+                args_hash: pending.args_hash,
+                payload: serde_json::json!({
+                    "code": code,
+                    "message": message,
+                }),
+                ext: None,
+                raised: true,
+                tier: EvidenceTier::Full,
+            };
+            self.sigma
+                .append(&rec.region_id, ProvenanceRecord::Mint(record));
+        }
+
+        if let Err(err) = eval.resume_with_error(ArrivalError::door_with_code(code, message)) {
+            self.evaluator = Some(eval);
+            return Err(err);
+        }
+
+        self.evaluator = Some(eval);
+        self.drive_active()
+    }
+
+    fn drive_active(&mut self) -> Result<StepOutcomeJson, ArrivalError> {
+        let Some(mut eval) = self.evaluator.take() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-STATE",
+                "no active evaluator to step",
+            ));
+        };
+
+        match eval.step_until_yield(self.current_max_steps) {
+            StepOutcome::Done(values) => {
+                let js_values: Vec<JsonValue> = values
+                    .iter()
+                    .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+                    .collect();
+                eval.finish_turn(&mut self.scope);
+                let (a, e) = eval.into_arena_and_envs();
+                *self.slab.arena_mut() = a;
+                self.envs = e;
+                self.recording = None;
+                Ok(StepOutcomeJson::Done { values: js_values })
+            }
+            StepOutcome::Err(err) => {
+                let (a, e) = eval.into_arena_and_envs();
+                *self.slab.arena_mut() = a;
+                self.envs = e;
+                self.recording = None;
+                Ok(StepOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                })
+            }
+            StepOutcome::YieldHostCall {
+                host_fn_id,
+                args,
+                region_id,
+                is_rosetta,
+            } => {
+                let js_args: Vec<JsonValue> = args
+                    .iter()
+                    .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+                    .collect();
+
+                if let Some(rec) = self.recording.as_mut()
+                    && let Some(op) = self.chain.host_fn(host_fn_id).map(|s| s.name.clone())
+                {
+                    let coord = rec.next_coordinate()?;
+                    let args_hash = hash_host_args(&op, &js_args);
+                    rec.pending = Some(PendingRecordingCall {
+                        op,
+                        coordinate: coord,
+                        args_hash,
+                    });
+                }
+
+                self.evaluator = Some(eval);
+                Ok(StepOutcomeJson::YieldHostCall {
+                    host_fn_id,
+                    args: js_args,
+                    region_id: region_id.0,
+                    is_rosetta,
+                })
+            }
+            StepOutcome::YieldHostProcCall {
+                realm_id,
+                handle_id,
+                args,
+            } => {
+                let js_args: Vec<JsonValue> = args
+                    .iter()
+                    .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+                    .collect();
+                self.evaluator = Some(eval);
+                Ok(StepOutcomeJson::YieldHostProcCall {
+                    realm_id,
+                    handle_id,
+                    args: js_args,
+                })
+            }
+            StepOutcome::YieldReadField { handle, key } => {
+                self.evaluator = Some(eval);
+                Ok(StepOutcomeJson::YieldReadField {
+                    handle: ReadFieldHandleJson {
+                        realm_id: handle.realm_id,
+                        handle_id: handle.handle_id,
+                        origin_id: handle.origin_id,
+                    },
+                    key,
+                })
+            }
+        }
+    }
+
+    fn export_sigma_json(&self) -> Result<String, ArrivalError> {
+        self.ensure_alive()?;
+        self.sigma
+            .to_json()
+            .map_err(|e| ArrivalError::door_with_code("E-SIGMA-SERIALIZE", e.to_string()))
+    }
+
+    fn import_sigma_json(&mut self, json: &str) -> Result<(), ArrivalError> {
+        self.ensure_alive()?;
+        let store = SigmaStore::from_json(json)
+            .map_err(|e| ArrivalError::door_with_code("E-SIGMA-DESERIALIZE", e.to_string()))?;
+        self.sigma = store;
+        Ok(())
+    }
+
+    fn replay_from_sigma(
+        &self,
+        source: &str,
+        region_id: &str,
+    ) -> Result<ReplayOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let base_arena = match &self.evaluator {
+            Some(eval) => eval.arena().clone(),
+            None => self.slab.arena().clone(),
+        };
+        let mut replay_envs = EnvStore::new();
+        let top_frame = seed_env_frames(&mut replay_envs, &self.chain, &base_arena);
+        let replay_scope = SessionScope::from_frame(Arc::clone(&self.chain), top_frame);
+
+        let mut eval = Evaluator::with_state(
+            base_arena,
+            replay_envs,
+            Arc::clone(&self.chain),
+            Arc::clone(&self.extensions),
+            false,
+        );
+
+        let full_source = build_source_with_prelude(source, self.has_overridable);
+        let raw_forms = read_program(&full_source, eval.arena_mut())?;
+        let expanded = expand_program(&raw_forms, eval.arena_mut())?;
+        eval.start_turn(&replay_scope, &expanded.forms);
+
+        let mut playback = PlaybackSession::new(RegionId::new(region_id));
+        let replay_res = replay_with_playback(
+            &mut eval,
+            &self.chain,
+            &self.sigma,
+            &self.extensions,
+            &mut playback,
+        )
+        .map_err(|err| match err {
+            arrival_provenance::GammaError::ReplayDivergence(d) => {
+                ArrivalError::door_with_code("E-REPLAY-DIVERGENCE", d.to_string())
+            }
+            arrival_provenance::GammaError::UnrecordedCrossing(u) => {
+                ArrivalError::door_with_code("E-UNRECORDED-CROSSING", u.to_string())
+            }
+            arrival_provenance::GammaError::Arrival(a) => a,
+        })?;
+
+        let values = replay_res
+            .values
+            .iter()
+            .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+            .collect();
+
+        Ok(ReplayOutcomeJson {
+            values,
+            ext_degraded: replay_res.ext_degraded,
+            degraded_extensions: replay_res.degraded_extensions,
+            replayed_count: replay_res.replayed_count,
+            live_count: replay_res.live_count,
+        })
+    }
+
+    fn dispose(&mut self) {
+        if let Some(mut eval) = self.evaluator.take() {
+            eval.regions_mut().dispose_all();
+        }
+        self.slab = SessionSlab::new();
+        self.envs = EnvStore::new();
+        self.sigma = SigmaStore::new();
+        self.recording = None;
+        self.disposed = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public wasm-bindgen exports
+// ---------------------------------------------------------------------------
+
+/// Stateful Arrival Scheme runtime session exposed to JS/TS (In-Process or Worker).
+#[wasm_bindgen]
+pub struct WasmEngineSession {
+    inner: EngineSessionCore,
+}
+
+#[wasm_bindgen]
+impl WasmEngineSession {
+    /// Construct a new session over `base_roster` + optional `overridable`/`schema`
+    /// + custom TS `HostCapabilitySpec[]` + `ValueExtension[]`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        host_caps_json: JsValue,
+        extensions_json: JsValue,
+        overridable_params_json: JsValue,
+    ) -> Result<WasmEngineSession, JsValue> {
+        let host_caps: Vec<HostCapabilitySpecJson> = from_js_opt(host_caps_json)?.unwrap_or_default();
+        let extensions: Vec<ValueExtensionSpecJson> =
+            from_js_opt(extensions_json)?.unwrap_or_default();
+        let overridable_params: Option<HashMap<String, JsonValue>> =
+            from_js_opt(overridable_params_json)?;
+
+        let inner = EngineSessionCore::new(host_caps, extensions, overridable_params)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        Ok(Self { inner })
+    }
+
+    /// Parse, expand with `base_macro_prelude()`, start the stackless trampoline, and
+    /// step until the first `StepOutcome` (`done` | `yieldHostCall` | `yieldHostProcCall` | `yieldReadField` | `error`).
+    pub fn start_exec(&mut self, source: &str, opts_json: JsValue) -> Result<JsValue, JsValue> {
+        let opts: ExecOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
+        let outcome = self
+            .inner
+            .start_exec(source, opts)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Resume a suspended trampoline with a JSON value, a `HostHandle`
+    /// (`{ __hostHandle: { realmId, handleId, originId, kind } }`), or an extended value
+    /// (`{ value, ext: { tag, payload } }`), returning the next `StepOutcome`.
+    pub fn resume_with_value(
+        &mut self,
+        value_json: JsValue,
+        ext_json: JsValue,
+        provenance_point: Option<u32>,
+    ) -> Result<JsValue, JsValue> {
+        let value: JsonValue = from_js_opt(value_json)?.unwrap_or(JsonValue::Null);
+        let ext: Option<JsonValue> = from_js_opt(ext_json)?;
+        let outcome = self
+            .inner
+            .resume_with_value(&value, ext.as_ref(), provenance_point)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Resume a suspended trampoline with a host error (catchable by Scheme `guard`/`try`).
+    pub fn resume_with_error(&mut self, code: &str, message: &str) -> Result<JsValue, JsValue> {
+        let outcome = self
+            .inner
+            .resume_with_error(code, message)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Release `SessionSlab`, mark active regions disposed, and close the session.
+    pub fn dispose(&mut self) {
+        self.inner.dispose();
+    }
+
+    /// Export the durable `SigmaStore` snapshot as JSON for Durable Object hibernation.
+    pub fn export_sigma_json(&self) -> Result<String, JsValue> {
+        self.inner
+            .export_sigma_json()
+            .map_err(|e| arrival_err_to_js(&e))
+    }
+
+    /// Restore the durable `SigmaStore` snapshot from JSON.
+    pub fn import_sigma_json(&mut self, json: &str) -> Result<(), JsValue> {
+        self.inner
+            .import_sigma_json(json)
+            .map_err(|e| arrival_err_to_js(&e))
+    }
+
+    /// Replay `source` strictly against the recorded `SigmaStore` stream for `region_id`,
+    /// returning `{ values, extDegraded, degradedExtensions, replayedCount, liveCount }`.
+    pub fn replay_from_sigma(&self, source: &str, region_id: &str) -> Result<JsValue, JsValue> {
+        let res = self
+            .inner
+            .replay_from_sigma(source, region_id)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&res)
+    }
+}
+
+/// Incremental red-green semantic model wrapping `SchemeSemanticModel` and Mercury.
+#[wasm_bindgen]
+pub struct WasmSemanticModel {
+    inner: SchemeSemanticModel,
+}
+
+#[wasm_bindgen]
+impl WasmSemanticModel {
+    /// Construct a new semantic model. When `manifest_json` is null/undefined, defaults
+    /// to `base_roster_manifest()`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(source: &str, manifest_json: JsValue) -> Result<WasmSemanticModel, JsValue> {
+        let manifest: CapabilityManifest = match from_js_opt(manifest_json)? {
+            Some(m) => m,
+            None => base_roster_manifest(),
+        };
+        Ok(Self {
+            inner: SchemeSemanticModel::new(source, manifest),
+        })
+    }
+
+    /// Incrementally update the program source using red-green per-form content hashes.
+    pub fn set_source(&mut self, source: &str) {
+        self.inner.set_source(source);
+    }
+
+    /// Return `{ hits, misses, earlyCutoffs, ... }` cache telemetry.
+    pub fn view_stats(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.view_stats())
+    }
+
+    /// Run eslint-style static validation over the current program.
+    pub fn validate_program(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.validate_program())
+    }
+
+    /// Run the Layer S/Σ oracle prefix scan against the model's active manifest.
+    pub fn scan_oracle_prefix(&self, prefix: &str) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.scan_oracle_prefix(prefix))
+    }
+
+    /// Build the prospective whole-program wireframe graph.
+    pub fn wireframe_program(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.wireframe_program())
+    }
+
+    /// Compile the semantic model to TypeScript/JS using Mercury (`register`: `"run"` | `"read"`),
+    /// with optional external `TypeFacts` map keyed by numeric `NodeId` (string or number keys).
+    pub fn compile_ts(
+        &self,
+        register: &str,
+        type_facts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let reg = parse_compile_register(register)?;
+        let facts_opt: Option<BTreeMap<String, TypeFacts>> = from_js_opt(type_facts_json)?;
+        let output = match facts_opt {
+            None => compile_model(&self.inner, reg),
+            Some(raw_map) => {
+                let mut facts = BTreeMap::new();
+                for (k, v) in raw_map {
+                    let node_id = k.parse::<u32>().map_err(|_| {
+                        err_js(
+                            "E-INVALID-NODE-ID",
+                            format!("type_facts key '{k}' must be an unsigned integer NodeId"),
+                        )
+                    })?;
+                    facts.insert(NodeId(node_id), v);
+                }
+                compile_model_with_facts(&self.inner, reg, &facts)
+            }
+        };
+        to_js(&output)
+    }
+
+    /// Emit virtual TypeScript for LSP/tsc type checking (Law V, no async/await).
+    pub fn emit_virtual_ts(&self) -> Result<JsValue, JsValue> {
+        to_js(&emit_virtual_ts(&self.inner))
+    }
+}
+
+fn parse_compile_register(register: &str) -> Result<CompileRegister, JsValue> {
+    match register {
+        "run" => Ok(CompileRegister::Run),
+        "read" => Ok(CompileRegister::Read),
+        other => Err(err_js(
+            "E-INVALID-REGISTER",
+            format!("invalid compile register '{other}'; expected 'run' or 'read'"),
+        )),
+    }
+}
+
+/// Return the merged static `CapabilityManifest` covering all of `BASE_ROSTER`.
+#[wasm_bindgen(js_name = "baseRosterManifest")]
+pub fn wasm_base_roster_manifest() -> Result<JsValue, JsValue> {
+    to_js(&base_roster_manifest())
+}
+
+/// Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
+#[wasm_bindgen(js_name = "revolvePlan")]
+pub fn wasm_revolve_plan(steps: u32, checkpoints: u32) -> Result<JsValue, JsValue> {
+    to_js(&revolve_plan(steps as usize, checkpoints as usize))
+}
+
+/// Losslessly encode any Scheme identifier into a valid JS/TS identifier.
+#[wasm_bindgen(js_name = "encodeSchemeIdent")]
+pub fn wasm_encode_scheme_ident(name: &str) -> String {
+    encode_scheme_ident(name)
+}
+
+/// Losslessly decode an encoded JS/TS identifier back into its Scheme identifier.
+#[wasm_bindgen(js_name = "decodeSchemeIdent")]
+pub fn wasm_decode_scheme_ident(ident: &str) -> Result<String, JsValue> {
+    decode_scheme_ident(ident).map_err(|e| err_js("E-IDENT-DECODE", e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Native unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_runs_stdlib_macros_and_multiturn_defines() {
+        let mut session = EngineSessionCore::new(vec![], vec![], None).expect("init session");
+
+        let out1 = session
+            .start_exec(
+                "(define base 10) (-> base (+ 5) (* 2))",
+                ExecOptionsJson::default(),
+            )
+            .expect("exec turn 1");
+        match out1 {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!(30)]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        let out2 = session
+            .start_exec("(+ base 12)", ExecOptionsJson::default())
+            .expect("exec turn 2");
+        match out2 {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!(22)]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_supports_overridable_and_schema() {
+        let mut params = HashMap::new();
+        params.insert("threshold".to_string(), json!(42));
+        let mut session = EngineSessionCore::new(vec![], vec![], Some(params)).expect("init");
+
+        let out = session
+            .start_exec(
+                "(define/overridable threshold (s/number) 7) (define/overridable label (s/string) \"def\") (list threshold label)",
+                ExecOptionsJson::default(),
+            )
+            .expect("exec overridable");
+        match out {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!([42, "def"])]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_host_yield_resume_error_guard_and_read_field_cache() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/host".to_string(),
+            preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "fetch-item".to_string(),
+                    min_arity: 1,
+                    max_arity: Some(1),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 2,
+                    name: "fail-op".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: false,
+                    out_of_time: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init");
+
+        // YieldHostCall -> resume with HostHandle -> YieldReadField -> cached second read.
+        let step1 = session
+            .start_exec(
+                "(let ((obj (fetch-item \"abc\"))) (list (:score obj) (:score obj)))",
+                ExecOptionsJson::default(),
+            )
+            .expect("start");
+        match step1 {
+            StepOutcomeJson::YieldHostCall {
+                host_fn_id,
+                args,
+                is_rosetta,
+                ..
+            } => {
+                assert_eq!(host_fn_id, 1);
+                assert_eq!(args, vec![json!("abc")]);
+                assert!(is_rosetta);
+            }
+            other => panic!("expected YieldHostCall, got {other:?}"),
+        }
+
+        let handle_json = json!({
+            "__hostHandle": {
+                "realmId": 1,
+                "handleId": 99,
+                "originId": 500,
+                "kind": "object"
+            }
+        });
+        let step2 = session
+            .resume_with_value(&handle_json, None, Some(7))
+            .expect("resume handle");
+        match step2 {
+            StepOutcomeJson::YieldReadField { handle, key } => {
+                assert_eq!(handle.realm_id, 1);
+                assert_eq!(handle.handle_id, 99);
+                assert_eq!(handle.origin_id, 500);
+                assert_eq!(key, "score");
+            }
+            other => panic!("expected YieldReadField, got {other:?}"),
+        }
+
+        let step3 = session
+            .resume_with_value(&json!(88), None, None)
+            .expect("resume field");
+        match step3 {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!([88, 88])]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // resume_with_error caught by Scheme guard.
+        let err_step1 = session
+            .start_exec(
+                "(guard (e (#t (:code e))) (fail-op))",
+                ExecOptionsJson::default(),
+            )
+            .expect("start guard");
+        assert!(matches!(
+            err_step1,
+            StepOutcomeJson::YieldHostCall { host_fn_id: 2, .. }
+        ));
+        let err_step2 = session
+            .resume_with_error("E-BOOM", "host exploded")
+            .expect("resume error");
+        match err_step2 {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!("E-BOOM")]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn value_extensions_propagate_and_round_trip_through_sigma_replay() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/ext".to_string(),
+            preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "judge".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: false,
+                    out_of_time: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 2,
+                    name: "path".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: false,
+                    out_of_time: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let exts = vec![
+            ValueExtensionSpecJson {
+                name: "JevBool".to_string(),
+                base_type: BaseType::Bool,
+                propagation: ExtensionPropagationJson::ProbabilisticBool,
+            },
+            ValueExtensionSpecJson {
+                name: "FilePath".to_string(),
+                base_type: BaseType::String,
+                propagation: ExtensionPropagationJson::DropOnDerive,
+            },
+        ];
+
+        let program = "(list (not (judge)) (string-append (path) \"/a\"))";
+        let mut live = EngineSessionCore::new(caps.clone(), exts.clone(), None).expect("live");
+        let exec_opts = ExecOptionsJson {
+            region_id: Some("reg-1".to_string()),
+            ..Default::default()
+        };
+
+        let s1 = live.start_exec(program, exec_opts).expect("start");
+        assert!(matches!(s1, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let s2 = live
+            .resume_with_value(
+                &json!({
+                    "value": true,
+                    "ext": {
+                        "typeName": "JevBool",
+                        "payload": { "confidence": 0.9, "p": 0.9 }
+                    }
+                }),
+                None,
+                None,
+            )
+            .expect("resume judge");
+        assert!(matches!(s2, StepOutcomeJson::YieldHostCall { host_fn_id: 2, .. }));
+        let s3 = live
+            .resume_with_value(
+                &json!("/root"),
+                Some(&json!({ "typeName": "FilePath", "payload": { "verified": true } })),
+                None,
+            )
+            .expect("resume path");
+        match s3 {
+            StepOutcomeJson::Done { values } => {
+                let arr = values[0].as_array().expect("list array");
+                assert_eq!(arr[0]["value"], json!(false));
+                assert_eq!(arr[0]["ext"]["typeName"], json!("JevBool"));
+                assert_eq!(arr[0]["ext"]["payload"]["negated"], json!(true));
+                // DropOnDerive stripped FilePath on string-append.
+                assert_eq!(arr[1], json!("/root/a"));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Export Sigma -> import into fresh session WITH extensions -> replay preserves JevBool.
+        let sigma_json = live.export_sigma_json().expect("export sigma");
+        let mut replay_ok = EngineSessionCore::new(caps.clone(), exts, None).expect("replay ok");
+        replay_ok.import_sigma_json(&sigma_json).expect("import");
+        let rep1 = replay_ok
+            .replay_from_sigma(program, "reg-1")
+            .expect("replay");
+        assert!(!rep1.ext_degraded);
+        assert!(rep1.degraded_extensions.is_empty());
+        assert_eq!(rep1.replayed_count, 2);
+        let arr = rep1.values[0].as_array().expect("replayed list");
+        assert_eq!(arr[0]["value"], json!(false));
+        assert_eq!(arr[0]["ext"]["typeName"], json!("JevBool"));
+        assert_eq!(arr[0]["ext"]["payload"]["negated"], json!(true));
+        assert_eq!(arr[1], json!("/root/a"));
+
+        // Replay in session WITHOUT extensions degrades honestly.
+        let mut replay_deg = EngineSessionCore::new(caps, vec![], None).expect("replay deg");
+        replay_deg.import_sigma_json(&sigma_json).expect("import");
+        let rep2 = replay_deg
+            .replay_from_sigma(program, "reg-1")
+            .expect("replay degraded");
+        assert!(rep2.ext_degraded);
+        assert_eq!(rep2.degraded_extensions.len(), 2);
+        assert_eq!(rep2.values, vec![json!([false, "/root/a"])]);
+    }
+
+    #[test]
+    fn dispose_blocks_subsequent_operations() {
+        let mut session = EngineSessionCore::new(vec![], vec![], None).expect("init");
+        session.dispose();
+        let err = session
+            .start_exec("(+ 1 2)", ExecOptionsJson::default())
+            .expect_err("should fail after dispose");
+        assert_eq!(err.code(), "E-RUN-DISPOSED");
+    }
+
+    #[test]
+    fn semantic_model_and_static_exports_work() {
+        let manifest = base_roster_manifest();
+        let mut sm = SchemeSemanticModel::new("(define a (+ 1 2))\n(define b (+ 3 4))\n(car xs)", manifest);
+        let _ = sm.validate_program();
+        sm.reset_view_stats();
+        sm.set_source("(define a (+ 1 2))\n(define b (+ 30 40))\n(car xs)");
+        let _ = sm.validate_program();
+        assert!(sm.view_stats().hits >= 1);
+
+        let run_out = compile_model(&sm, CompileRegister::Run);
+        let read_out = compile_model(&sm, CompileRegister::Read);
+        assert!(run_out.code.contains("car(xs)"));
+        assert!(read_out.code.contains("xs[0]"));
+
+        let vt = emit_virtual_ts(&sm);
+        assert!(!vt.code.contains("async"));
+
+        let sched = revolve_plan(16, 3);
+        assert_eq!(sched.steps, 16);
+        assert_eq!(sched.checkpoints, 3);
+        assert!(sched.max_recompute_steps < sched.naive_recompute_steps);
+
+        let enc = encode_scheme_ident("string->number");
+        assert_eq!(decode_scheme_ident(&enc).unwrap(), "string->number");
+    }
+
+    #[test]
+    fn cached_base_template_preserves_session_isolation() {
+        let mut s1 = EngineSessionCore::new(vec![], vec![], None).expect("s1");
+        let mut s2 = EngineSessionCore::new(vec![], vec![], None).expect("s2");
+
+        let out1 = s1
+            .start_exec("(define secret 1234) secret", ExecOptionsJson::default())
+            .expect("s1 exec");
+        assert!(matches!(out1, StepOutcomeJson::Done { values } if values == vec![json!(1234)]));
+
+        let out2 = s2
+            .start_exec("secret", ExecOptionsJson::default())
+            .expect("s2 exec");
+        assert!(matches!(out2, StepOutcomeJson::Error { .. }));
+
+        // Session 3 can independently define `secret` with a different value.
+        let mut s3 = EngineSessionCore::new(vec![], vec![], None).expect("s3");
+        let out3 = s3
+            .start_exec("(define secret 99) (+ secret 1)", ExecOptionsJson::default())
+            .expect("s3 exec");
+        assert!(matches!(out3, StepOutcomeJson::Done { values } if values == vec![json!(100)]));
+
+        // Verify hot-loop evaluation through cached session.
+        let mut fa: i64 = 0;
+        let mut fb: i64 = 1;
+        for _ in 0..50_000 {
+            let next = (fa + fb) % 1_000_000_007;
+            fa = fb;
+            fb = next;
+        }
+        let fib = s3
+            .start_exec(
+                "(let loop ((n 50000) (a 0) (b 1)) (if (= n 0) a (loop (- n 1) b (modulo (+ a b) 1000000007))))",
+                ExecOptionsJson::default(),
+            )
+            .expect("fib 50k");
+        assert!(matches!(fib, StepOutcomeJson::Done { values } if values == vec![json!(fa)]));
+
+        let hof = s3
+            .start_exec(
+                "(let ((xs (iota 1000 1))) (fold + 0 (map (lambda (x) (* x 3)) (filter even? xs))))",
+                ExecOptionsJson::default(),
+            )
+            .expect("hof pipeline");
+        // sum of 2..=1000 step 2 is 500 * 501 = 250500; * 3 = 751500
+        assert!(matches!(hof, StepOutcomeJson::Done { values } if values == vec![json!(751500)]));
+    }
+
+    #[test]
+    fn host_cap_overriding_base_symbol_falls_back_cleanly() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/override".to_string(),
+            preludes: vec![],
+            host_fns: vec![HostFnSpecJson {
+                host_fn_id: 77,
+                name: "even?".to_string(),
+                min_arity: 1,
+                max_arity: Some(1),
+                is_rosetta: false,
+                out_of_time: false,
+                manifest: None,
+            }],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("override init");
+        let step = session
+            .start_exec("(even? 4)", ExecOptionsJson::default())
+            .expect("override exec");
+        assert!(matches!(
+            step,
+            StepOutcomeJson::YieldHostCall { host_fn_id: 77, .. }
+        ));
+    }
+
+    #[test]
+    fn host_proc_yields_dedicated_call_without_colliding_with_host_fn_zero() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/collide".to_string(),
+            preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 0,
+                    name: "cap-zero".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: false,
+                    out_of_time: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "get-cb".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init");
+
+        // Capability host_fn_id: 0 still yields YieldHostCall.
+        let cap_step = session
+            .start_exec("(cap-zero)", ExecOptionsJson::default())
+            .expect("cap-zero");
+        assert!(matches!(
+            cap_step,
+            StepOutcomeJson::YieldHostCall { host_fn_id: 0, .. }
+        ));
+        let cap_done = session.resume_with_value(&json!(999), None, None).expect("resume cap");
+        assert!(matches!(cap_done, StepOutcomeJson::Done { values } if values == vec![json!(999)]));
+
+        // HostProc with realm_id: 1, handle_id: 0 yields YieldHostProcCall (never collides with host_fn_id: 0).
+        let s1 = session
+            .start_exec("(let ((cb (get-cb))) (list (procedure? cb) (cb 10 20)))", ExecOptionsJson::default())
+            .expect("start host proc");
+        assert!(matches!(s1, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+
+        let cb_handle = json!({
+            "__hostHandle": {
+                "realmId": 1,
+                "handleId": 0,
+                "originId": 1,
+                "kind": "proc"
+            }
+        });
+        let s2 = session
+            .resume_with_value(&cb_handle, None, None)
+            .expect("resume cb");
+        match &s2 {
+            StepOutcomeJson::YieldHostProcCall {
+                realm_id,
+                handle_id,
+                args,
+            } => {
+                assert_eq!(*realm_id, 1);
+                assert_eq!(*handle_id, 0);
+                assert_eq!(args, &vec![json!(10), json!(20)]);
+            }
+            other => panic!("expected YieldHostProcCall, got {other:?}"),
+        }
+        let wire = serde_json::to_value(&s2).expect("serialize");
+        assert_eq!(wire["kind"], json!("yieldHostProcCall"));
+        assert_eq!(wire["realmId"], json!(1));
+        assert_eq!(wire["handleId"], json!(0));
+
+        let s3 = session
+            .resume_with_value(&json!(30), None, None)
+            .expect("resume proc result");
+        assert!(matches!(s3, StepOutcomeJson::Done { values } if values == vec![json!([true, 30])]));
+
+        // Error returned from HostProc is catchable by Scheme guard.
+        let e1 = session
+            .start_exec("(guard (e (#t (:code e))) ((get-cb) 1))", ExecOptionsJson::default())
+            .expect("start guard");
+        assert!(matches!(e1, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let e2 = session.resume_with_value(&cb_handle, None, None).expect("resume cb");
+        assert!(matches!(e2, StepOutcomeJson::YieldHostProcCall { realm_id: 1, handle_id: 0, .. }));
+        let e3 = session.resume_with_error("E-CB-FAIL", "callback boom").expect("resume err");
+        assert!(matches!(e3, StepOutcomeJson::Done { values } if values == vec![json!("E-CB-FAIL")]));
+    }
+}

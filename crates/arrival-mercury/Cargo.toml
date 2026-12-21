@@ -1,0 +1,11 @@
+[package]
+name = "arrival-mercury"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arrival-semantic-model = { path = "../arrival-semantic-model" }
+arrival-syntax = { path = "../arrival-syntax" }
+serde = { workspace = true }

@@ -1,0 +1,483 @@
+//! Shared extraction, formatting, dict-key normalization, and door helpers for
+//! `arrival-stdlib` native capability packs.
+
+use arrival_core::{
+    AExact, ArrivalError, SchemeNumber, ValueArena, ValueId, ValuePayload,
+};
+use arrival_eval::{EvalContext, NativeOutcome};
+use arrival_semantic_model::{DoorCategory, DoorMeta};
+use std::cmp::Ordering;
+
+pub(crate) fn prohibited_door(reason: &str) -> DoorMeta {
+    DoorMeta {
+        category: DoorCategory::ProhibitedDynamics,
+        reason: reason.to_string(),
+        owner: Some("arrival-stdlib".to_string()),
+        needs_config: None,
+    }
+}
+
+pub(crate) fn as_number(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<SchemeNumber, ArrivalError> {
+    match arena.slot(id).payload {
+        ValuePayload::Exact(e) => Ok(SchemeNumber::Exact(e)),
+        ValuePayload::Inexact(i) => Ok(SchemeNumber::Inexact(i)),
+        other => Err(ArrivalError::type_error(
+            "number",
+            other.kind().as_str(),
+            format!("{op}: expected number, got {}", other.kind().as_str()),
+        )),
+    }
+}
+
+pub(crate) fn alloc_number(arena: &mut ValueArena, num: SchemeNumber) -> ValueId {
+    match num {
+        SchemeNumber::Exact(e) => arena.alloc_exact(e),
+        SchemeNumber::Inexact(i) => arena.alloc_inexact(i),
+    }
+}
+
+pub(crate) fn as_exact_int(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<i64, ArrivalError> {
+    let Some(e) = arena.as_exact(id) else {
+        return Err(ArrivalError::type_error(
+            "exact integer",
+            arena.kind(id).as_str(),
+            format!("{op}: expected exact integer, got {}", arena.kind(id).as_str()),
+        ));
+    };
+    if !e.is_integer() {
+        return Err(ArrivalError::type_error(
+            "exact integer",
+            e.to_string(),
+            format!("{op}: expected exact integer, got {e}"),
+        ));
+    }
+    Ok(e.num())
+}
+
+pub(crate) fn as_exact_index(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<usize, ArrivalError> {
+    let n = as_exact_int(arena, id, op)?;
+    if n < 0 {
+        return Err(ArrivalError::type_error(
+            "non-negative exact integer",
+            n.to_string(),
+            format!("{op}: index out of range: {n}"),
+        ));
+    }
+    usize::try_from(n).map_err(|_| {
+        ArrivalError::type_error(
+            "usize index",
+            n.to_string(),
+            format!("{op}: index too large: {n}"),
+        )
+    })
+}
+
+pub(crate) fn as_u8(arena: &ValueArena, id: ValueId, op: &str) -> Result<u8, ArrivalError> {
+    let n = as_exact_int(arena, id, op)?;
+    u8::try_from(n).map_err(|_| {
+        ArrivalError::type_error(
+            "byte (0..=255)",
+            n.to_string(),
+            format!("{op}: expected byte integer in 0..=255, got {n}"),
+        )
+    })
+}
+
+pub(crate) fn require_string<'a>(
+    arena: &'a ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<&'a str, ArrivalError> {
+    arena.as_string(id).ok_or_else(|| {
+        ArrivalError::type_error(
+            "string",
+            arena.kind(id).as_str(),
+            format!("{op}: expected string, got {}", arena.kind(id).as_str()),
+        )
+    })
+}
+
+pub(crate) fn require_char(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<char, ArrivalError> {
+    arena.as_char(id).ok_or_else(|| {
+        ArrivalError::type_error(
+            "char",
+            arena.kind(id).as_str(),
+            format!("{op}: expected char, got {}", arena.kind(id).as_str()),
+        )
+    })
+}
+
+pub(crate) fn require_vector(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<Vec<ValueId>, ArrivalError> {
+    arena.as_vector(id).map(|s| s.to_vec()).ok_or_else(|| {
+        ArrivalError::type_error(
+            "vector",
+            arena.kind(id).as_str(),
+            format!("{op}: expected vector, got {}", arena.kind(id).as_str()),
+        )
+    })
+}
+
+pub(crate) fn require_bytevector(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<Vec<u8>, ArrivalError> {
+    arena.as_bytevector(id).map(|s| s.to_vec()).ok_or_else(|| {
+        ArrivalError::type_error(
+            "bytevector",
+            arena.kind(id).as_str(),
+            format!("{op}: expected bytevector, got {}", arena.kind(id).as_str()),
+        )
+    })
+}
+
+pub(crate) fn require_dict(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<Vec<(ValueId, ValueId)>, ArrivalError> {
+    arena.as_dict(id).map(|s| s.to_vec()).ok_or_else(|| {
+        ArrivalError::type_error(
+            "dict",
+            arena.kind(id).as_str(),
+            format!("{op}: expected dict, got {}", arena.kind(id).as_str()),
+        )
+    })
+}
+
+pub(crate) fn require_proper_list(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<Vec<ValueId>, ArrivalError> {
+    let (items, tail) = arena.split_list(id);
+    if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+        return Err(ArrivalError::type_error(
+            "proper list",
+            arena.kind(tail).as_str(),
+            format!("{op}: expected proper list, got tail {}", arena.kind(tail).as_str()),
+        ));
+    }
+    Ok(items)
+}
+
+pub(crate) fn optional_slice_bounds(
+    arena: &ValueArena,
+    args: &[ValueId],
+    len: usize,
+    start_idx: usize,
+    op: &str,
+) -> Result<(usize, usize), ArrivalError> {
+    let start = if args.len() > start_idx {
+        as_exact_index(arena, args[start_idx], op)?
+    } else {
+        0
+    };
+    let end = if args.len() > start_idx + 1 {
+        as_exact_index(arena, args[start_idx + 1], op)?
+    } else {
+        len
+    };
+    if start > end || end > len {
+        return Err(ArrivalError::type_error(
+            format!("0 <= start <= end <= {len}"),
+            format!("start={start}, end={end}"),
+            format!("{op}: slice bounds [{start}, {end}) out of range for length {len}"),
+        ));
+    }
+    Ok((start, end))
+}
+
+pub(crate) fn dict_key_name(arena: &ValueArena, id: ValueId) -> Option<String> {
+    match arena.slot(id).payload {
+        ValuePayload::Keyword(sym) | ValuePayload::Symbol(sym) => {
+            Some(arena.symbol_name(sym).to_owned())
+        }
+        ValuePayload::String(_) => arena.as_string(id).map(|s| {
+            s.strip_prefix(':').unwrap_or(s).to_owned()
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn dict_key_matches(arena: &ValueArena, candidate: ValueId, key: ValueId) -> bool {
+    if arena.equal(candidate, key) {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (dict_key_name(arena, candidate), dict_key_name(arena, key)) {
+        return a == b;
+    }
+    false
+}
+
+pub(crate) fn dict_assoc_entries(
+    arena: &ValueArena,
+    existing: Vec<(ValueId, ValueId)>,
+    pairs: &[(ValueId, ValueId)],
+) -> Vec<(ValueId, ValueId)> {
+    let mut updated = existing;
+    for &(key, val) in pairs {
+        if let Some(slot) = updated
+            .iter_mut()
+            .find(|(k, _)| dict_key_matches(arena, *k, key))
+        {
+            slot.1 = val;
+        } else {
+            updated.push((key, val));
+        }
+    }
+    updated
+}
+
+pub(crate) fn apply_numeric_cmp(
+    ctx: &mut EvalContext<'_>,
+    args: &[ValueId],
+    op: &str,
+    pred: fn(Ordering) -> bool,
+) -> Result<NativeOutcome, ArrivalError> {
+    let mut prev = as_number(ctx.arena, args[0], op)?;
+    let mut ok = true;
+    for &arg in &args[1..] {
+        let cur = as_number(ctx.arena, arg, op)?;
+        match prev.numeric_cmp(cur) {
+            Some(ord) if pred(ord) => prev = cur,
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let res = ctx.arena.bool_val(ok);
+    Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+}
+
+pub(crate) fn apply_cxr(
+    ctx: &mut EvalContext<'_>,
+    args: &[ValueId],
+    ops: &[char],
+    name: &str,
+) -> Result<NativeOutcome, ArrivalError> {
+    let mut cur = args[0];
+    let mut sources = Vec::with_capacity(ops.len() + 1);
+    sources.push(args[0]);
+    for &ch in ops.iter().rev() {
+        let Some((car, cdr)) = ctx.arena.as_pair(cur) else {
+            return Err(ArrivalError::type_error(
+                "pair",
+                ctx.arena.kind(cur).as_str(),
+                format!("{name}: expected pair, got {}", ctx.arena.kind(cur).as_str()),
+            ));
+        };
+        cur = if ch == 'a' { car } else { cdr };
+        sources.push(cur);
+    }
+    Ok(NativeOutcome::Value(ctx.merge_prov(&sources, cur)))
+}
+
+pub(crate) fn add_exact_delta(
+    ctx: &mut EvalContext<'_>,
+    args: &[ValueId],
+    delta: i64,
+    op: &str,
+) -> Result<NativeOutcome, ArrivalError> {
+    let n = as_number(ctx.arena, args[0], op)?;
+    let d = SchemeNumber::Exact(AExact::from_int(delta)?);
+    let res = alloc_number(ctx.arena, n.add(d)?);
+    Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+}
+
+pub(crate) fn format_datum_display(arena: &ValueArena, id: ValueId) -> String {
+    match arena.slot(id).payload {
+        ValuePayload::String(_) => arena.as_string(id).unwrap_or("").to_owned(),
+        ValuePayload::Char(c) => c.to_string(),
+        ValuePayload::Pair { .. } => {
+            let mut out = String::from("(");
+            let mut cur = id;
+            let mut first = true;
+            while let Some((car, cdr)) = arena.as_pair(cur) {
+                if !first {
+                    out.push(' ');
+                }
+                first = false;
+                out.push_str(&format_datum_display(arena, car));
+                cur = cdr;
+            }
+            if !matches!(arena.slot(cur).payload, ValuePayload::Nil) {
+                out.push_str(" . ");
+                out.push_str(&format_datum_display(arena, cur));
+            }
+            out.push(')');
+            out
+        }
+        ValuePayload::Vector { .. } => {
+            let elems = arena.as_vector(id).unwrap_or(&[]);
+            let mut out = String::from("#(");
+            for (i, &e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format_datum_display(arena, e));
+            }
+            out.push(')');
+            out
+        }
+        ValuePayload::Nil => "()".to_owned(),
+        _ => arena.format_datum(id),
+    }
+}
+
+pub(crate) fn format_datum_write(arena: &ValueArena, id: ValueId) -> String {
+    arena.format_datum(id)
+}
+
+pub(crate) fn format_int_radix(n: i64, radix: u32) -> String {
+    let mut mag = n.unsigned_abs();
+    if mag == 0 {
+        return "0".to_owned();
+    }
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let base = u64::from(radix);
+    let mut buf = Vec::new();
+    while mag > 0 {
+        let d = (mag % base) as usize;
+        buf.push(DIGITS[d] as char);
+        mag /= base;
+    }
+    if n < 0 {
+        buf.push('-');
+    }
+    buf.into_iter().rev().collect()
+}
+
+pub(crate) fn require_len_i64(len: usize, op: &str) -> Result<i64, ArrivalError> {
+    i64::try_from(len)
+        .map_err(|_| ArrivalError::numeric_overflow(op, format!("{op}: length {len} exceeds i64")))
+}
+
+/// Single-character Unicode case-folding per R7RS §6.6 (`char-foldcase`).
+pub(crate) fn unicode_fold_char(c: char) -> char {
+    match c {
+        // Latin small letter long s -> 's'
+        '\u{017F}' => 's',
+        // Greek final sigma -> medial sigma
+        '\u{03C2}' | '\u{03A3}' => '\u{03C3}',
+        // Kelvin sign -> 'k'
+        '\u{212A}' => 'k',
+        // Angstrom sign -> 'å'
+        '\u{212B}' => '\u{00E5}',
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+/// Full Unicode case-folding per R7RS §6.7 (`string-foldcase`).
+pub(crate) fn unicode_fold_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            // Sharp s / capital sharp s -> "ss"
+            '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
+            // Latin capital letter I with dot above -> "i" + combining dot above
+            '\u{0130}' => out.push_str("i\u{0307}"),
+            // Latin small letter long s -> 's'
+            '\u{017F}' => out.push('s'),
+            // Greek sigma / final sigma -> medial lowercase sigma (U+03C3)
+            '\u{03A3}' | '\u{03C2}' => out.push('\u{03C3}'),
+            // Kelvin sign -> 'k'
+            '\u{212A}' => out.push('k'),
+            // Angstrom sign -> 'å'
+            '\u{212B}' => out.push('\u{00E5}'),
+            // Armenian small ligatures
+            '\u{FB13}' => out.push_str("\u{0574}\u{0576}"),
+            '\u{FB14}' => out.push_str("\u{0574}\u{0565}"),
+            '\u{FB15}' => out.push_str("\u{0574}\u{056B}"),
+            '\u{FB16}' => out.push_str("\u{057E}\u{0576}"),
+            '\u{FB17}' => out.push_str("\u{0574}\u{056D}"),
+            // Latin small ligatures
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            _ => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn cmp_str_chain(
+    ctx: &mut EvalContext<'_>,
+    args: &[ValueId],
+    op: &str,
+    ci: bool,
+    pred: fn(Ordering) -> bool,
+) -> Result<NativeOutcome, ArrivalError> {
+    let mut prev = require_string(ctx.arena, args[0], op)?.to_owned();
+    if ci {
+        prev = unicode_fold_string(&prev);
+    }
+    let mut ok = true;
+    for &arg in &args[1..] {
+        let raw = require_string(ctx.arena, arg, op)?;
+        let cur = if ci {
+            unicode_fold_string(raw)
+        } else {
+            raw.to_owned()
+        };
+        if pred(prev.cmp(&cur)) {
+            prev = cur;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    let res = ctx.arena.bool_val(ok);
+    Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+}
+
+pub(crate) fn cmp_char_chain(
+    ctx: &mut EvalContext<'_>,
+    args: &[ValueId],
+    op: &str,
+    ci: bool,
+    pred: fn(Ordering) -> bool,
+) -> Result<NativeOutcome, ArrivalError> {
+    let fold = |c: char| if ci { unicode_fold_char(c) } else { c };
+    let mut prev = fold(require_char(ctx.arena, args[0], op)?);
+    let mut ok = true;
+    for &arg in &args[1..] {
+        let cur = fold(require_char(ctx.arena, arg, op)?);
+        if pred(prev.cmp(&cur)) {
+            prev = cur;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    let res = ctx.arena.bool_val(ok);
+    Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+}
