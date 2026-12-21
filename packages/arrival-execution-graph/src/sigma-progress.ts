@@ -7,7 +7,6 @@
  * with zero per-reduction `EvalTrace` allocations.
  */
 import {
-  stripBranchTrackSegments,
   type ClosureSite,
   type CrossingLifecycleEvent,
   type OrdinalPath,
@@ -18,6 +17,7 @@ import {
   type SigmaMintEntry,
   type SigmaStore,
 } from "@here.build/arrival/provenance";
+import { stripBranchTrackSegmentsWasm } from "@here.build/arrival/wasm-host";
 import { action, observable } from "mobx";
 
 import type { CapturedOperand } from "./capture.js";
@@ -508,8 +508,8 @@ export class SigmaProgressProjector implements ProgressLike {
       rec: SigmaCrossingRecord,
     ): MutableBody => {
       const rootCoordLen = this.capture.rootCoord.length;
-      // Strip P18 `[forkOrd, -1, branchIdx]` 3-int segments so `trackCursor += 2` only walks `[rootOrd, k]` closure tracks.
-      const relTrack = stripBranchTrackSegments(rec.id.ordinalPath.slice(rootCoordLen, -1));
+      // Strip P18 `[forkOrd, -1, branchIdx]` 3-int segments via Rust/Wasm so `trackCursor += 2` only walks `[rootOrd, k]` closure tracks.
+      const relTrack = stripBranchTrackSegmentsWasm(rec.id.ordinalPath.slice(rootCoordLen, -1));
       let currentBody = rootBody;
       let trackCursor = 0;
 
