@@ -17,10 +17,11 @@ use crate::env::{
 };
 use crate::region::{RegionId, RegionTable};
 use arrival_core::{
-    AExact, ArrivalError, BASE_EXT_TAG, ExtensionRegistry, HostHandle, LambdaValue, MAX_SAFE_INT,
-    MIN_SAFE_INT, OriginId, ProvSetId, SymbolId, ValueArena, ValueFlags, ValueId, ValuePayload,
+    AExact, ArrivalError, BASE_EXT_TAG, ExtensionRegistry, FastIntBuildHasher, FastIntMap,
+    HostHandle, LambdaValue, MAX_SAFE_INT, MIN_SAFE_INT, OriginId, ProvSetId, SymbolId,
+    ValueArena, ValueFlags, ValueId, ValuePayload,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Terminal or suspended outcome returned by [`Evaluator::step_until_yield`].
@@ -413,56 +414,61 @@ fn sym_bloom(sym: SymbolId) -> u64 {
     1u64 << (sym.0 & 63)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialForm {
+    Quote,
+    Quasiquote,
+    Unquote,
+    UnquoteSplicing,
+    If,
+    Begin,
+    Define,
+    Lambda,
+    CaseLambda,
+    Let,
+    LetStar,
+    Letrec,
+    Cond,
+    Case,
+    And,
+    Or,
+    When,
+    Unless,
+    Do,
+    While,
+    Guard,
+    Try,
+    ProhibitedDynamics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrampolineBuiltin {
+    Apply,
+    Values,
+    Raise,
+    RaiseContinuable,
+    Error,
+    WithExceptionHandler,
+    Map,
+    Filter,
+    Fold,
+    ForEach,
+}
+
 struct WellKnownSymbols {
     special_bloom: u64,
     trampoline_bloom: u64,
-    quote: SymbolId,
+    special_forms: FastIntMap<SymbolId, SpecialForm>,
+    trampoline_builtins: FastIntMap<SymbolId, TrampolineBuiltin>,
     quasiquote: SymbolId,
     unquote: SymbolId,
     unquote_splicing: SymbolId,
-    s_if: SymbolId,
     begin: SymbolId,
-    define: SymbolId,
-    lambda: SymbolId,
-    case_lambda: SymbolId,
     case_lambda_dispatch: SymbolId,
-    s_let: SymbolId,
-    let_star: SymbolId,
-    letrec: SymbolId,
-    letrec_star: SymbolId,
-    cond: SymbolId,
-    case: SymbolId,
     s_else: SymbolId,
     arrow: SymbolId,
-    and: SymbolId,
-    or: SymbolId,
-    when: SymbolId,
-    unless: SymbolId,
-    s_do: SymbolId,
-    s_while: SymbolId,
-    guard: SymbolId,
-    s_try: SymbolId,
     catch: SymbolId,
     finally: SymbolId,
-    apply: SymbolId,
-    values: SymbolId,
-    raise: SymbolId,
-    raise_continuable: SymbolId,
-    error: SymbolId,
-    with_exception_handler: SymbolId,
-    map: SymbolId,
-    filter: SymbolId,
-    fold: SymbolId,
-    foldl: SymbolId,
-    for_each: SymbolId,
-    set_bang: SymbolId,
-    set_car_bang: SymbolId,
-    set_cdr_bang: SymbolId,
-    vector_set_bang: SymbolId,
-    string_set_bang: SymbolId,
-    call_cc: SymbolId,
-    call_with_cc: SymbolId,
-    dynamic_wind: SymbolId,
 }
 
 impl WellKnownSymbols {
@@ -515,111 +521,80 @@ impl WellKnownSymbols {
         let call_with_cc = arena.intern_symbol("call-with-current-continuation");
         let dynamic_wind = arena.intern_symbol("dynamic-wind");
 
-        let mut special_bloom = 0u64;
-        for s in [
-            case_lambda_dispatch,
-            quote,
-            quasiquote,
-            unquote,
-            unquote_splicing,
-            s_if,
-            begin,
-            define,
-            lambda,
-            case_lambda,
-            s_let,
-            let_star,
-            letrec,
-            letrec_star,
-            cond,
-            case,
-            and,
-            or,
-            when,
-            unless,
-            s_do,
-            s_while,
-            guard,
-            s_try,
-            set_bang,
-            set_car_bang,
-            set_cdr_bang,
-            vector_set_bang,
-            string_set_bang,
-            call_cc,
-            call_with_cc,
-            dynamic_wind,
+        let mut special_bloom = sym_bloom(case_lambda_dispatch);
+        let mut special_forms: FastIntMap<SymbolId, SpecialForm> =
+            HashMap::with_capacity_and_hasher(64, FastIntBuildHasher);
+        for (s, form) in [
+            (quote, SpecialForm::Quote),
+            (quasiquote, SpecialForm::Quasiquote),
+            (unquote, SpecialForm::Unquote),
+            (unquote_splicing, SpecialForm::UnquoteSplicing),
+            (s_if, SpecialForm::If),
+            (begin, SpecialForm::Begin),
+            (define, SpecialForm::Define),
+            (lambda, SpecialForm::Lambda),
+            (case_lambda, SpecialForm::CaseLambda),
+            (s_let, SpecialForm::Let),
+            (let_star, SpecialForm::LetStar),
+            (letrec, SpecialForm::Letrec),
+            (letrec_star, SpecialForm::Letrec),
+            (cond, SpecialForm::Cond),
+            (case, SpecialForm::Case),
+            (and, SpecialForm::And),
+            (or, SpecialForm::Or),
+            (when, SpecialForm::When),
+            (unless, SpecialForm::Unless),
+            (s_do, SpecialForm::Do),
+            (s_while, SpecialForm::While),
+            (guard, SpecialForm::Guard),
+            (s_try, SpecialForm::Try),
+            (set_bang, SpecialForm::ProhibitedDynamics),
+            (set_car_bang, SpecialForm::ProhibitedDynamics),
+            (set_cdr_bang, SpecialForm::ProhibitedDynamics),
+            (vector_set_bang, SpecialForm::ProhibitedDynamics),
+            (string_set_bang, SpecialForm::ProhibitedDynamics),
+            (call_cc, SpecialForm::ProhibitedDynamics),
+            (call_with_cc, SpecialForm::ProhibitedDynamics),
+            (dynamic_wind, SpecialForm::ProhibitedDynamics),
         ] {
             special_bloom |= sym_bloom(s);
+            special_forms.insert(s, form);
         }
 
         let mut trampoline_bloom = 0u64;
-        for s in [
-            apply,
-            values,
-            raise,
-            raise_continuable,
-            error,
-            with_exception_handler,
-            map,
-            filter,
-            fold,
-            foldl,
-            for_each,
+        let mut trampoline_builtins: FastIntMap<SymbolId, TrampolineBuiltin> =
+            HashMap::with_capacity_and_hasher(32, FastIntBuildHasher);
+        for (s, builtin) in [
+            (apply, TrampolineBuiltin::Apply),
+            (values, TrampolineBuiltin::Values),
+            (raise, TrampolineBuiltin::Raise),
+            (raise_continuable, TrampolineBuiltin::RaiseContinuable),
+            (error, TrampolineBuiltin::Error),
+            (with_exception_handler, TrampolineBuiltin::WithExceptionHandler),
+            (map, TrampolineBuiltin::Map),
+            (filter, TrampolineBuiltin::Filter),
+            (fold, TrampolineBuiltin::Fold),
+            (foldl, TrampolineBuiltin::Fold),
+            (for_each, TrampolineBuiltin::ForEach),
         ] {
             trampoline_bloom |= sym_bloom(s);
+            trampoline_builtins.insert(s, builtin);
         }
 
         Self {
             special_bloom,
             trampoline_bloom,
-            quote,
+            special_forms,
+            trampoline_builtins,
             quasiquote,
             unquote,
             unquote_splicing,
-            s_if,
             begin,
-            define,
-            lambda,
-            case_lambda,
             case_lambda_dispatch,
-            s_let,
-            let_star,
-            letrec,
-            letrec_star,
-            cond,
-            case,
             s_else,
             arrow,
-            and,
-            or,
-            when,
-            unless,
-            s_do,
-            s_while,
-            guard,
-            s_try,
             catch,
             finally,
-            apply,
-            values,
-            raise,
-            raise_continuable,
-            error,
-            with_exception_handler,
-            map,
-            filter,
-            fold,
-            foldl,
-            for_each,
-            set_bang,
-            set_car_bang,
-            set_cdr_bang,
-            vector_set_bang,
-            string_set_bang,
-            call_cc,
-            call_with_cc,
-            dynamic_wind,
         }
     }
 
@@ -629,8 +604,18 @@ impl WellKnownSymbols {
     }
 
     #[inline]
+    fn classify_special(&self, sym: SymbolId) -> Option<SpecialForm> {
+        self.special_forms.get(&sym).copied()
+    }
+
+    #[inline]
     fn maybe_trampoline_builtin(&self, sym: SymbolId) -> bool {
         (self.trampoline_bloom & sym_bloom(sym)) != 0
+    }
+
+    #[inline]
+    fn classify_trampoline_builtin(&self, sym: SymbolId) -> Option<TrampolineBuiltin> {
+        self.trampoline_builtins.get(&sym).copied()
     }
 }
 
@@ -1153,46 +1138,15 @@ impl Evaluator {
         env: FrameId,
         tail: bool,
     ) -> Option<Control> {
-        if hsym == self.syms.unquote || hsym == self.syms.unquote_splicing {
+        let form = self.syms.classify_special(hsym)?;
+
+        if matches!(form, SpecialForm::Unquote | SpecialForm::UnquoteSplicing) {
             let name = self.arena.symbol_name(hsym).to_owned();
             return Some(Control::Raise(RaisedValue::Host(ArrivalError::syntax(
                 format!("{name} may only appear inside quasiquote"),
             ))));
         }
 
-        let is_special = hsym == self.syms.quote
-            || hsym == self.syms.quasiquote
-            || hsym == self.syms.s_if
-            || hsym == self.syms.begin
-            || hsym == self.syms.define
-            || hsym == self.syms.lambda
-            || hsym == self.syms.case_lambda
-            || hsym == self.syms.s_let
-            || hsym == self.syms.let_star
-            || hsym == self.syms.letrec
-            || hsym == self.syms.letrec_star
-            || hsym == self.syms.cond
-            || hsym == self.syms.case
-            || hsym == self.syms.and
-            || hsym == self.syms.or
-            || hsym == self.syms.when
-            || hsym == self.syms.unless
-            || hsym == self.syms.s_do
-            || hsym == self.syms.s_while
-            || hsym == self.syms.guard
-            || hsym == self.syms.s_try
-            || hsym == self.syms.set_bang
-            || hsym == self.syms.set_car_bang
-            || hsym == self.syms.set_cdr_bang
-            || hsym == self.syms.vector_set_bang
-            || hsym == self.syms.string_set_bang
-            || hsym == self.syms.call_cc
-            || hsym == self.syms.call_with_cc
-            || hsym == self.syms.dynamic_wind;
-
-        if !is_special {
-            return None;
-        }
         if !self.is_proper_list(arg_list) {
             return Some(Control::Raise(RaisedValue::Host(ArrivalError::syntax(
                 "cannot evaluate improper (dotted) list",
@@ -1200,130 +1154,102 @@ impl Evaluator {
         }
 
         // Allocation-free fast paths for the hottest special forms.
-        if hsym == self.syms.s_if {
-            let ValuePayload::Pair { car: test, cdr: r1 } = self.arena.slot(arg_list).payload
-            else {
-                return Some(self.syntax_err("if expects 2 or 3 subexpressions"));
-            };
-            let ValuePayload::Pair {
-                car: consequent,
-                cdr: r2,
-            } = self.arena.slot(r1).payload
-            else {
-                return Some(self.syntax_err("if expects 2 or 3 subexpressions"));
-            };
-            let alternate = match self.arena.slot(r2).payload {
-                ValuePayload::Nil => None,
-                ValuePayload::Pair { car: alt, cdr: r3 }
-                    if matches!(self.arena.slot(r3).payload, ValuePayload::Nil) =>
-                {
-                    Some(alt)
+        match form {
+            SpecialForm::Unquote | SpecialForm::UnquoteSplicing => unreachable!(),
+            SpecialForm::If => {
+                let ValuePayload::Pair { car: test, cdr: r1 } = self.arena.slot(arg_list).payload
+                else {
+                    return Some(self.syntax_err("if expects 2 or 3 subexpressions"));
+                };
+                let ValuePayload::Pair {
+                    car: consequent,
+                    cdr: r2,
+                } = self.arena.slot(r1).payload
+                else {
+                    return Some(self.syntax_err("if expects 2 or 3 subexpressions"));
+                };
+                let alternate = match self.arena.slot(r2).payload {
+                    ValuePayload::Nil => None,
+                    ValuePayload::Pair { car: alt, cdr: r3 }
+                        if matches!(self.arena.slot(r3).payload, ValuePayload::Nil) =>
+                    {
+                        Some(alt)
+                    }
+                    _ => return Some(self.syntax_err("if expects 2 or 3 subexpressions")),
+                };
+                self.frames.push(Frame::If {
+                    consequent,
+                    alternate,
+                    env,
+                    tail,
+                });
+                Some(Control::Eval {
+                    expr: test,
+                    env,
+                    tail: false,
+                })
+            }
+            SpecialForm::Quote => {
+                let ValuePayload::Pair { car: datum, cdr: r1 } = self.arena.slot(arg_list).payload
+                else {
+                    return Some(self.syntax_err("quote expects exactly 1 argument"));
+                };
+                if !matches!(self.arena.slot(r1).payload, ValuePayload::Nil) {
+                    return Some(self.syntax_err("quote expects exactly 1 argument"));
                 }
-                _ => return Some(self.syntax_err("if expects 2 or 3 subexpressions")),
-            };
-            self.frames.push(Frame::If {
-                consequent,
-                alternate,
-                env,
-                tail,
-            });
-            return Some(Control::Eval {
-                expr: test,
-                env,
-                tail: false,
-            });
-        }
-        if hsym == self.syms.quote {
-            let ValuePayload::Pair { car: datum, cdr: r1 } = self.arena.slot(arg_list).payload
-            else {
-                return Some(self.syntax_err("quote expects exactly 1 argument"));
-            };
-            if !matches!(self.arena.slot(r1).payload, ValuePayload::Nil) {
-                return Some(self.syntax_err("quote expects exactly 1 argument"));
+                Some(Control::Return(datum))
             }
-            return Some(Control::Return(datum));
-        }
-        if hsym == self.syms.set_bang
-            || hsym == self.syms.set_car_bang
-            || hsym == self.syms.set_cdr_bang
-            || hsym == self.syms.vector_set_bang
-            || hsym == self.syms.string_set_bang
-            || hsym == self.syms.call_cc
-            || hsym == self.syms.call_with_cc
-            || hsym == self.syms.dynamic_wind
-        {
-            let name = self.arena.symbol_name(hsym).to_owned();
-            return Some(Control::Raise(RaisedValue::Host(
-                ArrivalError::ProhibitedDynamics {
-                    message: format!("'{name}' is prohibited in Arrival's pure immutable core"),
-                    span: self.arena.span(expr),
-                    hint: Some(
-                        "use immutable bindings (define/let), cons/dict-set, or guard/try for control flow"
-                            .to_string(),
-                    ),
-                },
-            )));
-        }
-
-        let (args, _) = self.arena.split_list(arg_list);
-        if hsym == self.syms.quasiquote {
-            if args.len() != 1 {
-                return Some(self.syntax_err("quasiquote expects exactly 1 argument"));
+            SpecialForm::ProhibitedDynamics => {
+                let name = self.arena.symbol_name(hsym).to_owned();
+                Some(Control::Raise(RaisedValue::Host(
+                    ArrivalError::ProhibitedDynamics {
+                        message: format!(
+                            "'{name}' is prohibited in Arrival's pure immutable core"
+                        ),
+                        span: self.arena.span(expr),
+                        hint: Some(
+                            "use immutable bindings (define/let), cons/dict-set, or guard/try for control flow"
+                                .to_string(),
+                        ),
+                    },
+                )))
             }
-            return Some(self.start_quasiquote(args[0], env));
+            other => {
+                let (args, _) = self.arena.split_list(arg_list);
+                let ctrl = match other {
+                    SpecialForm::Quasiquote => {
+                        if args.len() != 1 {
+                            self.syntax_err("quasiquote expects exactly 1 argument")
+                        } else {
+                            self.start_quasiquote(args[0], env)
+                        }
+                    }
+                    SpecialForm::Begin => self.start_begin(&args, env, tail),
+                    SpecialForm::Define => self.start_define(&args, env),
+                    SpecialForm::Lambda => self.eval_lambda(&args, env, None),
+                    SpecialForm::CaseLambda => self.eval_case_lambda(&args, env),
+                    SpecialForm::Let => self.start_let(&args, env, false, tail),
+                    SpecialForm::LetStar => self.start_let(&args, env, true, tail),
+                    SpecialForm::Letrec => self.start_letrec(&args, env, tail),
+                    SpecialForm::Cond => self.start_cond(&args, env, tail, None),
+                    SpecialForm::Case => self.start_case(&args, env, tail),
+                    SpecialForm::And => self.start_and(&args, env, tail),
+                    SpecialForm::Or => self.start_or(&args, env, tail),
+                    SpecialForm::When => self.start_when_unless(&args, env, tail, true),
+                    SpecialForm::Unless => self.start_when_unless(&args, env, tail, false),
+                    SpecialForm::Do => self.start_do(&args, env, tail),
+                    SpecialForm::While => self.start_while(&args, env),
+                    SpecialForm::Guard => self.start_guard(&args, env, tail),
+                    SpecialForm::Try => self.start_try(&args, env, tail),
+                    SpecialForm::If
+                    | SpecialForm::Quote
+                    | SpecialForm::Unquote
+                    | SpecialForm::UnquoteSplicing
+                    | SpecialForm::ProhibitedDynamics => unreachable!(),
+                };
+                Some(ctrl)
+            }
         }
-        if hsym == self.syms.begin {
-            return Some(self.start_begin(&args, env, tail));
-        }
-        if hsym == self.syms.define {
-            return Some(self.start_define(&args, env));
-        }
-        if hsym == self.syms.lambda {
-            return Some(self.eval_lambda(&args, env, None));
-        }
-        if hsym == self.syms.case_lambda {
-            return Some(self.eval_case_lambda(&args, env));
-        }
-        if hsym == self.syms.s_let {
-            return Some(self.start_let(&args, env, false, tail));
-        }
-        if hsym == self.syms.let_star {
-            return Some(self.start_let(&args, env, true, tail));
-        }
-        if hsym == self.syms.letrec || hsym == self.syms.letrec_star {
-            return Some(self.start_letrec(&args, env, tail));
-        }
-        if hsym == self.syms.cond {
-            return Some(self.start_cond(&args, env, tail, None));
-        }
-        if hsym == self.syms.case {
-            return Some(self.start_case(&args, env, tail));
-        }
-        if hsym == self.syms.and {
-            return Some(self.start_and(&args, env, tail));
-        }
-        if hsym == self.syms.or {
-            return Some(self.start_or(&args, env, tail));
-        }
-        if hsym == self.syms.when {
-            return Some(self.start_when_unless(&args, env, tail, true));
-        }
-        if hsym == self.syms.unless {
-            return Some(self.start_when_unless(&args, env, tail, false));
-        }
-        if hsym == self.syms.s_do {
-            return Some(self.start_do(&args, env, tail));
-        }
-        if hsym == self.syms.s_while {
-            return Some(self.start_while(&args, env));
-        }
-        if hsym == self.syms.guard {
-            return Some(self.start_guard(&args, env, tail));
-        }
-        if hsym == self.syms.s_try {
-            return Some(self.start_try(&args, env, tail));
-        }
-        None
     }
 
     fn syntax_err(&self, msg: impl Into<String>) -> Control {
@@ -2624,7 +2550,7 @@ impl Evaluator {
                     return ctrl;
                 }
 
-                let Some(func) = self.chain.native(np_proc_id).map(|d| Arc::clone(&d.func)) else {
+                let Some(func) = self.chain.native(np_proc_id).map(|d| &d.func) else {
                     return Control::Raise(RaisedValue::Host(ArrivalError::door(format!(
                         "missing native definition for proc_id {np_proc_id}"
                     ))));
@@ -2940,226 +2866,223 @@ impl Evaluator {
         args: &[ValueId],
         tail: bool,
     ) -> Option<Control> {
-        if name == self.syms.apply {
-            let callee = args[0];
-            let mut flat = Vec::with_capacity(args.len());
-            flat.extend_from_slice(&args[1..args.len() - 1]);
-            let (tail_items, tail_end) = self.arena.split_list(args[args.len() - 1]);
-            if !matches!(self.arena.slot(tail_end).payload, ValuePayload::Nil) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "proper list",
-                    self.arena.kind(tail_end).as_str(),
-                    "apply: final argument must be a proper list",
-                ))));
-            }
-            flat.extend(tail_items);
-            return Some(Control::Apply {
-                callee,
-                args: ArgBuf::from_vec(flat),
-                tail,
-            });
-        }
-        if name == self.syms.values {
-            return Some(Control::ReturnValues(args.to_vec()));
-        }
-        if name == self.syms.raise {
-            return Some(Control::Raise(RaisedValue::Scheme(args[0])));
-        }
-        if name == self.syms.raise_continuable {
-            return Some(self.step_raise_continuable(args[0]));
-        }
-        if name == self.syms.error {
-            let msg = match self.arena.as_string(args[0]) {
-                Some(s) => s.to_owned(),
-                None => self.arena.format_datum(args[0]),
-            };
-            let err_kw = self.arena.alloc_keyword("error");
-            let msg_kw = self.arena.alloc_keyword("message");
-            let msg_val = self.arena.alloc_string(msg);
-            let irritants_kw = self.arena.alloc_keyword("irritants");
-            let irritants = self.arena.alloc_list(&args[1..]);
-            let mut obj = self.arena.alloc_dict(
-                &[
-                    (err_kw, self.arena.bool_val(true)),
-                    (msg_kw, msg_val),
-                    (irritants_kw, irritants),
-                ],
-                ValueFlags::NONE,
-            );
-            if self.prov_armed {
-                let mut combined = self.arena.prov(obj);
-                for &arg in args {
-                    let p = self.arena.prov(arg);
-                    combined = self.arena.prov.union(combined, p);
+        let builtin = self.syms.classify_trampoline_builtin(name)?;
+        let ctrl = match builtin {
+            TrampolineBuiltin::Apply => {
+                let callee = args[0];
+                let mut flat = Vec::with_capacity(args.len());
+                flat.extend_from_slice(&args[1..args.len() - 1]);
+                let (tail_items, tail_end) = self.arena.split_list(args[args.len() - 1]);
+                if !matches!(self.arena.slot(tail_end).payload, ValuePayload::Nil) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "proper list",
+                        self.arena.kind(tail_end).as_str(),
+                        "apply: final argument must be a proper list",
+                    ))));
                 }
-                if combined != self.arena.prov(obj) {
-                    obj = self.arena.with_provenance(obj, combined);
+                flat.extend(tail_items);
+                Control::Apply {
+                    callee,
+                    args: ArgBuf::from_vec(flat),
+                    tail,
                 }
             }
-            return Some(Control::Raise(RaisedValue::Scheme(obj)));
-        }
-        if name == self.syms.with_exception_handler {
-            let handler = args[0];
-            let thunk = args[1];
-            if !self.is_procedure(handler) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "procedure",
-                    self.arena.kind(handler).as_str(),
-                    format!(
-                        "with-exception-handler: handler must be a procedure, got {}",
-                        self.arena.kind(handler).as_str()
-                    ),
-                ))));
+            TrampolineBuiltin::Values => Control::ReturnValues(args.to_vec()),
+            TrampolineBuiltin::Raise => Control::Raise(RaisedValue::Scheme(args[0])),
+            TrampolineBuiltin::RaiseContinuable => self.step_raise_continuable(args[0]),
+            TrampolineBuiltin::Error => {
+                let msg = match self.arena.as_string(args[0]) {
+                    Some(s) => s.to_owned(),
+                    None => self.arena.format_datum(args[0]),
+                };
+                let err_kw = self.arena.alloc_keyword("error");
+                let msg_kw = self.arena.alloc_keyword("message");
+                let msg_val = self.arena.alloc_string(msg);
+                let irritants_kw = self.arena.alloc_keyword("irritants");
+                let irritants = self.arena.alloc_list(&args[1..]);
+                let mut obj = self.arena.alloc_dict(
+                    &[
+                        (err_kw, self.arena.bool_val(true)),
+                        (msg_kw, msg_val),
+                        (irritants_kw, irritants),
+                    ],
+                    ValueFlags::NONE,
+                );
+                if self.prov_armed {
+                    let mut combined = self.arena.prov(obj);
+                    for &arg in args {
+                        let p = self.arena.prov(arg);
+                        combined = self.arena.prov.union(combined, p);
+                    }
+                    if combined != self.arena.prov(obj) {
+                        obj = self.arena.with_provenance(obj, combined);
+                    }
+                }
+                Control::Raise(RaisedValue::Scheme(obj))
             }
-            if !self.is_procedure(thunk) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "procedure",
-                    self.arena.kind(thunk).as_str(),
-                    format!(
-                        "with-exception-handler: thunk must be a procedure, got {}",
-                        self.arena.kind(thunk).as_str()
-                    ),
-                ))));
+            TrampolineBuiltin::WithExceptionHandler => {
+                let handler = args[0];
+                let thunk = args[1];
+                if !self.is_procedure(handler) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "procedure",
+                        self.arena.kind(handler).as_str(),
+                        format!(
+                            "with-exception-handler: handler must be a procedure, got {}",
+                            self.arena.kind(handler).as_str()
+                        ),
+                    ))));
+                }
+                if !self.is_procedure(thunk) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "procedure",
+                        self.arena.kind(thunk).as_str(),
+                        format!(
+                            "with-exception-handler: thunk must be a procedure, got {}",
+                            self.arena.kind(thunk).as_str()
+                        ),
+                    ))));
+                }
+                let prev = Arc::clone(&self.handlers);
+                let mut next = (*prev).clone();
+                next.push(handler);
+                self.handlers = Arc::new(next);
+                self.frames.push(Frame::RestoreHandlers {
+                    prev_handlers: prev,
+                    handler_for_continuable: false,
+                });
+                Control::Apply {
+                    callee: thunk,
+                    args: ArgBuf::empty(),
+                    tail: false,
+                }
             }
-            let prev = Arc::clone(&self.handlers);
-            let mut next = (*prev).clone();
-            next.push(handler);
-            self.handlers = Arc::new(next);
-            self.frames.push(Frame::RestoreHandlers {
-                prev_handlers: prev,
-                handler_for_continuable: false,
-            });
-            return Some(Control::Apply {
-                callee: thunk,
-                args: ArgBuf::empty(),
-                tail: false,
-            });
-        }
-        if name == self.syms.map {
-            let (items, t) = self.arena.split_list(args[1]);
-            if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "proper list",
-                    self.arena.kind(t).as_str(),
-                    "map: expected proper list",
-                ))));
+            TrampolineBuiltin::Map => {
+                let (items, t) = self.arena.split_list(args[1]);
+                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "proper list",
+                        self.arena.kind(t).as_str(),
+                        "map: expected proper list",
+                    ))));
+                }
+                if items.is_empty() {
+                    return Some(Control::Return(self.arena.nil()));
+                }
+                let input_prov = if self.prov_armed {
+                    self.arena.prov(args[1])
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
+                let first = items[0];
+                let proc = args[0];
+                let cap = items.len();
+                self.frames.push(Frame::MapStep {
+                    proc,
+                    inputs: items,
+                    idx: 0,
+                    acc: Vec::with_capacity(cap),
+                    input_prov,
+                });
+                Control::Apply {
+                    callee: proc,
+                    args: ArgBuf::from_1(first),
+                    tail: false,
+                }
             }
-            if items.is_empty() {
-                return Some(Control::Return(self.arena.nil()));
+            TrampolineBuiltin::Filter => {
+                let (items, t) = self.arena.split_list(args[1]);
+                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "proper list",
+                        self.arena.kind(t).as_str(),
+                        "filter: expected proper list",
+                    ))));
+                }
+                if items.is_empty() {
+                    return Some(Control::Return(self.arena.nil()));
+                }
+                let input_prov = if self.prov_armed {
+                    self.arena.prov(args[1])
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
+                let first = items[0];
+                let proc = args[0];
+                let cap = items.len() / 2 + 1;
+                self.frames.push(Frame::FilterStep {
+                    proc,
+                    inputs: items,
+                    idx: 0,
+                    acc: Vec::with_capacity(cap),
+                    current_item: first,
+                    input_prov,
+                });
+                Control::Apply {
+                    callee: proc,
+                    args: ArgBuf::from_1(first),
+                    tail: false,
+                }
             }
-            let input_prov = if self.prov_armed {
-                self.arena.prov(args[1])
-            } else {
-                arrival_core::EMPTY_PROVENANCE
-            };
-            let first = items[0];
-            let proc = args[0];
-            let cap = items.len();
-            self.frames.push(Frame::MapStep {
-                proc,
-                inputs: items,
-                idx: 0,
-                acc: Vec::with_capacity(cap),
-                input_prov,
-            });
-            return Some(Control::Apply {
-                callee: proc,
-                args: ArgBuf::from_1(first),
-                tail: false,
-            });
-        }
-        if name == self.syms.filter {
-            let (items, t) = self.arena.split_list(args[1]);
-            if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "proper list",
-                    self.arena.kind(t).as_str(),
-                    "filter: expected proper list",
-                ))));
+            TrampolineBuiltin::Fold => {
+                let (items, t) = self.arena.split_list(args[2]);
+                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "proper list",
+                        self.arena.kind(t).as_str(),
+                        "fold: expected proper list",
+                    ))));
+                }
+                if items.is_empty() {
+                    return Some(Control::Return(args[1]));
+                }
+                let input_prov = if self.prov_armed {
+                    self.arena.prov(args[2])
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
+                let first = items[0];
+                let proc = args[0];
+                let init = args[1];
+                self.frames.push(Frame::FoldStep {
+                    proc,
+                    inputs: items,
+                    idx: 0,
+                    input_prov,
+                });
+                Control::Apply {
+                    callee: proc,
+                    args: ArgBuf::from_2(init, first),
+                    tail: false,
+                }
             }
-            if items.is_empty() {
-                return Some(Control::Return(self.arena.nil()));
+            TrampolineBuiltin::ForEach => {
+                let (items, t) = self.arena.split_list(args[1]);
+                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "proper list",
+                        self.arena.kind(t).as_str(),
+                        "for-each: expected proper list",
+                    ))));
+                }
+                if items.is_empty() {
+                    return Some(Control::Return(self.arena.void()));
+                }
+                let first = items[0];
+                let proc = args[0];
+                self.frames.push(Frame::ForEachStep {
+                    proc,
+                    inputs: items,
+                    idx: 0,
+                });
+                Control::Apply {
+                    callee: proc,
+                    args: ArgBuf::from_1(first),
+                    tail: false,
+                }
             }
-            let input_prov = if self.prov_armed {
-                self.arena.prov(args[1])
-            } else {
-                arrival_core::EMPTY_PROVENANCE
-            };
-            let first = items[0];
-            let proc = args[0];
-            let cap = items.len() / 2 + 1;
-            self.frames.push(Frame::FilterStep {
-                proc,
-                inputs: items,
-                idx: 0,
-                acc: Vec::with_capacity(cap),
-                current_item: first,
-                input_prov,
-            });
-            return Some(Control::Apply {
-                callee: proc,
-                args: ArgBuf::from_1(first),
-                tail: false,
-            });
-        }
-        if name == self.syms.fold || name == self.syms.foldl {
-            let (items, t) = self.arena.split_list(args[2]);
-            if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "proper list",
-                    self.arena.kind(t).as_str(),
-                    "fold: expected proper list",
-                ))));
-            }
-            if items.is_empty() {
-                return Some(Control::Return(args[1]));
-            }
-            let input_prov = if self.prov_armed {
-                self.arena.prov(args[2])
-            } else {
-                arrival_core::EMPTY_PROVENANCE
-            };
-            let first = items[0];
-            let proc = args[0];
-            let init = args[1];
-            self.frames.push(Frame::FoldStep {
-                proc,
-                inputs: items,
-                idx: 0,
-                input_prov,
-            });
-            return Some(Control::Apply {
-                callee: proc,
-                args: ArgBuf::from_2(init, first),
-                tail: false,
-            });
-        }
-        if name == self.syms.for_each {
-            let (items, t) = self.arena.split_list(args[1]);
-            if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                    "proper list",
-                    self.arena.kind(t).as_str(),
-                    "for-each: expected proper list",
-                ))));
-            }
-            if items.is_empty() {
-                return Some(Control::Return(self.arena.void()));
-            }
-            let first = items[0];
-            let proc = args[0];
-            self.frames.push(Frame::ForEachStep {
-                proc,
-                inputs: items,
-                idx: 0,
-            });
-            return Some(Control::Apply {
-                callee: proc,
-                args: ArgBuf::from_1(first),
-                tail: false,
-            });
-        }
-        None
+        };
+        Some(ctrl)
     }
 
     fn step_raise_continuable(&mut self, obj: ValueId) -> Control {

@@ -12,7 +12,10 @@ pub mod provenance;
 pub mod reader;
 pub mod value;
 
-pub use arena::{EpochFrame, ExtensionTable, OriginReadCache, SessionSlab, SymbolInterner, ValueArena, WireScratchArena};
+pub use arena::{
+    EpochFrame, ExtensionTable, FastIntBuildHasher, FastIntHasher, FastIntMap, OriginReadCache,
+    SessionSlab, SymbolInterner, ValueArena, WireScratchArena,
+};
 pub use error::ArrivalError;
 pub use expander::{ExpandedProgram, expand_program};
 pub use extension::{

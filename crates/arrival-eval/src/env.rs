@@ -2,10 +2,9 @@
 //! multi-turn `LexicalScope` sessions, and sealed `CompiledResolutionChain` snapshots.
 
 use crate::capability::{HostFnSpec, NativeDef};
-use arrival_core::{ArrivalError, SymbolId, ValueId};
+use arrival_core::{ArrivalError, FastIntBuildHasher, SymbolId, ValueId};
 use arrival_semantic_model::{CapabilityManifest, DoorMeta};
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 /// Maximum bindings stored in a linear-scan `Vec` before promoting to a `HashMap`.
@@ -20,43 +19,6 @@ const UNINIT_VALUE_ID: u32 = u32::MAX;
 /// Compact index identifying an [`EnvFrame`] inside an [`EnvStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FrameId(pub u32);
-
-/// Fast non-cryptographic hasher tuned for single `u32` [`SymbolId`] keys (zero `unsafe`).
-#[derive(Default)]
-struct SymbolIdHasher(u64);
-
-impl Hasher for SymbolIdHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct SymbolIdBuildHasher;
-
-impl BuildHasher for SymbolIdBuildHasher {
-    type Hasher = SymbolIdHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        SymbolIdHasher(0)
-    }
-}
 
 /// Fast-path identifier for core pure primitives dispatched directly inside the trampoline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +108,7 @@ enum FrameStorage {
         items: [(SymbolId, PackedCell); INLINE_BINDINGS],
     },
     Small(Vec<(SymbolId, BindingCell)>),
-    Map(HashMap<SymbolId, BindingCell, SymbolIdBuildHasher>),
+    Map(HashMap<SymbolId, BindingCell, FastIntBuildHasher>),
 }
 
 const ZERO_INLINE: (SymbolId, PackedCell) = (SymbolId(0), PackedCell::UNINIT);
@@ -250,7 +212,7 @@ impl EnvFrame {
                 if vec.len() > SMALL_FRAME_THRESHOLD {
                     let mut map = HashMap::with_capacity_and_hasher(
                         vec.len() * 2,
-                        SymbolIdBuildHasher,
+                        FastIntBuildHasher,
                     );
                     for (k, v) in vec.drain(..) {
                         map.insert(k, v);
@@ -550,7 +512,7 @@ impl EnvStore {
             }
             FrameStorage::Small(vec)
         } else {
-            let mut map = HashMap::with_capacity_and_hasher(n * 2, SymbolIdBuildHasher);
+            let mut map = HashMap::with_capacity_and_hasher(n * 2, FastIntBuildHasher);
             for i in 0..n {
                 let sym = params[i];
                 if map.insert(sym, BindingCell::Bound(args[i])).is_some() {
@@ -574,7 +536,7 @@ impl EnvStore {
         let bindings = chain.bindings();
         let mut map = HashMap::with_capacity_and_hasher(
             bindings.len().saturating_mul(2).max(16),
-            SymbolIdBuildHasher,
+            FastIntBuildHasher,
         );
         for (&sym, &val) in bindings {
             map.insert(sym, BindingCell::Bound(val));

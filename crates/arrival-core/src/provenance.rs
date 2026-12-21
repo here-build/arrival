@@ -1,6 +1,7 @@
 //! Interned provenance sets (`ProvSetId`) with inline `u64` bitmasks for mint IDs `0..63`
 //! and seamless promotion to sorted `Vec<u32>` for IDs `>= 64`.
 
+use crate::arena::{FastIntBuildHasher, FastIntMap};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -26,7 +27,7 @@ enum ProvSet {
 #[derive(Debug, Clone)]
 pub struct ProvTable {
     sets: Vec<ProvSet>,
-    inline_intern: HashMap<u64, ProvSetId>,
+    inline_intern: FastIntMap<u64, ProvSetId>,
     large_intern: HashMap<Vec<u32>, ProvSetId>,
 }
 
@@ -38,7 +39,7 @@ impl Default for ProvTable {
 
 impl ProvTable {
     pub fn new() -> Self {
-        let mut inline_intern = HashMap::new();
+        let mut inline_intern = HashMap::with_hasher(FastIntBuildHasher);
         inline_intern.insert(0u64, EMPTY_PROVENANCE);
         Self {
             sets: vec![ProvSet::Inline(0)],
