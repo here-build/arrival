@@ -193,8 +193,23 @@ impl<'a> Reader<'a> {
                     self.check_depth(&frames, comment_span)?;
                     self.bump();
                     if self.is_eof() {
-                        return Err(ArrivalError::syntax("expected datum after '#;'")
-                            .with_span(comment_span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "expected datum after '#;'",
+                        )
+                        .with_span(comment_span));
+                    }
+                    if self.peek().is_some_and(|t| {
+                        matches!(
+                            t.kind,
+                            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                        )
+                    }) {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-EXPECTING-DATUM",
+                            "expected datum after '#;'",
+                        )
+                        .with_span(comment_span));
                     }
                     frames.push(ReadFrame::DatumComment);
                     self.discard_depth += 1;
@@ -207,11 +222,14 @@ impl<'a> Reader<'a> {
             let mut completed: Option<ValueId> = None;
             let mut need_continue = false;
             match frames.last_mut() {
-                Some(ReadFrame::List { open_span, .. }) => {
+                Some(ReadFrame::List { open_span, items }) => {
                     let open_span = *open_span;
                     let Some(next) = self.peek() else {
-                        return Err(ArrivalError::syntax("unterminated list '('")
-                            .with_span(open_span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "unterminated list '('",
+                        )
+                        .with_span(open_span));
                     };
                     if next.kind == TokenKind::RParen {
                         let close_span = next.span;
@@ -221,32 +239,69 @@ impl<'a> Reader<'a> {
                         };
                         let id = self.arena.alloc_list(&items);
                         if !items.is_empty() {
-                            self.arena.set_span(id, [open_span[0], close_span[1]]);
+                            self.set_list_spine_spans(id, items.len(), [open_span[0], close_span[1]]);
                         }
                         completed = Some(id);
+                    } else if next.kind == TokenKind::RBracket || next.kind == TokenKind::RBrace {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-MISMATCH",
+                            format!("mismatched closing '{}' for '('", next.raw),
+                        )
+                        .with_span(next.span));
                     } else if next.kind == TokenKind::Dot {
                         let dot_span = next.span;
-                        let Some(ReadFrame::List { open_span, items }) = frames.pop() else {
-                            unreachable!();
-                        };
                         if items.is_empty() {
-                            return Err(ArrivalError::syntax("missing datum before '.' in list")
+                            // Loose reader treats leading `.` in `(.)` / `(. a)` as a plain symbol.
+                            self.bump();
+                            let id = self.arena.alloc_symbol(".");
+                            self.arena.set_span(id, dot_span);
+                            completed = Some(id);
+                        } else {
+                            let Some(ReadFrame::List { open_span, items }) = frames.pop() else {
+                                unreachable!();
+                            };
+                            self.bump();
+                            if self.is_eof()
+                                || self.peek().is_some_and(|t| {
+                                    matches!(
+                                        t.kind,
+                                        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                                    )
+                                })
+                            {
+                                return Err(ArrivalError::syntax_with_code(
+                                    "E-EXPECTING-DATUM",
+                                    "expecting datum after '.'",
+                                )
                                 .with_span(dot_span));
+                            }
+                            frames.push(ReadFrame::ListDotTail { open_span, items });
+                            need_continue = true;
                         }
-                        self.bump();
-                        frames.push(ReadFrame::ListDotTail { open_span, items });
-                        need_continue = true;
                     }
                 }
                 Some(ReadFrame::ListAfterDot { open_span, .. }) => {
                     let open_span = *open_span;
                     let Some(close) = self.peek() else {
-                        return Err(ArrivalError::syntax("unterminated dotted list")
-                            .with_span(open_span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "unterminated dotted list",
+                        )
+                        .with_span(open_span));
                     };
+                    if close.kind == TokenKind::RBracket || close.kind == TokenKind::RBrace {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-MISMATCH",
+                            format!("mismatched closing '{}' for '('", close.raw),
+                        )
+                        .with_span(close.span));
+                    }
                     if close.kind != TokenKind::RParen {
-                        return Err(ArrivalError::syntax("expected ')' after dotted pair tail")
-                            .with_span(close.span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-DOT-EXTRA-ELEMENT",
+                            "more than one element after dot",
+                        )
+                        .with_span(close.span));
                     }
                     let close_span = close.span;
                     self.bump();
@@ -260,7 +315,7 @@ impl<'a> Reader<'a> {
                     };
                     let id = self.arena.alloc_improper_list(&items, tail);
                     if !items.is_empty() {
-                        self.arena.set_span(id, [open_span[0], close_span[1]]);
+                        self.set_list_spine_spans(id, items.len(), [open_span[0], close_span[1]]);
                     }
                     completed = Some(id);
                 }
@@ -275,8 +330,11 @@ impl<'a> Reader<'a> {
                     let closing = *closing;
                     let eval_vec = (*flags & ValueFlags::EVAL_ELEMENTS) != 0;
                     let Some(next) = self.peek() else {
-                        return Err(ArrivalError::syntax("unterminated vector")
-                            .with_span(open_span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "unterminated vector",
+                        )
+                        .with_span(open_span));
                     };
                     if next.kind == closing {
                         let close_span = next.span;
@@ -293,6 +351,21 @@ impl<'a> Reader<'a> {
                         let id = self.arena.alloc_vector(&elems, flags);
                         self.arena.set_span(id, [open_span[0], close_span[1]]);
                         completed = Some(id);
+                    } else if matches!(
+                        next.kind,
+                        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                    ) {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-MISMATCH",
+                            format!("mismatched closing '{}' for vector", next.raw),
+                        )
+                        .with_span(next.span));
+                    } else if next.kind == TokenKind::Dot {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-LITERAL-DOT",
+                            "'.' not allowed in a vector",
+                        )
+                        .with_span(next.span));
                     } else if eval_vec
                         && next.kind == TokenKind::Unquote
                         && !elems.is_empty()
@@ -308,8 +381,11 @@ impl<'a> Reader<'a> {
                 Some(ReadFrame::Bytevector { open_span, .. }) => {
                     let open_span = *open_span;
                     let Some(next) = self.peek() else {
-                        return Err(ArrivalError::syntax("unterminated bytevector '#u8('")
-                            .with_span(open_span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "unterminated bytevector '#u8('",
+                        )
+                        .with_span(open_span));
                     };
                     if next.kind == TokenKind::RParen {
                         let close_span = next.span;
@@ -320,6 +396,18 @@ impl<'a> Reader<'a> {
                         let id = self.arena.alloc_bytevector(&bytes);
                         self.arena.set_span(id, [open_span[0], close_span[1]]);
                         completed = Some(id);
+                    } else if next.kind == TokenKind::RBracket || next.kind == TokenKind::RBrace {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-MISMATCH",
+                            format!("mismatched closing '{}' for '#u8('", next.raw),
+                        )
+                        .with_span(next.span));
+                    } else if next.kind == TokenKind::Dot {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-LITERAL-DOT",
+                            "'.' not allowed in a bytevector",
+                        )
+                        .with_span(next.span));
                     }
                 }
                 Some(ReadFrame::Dict {
@@ -330,8 +418,11 @@ impl<'a> Reader<'a> {
                 }) => {
                     let open_span = *open_span;
                     let Some(next) = self.peek() else {
-                        return Err(ArrivalError::syntax("unterminated dict '{'")
-                            .with_span(open_span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "unterminated dict '{'",
+                        )
+                        .with_span(open_span));
                     };
                     if next.kind == TokenKind::RBrace {
                         let close_span = next.span;
@@ -347,9 +438,21 @@ impl<'a> Reader<'a> {
                         let id = if self.discard_depth > 0 {
                             self.arena.nil()
                         } else {
-                            self.finish_dict(open_span, close_span, dict_forms)?
+                            self.finish_dict(open_span, close_span, dict_forms, &frames)?
                         };
                         completed = Some(id);
+                    } else if next.kind == TokenKind::RParen || next.kind == TokenKind::RBracket {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-MISMATCH",
+                            format!("mismatched closing '{}' for '{{'", next.raw),
+                        )
+                        .with_span(next.span));
+                    } else if next.kind == TokenKind::Dot {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-LITERAL-DOT",
+                            "'.' not allowed in a dict literal",
+                        )
+                        .with_span(next.span));
                     } else if next.kind == TokenKind::Unquote
                         && !dict_forms.is_empty()
                         && dict_forms.len() % 2 == 0
@@ -358,6 +461,18 @@ impl<'a> Reader<'a> {
                         self.bump();
                         *sep_consumed = true;
                         need_continue = true;
+                    } else if dict_forms.len() % 2 == 1
+                        && next.kind == TokenKind::Unquote
+                        && self
+                            .tokens
+                            .get(self.pos + 1)
+                            .is_none_or(|n| (n.flags & TokenFlags::ADJACENT_TO_PREV) == 0)
+                    {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-EXPECTING-DATUM",
+                            "expected value after dict key before ','",
+                        )
+                        .with_span(next.span));
                     } else if dict_forms.len() % 2 == 1
                         && !*colon_consumed
                         && next.kind == TokenKind::Symbol
@@ -406,18 +521,30 @@ impl<'a> Reader<'a> {
                         });
                     }
                     TokenKind::RParen => {
-                        return Err(ArrivalError::syntax("unexpected ')'").with_span(tok.span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-UNEXPECTED",
+                            "unexpected ')'",
+                        )
+                        .with_span(tok.span));
                     }
                     TokenKind::RBracket => {
-                        return Err(ArrivalError::syntax("unexpected ']'").with_span(tok.span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-UNEXPECTED",
+                            "unexpected ']'",
+                        )
+                        .with_span(tok.span));
                     }
                     TokenKind::RBrace => {
-                        return Err(ArrivalError::syntax("unexpected '}'").with_span(tok.span));
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-BRACKET-UNEXPECTED",
+                            "unexpected '}'",
+                        )
+                        .with_span(tok.span));
                     }
                     TokenKind::Dot => {
-                        return Err(
-                            ArrivalError::syntax("unexpected '.' outside list").with_span(tok.span)
-                        );
+                        let id = self.arena.alloc_symbol(".");
+                        self.arena.set_span(id, tok.span);
+                        completed = Some(id);
                     }
                     TokenKind::VectorOpen => {
                         self.check_depth(&frames, tok.span)?;
@@ -478,14 +605,31 @@ impl<'a> Reader<'a> {
                         self.check_depth(&frames, tok.span)?;
                         let label = parse_datum_label(&tok.raw, '#', '=')
                             .map_err(|e| e.with_span(tok.span))?;
-                        if self.labels.contains_key(&label) {
-                            return Err(ArrivalError::syntax(format!(
-                                "duplicate datum label '#{label}='"
-                            ))
+                        if self.is_eof()
+                            || self.peek().is_some_and(|t| {
+                                matches!(
+                                    t.kind,
+                                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                                )
+                            })
+                        {
+                            return Err(ArrivalError::syntax_with_code(
+                                "E-EXPECTING-DATUM",
+                                format!("expected datum after '#{label}='"),
+                            )
+                            .with_span(tok.span));
+                        }
+                        if self.discard_depth == 0 && self.labels.contains_key(&label) {
+                            return Err(ArrivalError::syntax_with_code(
+                                "E-DATUM-LABEL-DUPLICATE",
+                                format!("duplicate datum label '#{label}='"),
+                            )
                             .with_span(tok.span));
                         }
                         let placeholder = self.arena.alloc_placeholder();
-                        self.labels.insert(label, placeholder);
+                        if self.discard_depth == 0 {
+                            self.labels.insert(label, placeholder);
+                        }
                         frames.push(ReadFrame::DatumLabel { placeholder });
                     }
                     TokenKind::DatumLabelRef => {
@@ -573,17 +717,38 @@ impl<'a> Reader<'a> {
                         let end = self.arena.span(val).map_or(op_span[1], |s| s[1]);
                         let pair = self.arena.alloc_list(&[head, val]);
                         self.arena.set_span(pair, [op_span[0], end]);
+                        if let Some((_, inner)) = self.arena.as_pair(pair) {
+                            self.arena.set_span(inner, op_span);
+                        }
                         completed = Some(pair);
                     }
                     Some(ReadFrame::DatumLabel { .. }) => {
                         let Some(ReadFrame::DatumLabel { placeholder }) = frames.pop() else {
                             unreachable!();
                         };
+                        if self.arena.eq(placeholder, val) {
+                            return Err(ArrivalError::syntax_with_code(
+                                "E-DATUM-LABEL-CYCLE",
+                                "self-referential datum label",
+                            )
+                            .with_span(self.arena.span(val).unwrap_or([0, 0])));
+                        }
                         self.arena.tie_knot(placeholder, val);
                         completed = Some(placeholder);
                     }
                 }
             }
+        }
+    }
+
+    fn set_list_spine_spans(&mut self, head: ValueId, count: usize, span: Span) {
+        let mut cur = head;
+        for _ in 0..count {
+            let Some((_, cdr)) = self.arena.as_pair(cur) else {
+                break;
+            };
+            self.arena.set_span(cur, span);
+            cur = cdr;
         }
     }
 
@@ -595,10 +760,23 @@ impl<'a> Reader<'a> {
     ) -> Result<(), ArrivalError> {
         self.check_depth(frames, op_span)?;
         if self.is_eof() {
-            return Err(
-                ArrivalError::syntax(format!("expected datum after '{head_name}' shorthand"))
-                    .with_span(op_span),
-            );
+            return Err(ArrivalError::syntax_with_code(
+                "E-UNTERMINATED",
+                format!("Expecting expression, eof found after '{head_name}' shorthand"),
+            )
+            .with_span(op_span));
+        }
+        if self.peek().is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+            )
+        }) {
+            return Err(ArrivalError::syntax_with_code(
+                "E-EXPECTING-DATUM",
+                format!("expected datum after '{head_name}' shorthand"),
+            )
+            .with_span(op_span));
         }
         frames.push(ReadFrame::Shorthand { head_name, op_span });
         Ok(())
@@ -607,18 +785,20 @@ impl<'a> Reader<'a> {
     fn validate_bytevector_elem(&self, elem_id: ValueId) -> Result<u8, ArrivalError> {
         let elem_span = self.arena.span(elem_id);
         let Some(exact) = self.arena.as_exact(elem_id) else {
-            let mut err =
-                ArrivalError::syntax("bytevector element must be an exact integer in 0..255");
+            let mut err = ArrivalError::syntax_with_code(
+                "E-BYTEVECTOR-ELEMENT",
+                "bytevector element must be an exact integer in 0..255",
+            );
             if let Some(sp) = elem_span {
                 err = err.with_span(sp);
             }
             return Err(err);
         };
         if !exact.is_integer() || exact.num() < 0 || exact.num() > 255 {
-            let mut err = ArrivalError::syntax(format!(
-                "bytevector element {} out of range 0..255",
-                exact
-            ));
+            let mut err = ArrivalError::syntax_with_code(
+                "E-BYTEVECTOR-ELEMENT",
+                format!("bytevector element {} out of range 0..255", exact),
+            );
             if let Some(sp) = elem_span {
                 err = err.with_span(sp);
             }
@@ -658,8 +838,18 @@ impl<'a> Reader<'a> {
         open_span: Span,
         close_span: Span,
         forms: Vec<ValueId>,
+        frames: &[ReadFrame],
     ) -> Result<ValueId, ArrivalError> {
         let full_span = [open_span[0], close_span[1]];
+        for &el in &forms {
+            if frames.iter().any(|f| matches!(f, ReadFrame::DatumLabel { placeholder } if self.arena.eq(*placeholder, el))) {
+                return Err(ArrivalError::syntax_with_code(
+                    "E-DATUM-LABEL-CYCLE",
+                    "cyclic datum label cannot appear inside a dict literal",
+                )
+                .with_span(full_span));
+            }
+        }
         if forms.len() % 2 != 0
             && forms.iter().any(|&el| {
                 self.arena
@@ -704,7 +894,8 @@ impl<'a> Reader<'a> {
                 .with_span(self.arena.span(raw_k).unwrap_or(full_span)));
             }
             let Some(v) = iter.next() else {
-                return Err(ArrivalError::syntax(
+                return Err(ArrivalError::syntax_with_code(
+                    "E-DICT-ODD-ARITY",
                     "dict literal requires an even number of key/value forms",
                 )
                 .with_span(full_span));
@@ -796,11 +987,17 @@ impl<'a> Reader<'a> {
     }
 
     fn read_datum_label_ref(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
+        if self.discard_depth > 0 {
+            return Ok(self.arena.nil());
+        }
         let label = parse_datum_label(&tok.raw, '#', '#')
             .map_err(|e| e.with_span(tok.span))?;
         let Some(&target) = self.labels.get(&label) else {
-            return Err(ArrivalError::syntax(format!("undefined datum label '#{label}#'"))
-                .with_span(tok.span));
+            return Err(ArrivalError::syntax_with_code(
+                "E-DATUM-LABEL-UNDEFINED",
+                format!("undefined datum label '#{label}#'"),
+            )
+            .with_span(tok.span));
         };
         Ok(target)
     }
@@ -821,7 +1018,11 @@ impl<'a> Reader<'a> {
 
     fn read_string(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
         if tok.raw.len() < 2 || !tok.raw.starts_with('"') || !tok.raw.ends_with('"') {
-            return Err(ArrivalError::syntax("unterminated string literal").with_span(tok.span));
+            return Err(ArrivalError::syntax_with_code(
+                "E-UNTERMINATED",
+                "unterminated string literal",
+            )
+            .with_span(tok.span));
         }
         let inner = &tok.raw[1..tok.raw.len() - 1];
         let decoded = match decode_scheme_string(inner) {
@@ -1041,9 +1242,9 @@ fn unicode_fold_case(s: &str) -> String {
 fn parse_char_token(raw: &str) -> Result<char, ArrivalError> {
     let body = raw
         .strip_prefix("#\\")
-        .ok_or_else(|| ArrivalError::syntax(format!("invalid character literal '{raw}'")))?;
+        .ok_or_else(|| ArrivalError::syntax_with_code("E-CHAR-INVALID", format!("invalid character literal '{raw}'")))?;
     if body.is_empty() {
-        return Err(ArrivalError::syntax("empty character literal '#\\'"));
+        return Err(ArrivalError::syntax_with_code("E-CHAR-INVALID", "empty character literal '#\\'"));
     }
     let mut chars = body.chars();
     let first = chars.next().expect("body non-empty");
@@ -1091,23 +1292,28 @@ fn parse_char_token(raw: &str) -> Result<char, ArrivalError> {
                 match decode_hex_scalar(hex) {
                     Some(value) => {
                         let ch = value.chars().next().ok_or_else(|| {
-                            ArrivalError::syntax(format!("invalid hex char literal '{raw}'"))
+                            ArrivalError::syntax_with_code("E-CHAR-INVALID", format!("invalid hex char literal '{raw}'"))
                         })?;
                         Ok(ch)
                     }
-                    None => Err(ArrivalError::syntax(format!(
-                        "invalid hex char literal '{raw}'"
-                    ))),
+                    None => Err(ArrivalError::syntax_with_code(
+                        "E-CHAR-INVALID",
+                        format!("invalid hex char literal '{raw}'"),
+                    )),
                 }
             } else if let Some(u_hex) = body.strip_prefix('u').or_else(|| body.strip_prefix('U'))
                 && u_hex.len() == 4
                 && u_hex.bytes().all(|b| b.is_ascii_hexdigit())
             {
-                Err(ArrivalError::syntax(format!(
-                    "Invalid character literal '{raw}' — R7RS uses hex scalar notation #\\x{u_hex}, not #\\u..."
-                )))
+                Err(ArrivalError::syntax_with_code(
+                    "E-CHAR-INVALID",
+                    format!("Invalid character literal '{raw}' — R7RS uses hex scalar notation #\\x{u_hex}, not #\\u..."),
+                ))
             } else {
-                Err(ArrivalError::syntax(format!("unknown character name '{raw}'")))
+                Err(ArrivalError::syntax_with_code(
+                    "E-CHAR-INVALID",
+                    format!("unknown character name '{raw}'"),
+                ))
             }
         }
     }
@@ -1165,10 +1371,22 @@ mod tests {
     #[test]
     fn rejects_invalid_datum_labels_and_utf16_spans() {
         let mut arena = ValueArena::new();
-        assert_eq!(read_datum("#9#", &mut arena).unwrap_err().code(), "E-SYNTAX");
-        assert_eq!(read_datum("#0=(#0=(1))", &mut arena).unwrap_err().code(), "E-SYNTAX");
-        assert_eq!(read_datum("#u8(256)", &mut arena).unwrap_err().code(), "E-SYNTAX");
-        assert_eq!(read_datum("{:a}", &mut arena).unwrap_err().code(), "E-SYNTAX");
+        assert_eq!(
+            read_datum("#9#", &mut arena).unwrap_err().code(),
+            "E-DATUM-LABEL-UNDEFINED"
+        );
+        assert_eq!(
+            read_datum("#0=(#0=(1))", &mut arena).unwrap_err().code(),
+            "E-DATUM-LABEL-DUPLICATE"
+        );
+        assert_eq!(
+            read_datum("#u8(256)", &mut arena).unwrap_err().code(),
+            "E-BYTEVECTOR-ELEMENT"
+        );
+        assert_eq!(
+            read_datum("{:a}", &mut arena).unwrap_err().code(),
+            "E-DICT-ODD-ARITY"
+        );
 
         // Surrogate pair emoji takes 2 UTF-16 code units before `42`.
         let forms = read_program(r#""😀" 42"#, &mut arena).unwrap();

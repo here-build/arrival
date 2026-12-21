@@ -13,26 +13,17 @@
 // invariant the keystone must preserve, and it's robust to internal value-shape
 // changes.
 import { describe, expect, it } from "vitest";
-import { EOF } from "../../values/primitives/EOF.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { APair } from "../../values/primitives/APair.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { AString } from "../../values/primitives/AString.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { ADict } from "../../values/primitives/ADict.js";
-import { Parser } from "../Parser.js";
+import { parse } from "../parse.js";
 import type { SchemeValue } from "../../values/types.js";
 
 async function readAll(src: string): Promise<SchemeValue[]> {
-  const parser = new Parser({});
-  parser.parse(src);
-  const out: SchemeValue[] = [];
-  while (true) {
-    const obj = await parser.read_object();
-    if (obj instanceof EOF) break;
-    out.push(obj as SchemeValue);
-  }
-  return out;
+  return parse(src);
 }
 
 async function readOne(src: string): Promise<string> {

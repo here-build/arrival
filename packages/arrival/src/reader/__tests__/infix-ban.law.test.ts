@@ -17,17 +17,14 @@
 // own style — these are read-time ParseErrors, not evaluator PurityErrors, so the F6
 // `exec()`-and-catch `door()` helper other doors/*.law.test.ts files use doesn't apply.
 import { describe, expect, it } from "vitest";
-import { Parser } from "../../reader/Parser.js";
-import { EOF } from "../../values/primitives/EOF.js";
+import { parse } from "../../reader/parse.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import type { SchemeValue } from "../../values/types.js";
 
-async function readOne(src: string, options?: ConstructorParameters<typeof Parser>[0]): Promise<SchemeValue> {
-  const parser = new Parser(options);
-  parser.parse(src);
-  const datum = await parser.read_object();
-  if (datum instanceof EOF) throw new Error(`expected a datum, got EOF for: ${src}`);
-  return datum as SchemeValue;
+async function readOne(src: string): Promise<SchemeValue> {
+  const datums = await parse(src);
+  if (datums.length === 0) throw new Error(`expected a datum, got EOF for: ${src}`);
+  return datums[0]!;
 }
 
 /** A door "fires" iff a ParseError with the given `code` reaches the caller. */
@@ -90,10 +87,8 @@ describe("F6 doors — R6 infix-ban (`{a * b}`-shaped forms, table-driven)", () 
     expect(code).toBe("E-DICT-INFIX-BANNED");
   });
 
-  it("the mode is gone, not defaulted off — `new Parser()` with no options at all still bans (no flag anywhere resurrects the old SRFI-105 resolution)", async () => {
-    const parser = new Parser();
-    parser.parse("{a * b}");
-    await expect(parser.read_object()).rejects.toMatchObject({ code: "E-DICT-INFIX-BANNED" });
+  it("the mode is gone, not defaulted off — `parse` with no options at all still bans (no flag anywhere resurrects the old SRFI-105 resolution)", async () => {
+    await expect(parse("{a * b}")).rejects.toMatchObject({ code: "E-DICT-INFIX-BANNED" });
   });
 });
 

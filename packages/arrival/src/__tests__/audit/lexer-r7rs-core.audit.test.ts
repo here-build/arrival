@@ -4,7 +4,6 @@ import { ParseError, Unterminated } from "../../errors.js";
 import { exec, parse } from "../../index.js";
 import { scan } from "../../oracle/scanner.js";
 import { computeValidSymbols, type OracleEnvΣ } from "../../oracle/sigma.js";
-import { Parser } from "../../reader/Parser.js";
 import { tokenize } from "../../reader/tokenize.js";
 import { ABytevector } from "../../values/primitives/ABytevector.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
@@ -12,7 +11,6 @@ import { AExact } from "../../values/primitives/AExact.js";
 import { AInexact } from "../../values/primitives/AInexact.js";
 import { APair } from "../../values/primitives/APair.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { EOF } from "../../values/primitives/EOF.js";
 import type { SchemeValue } from "../../values/types.js";
 
 function errorCodes(err: unknown): string[] {
@@ -234,13 +232,11 @@ describe("Stage A — Core Reader: Strings, Characters, Block/Datum Comments & F
     expect(mixed[1]).toBeInstanceOf(ABytevector);
     expect(String(mixed[2])).toBe("Foo");
 
-    const reusable = new Parser();
-    reusable.parse("#!fold-case a");
-    await reusable.read_object();
-    reusable.parse("Foo");
-    const next = await reusable.read_object();
-    expect(await reusable.read_object()).toBeInstanceOf(EOF);
-    expect(String(next)).toBe("Foo");
+    const first = await parse("#!fold-case a");
+    expect(String(first[0])).toBe("a");
+    const next = await parse("Foo");
+    expect(next).toHaveLength(1);
+    expect(String(next[0])).toBe("Foo");
   });
 });
 

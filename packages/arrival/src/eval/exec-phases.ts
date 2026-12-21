@@ -8,7 +8,7 @@
  *                           CompiledResolutionChain)
  */
 
-import { initSyntaxWasm, isSyntaxWasmReady } from "@here.build/arrival-syntax";
+import { initArrivalWasm, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
 import type { CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import type { DegradedCapability } from "../common/degradation.js";
 import { validateProgram, type Diagnostic } from "../static-validation/validate-program.js";
@@ -43,7 +43,7 @@ export async function parseProgram(
 ): Promise<ParsedProgram> {
   const strict = opts.strict ?? false;
   if (typeof code !== "string") return { forms: [code], strict };
-  if (!isSyntaxWasmReady()) await initSyntaxWasm();
+  if (!isArrivalWasmReady()) await initArrivalWasm();
   const forms = readerParseSync(code, opts.source, strict);
   return { forms, source: code, strict };
 }

@@ -431,6 +431,23 @@ export function groundingVerdictFromSigma(sigma_json, region_id, value_json, pro
 }
 
 /**
+ * Parse Scheme source into lossless boxed wire datums with exact UTF-16 `[start, end]` spans.
+ * @param {string} source
+ * @param {boolean} strict
+ * @returns {any}
+ */
+export function parseProgramBoxed(source, strict) {
+    const val2 = +strict;
+    const ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.parseProgramBoxed(ptr0, len0, val2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
  * @param {number} steps
  * @param {number} checkpoints

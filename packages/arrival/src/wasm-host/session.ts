@@ -36,6 +36,7 @@ import {
   type SourceLocation,
   SpecialFormShapeError,
   UnboundVariableError,
+  Unterminated,
   WorldFlipError,
 } from "../errors.js";
 import { SyntaxRulesError } from "../eval/syntax-rules/error.js";
@@ -359,6 +360,8 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
       return attachRustMeta(new RegionEscapeError(), err);
     case err.code === "E-RUN-DISPOSED" || err.kind === "runDisposedError":
       return attachRustMeta(new RunDisposedError(), err);
+    case err.code === "E-UNTERMINATED":
+      return new Unterminated(err.message, location);
     case err.code === "E-NUMERIC-OVERFLOW" && err.span !== undefined:
       return new ParseError(err.message, location, err.code);
     case err.code === "E-SYNTAX" || err.kind === "syntax": {
@@ -1401,7 +1404,108 @@ function flattenErrorIrritants(value: SchemeValue): SchemeValue[] {
   return out;
 }
 
-/** Decode a lossless `__sv`-tagged wire value emitted with `boxedResults: true` into exact `SchemeValue` instances. */
+/** Precomputed O(N) UTF-16 line-start index matching CRLF, LF, and standalone CR line endings. */
+class FastLineIndex {
+  private readonly lineStarts: number[] = [0];
+
+  constructor(
+    private readonly source: string,
+    private readonly sourceName?: string,
+  ) {
+    for (let i = 0; i < source.length; i++) {
+      const ch = source.charCodeAt(i);
+      if (ch === 10) {
+        this.lineStarts.push(i + 1);
+      } else if (ch === 13) {
+        if (source.charCodeAt(i + 1) === 10) i++;
+        this.lineStarts.push(i + 1);
+      }
+    }
+  }
+
+  locationAt(span: unknown): SourceLocation | undefined {
+    if (!Array.isArray(span) || span.length < 2) return undefined;
+    const offset = Math.max(0, Math.min(Number(span[0]), this.source.length));
+    let lo = 0;
+    let hi = this.lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.lineStarts[mid]! <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    const loc: SourceLocation = {
+      line: lo + 1,
+      col: offset - this.lineStarts[lo]!,
+      offset,
+    };
+    if (this.sourceName !== undefined) loc.source = this.sourceName;
+    return loc;
+  }
+}
+
+const READER_NAN = new AInexact(Number.NaN);
+const READER_POS_INF = new AInexact(Number.POSITIVE_INFINITY);
+const READER_NEG_INF = new AInexact(Number.NEGATIVE_INFINITY);
+const EMPTY_EXTENSIONS: ReadonlyMap<string, DefinedValueExtension<any, any, any>> = new Map();
+const READER_STATE: { slab?: HostSlab; runCtx?: RunContext } = {};
+
+function readerErrorToArrivalError(err: StepOutcomeError["error"], location?: SourceLocation): Error {
+  switch (err.code) {
+    case "E-UNTERMINATED":
+      if (err.message.includes("character literal '#\\'")) {
+        return new ParseError(err.message, location, "E-CHAR-INVALID");
+      }
+      return new Unterminated(err.message, location);
+    case "E-COMPLEX-UNSUPPORTED":
+      return attachRustMeta(new ComplexNumberError(), err);
+    case "E-PORTABILITY":
+      return attachRustMeta(new PortabilityError(err.message, err.hint ?? err.message), err);
+    default:
+      return new ParseError(err.message, location, err.code);
+  }
+}
+
+/** Parse Scheme source through the Rust/Wasm reader into exact `SchemeValue` datums with `__location__` spans. */
+export function parseProgramViaWasm(
+  source: string,
+  sourceName?: string,
+  strict = false,
+): SchemeValue[] {
+  const api = getArrivalWasmSync();
+  if (!api) {
+    throw new Error(
+      "Arrival engine Wasm is not initialized. Call `await initArrivalWasm()` or `initArrivalWasmSync(...)` before calling parseSync.",
+    );
+  }
+  let rawForms: unknown[];
+  try {
+    rawForms = api.parseProgramBoxed(source, strict) as unknown[];
+  } catch (err) {
+    if (typeof err === "object" && err !== null && "code" in err && "message" in err && "kind" in err) {
+      const wasmErr = err as StepOutcomeError["error"];
+      const loc = spanToSourceLocation(source, wasmErr.span);
+      if (loc && sourceName !== undefined) loc.source = sourceName;
+      throw readerErrorToArrivalError(wasmErr, loc);
+    }
+    throw err;
+  }
+  READER_STATE.slab ??= new HostSlab(0);
+  READER_STATE.runCtx ??= new RunContext({ strict: false });
+  const lineIndex = new FastLineIndex(source, sourceName);
+  return rawForms.map((raw) =>
+    decodeBoxedWireValue(
+      raw,
+      READER_STATE.slab!,
+      EMPTY_EXTENSIONS,
+      READER_STATE.runCtx!,
+      new Map(),
+      undefined,
+      lineIndex,
+    ),
+  );
+}
+
+/** Decode a lossless `__sv`-tagged wire value emitted with `boxedResults: true` (or `parseProgramBoxed`) into exact `SchemeValue` instances. */
 export function decodeBoxedWireValue(
   raw: unknown,
   slab: HostSlab,
@@ -1409,6 +1513,7 @@ export function decodeBoxedWireValue(
   runCtx: RunContext,
   refs: Map<number, SchemeValue> = new Map(),
   schemeCallableInvoker?: SchemeCallableInvoker,
+  lineIndex?: FastLineIndex,
 ): SchemeValue {
   if (raw === null || raw === undefined) return raw === null ? nil : theVoid;
   if (typeof raw !== "object") return jsToScheme(runCtx, raw) as SchemeValue;
@@ -1445,7 +1550,15 @@ export function decodeBoxedWireValue(
 
   if ("__ext" in obj && typeof obj.__ext === "object" && obj.__ext !== null) {
     const extObj = obj.__ext as { readonly typeName?: unknown; readonly meta?: unknown; readonly base?: unknown };
-    const baseVal = decodeBoxedWireValue(extObj.base, slab, extensionsByName, runCtx, refs);
+    const baseVal = decodeBoxedWireValue(
+      extObj.base,
+      slab,
+      extensionsByName,
+      runCtx,
+      refs,
+      schemeCallableInvoker,
+      lineIndex,
+    );
     if (typeof extObj.typeName === "string") {
       const extDef = extensionsByName.get(extObj.typeName);
       if (extDef) {
@@ -1457,6 +1570,7 @@ export function decodeBoxedWireValue(
 
   const tag = obj.__sv;
   if (typeof tag === "string") {
+    const loc = lineIndex?.locationAt(obj.span);
     switch (tag) {
       case "nil":
         return nil;
@@ -1467,19 +1581,22 @@ export function decodeBoxedWireValue(
       case "bool":
         return obj.v ? schemeTrue : schemeFalse;
       case "exact":
-        return new AExact(Number(obj.n), Number(obj.d ?? 1));
+        return new AExact(Number(obj.n), Number(obj.d ?? 1), EMPTY_PROVENANCE, loc);
       case "inexact": {
         const v = obj.v;
-        if (v === "NaN") return new AInexact(Number.NaN);
-        if (v === "Infinity") return new AInexact(Number.POSITIVE_INFINITY);
-        if (v === "-Infinity") return new AInexact(Number.NEGATIVE_INFINITY);
-        if (v === "-0") return new AInexact(-0);
-        return new AInexact(Number(v));
+        if (v === "NaN") return lineIndex ? READER_NAN : new AInexact(Number.NaN);
+        if (v === "Infinity") return lineIndex ? READER_POS_INF : new AInexact(Number.POSITIVE_INFINITY);
+        if (v === "-Infinity") return lineIndex ? READER_NEG_INF : new AInexact(Number.NEGATIVE_INFINITY);
+        if (v === "-0") return new AInexact(-0, EMPTY_PROVENANCE, loc);
+        return new AInexact(Number(v), EMPTY_PROVENANCE, loc);
       }
       case "char":
-        return new ACharacter(String.fromCodePoint(Number(obj.v)));
-      case "string":
-        return new AString(String(obj.v));
+        return new ACharacter(String.fromCodePoint(Number(obj.v)), EMPTY_PROVENANCE, loc);
+      case "string": {
+        const str = new AString(String(obj.v), EMPTY_PROVENANCE, loc);
+        if (lineIndex) str.freeze();
+        return str;
+      }
       case "symbol":
         return new ASymbol(String(obj.v), undefined, true, true);
       case "keyword": {
@@ -1488,7 +1605,7 @@ export function decodeBoxedWireValue(
       }
       case "bytevector": {
         const arr = Array.isArray(obj.v) ? (obj.v as number[]) : [];
-        return new ABytevector(Uint8Array.from(arr));
+        return new ABytevector(Uint8Array.from(arr), EMPTY_PROVENANCE, loc);
       }
       case "cycleRef": {
         const id = Number(obj.id);
@@ -1497,63 +1614,168 @@ export function decodeBoxedWireValue(
       case "pair": {
         const refId = typeof obj.refId === "number" ? obj.refId : undefined;
         if (refId !== undefined) {
-          const pair = new APair<SchemeValue, SchemeValue>(nil, nil);
+          const pair = new APair<SchemeValue, SchemeValue>(nil, nil, EMPTY_PROVENANCE, loc);
           refs.set(refId, pair);
-          const car = decodeBoxedWireValue(obj.car, slab, extensionsByName, runCtx, refs);
-          const cdr = decodeBoxedWireValue(obj.cdr, slab, extensionsByName, runCtx, refs);
+          const car = decodeBoxedWireValue(
+            obj.car,
+            slab,
+            extensionsByName,
+            runCtx,
+            refs,
+            schemeCallableInvoker,
+            lineIndex,
+          );
+          const cdr = decodeBoxedWireValue(
+            obj.cdr,
+            slab,
+            extensionsByName,
+            runCtx,
+            refs,
+            schemeCallableInvoker,
+            lineIndex,
+          );
           __tieKnot(pair, "car", car);
           __tieKnot(pair, "cdr", cdr);
           return pair;
         }
-        const car = decodeBoxedWireValue(obj.car, slab, extensionsByName, runCtx, refs);
-        const cdr = decodeBoxedWireValue(obj.cdr, slab, extensionsByName, runCtx, refs);
-        return new APair(car, cdr);
+        const car = decodeBoxedWireValue(
+          obj.car,
+          slab,
+          extensionsByName,
+          runCtx,
+          refs,
+          schemeCallableInvoker,
+          lineIndex,
+        );
+        const cdr = decodeBoxedWireValue(
+          obj.cdr,
+          slab,
+          extensionsByName,
+          runCtx,
+          refs,
+          schemeCallableInvoker,
+          lineIndex,
+        );
+        return new APair(car, cdr, EMPTY_PROVENANCE, loc);
       }
       case "vector": {
         const rawElems = Array.isArray(obj.v) ? obj.v : [];
         const refId = typeof obj.refId === "number" ? obj.refId : undefined;
         if (refId !== undefined) {
           const elems: SchemeValue[] = [];
-          const vec = new AVector(elems);
+          const vec = new AVector(elems, EMPTY_PROVENANCE, loc);
           if (obj.evalElements === true) vec.evalElements = true;
           refs.set(refId, vec);
           for (const el of rawElems) {
-            elems.push(decodeBoxedWireValue(el, slab, extensionsByName, runCtx, refs));
+            elems.push(
+              decodeBoxedWireValue(
+                el,
+                slab,
+                extensionsByName,
+                runCtx,
+                refs,
+                schemeCallableInvoker,
+                lineIndex,
+              ),
+            );
           }
           return vec;
         }
-        const elems = rawElems.map((el) => decodeBoxedWireValue(el, slab, extensionsByName, runCtx, refs));
+        const elems = rawElems.map((el) =>
+          decodeBoxedWireValue(
+            el,
+            slab,
+            extensionsByName,
+            runCtx,
+            refs,
+            schemeCallableInvoker,
+            lineIndex,
+          ),
+        );
         if (obj.borrowed === true) {
           const unboxed = elems.map((el) => el["arrival/toJS"]());
           if (isPlainJsWorldValue(unboxed)) {
             return new AJSArray(unboxed) as unknown as SchemeValue;
           }
         }
-        const vec = new AVector(elems);
+        const vec = new AVector(elems, EMPTY_PROVENANCE, loc);
         if (obj.evalElements === true) vec.evalElements = true;
         return vec;
       }
       case "dict": {
         const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+        if (obj.dictLiteral === true) {
+          const flatForms: SchemeValue[] = [];
+          for (const entry of rawEntries) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            flatForms.push(
+              decodeBoxedWireValue(
+                entry[0],
+                slab,
+                extensionsByName,
+                runCtx,
+                refs,
+                schemeCallableInvoker,
+                lineIndex,
+              ),
+            );
+            flatForms.push(
+              decodeBoxedWireValue(
+                entry[1],
+                slab,
+                extensionsByName,
+                runCtx,
+                refs,
+                schemeCallableInvoker,
+                lineIndex,
+              ),
+            );
+          }
+          return ADict.fromLiteralForms(flatForms, loc);
+        }
         const deduped = new Map<string, [DictKey, SchemeValue]>();
         for (const entry of rawEntries) {
           if (!Array.isArray(entry) || entry.length !== 2) continue;
-          const decodedKey = decodeBoxedWireValue(entry[0], slab, extensionsByName, runCtx, refs);
+          const decodedKey = decodeBoxedWireValue(
+            entry[0],
+            slab,
+            extensionsByName,
+            runCtx,
+            refs,
+            schemeCallableInvoker,
+            lineIndex,
+          );
           const key: DictKey =
             decodedKey instanceof ASymbol || decodedKey instanceof AString || decodedKey instanceof ACharacter
               ? decodedKey
               : new ASymbol(String(entry[0]), undefined, true, true);
-          const val = decodeBoxedWireValue(entry[1], slab, extensionsByName, runCtx, refs);
+          const val = decodeBoxedWireValue(
+            entry[1],
+            slab,
+            extensionsByName,
+            runCtx,
+            refs,
+            schemeCallableInvoker,
+            lineIndex,
+          );
           deduped.set(foldKeyName(key), [key, val]);
         }
-        return new ADict([...deduped.values()]);
+        return new ADict([...deduped.values()], EMPTY_PROVENANCE, loc);
       }
       case "error": {
         const message = typeof obj.message === "string" ? obj.message : String(obj.message ?? "");
         const rawIrritants =
           obj.irritants === undefined
             ? nil
-            : decodeBoxedWireValue(obj.irritants, slab, extensionsByName, runCtx, refs);
+            : decodeBoxedWireValue(
+                obj.irritants,
+                slab,
+                extensionsByName,
+                runCtx,
+                refs,
+                schemeCallableInvoker,
+                lineIndex,
+              );
         const irritants = flattenErrorIrritants(rawIrritants);
         return new R7RSError(message, ...irritants) as unknown as SchemeValue;
       }

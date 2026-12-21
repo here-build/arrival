@@ -1003,13 +1003,19 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 fn parse_radix_int_i128(digits: &str, radix: u32, raw: &str) -> Result<i128, ArrivalError> {
     if digits.is_empty() {
-        return Err(ArrivalError::syntax(format!("missing digits in number: {raw}")));
+        return Err(ArrivalError::syntax_with_code(
+            "E-NUMERIC-CONSTANT",
+            format!("missing digits in number: {raw}"),
+        ));
     }
     let mut acc: i128 = 0;
     for b in digits.bytes() {
         let ch = b as char;
         let d = ch.to_digit(radix).ok_or_else(|| {
-            ArrivalError::syntax(format!("invalid base-{radix} digit '{ch}' in number: {raw}"))
+            ArrivalError::syntax_with_code(
+                "E-NUMERIC-CONSTANT",
+                format!("invalid base-{radix} digit '{ch}' in number: {raw}"),
+            )
         })?;
         acc = acc
             .checked_mul(radix as i128)
@@ -1023,7 +1029,7 @@ fn parse_radix_int_i128(digits: &str, radix: u32, raw: &str) -> Result<i128, Arr
         if acc > MAX_SAFE_I128 {
             return Err(ArrivalError::numeric_overflow(
                 "read-number",
-                format!("exact integer literal {raw} exceeds safe integer range ±{MAX_SAFE_INT}"),
+                format!("exact integer literal {raw} exceeds safe-integer range ±{MAX_SAFE_INT}"),
             ));
         }
     }
@@ -1032,14 +1038,20 @@ fn parse_radix_int_i128(digits: &str, radix: u32, raw: &str) -> Result<i128, Arr
 
 fn parse_radix_int_f64(digits: &str, radix: u32, raw: &str) -> Result<f64, ArrivalError> {
     if digits.is_empty() {
-        return Err(ArrivalError::syntax(format!("missing digits in number: {raw}")));
+        return Err(ArrivalError::syntax_with_code(
+            "E-NUMERIC-CONSTANT",
+            format!("missing digits in number: {raw}"),
+        ));
     }
     let base = radix as f64;
     let mut acc = 0.0f64;
     for b in digits.bytes() {
         let ch = b as char;
         let d = ch.to_digit(radix).ok_or_else(|| {
-            ArrivalError::syntax(format!("invalid base-{radix} digit '{ch}' in number: {raw}"))
+            ArrivalError::syntax_with_code(
+                "E-NUMERIC-CONSTANT",
+                format!("invalid base-{radix} digit '{ch}' in number: {raw}"),
+            )
         })?;
         acc = acc * base + (d as f64);
     }
@@ -1104,7 +1116,10 @@ pub fn parse_scheme_number_with_radix(
                 }
             }
             _ => {
-                return Err(ArrivalError::syntax(format!("invalid numeric prefix in: {raw}")));
+                return Err(ArrivalError::syntax_with_code(
+                    "E-NUMERIC-CONSTANT",
+                    format!("invalid numeric prefix in: {raw}"),
+                ));
             }
         }
     }
@@ -1130,14 +1145,13 @@ pub fn parse_scheme_number_with_radix(
 
     // Reject complex literals loudly (R7RS subset door).
     if lower.ends_with('i') || lower.contains('@') {
-        let is_hex_digit_i = false;
         let looks_like_imag = lower == "+i"
             || lower == "-i"
             || (lower.ends_with('i')
-                && !is_hex_digit_i
                 && rest.len() > 1
-                && (rest.contains('+') || rest.contains('-')));
-        if looks_like_imag || lower.contains('@') {
+                && (rest.contains('+') || rest.contains('-'))
+                && is_plausible_complex_suffix(&lower[..lower.len() - 1]));
+        if looks_like_imag || (lower.contains('@') && is_plausible_polar(&lower)) {
             return Err(complex_door());
         }
     }
@@ -1152,7 +1166,10 @@ pub fn parse_scheme_number_with_radix(
     };
 
     if unsigned.is_empty() {
-        return Err(ArrivalError::syntax(format!("invalid number literal: {raw}")));
+        return Err(ArrivalError::syntax_with_code(
+            "E-NUMERIC-CONSTANT",
+            format!("invalid number literal: {raw}"),
+        ));
     }
 
     // Reject trailing `i` (pure imaginary like `3i` or `4.0i`).
@@ -1163,7 +1180,10 @@ pub fn parse_scheme_number_with_radix(
     // Rational `a/b`.
     if let Some((num_s, den_s)) = unsigned.split_once('/') {
         if den_s.contains('/') {
-            return Err(ArrivalError::syntax(format!("invalid rational literal: {raw}")));
+            return Err(ArrivalError::syntax_with_code(
+                "E-NUMERIC-CONSTANT",
+                format!("invalid rational literal: {raw}"),
+            ));
         }
         if exactness == Some(false) {
             let n = parse_radix_int_f64(num_s, radix, raw)?;
@@ -1227,6 +1247,55 @@ pub fn parse_scheme_number_with_radix(
 /// Returns true if a symbol-shaped token starts like an R7RS number literal
 /// (digit, `.<digit>`, `+/-<digit>`, `+/-.<digit>`, `+inf.0`/`-inf.0`/`+nan.0`/`-nan.0`,
 /// or `#b/#o/#d/#x/#e/#i`).
+fn is_unsigned_real_like(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s == "inf.0" || s == "nan.0" {
+        return true;
+    }
+    if let Some((a, b)) = s.split_once('/') {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    let (mantissa, exp_opt) = match s.find('e') {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    };
+    if let Some(exp) = exp_opt {
+        let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if let Some((ip, fp)) = mantissa.split_once('.') {
+        (!ip.is_empty() || !fp.is_empty())
+            && ip.bytes().all(|c| c.is_ascii_digit())
+            && fp.bytes().all(|c| c.is_ascii_digit())
+    } else {
+        !mantissa.is_empty() && mantissa.bytes().all(|c| c.is_ascii_digit())
+    }
+}
+
+fn is_plausible_complex_suffix(without_i: &str) -> bool {
+    let Some(split) = without_i.rfind(['+', '-']) else {
+        return false;
+    };
+    let imag = &without_i[split + 1..];
+    imag.is_empty() || is_unsigned_real_like(imag)
+}
+
+fn is_plausible_polar(lower: &str) -> bool {
+    let Some((mag, ang)) = lower.split_once('@') else {
+        return false;
+    };
+    let mag_u = mag.strip_prefix(['+', '-']).unwrap_or(mag);
+    let ang_u = ang.strip_prefix(['+', '-']).unwrap_or(ang);
+    is_unsigned_real_like(mag_u) && is_unsigned_real_like(ang_u)
+}
+
 pub fn looks_like_number(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || raw == "1+" || raw == "1-" {
@@ -1238,26 +1307,32 @@ pub fn looks_like_number(raw: &str) -> bool {
             b'b' | b'o' | b'd' | b'x' | b'e' | b'i'
         );
     }
+    let lower = raw.to_ascii_lowercase();
     if bytes[0].is_ascii_digit() {
-        return true;
+        return is_unsigned_real_like(&lower)
+            || lower
+                .strip_suffix('i')
+                .is_some_and(|w| is_plausible_complex_suffix(w) || is_unsigned_real_like(w))
+            || is_plausible_polar(&lower);
     }
     if (bytes[0] == b'+' || bytes[0] == b'-') && bytes.len() >= 2 {
-        if bytes[1].is_ascii_digit() {
-            return true;
-        }
-        if bytes[1] == b'.' && bytes.len() >= 3 && bytes[2].is_ascii_digit() {
-            return true;
-        }
-        let lower = raw.to_ascii_lowercase();
         if lower == "+inf.0" || lower == "-inf.0" || lower == "+nan.0" || lower == "-nan.0" {
             return true;
         }
         if lower == "+i" || lower == "-i" {
             return true;
         }
+        let unsigned = &lower[1..];
+        if bytes[1].is_ascii_digit() || (bytes[1] == b'.' && bytes.len() >= 3 && bytes[2].is_ascii_digit()) {
+            return is_unsigned_real_like(unsigned)
+                || unsigned
+                    .strip_suffix('i')
+                    .is_some_and(|w| is_plausible_complex_suffix(w) || is_unsigned_real_like(w))
+                || is_plausible_polar(&lower);
+        }
     }
     if bytes[0] == b'.' && bytes.len() >= 2 && bytes[1].is_ascii_digit() {
-        return true;
+        return is_unsigned_real_like(&lower);
     }
     false
 }

@@ -9,6 +9,7 @@ export const collapseMdl: (a: any, b: number) => [number, number, number];
 export const decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
 export const encodeSchemeIdent: (a: number, b: number) => [number, number];
 export const groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
+export const parseProgramBoxed: (a: number, b: number, c: number) => [number, number, number];
 export const revolvePlan: (a: number, b: number) => [number, number, number];
 export const scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
 export const stripBranchTrackSegments: (a: number, b: number) => [number, number];

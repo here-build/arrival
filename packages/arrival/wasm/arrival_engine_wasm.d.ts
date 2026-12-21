@@ -130,6 +130,11 @@ export function encodeSchemeIdent(name: string): string;
 export function groundingVerdictFromSigma(sigma_json: string, region_id: string, value_json: any, prov_ids: Uint32Array | number[]): any;
 
 /**
+ * Parse Scheme source into lossless boxed wire datums with exact UTF-16 `[start, end]` spans.
+ */
+export function parseProgramBoxed(source: string, strict: boolean): any;
+
+/**
  * Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
  */
 export function revolvePlan(steps: number, checkpoints: number): any;
@@ -161,6 +166,7 @@ export interface InitOutput {
     readonly decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
     readonly encodeSchemeIdent: (a: number, b: number) => [number, number];
     readonly groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
+    readonly parseProgramBoxed: (a: number, b: number, c: number) => [number, number, number];
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
