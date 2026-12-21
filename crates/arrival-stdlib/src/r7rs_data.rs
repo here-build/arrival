@@ -2,10 +2,10 @@
 //! equality/dicts/member-access, exceptions, and prohibited binding/mutation doors.
 
 use crate::helpers::{
-    as_exact_index, as_u8, cmp_char_chain, cmp_str_chain, dict_assoc_entries, dict_key_matches,
-    dict_key_name, optional_slice_bounds, prohibited_door, require_bytevector, require_char,
-    require_dict, require_len_i64, require_proper_list, require_string, require_vector,
-    unicode_fold_char, unicode_fold_string,
+    as_exact_index, as_u8, assert_allocatable, cmp_char_chain, cmp_str_chain, dict_assoc_entries,
+    dict_key_matches, dict_key_name, optional_slice_bounds, prohibited_door, require_bytevector,
+    require_char, require_dict, require_dict_guarded, require_len_i64, require_proper_list,
+    require_string, require_vector, unicode_fold_char, unicode_fold_string,
 };
 use arrival_core::{ArrivalError, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{NativeOutcome, RustCapability};
@@ -86,6 +86,7 @@ pub fn strings_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let k = as_exact_index(ctx.arena, args[0], "make-string")?;
+            assert_allocatable(k, "make-string")?;
             let ch = if args.len() == 2 {
                 require_char(ctx.arena, args[1], "make-string")?
             } else {
@@ -96,6 +97,19 @@ pub fn strings_capability() -> RustCapability {
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
+
+    for (name, reason) in [
+        (
+            "string-fill!",
+            "string-fill!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (make-string with the fill)",
+        ),
+        (
+            "string-copy!",
+            "string-copy!: every value is frozen by design — mutating its destination would falsify the provenance lineage it carries; construct a new value instead (string-copy returns a fresh string)",
+        ),
+    ] {
+        b = b.door(name, prohibited_door(reason));
+    }
 
     b = b.native_pure(
         "string",
@@ -397,8 +411,23 @@ pub fn strings_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let s = require_string(ctx.arena, args[0], "string-split")?.to_owned();
-            let sep = require_string(ctx.arena, args[1], "string-split")?.to_owned();
-            let parts: Vec<String> = if sep.is_empty() {
+            let sep = if let Some(sp) = ctx.arena.as_string(args[1]) {
+                sp.to_owned()
+            } else if let Some(ch) = ctx.arena.as_char(args[1]) {
+                ch.to_string()
+            } else {
+                return Err(ArrivalError::type_error(
+                    "string or char",
+                    ctx.arena.kind(args[1]).as_str(),
+                    format!(
+                        "string-split: delimiter must be a string or char, got {}",
+                        ctx.arena.kind(args[1]).as_str()
+                    ),
+                ));
+            };
+            let parts: Vec<String> = if s.is_empty() {
+                Vec::new()
+            } else if sep.is_empty() {
                 s.chars().map(|c| c.to_string()).collect()
             } else {
                 s.split(&sep).map(ToOwned::to_owned).collect()
@@ -419,13 +448,32 @@ pub fn strings_capability() -> RustCapability {
         Arc::new(|ctx, args| {
             let items = require_proper_list(ctx.arena, args[0], "string-join")?;
             let delim = if args.len() == 2 {
-                require_string(ctx.arena, args[1], "string-join")?.to_owned()
+                ctx.arena.as_string(args[1]).map(ToOwned::to_owned).ok_or_else(|| {
+                    ArrivalError::type_error(
+                        "string",
+                        ctx.arena.kind(args[1]).as_str(),
+                        format!(
+                            "string-join: delimiter must be a string, got {}",
+                            ctx.arena.kind(args[1]).as_str()
+                        ),
+                    )
+                })?
             } else {
                 " ".to_owned()
             };
             let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                parts.push(require_string(ctx.arena, item, "string-join")?.to_owned());
+            for (idx, item) in items.into_iter().enumerate() {
+                let s = ctx.arena.as_string(item).ok_or_else(|| {
+                    ArrivalError::type_error(
+                        "string",
+                        ctx.arena.kind(item).as_str(),
+                        format!(
+                            "string-join: element {idx} must be a string, got {}",
+                            ctx.arena.kind(item).as_str()
+                        ),
+                    )
+                })?;
+                parts.push(s.to_owned());
             }
             let joined = parts.join(&delim);
             let res = ctx.arena.alloc_string(joined);
@@ -439,7 +487,7 @@ pub fn strings_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let out = require_string(ctx.arena, args[0], "string-trim")?
-                .trim()
+                .trim_start()
                 .to_owned();
             let res = ctx.arena.alloc_string(out);
             ctx.propagate_unary_ext("string-trim", args[0], res);
@@ -733,6 +781,7 @@ pub fn vectors_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let k = as_exact_index(ctx.arena, args[0], "make-vector")?;
+            assert_allocatable(k, "make-vector")?;
             let fill = if args.len() == 2 {
                 args[1]
             } else {
@@ -743,6 +792,19 @@ pub fn vectors_capability() -> RustCapability {
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
+
+    for (name, reason) in [
+        (
+            "vector-fill!",
+            "vector-fill!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (make-vector with the fill / vector-map)",
+        ),
+        (
+            "vector-copy!",
+            "vector-copy!: every value is frozen by design — mutating its destination would falsify the provenance lineage it carries; construct a new value instead (vector-copy returns a fresh vector)",
+        ),
+    ] {
+        b = b.door(name, prohibited_door(reason));
+    }
 
     b = b.native_pure(
         "vector",
@@ -911,6 +973,7 @@ pub fn bytevectors_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let k = as_exact_index(ctx.arena, args[0], "make-bytevector")?;
+            assert_allocatable(k, "make-bytevector")?;
             let fill = if args.len() == 2 {
                 as_u8(ctx.arena, args[1], "make-bytevector")?
             } else {
@@ -921,6 +984,19 @@ pub fn bytevectors_capability() -> RustCapability {
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
+
+    for (name, reason) in [
+        (
+            "bytevector-copy!",
+            "bytevector-copy!: every value is frozen by design — mutating its destination would falsify the provenance lineage it carries; construct a new value instead (bytevector-copy returns a fresh bytevector)",
+        ),
+        (
+            "bytevector-fill!",
+            "bytevector-fill!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (make-bytevector with the fill / bytevector-copy)",
+        ),
+    ] {
+        b = b.door(name, prohibited_door(reason));
+    }
 
     b = b.native_pure(
         "bytevector",
@@ -1237,41 +1313,47 @@ pub fn equality_capability() -> RustCapability {
         }),
     );
 
-    b = b.native_pure(
-        "dict-ref",
-        2,
-        Some(3),
-        Arc::new(|ctx, args| {
-            let entries = ctx.arena.as_dict(args[0]).ok_or_else(|| {
-                ArrivalError::type_error(
-                    "dict",
-                    ctx.arena.kind(args[0]).as_str(),
-                    "dict-ref: expected dict",
-                )
-            })?;
-            let found = entries
-                .iter()
-                .rev()
-                .find(|(k, _)| dict_key_matches(ctx.arena, *k, args[1]))
-                .map(|(_, v)| *v);
-            let val = found.unwrap_or_else(|| {
-                if args.len() == 3 {
-                    args[2]
-                } else {
-                    ctx.arena.nil()
-                }
-            });
-            Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)))
-        }),
-    );
+    for dict_ref_name in ["dict-ref", "assoc-ref"] {
+        b = b.native_pure(
+            dict_ref_name,
+            2,
+            None,
+            Arc::new(|ctx, args| {
+                let entries = require_dict_guarded(ctx.arena, args[0], "dict-ref")?;
+                let found = entries
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| dict_key_matches(ctx.arena, *k, args[1]))
+                    .map(|(_, v)| *v);
+                let val = found.unwrap_or_else(|| {
+                    if args.len() >= 3 {
+                        args[2]
+                    } else {
+                        ctx.arena.nil()
+                    }
+                });
+                Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)))
+            }),
+        );
+    }
 
     b = b.native_pure(
         "dict-keys",
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let entries = require_dict(ctx.arena, args[0], "dict-keys")?;
-            let keys: Vec<ValueId> = entries.into_iter().map(|(k, _)| k).collect();
+            let entries = require_dict_guarded(ctx.arena, args[0], "dict-keys")?;
+            let names: Vec<String> = entries
+                .iter()
+                .map(|(k, _)| {
+                    dict_key_name(ctx.arena, *k)
+                        .unwrap_or_else(|| ctx.arena.format_datum(*k))
+                })
+                .collect();
+            let keys: Vec<ValueId> = names
+                .into_iter()
+                .map(|name| ctx.arena.alloc_string(name))
+                .collect();
             let res = ctx.arena.alloc_list(&keys);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -1282,7 +1364,7 @@ pub fn equality_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let entries = require_dict(ctx.arena, args[0], "dict-values")?;
+            let entries = require_dict_guarded(ctx.arena, args[0], "dict-values")?.to_vec();
             let vals: Vec<ValueId> = entries.into_iter().map(|(_, v)| v).collect();
             let res = ctx.arena.alloc_list(&vals);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
@@ -1295,13 +1377,7 @@ pub fn equality_capability() -> RustCapability {
             2,
             Some(2),
             Arc::new(move |ctx, args| {
-                let entries = ctx.arena.as_dict(args[0]).ok_or_else(|| {
-                    ArrivalError::type_error(
-                        "dict",
-                        ctx.arena.kind(args[0]).as_str(),
-                        format!("{name}: expected dict"),
-                    )
-                })?;
+                let entries = require_dict_guarded(ctx.arena, args[0], name)?;
                 let ok = entries
                     .iter()
                     .any(|(k, _)| dict_key_matches(ctx.arena, *k, args[1]));
@@ -1315,13 +1391,7 @@ pub fn equality_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let entries = ctx.arena.as_dict(args[0]).ok_or_else(|| {
-                ArrivalError::type_error(
-                    "dict",
-                    ctx.arena.kind(args[0]).as_str(),
-                    "dict-count: expected dict",
-                )
-            })?;
+            let entries = require_dict_guarded(ctx.arena, args[0], "dict-count")?;
             let len = require_len_i64(entries.len(), "dict-count")?;
             let res = ctx.alloc_exact_i64(len)?;
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
@@ -1357,16 +1427,17 @@ pub fn equality_capability() -> RustCapability {
         }),
     );
 
-    b = b.native_pure(
+    b = b.door(
         "dict-set",
-        3,
-        Some(3),
-        Arc::new(|ctx, args| {
-            let existing = require_dict(ctx.arena, args[0], "dict-set")?;
-            let updated = dict_assoc_entries(ctx.arena, existing, &[(args[1], args[2])]);
-            let res = ctx.arena.alloc_dict(&updated, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
-        }),
+        prohibited_door(
+            "dict-set is not provided — dicts are immutable here, and a 'set' verb implies in-place mutation, which never happens. Build a NEW dict and bind it: (define d2 (assoc-in d (list :key) value)) — the original d is unchanged.",
+        ),
+    );
+    b = b.door(
+        "dict-update",
+        prohibited_door(
+            "dict-update is not provided — dicts are immutable here, and an 'update' verb implies in-place mutation, which never happens. Build a NEW dict and bind it: (define d2 (update-in d (list :key) updater)) — the original d is unchanged.",
+        ),
     );
 
     b = b.native_pure(
@@ -1431,10 +1502,20 @@ pub fn equality_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let entries = require_dict(ctx.arena, args[0], "dict->alist")?;
+            let entries: Vec<(String, ValueId)> = require_dict_guarded(ctx.arena, args[0], "dict->alist")?
+                .iter()
+                .map(|(k, v)| {
+                    let name = dict_key_name(ctx.arena, *k)
+                        .unwrap_or_else(|| ctx.arena.format_datum(*k));
+                    (name, *v)
+                })
+                .collect();
             let pairs: Vec<ValueId> = entries
                 .into_iter()
-                .map(|(k, v)| ctx.arena.cons(k, v))
+                .map(|(name, v)| {
+                    let k_str = ctx.arena.alloc_string(name);
+                    ctx.arena.cons(k_str, v)
+                })
                 .collect();
             let res = ctx.arena.alloc_list(&pairs);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
@@ -1621,13 +1702,18 @@ pub fn exceptions_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let entries = ctx.arena.as_dict(args[0]).ok_or_else(|| {
-                ArrivalError::type_error(
-                    "error object",
-                    ctx.arena.kind(args[0]).as_str(),
-                    "error-object-irritants: expected error object",
-                )
-            })?;
+            let Some(entries) = ctx.arena.as_dict(args[0]) else {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            };
+            let is_err = entries.iter().any(|(k, v)| {
+                ctx.arena
+                    .as_keyword(*k)
+                    .is_some_and(|s| ctx.arena.symbol_name(s) == "error")
+                    && ctx.arena.as_bool(*v) == Some(true)
+            });
+            if !is_err {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            }
             for &(k, v) in entries {
                 if ctx
                     .arena
@@ -1644,45 +1730,102 @@ pub fn exceptions_capability() -> RustCapability {
     b.build()
 }
 
-/// `scheme/r7rs/binding` — prohibited mutation, continuation, and multi-return doors.
+/// `scheme/r7rs/binding` — prohibited mutation, continuation, multi-return, dynamic,
+/// eval, syntax, and host doors.
 pub fn binding_capability() -> RustCapability {
+    const CONTINUATION: &str = "first-class continuations are omitted from arrival by design — non-local re-entry severs value provenance, leaving no single construction site to root lineage at; for early exit use guard / raise (R7RS §6.11, supported)";
+    const DYNAMIC_BINDING: &str = "dynamic binding is omitted from arrival by design — it ties a value's identity to call-time extent, not to where it was constructed; pass the value explicitly / thread it through your dataflow";
+    const DELAYED_EVALUATION: &str = "delayed evaluation is omitted from arrival by design — it defers a value's identity to force-time and the dynamic extent alive then, not to where it was constructed; compute the value where you need it";
+    const MULTI_RETURN: &str = "multiple-value returns are omitted from arrival by design — free multi-return packaging and its binders are the weak form of continuation arity (R7RS §6.10 / §4.2.2 / §5.3.3, same family as call/cc); a value's identity is a single construction site, not a multi-return package. Return a list / vector / dict (one structured product) instead";
+    const EVAL_REASON: &str = "eval is omitted from arrival by design — evaluating reified code at runtime mints values with no construction-site lineage and escapes the closed sandbox surface; compose dataflow over known procedures instead";
+    const REIFY_REASON: &str = "environment reification is omitted from arrival by design — a first-class environment object would expose and re-enter the binding plane as ambient state with no construction-site lineage; the assembled capability env is the only surface, not a reifiable value";
+    const INCLUDE_REASON: &str = "file inclusion is omitted from this sandbox — source arrives through tools, not ambient include paths; inline the text or pass it in via a bound filesystem tool instead";
+    const LIBRARY_REASON: &str = "library forms are omitted from arrival by design — define-library / import reify a module plane as ambient state outside the closed capability surface; assemble EnvCapability packs instead";
+    const COND_EXPAND_REASON: &str = "cond-expand is not yet implemented — feature-based conditional expansion needs a declared features set arrival does not reify (features itself is a host door); pick one branch at authoring time instead";
+    const SYNTAX_ERROR_REASON: &str = "syntax-error is not yet implemented — raise a static/teaching failure via error / raise at expansion or run time, or fail the capability bake, instead of a dedicated expand-time form";
+    const FILE_REASON: &str = "no file ports in this sandbox — files arrive through tools, not streams; call the filesystem tool bound in this environment (e.g. (filesystem/read_file :path \"...\")) and use the returned value directly";
+    const IO_REASON: &str = "ports & IO are omitted from arrival by design — it is a pure inference plane with no IO surface; an ambient read/write has no value-construction site for provenance. Return the value from your dataflow instead of streaming it out";
+
     let mut b = RustCapability::define("scheme/r7rs/binding");
 
     for (name, reason) in [
         (
             "set!",
-            "mutable variable assignment is prohibited in Arrival; bind a fresh name with let or define",
+            "set!: set! mutates — violates value provenance (R7RS §4.1.6 omitted) — arrival is pure dataflow; rebinding a variable severs the lineage a value carries from its binding site. Bind a fresh name (let / letrec / define in a new scope) or thread the value through your dataflow instead".to_string(),
         ),
         (
             "vector-set!",
-            "vector mutation is prohibited in Arrival; construct a new vector instead",
+            "vector-set!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (vector-map / vector-copy / a fresh vector)".to_string(),
         ),
         (
             "string-set!",
-            "string mutation is prohibited in Arrival; construct a new string with string-append or substring",
+            "string-set!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (string-append / substring / a fresh string)".to_string(),
         ),
         (
             "bytevector-u8-set!",
-            "bytevector mutation is prohibited in Arrival; construct a new bytevector instead",
+            "bytevector-u8-set!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (bytevector-copy / a fresh bytevector)".to_string(),
         ),
-        (
-            "call/cc",
-            "first-class continuations (call/cc) are prohibited in Arrival",
-        ),
+        ("call/cc", format!("call/cc: {CONTINUATION}")),
         (
             "call-with-current-continuation",
-            "first-class continuations (call/cc) are prohibited in Arrival",
+            format!("call-with-current-continuation: {CONTINUATION}"),
         ),
         (
             "dynamic-wind",
-            "dynamic-wind is prohibited in Arrival; use try/finally or guard",
+            "dynamic-wind: omitted from arrival by design — degenerate without call/cc, and its before/after extent is dynamic state the dataflow engine cannot linearize; for teardown use (guard (e (#t (cleanup) (raise e))) ...)".to_string(),
+        ),
+        ("make-parameter", format!("make-parameter: {DYNAMIC_BINDING}")),
+        ("parameterize", format!("parameterize: {DYNAMIC_BINDING}")),
+        ("delay", format!("delay: {DELAYED_EVALUATION}")),
+        ("force", format!("force: {DELAYED_EVALUATION}")),
+        ("make-promise", format!("make-promise: {DELAYED_EVALUATION}")),
+        ("delay-force", format!("delay-force: {DELAYED_EVALUATION}")),
+        (
+            "promise?",
+            "promise?: delayed evaluation is omitted from arrival by design — with delay/force/make-promise/delay-force all doored (§4.2.5), no promise value can exist to test; there is nothing for this predicate to recognize".to_string(),
         ),
         (
-            "receive",
-            "multi-return receive (SRFI-8) is prohibited in Arrival; return a list or dict instead",
+            "case-lambda",
+            "case-lambda: multi-arity lambda clauses are not yet implemented — express arity dispatch with lambda + guards (cond/case on argument shape, or one procedure per arity) instead".to_string(),
         ),
+        ("values", format!("values: {MULTI_RETURN}")),
+        ("call-with-values", format!("call-with-values: {MULTI_RETURN}")),
+        ("let-values", format!("let-values: {MULTI_RETURN}")),
+        ("let*-values", format!("let*-values: {MULTI_RETURN}")),
+        ("define-values", format!("define-values: {MULTI_RETURN}")),
+        ("receive", format!("receive: {MULTI_RETURN}")),
+        // R7RS §6.12 Eval doors
+        ("eval", format!("eval: {EVAL_REASON}")),
+        ("environment", format!("environment: {REIFY_REASON}")),
+        ("null-environment", format!("null-environment: {REIFY_REASON}")),
+        ("scheme-report-environment", format!("scheme-report-environment: {REIFY_REASON}")),
+        ("interaction-environment", format!("interaction-environment: {REIFY_REASON}")),
+        // R7RS syntax M4 doors
+        ("include", format!("include: {INCLUDE_REASON}")),
+        ("include-ci", format!("include-ci: {INCLUDE_REASON}")),
+        ("cond-expand", format!("cond-expand: {COND_EXPAND_REASON}")),
+        ("define-library", format!("define-library: {LIBRARY_REASON}")),
+        ("import", format!("import: {LIBRARY_REASON}")),
+        ("syntax-error", format!("syntax-error: {SYNTAX_ERROR_REASON}")),
+        (
+            "define-record-type",
+            "define-record-type: record-type definitions are not implemented in arrival (R7RS §5.5) — use immutable association lists, tagged pairs, or dict literals ({:field value}) with explicit constructor/accessor functions instead".to_string(),
+        ),
+        (
+            "define-macro",
+            "define-macro: unhygienic procedural macros are omitted from the Scheme sandbox by design — unhygienic transformers can only be defined outside Scheme on the host; inside Scheme, define hygienic pattern macros with (define-syntax name (syntax-rules () ((name arg ...) template))) or (define-syntax-rule (name arg ...) template)".to_string(),
+        ),
+        // R7RS §6.13 host file/port doors
+        ("with-input-from-file", format!("with-input-from-file: {FILE_REASON}")),
+        ("with-output-to-file", format!("with-output-to-file: {FILE_REASON}")),
+        ("call-with-input-file", format!("call-with-input-file: {FILE_REASON}")),
+        ("call-with-output-file", format!("call-with-output-file: {FILE_REASON}")),
+        ("open-input-file", format!("open-input-file: {FILE_REASON}")),
+        ("open-output-file", format!("open-output-file: {FILE_REASON}")),
+        ("open-input-string", format!("open-input-string: {IO_REASON}")),
+        ("open-output-string", format!("open-output-string: {IO_REASON}")),
     ] {
-        b = b.door(name, prohibited_door(reason));
+        b = b.door(name, prohibited_door(&reason));
     }
 
     b.build()

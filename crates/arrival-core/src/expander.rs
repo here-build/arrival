@@ -109,11 +109,6 @@ struct Expander<'a> {
     s_if: SymbolId,
     s_cond: SymbolId,
     s_case: SymbolId,
-    s_and: SymbolId,
-    s_or: SymbolId,
-    s_when: SymbolId,
-    s_unless: SymbolId,
-    s_do: SymbolId,
     s_else: SymbolId,
     s_arrow: SymbolId,
     s_guard: SymbolId,
@@ -148,11 +143,6 @@ pub fn expand_program(
         s_if: arena.intern_symbol("if"),
         s_cond: arena.intern_symbol("cond"),
         s_case: arena.intern_symbol("case"),
-        s_and: arena.intern_symbol("and"),
-        s_or: arena.intern_symbol("or"),
-        s_when: arena.intern_symbol("when"),
-        s_unless: arena.intern_symbol("unless"),
-        s_do: arena.intern_symbol("do"),
         s_else: arena.intern_symbol("else"),
         s_arrow: arena.intern_symbol("=>"),
         s_guard: arena.intern_symbol("guard"),
@@ -215,36 +205,6 @@ impl<'a> Expander<'a> {
             || sym == self.s_ellipsis
     }
 
-    fn is_core_keyword(&self, sym: SymbolId) -> bool {
-        sym == self.s_quote
-            || sym == self.s_quasiquote
-            || sym == self.s_unquote
-            || sym == self.s_unquote_splicing
-            || sym == self.s_lambda
-            || sym == self.s_case_lambda
-            || sym == self.s_let
-            || sym == self.s_let_star
-            || sym == self.s_letrec
-            || sym == self.s_letrec_star
-            || sym == self.s_let_syntax
-            || sym == self.s_letrec_syntax
-            || sym == self.s_define
-            || sym == self.s_define_syntax
-            || sym == self.s_define_syntax_rule
-            || sym == self.s_begin
-            || sym == self.s_if
-            || sym == self.s_cond
-            || sym == self.s_case
-            || sym == self.s_and
-            || sym == self.s_or
-            || sym == self.s_when
-            || sym == self.s_unless
-            || sym == self.s_do
-            || sym == self.s_guard
-            || sym == self.s_else
-            || sym == self.s_arrow
-    }
-
     fn is_core_form(&self, head: ValueId, hsym: SymbolId, env: &MacroEnv) -> bool {
         (self.arena.flags(head) & ValueFlags::MACRO_MINTED) != 0
             || (!env.shadows.contains(&hsym) && !env.renames.contains_key(&hsym))
@@ -261,73 +221,81 @@ impl<'a> Expander<'a> {
     }
 
     fn needs_alpha_rename(&self, sym: SymbolId, env: &MacroEnv) -> bool {
-        (env.shadows.contains(&sym) || self.is_core_keyword(sym))
-            && env.macros.values().any(|tr| tr.free_vars.contains(&sym))
+        env.macros.values().any(|tr| tr.free_vars.contains(&sym))
     }
 
     fn rename_user_symbols(&mut self, node: ValueId, renames: &HashMap<SymbolId, SymbolId>) -> ValueId {
         if renames.is_empty() {
             return node;
         }
-        match self.arena.slot(node).payload {
-            ValuePayload::Symbol(s) => {
-                if (self.arena.flags(node) & ValueFlags::MACRO_MINTED) != 0 {
-                    return node;
-                }
-                if let Some(&hyg) = renames.get(&s) {
-                    let id = self.arena.alloc_symbol_id(hyg);
-                    if let Some(sp) = self.arena.span(node) {
-                        self.arena.set_span(id, sp);
+        let mut spine: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+        let mut cur = node;
+        let tail_result = loop {
+            match self.arena.slot(cur).payload {
+                ValuePayload::Symbol(s) => {
+                    if (self.arena.flags(cur) & ValueFlags::MACRO_MINTED) != 0 {
+                        break cur;
                     }
-                    id
-                } else {
-                    node
+                    if let Some(&hyg) = renames.get(&s) {
+                        let id = self.arena.alloc_symbol_id(hyg);
+                        if let Some(sp) = self.arena.span(cur) {
+                            self.arena.set_span(id, sp);
+                        }
+                        break id;
+                    }
+                    break cur;
                 }
-            }
-            ValuePayload::Pair { car, cdr } => {
-                if self.arena.as_symbol(car) == Some(self.s_quote)
-                    && (self.arena.flags(car) & ValueFlags::MACRO_MINTED) == 0
+                ValuePayload::Pair { car, cdr } => {
+                    if self.arena.as_symbol(car) == Some(self.s_quote)
+                        && (self.arena.flags(car) & ValueFlags::MACRO_MINTED) == 0
+                    {
+                        break cur;
+                    }
+                    let nc = self.rename_user_symbols(car, renames);
+                    spine.push((cur, car, nc));
+                    cur = cdr;
+                }
+                ValuePayload::Vector { .. }
+                    if (self.arena.flags(cur) & ValueFlags::EVAL_ELEMENTS) != 0 =>
                 {
-                    return node;
-                }
-                let nc = self.rename_user_symbols(car, renames);
-                let nd = self.rename_user_symbols(cdr, renames);
-                if nc == car && nd == cdr {
-                    node
-                } else {
-                    let id = self.arena.cons(nc, nd);
-                    self.arena.set_flags(id, self.arena.flags(node));
-                    if let Some(sp) = self.arena.span(node) {
+                    let orig = self.arena.as_vector(cur).unwrap_or(&[]).to_vec();
+                    let mut next = Vec::with_capacity(orig.len());
+                    let mut changed = false;
+                    for el in orig {
+                        let e = self.rename_user_symbols(el, renames);
+                        if e != el {
+                            changed = true;
+                        }
+                        next.push(e);
+                    }
+                    if !changed {
+                        break cur;
+                    }
+                    let id = self.arena.alloc_vector(&next, self.arena.flags(cur));
+                    if let Some(sp) = self.arena.span(cur) {
                         self.arena.set_span(id, sp);
                     }
-                    id
+                    break id;
                 }
+                _ => break cur,
             }
-            ValuePayload::Vector { .. }
-                if (self.arena.flags(node) & ValueFlags::EVAL_ELEMENTS) != 0 =>
-            {
-                let orig = self.arena.as_vector(node).unwrap_or(&[]).to_vec();
-                let mut next = Vec::with_capacity(orig.len());
-                let mut changed = false;
-                for el in orig {
-                    let e = self.rename_user_symbols(el, renames);
-                    if e != el {
-                        changed = true;
-                    }
-                    next.push(e);
+        };
+        let mut acc = tail_result;
+        let mut changed_cdr = tail_result != cur;
+        for (pair_node, orig_car, new_car) in spine.into_iter().rev() {
+            if !changed_cdr && new_car == orig_car {
+                acc = pair_node;
+            } else {
+                let id = self.arena.cons(new_car, acc);
+                self.arena.set_flags(id, self.arena.flags(pair_node));
+                if let Some(sp) = self.arena.span(pair_node) {
+                    self.arena.set_span(id, sp);
                 }
-                if !changed {
-                    node
-                } else {
-                    let id = self.arena.alloc_vector(&next, self.arena.flags(node));
-                    if let Some(sp) = self.arena.span(node) {
-                        self.arena.set_span(id, sp);
-                    }
-                    id
-                }
+                acc = id;
+                changed_cdr = true;
             }
-            _ => node,
         }
+        acc
     }
 
     fn expand_top_form(
@@ -460,6 +428,9 @@ impl<'a> Expander<'a> {
             free_vars: HashSet::new(),
             def_renames: env.renames.clone(),
         };
+        if let Some((_, pat_cdr)) = self.arena.as_pair(items[1]) {
+            self.check_linear_pattern(pat_cdr, &transformer)?;
+        }
         transformer.free_vars = self.collect_transformer_free_vars(&transformer);
         env.macros.insert(name, transformer);
         env.shadows.remove(&name);
@@ -497,12 +468,16 @@ impl<'a> Expander<'a> {
 
         let (lit_items, lit_tail) = self.arena.split_list(items[lit_idx]);
         if !matches!(self.arena.slot(lit_tail).payload, ValuePayload::Nil) {
-            return Err(ArrivalError::syntax("syntax-rules literal list must be a proper list"));
+            return Err(ArrivalError::syntax(
+                "syntax-rules: wrong identifier in literal list (expected a proper list of symbols)",
+            ));
         }
         let mut literals = HashMap::new();
         for &lit in &lit_items {
             let Some(sym) = self.arena.as_symbol(lit) else {
-                return Err(ArrivalError::syntax("syntax-rules literal must be a symbol"));
+                return Err(ArrivalError::syntax(
+                    "syntax-rules: wrong identifier in literal list (expected a symbol)",
+                ));
             };
             let minted = (self.arena.flags(lit) & ValueFlags::MACRO_MINTED) != 0;
             literals.insert(sym, minted);
@@ -536,8 +511,57 @@ impl<'a> Expander<'a> {
             free_vars: HashSet::new(),
             def_renames: def_renames.clone(),
         };
+        for rule in &tr.rules {
+            if let Some((_, pat_cdr)) = self.arena.as_pair(rule.pattern) {
+                self.check_linear_pattern(pat_cdr, &tr)?;
+            }
+        }
         tr.free_vars = self.collect_transformer_free_vars(&tr);
         Ok(tr)
+    }
+
+    fn check_linear_pattern(
+        &self,
+        pat: ValueId,
+        tr: &SyntaxRulesTransformer,
+    ) -> Result<(), ArrivalError> {
+        let mut seen: HashSet<SymbolId> = HashSet::new();
+        let mut stack: Vec<ValueId> = vec![pat];
+        while let Some(node) = stack.pop() {
+            let mut cur = node;
+            loop {
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Symbol(s) => {
+                        if !self.is_literal_node(cur, s, tr)
+                            && s != tr.underscore
+                            && tr.ellipsis != Some(s)
+                            && !seen.insert(s)
+                        {
+                            return Err(ArrivalError::syntax(format!(
+                                "syntax-rules: pattern variable `{}' occurs more than once in a pattern",
+                                self.arena.symbol_name(s)
+                            ))
+                            .with_hint(
+                                "bind each pattern variable once and compare the captured values in the template, e.g. (if (equal? a b) …)",
+                            ));
+                        }
+                        break;
+                    }
+                    ValuePayload::Pair { car, cdr } => {
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    ValuePayload::Vector { .. } => {
+                        if let Some(elems) = self.arena.as_vector(cur) {
+                            stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_transformer_free_vars(&self, tr: &SyntaxRulesTransformer) -> HashSet<SymbolId> {
@@ -563,32 +587,37 @@ impl<'a> Expander<'a> {
         binders: &HashSet<SymbolId>,
         out: &mut HashSet<SymbolId>,
     ) {
-        match self.arena.slot(node).payload {
-            ValuePayload::Symbol(s) => {
-                if !pat_vars.contains(&s)
-                    && !binders.contains(&s)
-                    && tr.ellipsis != Some(s)
-                    && s != tr.underscore
-                    && !tr.literals.contains_key(&s)
-                {
-                    out.insert(s);
-                }
-            }
-            ValuePayload::Pair { car, cdr } => {
-                if self.arena.as_symbol(car) == Some(self.s_quote) {
-                    return;
-                }
-                self.collect_free_in_template(car, tr, pat_vars, binders, out);
-                self.collect_free_in_template(cdr, tr, pat_vars, binders, out);
-            }
-            ValuePayload::Vector { .. } => {
-                if let Some(elems) = self.arena.as_vector(node) {
-                    for &e in elems {
-                        self.collect_free_in_template(e, tr, pat_vars, binders, out);
+        let mut stack = vec![node];
+        while let Some(mut cur) = stack.pop() {
+            loop {
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Symbol(s) => {
+                        if !pat_vars.contains(&s)
+                            && !binders.contains(&s)
+                            && tr.ellipsis != Some(s)
+                            && s != tr.underscore
+                            && !tr.literals.contains_key(&s)
+                        {
+                            out.insert(s);
+                        }
+                        break;
                     }
+                    ValuePayload::Pair { car, cdr } => {
+                        if self.arena.as_symbol(car) == Some(self.s_quote) {
+                            break;
+                        }
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    ValuePayload::Vector { .. } => {
+                        if let Some(elems) = self.arena.as_vector(cur) {
+                            stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            _ => {}
         }
     }
 
@@ -934,35 +963,46 @@ impl<'a> Expander<'a> {
         base_env: &MacroEnv,
         target_env: &mut MacroEnv,
     ) -> (ValueId, bool) {
-        match self.arena.slot(node).payload {
-            ValuePayload::Symbol(sym) => {
-                if self.needs_alpha_rename(sym, base_env) {
-                    let hyg = self.fresh_hyg_sym(sym);
-                    let id = self.alloc_hyg_sym_node(hyg, self.arena.span(node));
-                    target_env.renames.insert(sym, hyg);
-                    target_env.shadows.insert(hyg);
-                    (id, true)
-                } else {
-                    target_env.shadows.insert(sym);
-                    target_env.renames.remove(&sym);
-                    (node, false)
-                }
-            }
-            ValuePayload::Pair { car, cdr } => {
-                let (nc, c1) = self.bind_formal_renames(car, base_env, target_env);
-                let (nd, c2) = self.bind_formal_renames(cdr, base_env, target_env);
-                if !c1 && !c2 {
-                    (node, false)
-                } else {
-                    let id = self.arena.cons(nc, nd);
-                    if let Some(sp) = self.arena.span(node) {
-                        self.arena.set_span(id, sp);
+        let mut spine: Vec<(ValueId, ValueId, bool)> = Vec::new();
+        let mut cur = node;
+        let (tail_res, mut changed) = loop {
+            match self.arena.slot(cur).payload {
+                ValuePayload::Symbol(sym) => {
+                    let is_minted = (self.arena.flags(cur) & ValueFlags::MACRO_MINTED) != 0;
+                    if !is_minted && self.needs_alpha_rename(sym, base_env) {
+                        let hyg = self.fresh_hyg_sym(sym);
+                        let id = self.alloc_hyg_sym_node(hyg, self.arena.span(cur));
+                        target_env.renames.insert(sym, hyg);
+                        target_env.shadows.insert(hyg);
+                        break (id, true);
+                    } else {
+                        target_env.shadows.insert(sym);
+                        target_env.renames.remove(&sym);
+                        break (cur, false);
                     }
-                    (id, true)
                 }
+                ValuePayload::Pair { car, cdr } => {
+                    let (nc, c1) = self.bind_formal_renames(car, base_env, target_env);
+                    spine.push((cur, nc, c1));
+                    cur = cdr;
+                }
+                _ => break (cur, false),
             }
-            _ => (node, false),
+        };
+        let mut acc = tail_res;
+        for (pair_node, new_car, c1) in spine.into_iter().rev() {
+            if !c1 && !changed {
+                acc = pair_node;
+            } else {
+                let id = self.arena.cons(new_car, acc);
+                if let Some(sp) = self.arena.span(pair_node) {
+                    self.arena.set_span(id, sp);
+                }
+                acc = id;
+                changed = true;
+            }
         }
+        (acc, changed)
     }
 
     fn expand_lambda(
@@ -1059,7 +1099,8 @@ impl<'a> Expander<'a> {
         let mut changed = false;
         let mut next_named_node = named_opt.map(|_| items[1]);
         if let Some(n) = named_opt {
-            if self.needs_alpha_rename(n, env) {
+            let is_minted = (self.arena.flags(items[1]) & ValueFlags::MACRO_MINTED) != 0;
+            if !is_minted && self.needs_alpha_rename(n, env) {
                 let hyg = self.fresh_hyg_sym(n);
                 next_named_node = Some(self.alloc_hyg_sym_node(hyg, self.arena.span(items[1])));
                 body_env.renames.insert(n, hyg);
@@ -1081,7 +1122,8 @@ impl<'a> Expander<'a> {
                 let mut b_changed = e_init != pair[1];
                 if let Some(sym) = self.arena.as_symbol(pair[0]) {
                     let check_env = if is_star { &cur_env } else { env };
-                    if self.needs_alpha_rename(sym, check_env) {
+                    let is_minted = (self.arena.flags(pair[0]) & ValueFlags::MACRO_MINTED) != 0;
+                    if !is_minted && self.needs_alpha_rename(sym, check_env) {
                         let hyg = self.fresh_hyg_sym(sym);
                         b_name_node = self.alloc_hyg_sym_node(hyg, self.arena.span(pair[0]));
                         b_changed = true;
@@ -1149,7 +1191,8 @@ impl<'a> Expander<'a> {
             if let Some(&first) = pair.first()
                 && let Some(sym) = self.arena.as_symbol(first)
             {
-                if self.needs_alpha_rename(sym, env) {
+                let is_minted = (self.arena.flags(first) & ValueFlags::MACRO_MINTED) != 0;
+                if !is_minted && self.needs_alpha_rename(sym, env) {
                     let hyg = self.fresh_hyg_sym(sym);
                     let node = self.alloc_hyg_sym_node(hyg, self.arena.span(first));
                     inner_env.renames.insert(sym, hyg);
@@ -1438,47 +1481,59 @@ impl<'a> Expander<'a> {
         qq_depth: usize,
         depth: usize,
     ) -> Result<ValueId, ArrivalError> {
-        match self.arena.slot(node).payload {
-            ValuePayload::Pair { car, cdr } => {
-                if let Some(hsym) = self.arena.as_symbol(car) {
-                    if hsym == self.s_quasiquote {
-                        let (items, tail) = self.arena.split_list(node);
-                        if matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
-                            && items.len() == 2
-                        {
-                            let inner = self.expand_qq_inner(items[1], env, qq_depth + 1, depth)?;
-                            if inner == items[1] {
-                                return Ok(node);
+        let mut spine: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+        let mut cur = node;
+        let tail_res = loop {
+            match self.arena.slot(cur).payload {
+                ValuePayload::Pair { car, cdr } => {
+                    if let Some(hsym) = self.arena.as_symbol(car) {
+                        if hsym == self.s_quasiquote {
+                            let (items, tail) = self.arena.split_list(cur);
+                            if matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
+                                && items.len() == 2
+                            {
+                                let inner =
+                                    self.expand_qq_inner(items[1], env, qq_depth + 1, depth)?;
+                                if inner == items[1] {
+                                    break cur;
+                                }
+                                break self.arena.alloc_list(&[car, inner]);
                             }
-                            return Ok(self.arena.alloc_list(&[car, inner]));
-                        }
-                    } else if hsym == self.s_unquote || hsym == self.s_unquote_splicing {
-                        let (items, tail) = self.arena.split_list(node);
-                        if matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
-                            && items.len() == 2
-                        {
-                            let inner = if qq_depth == 1 {
-                                self.expand_expr(items[1], env, depth)?
-                            } else {
-                                self.expand_qq_inner(items[1], env, qq_depth - 1, depth)?
-                            };
-                            if inner == items[1] {
-                                return Ok(node);
+                        } else if hsym == self.s_unquote || hsym == self.s_unquote_splicing {
+                            let (items, tail) = self.arena.split_list(cur);
+                            if matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
+                                && items.len() == 2
+                            {
+                                let inner = if qq_depth == 1 {
+                                    self.expand_expr(items[1], env, depth)?
+                                } else {
+                                    self.expand_qq_inner(items[1], env, qq_depth - 1, depth)?
+                                };
+                                if inner == items[1] {
+                                    break cur;
+                                }
+                                break self.arena.alloc_list(&[car, inner]);
                             }
-                            return Ok(self.arena.alloc_list(&[car, inner]));
                         }
                     }
+                    let nc = self.expand_qq_inner(car, env, qq_depth, depth)?;
+                    spine.push((cur, car, nc));
+                    cur = cdr;
                 }
-                let nc = self.expand_qq_inner(car, env, qq_depth, depth)?;
-                let nd = self.expand_qq_inner(cdr, env, qq_depth, depth)?;
-                if nc == car && nd == cdr {
-                    Ok(node)
-                } else {
-                    Ok(self.arena.cons(nc, nd))
-                }
+                _ => break cur,
             }
-            _ => Ok(node),
+        };
+        let mut acc = tail_res;
+        let mut changed = tail_res != cur;
+        for (pair_node, orig_car, new_car) in spine.into_iter().rev() {
+            if !changed && new_car == orig_car {
+                acc = pair_node;
+            } else {
+                acc = self.arena.cons(new_car, acc);
+                changed = true;
+            }
         }
+        Ok(acc)
     }
 
     // ── syntax-rules matching & hygienic transcription ──────────────────────
@@ -1514,10 +1569,11 @@ impl<'a> Expander<'a> {
                 }
 
                 let use_span = self.arena.span(input);
+                let mut indices = Vec::new();
                 let transcribed = self.transcribe(
                     rule.template,
                     &bindings,
-                    &[],
+                    &mut indices,
                     tr,
                     &rename_map,
                     use_span,
@@ -1533,9 +1589,16 @@ impl<'a> Expander<'a> {
             .and_then(|(h, _)| self.arena.as_symbol(h))
             .map(|s| self.arena.symbol_name(s).to_owned())
             .unwrap_or_else(|| "?".to_owned());
-        Err(ArrivalError::syntax(format!(
-            "no matching syntax-rules pattern for macro '{head_name}'"
-        )))
+        let patterns: Vec<String> = tr
+            .rules
+            .iter()
+            .map(|r| self.arena.format_datum(r.pattern))
+            .collect();
+        let mut err = ArrivalError::syntax(format!("no matching syntax in macro ({head_name})"));
+        if !patterns.is_empty() {
+            err = err.with_hint(format!("this macro accepts: {}", patterns.join(" | ")));
+        }
+        Err(err)
     }
 
     fn collect_pattern_vars(
@@ -1544,27 +1607,32 @@ impl<'a> Expander<'a> {
         tr: &SyntaxRulesTransformer,
         out: &mut HashSet<SymbolId>,
     ) {
-        match self.arena.slot(pat).payload {
-            ValuePayload::Symbol(s) => {
-                if self.is_literal_node(pat, s, tr) {
-                    return;
-                }
-                if s != tr.underscore && tr.ellipsis != Some(s) {
-                    out.insert(s);
-                }
-            }
-            ValuePayload::Pair { car, cdr } => {
-                self.collect_pattern_vars(car, tr, out);
-                self.collect_pattern_vars(cdr, tr, out);
-            }
-            ValuePayload::Vector { .. } => {
-                if let Some(elems) = self.arena.as_vector(pat) {
-                    for &e in elems {
-                        self.collect_pattern_vars(e, tr, out);
+        let mut stack = vec![pat];
+        while let Some(mut cur) = stack.pop() {
+            loop {
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Symbol(s) => {
+                        if !self.is_literal_node(cur, s, tr)
+                            && s != tr.underscore
+                            && tr.ellipsis != Some(s)
+                        {
+                            out.insert(s);
+                        }
+                        break;
                     }
+                    ValuePayload::Pair { car, cdr } => {
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    ValuePayload::Vector { .. } => {
+                        if let Some(elems) = self.arena.as_vector(cur) {
+                            stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            _ => {}
         }
     }
 
@@ -1672,11 +1740,13 @@ impl<'a> Expander<'a> {
                 if !pat_vars.contains(&sym) {
                     out.insert(sym);
                 }
-            } else if let Some((fname, _)) = self.arena.as_pair(items[1])
-                && let Some(sym) = self.arena.as_symbol(fname)
-                && !pat_vars.contains(&sym)
-            {
-                out.insert(sym);
+            } else if let Some((fname, fparams)) = self.arena.as_pair(items[1]) {
+                if let Some(sym) = self.arena.as_symbol(fname)
+                    && !pat_vars.contains(&sym)
+                {
+                    out.insert(sym);
+                }
+                self.collect_binder_syms(fparams, pat_vars, out);
             }
             for &sub in &items[2..] {
                 self.collect_template_binders(sub, tr, pat_vars, out);
@@ -1696,34 +1766,33 @@ impl<'a> Expander<'a> {
         outer_pat_vars: &HashSet<SymbolId>,
         out: &mut HashSet<SymbolId>,
     ) {
-        match self.arena.slot(pat).payload {
-            ValuePayload::Symbol(s) => {
-                if s != self.s_underscore
-                    && inner_ell != Some(s)
-                    && !inner_lits.contains(&s)
-                    && !outer_pat_vars.contains(&s)
-                {
-                    out.insert(s);
-                }
-            }
-            ValuePayload::Pair { car, cdr } => {
-                self.collect_nested_pat_binders(car, inner_ell, inner_lits, outer_pat_vars, out);
-                self.collect_nested_pat_binders(cdr, inner_ell, inner_lits, outer_pat_vars, out);
-            }
-            ValuePayload::Vector { .. } => {
-                if let Some(elems) = self.arena.as_vector(pat) {
-                    for &e in elems {
-                        self.collect_nested_pat_binders(
-                            e,
-                            inner_ell,
-                            inner_lits,
-                            outer_pat_vars,
-                            out,
-                        );
+        let mut stack = vec![pat];
+        while let Some(mut cur) = stack.pop() {
+            loop {
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Symbol(s) => {
+                        if s != self.s_underscore
+                            && inner_ell != Some(s)
+                            && !inner_lits.contains(&s)
+                            && !outer_pat_vars.contains(&s)
+                        {
+                            out.insert(s);
+                        }
+                        break;
                     }
+                    ValuePayload::Pair { car, cdr } => {
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    ValuePayload::Vector { .. } => {
+                        if let Some(elems) = self.arena.as_vector(cur) {
+                            stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            _ => {}
         }
     }
 
@@ -1733,17 +1802,23 @@ impl<'a> Expander<'a> {
         pat_vars: &HashSet<SymbolId>,
         out: &mut HashSet<SymbolId>,
     ) {
-        match self.arena.slot(node).payload {
-            ValuePayload::Symbol(s) => {
-                if !pat_vars.contains(&s) {
-                    out.insert(s);
+        let mut stack = vec![node];
+        while let Some(mut cur) = stack.pop() {
+            loop {
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Symbol(s) => {
+                        if !pat_vars.contains(&s) {
+                            out.insert(s);
+                        }
+                        break;
+                    }
+                    ValuePayload::Pair { car, cdr } => {
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    _ => break,
                 }
             }
-            ValuePayload::Pair { car, cdr } => {
-                self.collect_binder_syms(car, pat_vars, out);
-                self.collect_binder_syms(cdr, pat_vars, out);
-            }
-            _ => {}
         }
     }
 
@@ -1822,6 +1897,30 @@ impl<'a> Expander<'a> {
                         }
                     }
                     return self.match_pattern(p_tail, i_tail, tr, bindings);
+                }
+
+                if !matches!(self.arena.slot(p_tail).payload, ValuePayload::Nil) {
+                    let mut p_cur = pat;
+                    let mut i_cur = input;
+                    while let ValuePayload::Pair {
+                        car: p_car,
+                        cdr: p_cdr,
+                    } = self.arena.slot(p_cur).payload
+                    {
+                        let ValuePayload::Pair {
+                            car: i_car,
+                            cdr: i_cdr,
+                        } = self.arena.slot(i_cur).payload
+                        else {
+                            return false;
+                        };
+                        if !self.match_pattern(p_car, i_car, tr, bindings) {
+                            return false;
+                        }
+                        p_cur = p_cdr;
+                        i_cur = i_cdr;
+                    }
+                    return self.match_pattern(p_cur, i_cur, tr, bindings);
                 }
 
                 if p_items.len() != i_items.len() {
@@ -1907,24 +2006,29 @@ impl<'a> Expander<'a> {
         tr: &SyntaxRulesTransformer,
         out: &mut HashSet<SymbolId>,
     ) {
-        match self.arena.slot(tmpl).payload {
-            ValuePayload::Symbol(s) => {
-                if tr.ellipsis != Some(s) && bindings.contains_key(&s) {
-                    out.insert(s);
-                }
-            }
-            ValuePayload::Pair { car, cdr } => {
-                self.collect_template_vars(car, bindings, tr, out);
-                self.collect_template_vars(cdr, bindings, tr, out);
-            }
-            ValuePayload::Vector { .. } => {
-                if let Some(elems) = self.arena.as_vector(tmpl) {
-                    for &e in elems {
-                        self.collect_template_vars(e, bindings, tr, out);
+        let mut stack = vec![tmpl];
+        while let Some(mut cur) = stack.pop() {
+            loop {
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Symbol(s) => {
+                        if tr.ellipsis != Some(s) && bindings.contains_key(&s) {
+                            out.insert(s);
+                        }
+                        break;
                     }
+                    ValuePayload::Pair { car, cdr } => {
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    ValuePayload::Vector { .. } => {
+                        if let Some(elems) = self.arena.as_vector(cur) {
+                            stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            _ => {}
         }
     }
 
@@ -1960,9 +2064,10 @@ impl<'a> Expander<'a> {
                 if let Some(prev) = expected_len {
                     if prev != items.len() {
                         return Err(ArrivalError::syntax(format!(
-                            "syntax-rules ellipsis repetition length mismatch ({prev} vs {})",
+                            "syntax-rules: pattern variables are repeated different numbers of times ({prev} vs {}) under one `...`",
                             items.len()
-                        )));
+                        ))
+                        .with_hint("variables expanded together under one ellipsis must have matched the same number of repetitions"));
                     }
                 } else {
                     expected_len = Some(items.len());
@@ -1970,8 +2075,55 @@ impl<'a> Expander<'a> {
             }
         }
         expected_len.ok_or_else(|| {
-            ArrivalError::syntax("syntax-rules ellipsis template contains no repeated pattern variable")
+            ArrivalError::syntax("syntax-rules: no pattern variable to repeat under `...` in template")
+                .with_hint("an ellipsis in a template must follow a sub-template containing a pattern variable that the pattern matched with `...`")
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transcribe_repeated(
+        &mut self,
+        rep_tmpl: ValueId,
+        runs: usize,
+        bindings: &Bindings,
+        indices: &mut Vec<usize>,
+        tr: &SyntaxRulesTransformer,
+        rename_map: &HashMap<SymbolId, SymbolId>,
+        use_span: Option<[u32; 2]>,
+        ellipsis_active: bool,
+        out: &mut Vec<ValueId>,
+    ) -> Result<(), ArrivalError> {
+        let len = self.repetition_length(rep_tmpl, bindings, indices, tr)?;
+        for k in 0..len {
+            indices.push(k);
+            let res = if runs > 1 {
+                self.transcribe_repeated(
+                    rep_tmpl,
+                    runs - 1,
+                    bindings,
+                    indices,
+                    tr,
+                    rename_map,
+                    use_span,
+                    ellipsis_active,
+                    out,
+                )
+            } else {
+                self.transcribe(
+                    rep_tmpl,
+                    bindings,
+                    indices,
+                    tr,
+                    rename_map,
+                    use_span,
+                    ellipsis_active,
+                )
+                .map(|v| out.push(v))
+            };
+            indices.pop();
+            res?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1979,7 +2131,7 @@ impl<'a> Expander<'a> {
         &mut self,
         tmpl: ValueId,
         bindings: &Bindings,
-        indices: &[usize],
+        indices: &mut Vec<usize>,
         tr: &SyntaxRulesTransformer,
         rename_map: &HashMap<SymbolId, SymbolId>,
         use_span: Option<[u32; 2]>,
@@ -1994,6 +2146,10 @@ impl<'a> Expander<'a> {
                             return Err(ArrivalError::syntax(format!(
                                 "syntax-rules pattern variable '{}' missing ellipsis",
                                 self.arena.symbol_name(s)
+                            ))
+                            .with_hint(format!(
+                                "pattern variable {} was matched with `...`; follow it with `...` in the template",
+                                self.arena.symbol_name(s)
                             )));
                         }
                         None => {
@@ -2003,6 +2159,10 @@ impl<'a> Expander<'a> {
                             )));
                         }
                     }
+                }
+                if ellipsis_active && tr.ellipsis == Some(s) {
+                    return Err(ArrivalError::syntax("syntax-rules: misplaced `...` in template")
+                        .with_hint("`...` must follow a sub-template; to emit a literal `...` write (... ...)"));
                 }
                 if let Some(&hyg) = rename_map.get(&s) {
                     return Ok(self.alloc_hyg_sym_node(hyg, use_span));
@@ -2043,21 +2203,24 @@ impl<'a> Expander<'a> {
                         && self.arena.as_symbol(items[i + 1]) == Some(ell)
                     {
                         let rep_tmpl = items[i];
-                        let len = self.repetition_length(rep_tmpl, bindings, indices, tr)?;
-                        for k in 0..len {
-                            let mut next_idx = indices.to_vec();
-                            next_idx.push(k);
-                            out_items.push(self.transcribe(
-                                rep_tmpl,
-                                bindings,
-                                &next_idx,
-                                tr,
-                                rename_map,
-                                use_span,
-                                ellipsis_active,
-                            )?);
+                        let mut ell_count = 0;
+                        while i + 1 + ell_count < items.len()
+                            && self.arena.as_symbol(items[i + 1 + ell_count]) == Some(ell)
+                        {
+                            ell_count += 1;
                         }
-                        i += 2;
+                        self.transcribe_repeated(
+                            rep_tmpl,
+                            ell_count,
+                            bindings,
+                            indices,
+                            tr,
+                            rename_map,
+                            use_span,
+                            ellipsis_active,
+                            &mut out_items,
+                        )?;
+                        i += 1 + ell_count;
                     } else {
                         out_items.push(self.transcribe(
                             items[i],
@@ -2098,21 +2261,24 @@ impl<'a> Expander<'a> {
                         && self.arena.as_symbol(orig[i + 1]) == Some(ell)
                     {
                         let rep_tmpl = orig[i];
-                        let len = self.repetition_length(rep_tmpl, bindings, indices, tr)?;
-                        for k in 0..len {
-                            let mut next_idx = indices.to_vec();
-                            next_idx.push(k);
-                            out_elems.push(self.transcribe(
-                                rep_tmpl,
-                                bindings,
-                                &next_idx,
-                                tr,
-                                rename_map,
-                                use_span,
-                                ellipsis_active,
-                            )?);
+                        let mut ell_count = 0;
+                        while i + 1 + ell_count < orig.len()
+                            && self.arena.as_symbol(orig[i + 1 + ell_count]) == Some(ell)
+                        {
+                            ell_count += 1;
                         }
-                        i += 2;
+                        self.transcribe_repeated(
+                            rep_tmpl,
+                            ell_count,
+                            bindings,
+                            indices,
+                            tr,
+                            rename_map,
+                            use_span,
+                            ellipsis_active,
+                            &mut out_elems,
+                        )?;
+                        i += 1 + ell_count;
                     } else {
                         out_elems.push(self.transcribe(
                             orig[i],
@@ -2144,6 +2310,9 @@ impl<'a> Expander<'a> {
         rename_map: &HashMap<SymbolId, SymbolId>,
         in_quote: bool,
     ) -> ValueId {
+        if rename_map.is_empty() {
+            return node;
+        }
         let mut reverse = HashMap::with_capacity(rename_map.len());
         for (&orig, &hyg) in rename_map {
             reverse.insert(hyg, orig);
@@ -2157,78 +2326,95 @@ impl<'a> Expander<'a> {
         reverse: &HashMap<SymbolId, SymbolId>,
         in_quote: bool,
     ) -> ValueId {
-        match self.arena.slot(node).payload {
-            ValuePayload::Symbol(s) if in_quote => {
-                if let Some(&orig) = reverse.get(&s) {
-                    let id = self.arena.alloc_symbol_id(orig);
-                    if let Some(sp) = self.arena.span(node) {
-                        self.arena.set_span(id, sp);
+        let mut spine: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+        let mut cur = node;
+        let mut cur_quote = in_quote;
+        let tail_res = loop {
+            match self.arena.slot(cur).payload {
+                ValuePayload::Symbol(s) if cur_quote => {
+                    if let Some(&orig) = reverse.get(&s) {
+                        let id = self.arena.alloc_symbol_id(orig);
+                        if let Some(sp) = self.arena.span(cur) {
+                            self.arena.set_span(id, sp);
+                        }
+                        break id;
                     }
-                    id
-                } else {
-                    node
+                    break cur;
                 }
-            }
-            ValuePayload::Pair { car, cdr }
-                if (self.arena.flags(node) & ValueFlags::MACRO_MINTED) != 0 =>
-            {
-                let child_quote = in_quote || self.arena.as_symbol(car) == Some(self.s_quote);
-                let nc = self.restore_inner(car, reverse, in_quote);
-                let nd = self.restore_inner(cdr, reverse, child_quote);
-                if nc == car && nd == cdr {
-                    node
-                } else {
-                    let id = self.arena.cons(nc, nd);
-                    self.arena.set_flags(id, self.arena.flags(node));
-                    if let Some(sp) = self.arena.span(node) {
-                        self.arena.set_span(id, sp);
-                    }
-                    id
+                ValuePayload::Pair { car, cdr }
+                    if (self.arena.flags(cur) & ValueFlags::MACRO_MINTED) != 0 =>
+                {
+                    let child_quote = cur_quote || self.arena.as_symbol(car) == Some(self.s_quote);
+                    let nc = self.restore_inner(car, reverse, cur_quote);
+                    spine.push((cur, car, nc));
+                    cur = cdr;
+                    cur_quote = child_quote;
                 }
+                _ => break cur,
             }
-            _ => node,
+        };
+        let mut acc = tail_res;
+        let mut changed = tail_res != cur;
+        for (pair_node, orig_car, new_car) in spine.into_iter().rev() {
+            if !changed && new_car == orig_car {
+                acc = pair_node;
+            } else {
+                let id = self.arena.cons(new_car, acc);
+                self.arena.set_flags(id, self.arena.flags(pair_node));
+                if let Some(sp) = self.arena.span(pair_node) {
+                    self.arena.set_span(id, sp);
+                }
+                acc = id;
+                changed = true;
+            }
         }
+        acc
     }
 
     fn stamp_site_ids(&mut self, node: ValueId, seen: &mut HashSet<ValueId>) {
-        if !seen.insert(node) {
-            return;
-        }
-        match self.arena.slot(node).payload {
-            ValuePayload::Pair { car, cdr } => {
-                let id = self.site_counter;
-                self.site_counter += 1;
-                self.arena.set_site_id(node, id);
-                self.site_ids.insert(node, id);
-                self.stamp_site_ids(car, seen);
-                self.stamp_site_ids(cdr, seen);
-            }
-            ValuePayload::Vector { .. }
-                if (self.arena.flags(node) & ValueFlags::EVAL_ELEMENTS) != 0 =>
-            {
-                let id = self.site_counter;
-                self.site_counter += 1;
-                self.arena.set_site_id(node, id);
-                self.site_ids.insert(node, id);
-                let elems = self.arena.as_vector(node).unwrap_or(&[]).to_vec();
-                for e in elems {
-                    self.stamp_site_ids(e, seen);
+        let mut stack = vec![node];
+        while let Some(mut cur) = stack.pop() {
+            loop {
+                if !seen.insert(cur) {
+                    break;
+                }
+                match self.arena.slot(cur).payload {
+                    ValuePayload::Pair { car, cdr } => {
+                        let id = self.site_counter;
+                        self.site_counter += 1;
+                        self.arena.set_site_id(cur, id);
+                        self.site_ids.insert(cur, id);
+                        stack.push(car);
+                        cur = cdr;
+                    }
+                    ValuePayload::Vector { .. }
+                        if (self.arena.flags(cur) & ValueFlags::EVAL_ELEMENTS) != 0 =>
+                    {
+                        let id = self.site_counter;
+                        self.site_counter += 1;
+                        self.arena.set_site_id(cur, id);
+                        self.site_ids.insert(cur, id);
+                        let elems = self.arena.as_vector(cur).unwrap_or(&[]).to_vec();
+                        stack.extend(elems.into_iter().rev());
+                        break;
+                    }
+                    ValuePayload::Dict { .. }
+                        if (self.arena.flags(cur) & ValueFlags::DICT_LITERAL) != 0 =>
+                    {
+                        let id = self.site_counter;
+                        self.site_counter += 1;
+                        self.arena.set_site_id(cur, id);
+                        self.site_ids.insert(cur, id);
+                        let entries = self.arena.as_dict(cur).unwrap_or(&[]).to_vec();
+                        for (k, v) in entries.into_iter().rev() {
+                            stack.push(v);
+                            stack.push(k);
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            ValuePayload::Dict { .. }
-                if (self.arena.flags(node) & ValueFlags::DICT_LITERAL) != 0 =>
-            {
-                let id = self.site_counter;
-                self.site_counter += 1;
-                self.arena.set_site_id(node, id);
-                self.site_ids.insert(node, id);
-                let entries = self.arena.as_dict(node).unwrap_or(&[]).to_vec();
-                for (k, v) in entries {
-                    self.stamp_site_ids(k, seen);
-                    self.stamp_site_ids(v, seen);
-                }
-            }
-            _ => {}
         }
     }
 }

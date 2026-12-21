@@ -739,7 +739,7 @@ impl ValueArena {
                 let s = c.encode_utf8(&mut buf);
                 out.push_str(&arrival_syntax::format_char_literal(s));
             }
-            ValuePayload::Symbol(s) => out.push_str(self.symbol_name(s)),
+            ValuePayload::Symbol(s) => out.push_str(&arrival_syntax::format_bar_symbol(self.symbol_name(s))),
             ValuePayload::Keyword(s) => {
                 out.push(':');
                 out.push_str(self.symbol_name(s));

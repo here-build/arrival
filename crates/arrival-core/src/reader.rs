@@ -9,9 +9,12 @@ use crate::numbers::{SchemeNumber, looks_like_number, parse_scheme_number};
 use crate::value::{ValueFlags, ValueId};
 use arrival_syntax::{
     DecodeResult, Dialect, LexOptions, Span, Token, TokenFlags, TokenKind,
-    decode_composed_symbol, decode_hex_scalar, decode_scheme_string, lex_scheme,
+    decode_composed_symbol, decode_composed_symbol_segments, decode_hex_scalar,
+    decode_scheme_string, lex_scheme,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const MAX_NESTING_DEPTH: usize = 2000;
 
 /// Configuration options for [`read_program_with_options`].
 #[derive(Debug, Clone, Default)]
@@ -70,11 +73,7 @@ pub fn read_program_with_options(
         arena,
     };
 
-    let mut forms = Vec::new();
-    while !reader.is_eof() {
-        forms.push(reader.read_datum()?);
-    }
-    Ok(forms)
+    reader.read_all()
 }
 
 /// Read exactly one datum from `source` into `arena`.
@@ -96,6 +95,47 @@ struct Reader<'a> {
     arena: &'a mut ValueArena,
 }
 
+enum ReadFrame {
+    DatumComment,
+    List {
+        open_span: Span,
+        items: Vec<ValueId>,
+    },
+    ListDotTail {
+        open_span: Span,
+        items: Vec<ValueId>,
+    },
+    ListAfterDot {
+        open_span: Span,
+        items: Vec<ValueId>,
+        tail: ValueId,
+    },
+    Vector {
+        open_span: Span,
+        closing: TokenKind,
+        flags: u16,
+        elems: Vec<ValueId>,
+        sep_consumed: bool,
+    },
+    Bytevector {
+        open_span: Span,
+        bytes: Vec<u8>,
+    },
+    Dict {
+        open_span: Span,
+        forms: Vec<ValueId>,
+        sep_consumed: bool,
+        colon_consumed: bool,
+    },
+    Shorthand {
+        head_name: &'static str,
+        op_span: Span,
+    },
+    DatumLabel {
+        placeholder: ValueId,
+    },
+}
+
 impl<'a> Reader<'a> {
     fn is_eof(&self) -> bool {
         self.pos >= self.tokens.len()
@@ -113,250 +153,543 @@ impl<'a> Reader<'a> {
         tok
     }
 
-    fn read_datum(&mut self) -> Result<ValueId, ArrivalError> {
-        // Skip any datum comments (`#; <datum>`).
-        while let Some(tok) = self.peek() {
-            if tok.kind == TokenKind::DatumComment {
-                let comment_span = tok.span;
-                self.bump();
-                if self.is_eof() {
-                    return Err(ArrivalError::syntax("expected datum after '#;'")
-                        .with_span(comment_span));
-                }
-                let _ = self.read_datum()?;
-            } else {
-                break;
-            }
-        }
-
-        let Some(tok) = self.bump() else {
-            return Err(ArrivalError::syntax("unexpected end of input"));
-        };
-
-        match tok.kind {
-            TokenKind::Invalid => {
-                let code = tok.error_code.as_deref().unwrap_or("E-SYNTAX");
-                let msg = tok.error_message.as_deref().unwrap_or("invalid token");
-                Err(ArrivalError::syntax_with_code(code, msg).with_span(tok.span))
-            }
-            TokenKind::LParen => self.read_list(tok.span),
-            TokenKind::RParen => Err(ArrivalError::syntax("unexpected ')'").with_span(tok.span)),
-            TokenKind::RBracket => Err(ArrivalError::syntax("unexpected ']'").with_span(tok.span)),
-            TokenKind::RBrace => Err(ArrivalError::syntax("unexpected '}'").with_span(tok.span)),
-            TokenKind::Dot => {
-                Err(ArrivalError::syntax("unexpected '.' outside list").with_span(tok.span))
-            }
-            TokenKind::VectorOpen => self.read_vector(tok.span, TokenKind::RParen, ValueFlags::NONE),
-            TokenKind::LBracket => {
-                self.read_vector(tok.span, TokenKind::RBracket, ValueFlags::EVAL_ELEMENTS)
-            }
-            TokenKind::BytevectorOpen => self.read_bytevector(tok.span),
-            TokenKind::LBrace => self.read_dict(tok.span),
-            TokenKind::Quote => self.read_shorthand("quote", tok.span),
-            TokenKind::Quasiquote => self.read_shorthand("quasiquote", tok.span),
-            TokenKind::Unquote => self.read_shorthand("unquote", tok.span),
-            TokenKind::UnquoteSplicing => self.read_shorthand("unquote-splicing", tok.span),
-            TokenKind::DatumLabelDef => self.read_datum_label_def(tok),
-            TokenKind::DatumLabelRef => self.read_datum_label_ref(tok),
-            TokenKind::Bool => self.read_bool(tok),
-            TokenKind::SpecialLit => self.read_special_lit(tok),
-            TokenKind::Char => self.read_char(tok),
-            TokenKind::String => self.read_string(tok),
-            TokenKind::Keyword => self.read_keyword(tok),
-            TokenKind::Symbol => self.read_symbol_or_number(tok),
-            TokenKind::DatumComment
-            | TokenKind::Whitespace
-            | TokenKind::LineComment
-            | TokenKind::BlockComment
-            | TokenKind::Directive => unreachable!("filtered or handled above"),
-        }
-    }
-
-    fn skip_datum_comments(&mut self) -> Result<(), ArrivalError> {
-        while let Some(tok) = self.peek() {
-            if tok.kind == TokenKind::DatumComment {
-                let comment_span = tok.span;
-                self.bump();
-                if self.is_eof() {
-                    return Err(ArrivalError::syntax("expected datum after '#;'")
-                        .with_span(comment_span));
-                }
-                let _ = self.read_datum()?;
-            } else {
-                break;
-            }
+    fn check_depth(&self, frames: &[ReadFrame], span: Span) -> Result<(), ArrivalError> {
+        if frames.len() >= MAX_NESTING_DEPTH {
+            return Err(ArrivalError::syntax(format!(
+                "input nesting depth exceeded {MAX_NESTING_DEPTH}"
+            ))
+            .with_span(span));
         }
         Ok(())
     }
 
-    fn read_list(&mut self, open_span: Span) -> Result<ValueId, ArrivalError> {
-        let mut items = Vec::new();
-        let mut tail: Option<ValueId> = None;
+    fn read_all(&mut self) -> Result<Vec<ValueId>, ArrivalError> {
+        let mut forms = Vec::new();
+        let mut frames: Vec<ReadFrame> = Vec::new();
 
         loop {
-            self.skip_datum_comments()?;
-            let Some(next) = self.peek() else {
-                return Err(ArrivalError::syntax("unterminated list '('").with_span(open_span));
-            };
-            if next.kind == TokenKind::RParen {
-                let close_span = next.span;
-                self.bump();
-                let full_span: Span = [open_span[0], close_span[1]];
-                let id = if let Some(t) = tail {
-                    self.arena.alloc_improper_list(&items, t)
+            // Skip any datum comments (`#; <datum>`).
+            while let Some(tok) = self.peek() {
+                if tok.kind == TokenKind::DatumComment {
+                    let comment_span = tok.span;
+                    self.check_depth(&frames, comment_span)?;
+                    self.bump();
+                    if self.is_eof() {
+                        return Err(ArrivalError::syntax("expected datum after '#;'")
+                            .with_span(comment_span));
+                    }
+                    frames.push(ReadFrame::DatumComment);
                 } else {
-                    self.arena.alloc_list(&items)
-                };
-                if !items.is_empty() {
-                    self.arena.set_span(id, full_span);
+                    break;
                 }
-                return Ok(id);
             }
-            if next.kind == TokenKind::Dot {
-                let dot_span = next.span;
-                if items.is_empty() {
-                    return Err(ArrivalError::syntax("missing datum before '.' in list")
-                        .with_span(dot_span));
+
+            // Check if the innermost open container is closing or consuming a separator/dot.
+            let mut completed: Option<ValueId> = None;
+            let mut need_continue = false;
+            match frames.last_mut() {
+                Some(ReadFrame::List { open_span, .. }) => {
+                    let open_span = *open_span;
+                    let Some(next) = self.peek() else {
+                        return Err(ArrivalError::syntax("unterminated list '('")
+                            .with_span(open_span));
+                    };
+                    if next.kind == TokenKind::RParen {
+                        let close_span = next.span;
+                        self.bump();
+                        let Some(ReadFrame::List { open_span, items }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        let id = self.arena.alloc_list(&items);
+                        if !items.is_empty() {
+                            self.arena.set_span(id, [open_span[0], close_span[1]]);
+                        }
+                        completed = Some(id);
+                    } else if next.kind == TokenKind::Dot {
+                        let dot_span = next.span;
+                        let Some(ReadFrame::List { open_span, items }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        if items.is_empty() {
+                            return Err(ArrivalError::syntax("missing datum before '.' in list")
+                                .with_span(dot_span));
+                        }
+                        self.bump();
+                        frames.push(ReadFrame::ListDotTail { open_span, items });
+                        need_continue = true;
+                    }
                 }
-                self.bump();
-                let t = self.read_datum()?;
-                self.skip_datum_comments()?;
-                let Some(close) = self.peek() else {
-                    return Err(ArrivalError::syntax("unterminated dotted list")
-                        .with_span(open_span));
-                };
-                if close.kind != TokenKind::RParen {
-                    return Err(ArrivalError::syntax("expected ')' after dotted pair tail")
-                        .with_span(close.span));
+                Some(ReadFrame::ListAfterDot { open_span, .. }) => {
+                    let open_span = *open_span;
+                    let Some(close) = self.peek() else {
+                        return Err(ArrivalError::syntax("unterminated dotted list")
+                            .with_span(open_span));
+                    };
+                    if close.kind != TokenKind::RParen {
+                        return Err(ArrivalError::syntax("expected ')' after dotted pair tail")
+                            .with_span(close.span));
+                    }
+                    let close_span = close.span;
+                    self.bump();
+                    let Some(ReadFrame::ListAfterDot {
+                        open_span,
+                        items,
+                        tail,
+                    }) = frames.pop()
+                    else {
+                        unreachable!();
+                    };
+                    let id = self.arena.alloc_improper_list(&items, tail);
+                    if !items.is_empty() {
+                        self.arena.set_span(id, [open_span[0], close_span[1]]);
+                    }
+                    completed = Some(id);
                 }
-                tail = Some(t);
+                Some(ReadFrame::Vector {
+                    open_span,
+                    closing,
+                    flags,
+                    elems,
+                    sep_consumed,
+                }) => {
+                    let open_span = *open_span;
+                    let closing = *closing;
+                    let eval_vec = (*flags & ValueFlags::EVAL_ELEMENTS) != 0;
+                    let Some(next) = self.peek() else {
+                        return Err(ArrivalError::syntax("unterminated vector")
+                            .with_span(open_span));
+                    };
+                    if next.kind == closing {
+                        let close_span = next.span;
+                        self.bump();
+                        let Some(ReadFrame::Vector {
+                            open_span,
+                            flags,
+                            elems,
+                            ..
+                        }) = frames.pop()
+                        else {
+                            unreachable!();
+                        };
+                        let id = self.arena.alloc_vector(&elems, flags);
+                        self.arena.set_span(id, [open_span[0], close_span[1]]);
+                        completed = Some(id);
+                    } else if eval_vec
+                        && next.kind == TokenKind::Unquote
+                        && !elems.is_empty()
+                        && !*sep_consumed
+                    {
+                        self.bump();
+                        *sep_consumed = true;
+                        need_continue = true;
+                    } else {
+                        *sep_consumed = false;
+                    }
+                }
+                Some(ReadFrame::Bytevector { open_span, .. }) => {
+                    let open_span = *open_span;
+                    let Some(next) = self.peek() else {
+                        return Err(ArrivalError::syntax("unterminated bytevector '#u8('")
+                            .with_span(open_span));
+                    };
+                    if next.kind == TokenKind::RParen {
+                        let close_span = next.span;
+                        self.bump();
+                        let Some(ReadFrame::Bytevector { open_span, bytes }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        let id = self.arena.alloc_bytevector(&bytes);
+                        self.arena.set_span(id, [open_span[0], close_span[1]]);
+                        completed = Some(id);
+                    }
+                }
+                Some(ReadFrame::Dict {
+                    open_span,
+                    forms: dict_forms,
+                    sep_consumed,
+                    colon_consumed,
+                }) => {
+                    let open_span = *open_span;
+                    let Some(next) = self.peek() else {
+                        return Err(ArrivalError::syntax("unterminated dict '{'")
+                            .with_span(open_span));
+                    };
+                    if next.kind == TokenKind::RBrace {
+                        let close_span = next.span;
+                        self.bump();
+                        let Some(ReadFrame::Dict {
+                            open_span,
+                            forms: dict_forms,
+                            ..
+                        }) = frames.pop()
+                        else {
+                            unreachable!();
+                        };
+                        let id = self.finish_dict(open_span, close_span, dict_forms)?;
+                        completed = Some(id);
+                    } else if next.kind == TokenKind::Unquote
+                        && !dict_forms.is_empty()
+                        && dict_forms.len() % 2 == 0
+                        && !*sep_consumed
+                    {
+                        self.bump();
+                        *sep_consumed = true;
+                        need_continue = true;
+                    } else if dict_forms.len() % 2 == 1
+                        && !*colon_consumed
+                        && next.kind == TokenKind::Symbol
+                        && next.raw == ":"
+                    {
+                        self.bump();
+                        *colon_consumed = true;
+                        need_continue = true;
+                    } else {
+                        *sep_consumed = false;
+                        *colon_consumed = false;
+                    }
+                }
+                None => {
+                    if self.is_eof() {
+                        return Ok(forms);
+                    }
+                }
+                Some(
+                    ReadFrame::DatumComment
+                    | ReadFrame::ListDotTail { .. }
+                    | ReadFrame::Shorthand { .. }
+                    | ReadFrame::DatumLabel { .. },
+                ) => {}
+            }
+
+            if need_continue {
                 continue;
             }
-            items.push(self.read_datum()?);
+
+            if completed.is_none() {
+                let Some(tok) = self.bump() else {
+                    return Err(ArrivalError::syntax("unexpected end of input"));
+                };
+                match tok.kind {
+                    TokenKind::Invalid => {
+                        let code = tok.error_code.as_deref().unwrap_or("E-SYNTAX");
+                        let msg = tok.error_message.as_deref().unwrap_or("invalid token");
+                        return Err(ArrivalError::syntax_with_code(code, msg).with_span(tok.span));
+                    }
+                    TokenKind::LParen => {
+                        self.check_depth(&frames, tok.span)?;
+                        frames.push(ReadFrame::List {
+                            open_span: tok.span,
+                            items: Vec::new(),
+                        });
+                    }
+                    TokenKind::RParen => {
+                        return Err(ArrivalError::syntax("unexpected ')'").with_span(tok.span));
+                    }
+                    TokenKind::RBracket => {
+                        return Err(ArrivalError::syntax("unexpected ']'").with_span(tok.span));
+                    }
+                    TokenKind::RBrace => {
+                        return Err(ArrivalError::syntax("unexpected '}'").with_span(tok.span));
+                    }
+                    TokenKind::Dot => {
+                        return Err(
+                            ArrivalError::syntax("unexpected '.' outside list").with_span(tok.span)
+                        );
+                    }
+                    TokenKind::VectorOpen => {
+                        self.check_depth(&frames, tok.span)?;
+                        frames.push(ReadFrame::Vector {
+                            open_span: tok.span,
+                            closing: TokenKind::RParen,
+                            flags: ValueFlags::NONE,
+                            elems: Vec::new(),
+                            sep_consumed: false,
+                        });
+                    }
+                    TokenKind::LBracket => {
+                        self.check_depth(&frames, tok.span)?;
+                        frames.push(ReadFrame::Vector {
+                            open_span: tok.span,
+                            closing: TokenKind::RBracket,
+                            flags: ValueFlags::EVAL_ELEMENTS,
+                            elems: Vec::new(),
+                            sep_consumed: false,
+                        });
+                    }
+                    TokenKind::BytevectorOpen => {
+                        self.check_depth(&frames, tok.span)?;
+                        frames.push(ReadFrame::Bytevector {
+                            open_span: tok.span,
+                            bytes: Vec::new(),
+                        });
+                    }
+                    TokenKind::LBrace => {
+                        self.check_depth(&frames, tok.span)?;
+                        frames.push(ReadFrame::Dict {
+                            open_span: tok.span,
+                            forms: Vec::new(),
+                            sep_consumed: false,
+                            colon_consumed: false,
+                        });
+                    }
+                    TokenKind::Quote => {
+                        self.push_shorthand(&mut frames, "quote", tok.span)?;
+                    }
+                    TokenKind::Quasiquote => {
+                        self.push_shorthand(&mut frames, "quasiquote", tok.span)?;
+                    }
+                    TokenKind::Unquote => {
+                        self.push_shorthand(&mut frames, "unquote", tok.span)?;
+                    }
+                    TokenKind::UnquoteSplicing => {
+                        self.push_shorthand(&mut frames, "unquote-splicing", tok.span)?;
+                    }
+                    TokenKind::DatumLabelDef => {
+                        self.check_depth(&frames, tok.span)?;
+                        let label = parse_datum_label(&tok.raw, '#', '=')
+                            .map_err(|e| e.with_span(tok.span))?;
+                        if self.labels.contains_key(&label) {
+                            return Err(ArrivalError::syntax(format!(
+                                "duplicate datum label '#{label}='"
+                            ))
+                            .with_span(tok.span));
+                        }
+                        let placeholder = self.arena.alloc_placeholder();
+                        self.labels.insert(label, placeholder);
+                        frames.push(ReadFrame::DatumLabel { placeholder });
+                    }
+                    TokenKind::DatumLabelRef => {
+                        completed = Some(self.read_datum_label_ref(tok)?);
+                    }
+                    TokenKind::Bool => completed = Some(self.read_bool(tok)?),
+                    TokenKind::SpecialLit => match tok.raw.to_ascii_lowercase().as_str() {
+                        "#null" => completed = Some(self.arena.nil()),
+                        "#void" => completed = Some(self.arena.void()),
+                        "#attachment" => {
+                            self.push_shorthand(&mut frames, "attachment", tok.span)?;
+                        }
+                        other => {
+                            return Err(ArrivalError::syntax(format!(
+                                "unsupported special literal '{other}'"
+                            ))
+                            .with_span(tok.span));
+                        }
+                    },
+                    TokenKind::Char => completed = Some(self.read_char(tok)?),
+                    TokenKind::String => completed = Some(self.read_string(tok)?),
+                    TokenKind::Keyword => completed = Some(self.read_keyword(tok)?),
+                    TokenKind::Symbol => completed = Some(self.read_symbol_or_number(tok)?),
+                    TokenKind::DatumComment
+                    | TokenKind::Whitespace
+                    | TokenKind::LineComment
+                    | TokenKind::BlockComment
+                    | TokenKind::Directive => unreachable!("filtered or handled above"),
+                }
+            }
+
+            // Deliver any completed datum to its enclosing frame (unwinding shorthands/labels).
+            while let Some(val) = completed.take() {
+                match frames.last_mut() {
+                    None => forms.push(val),
+                    Some(ReadFrame::DatumComment) => {
+                        frames.pop();
+                    }
+                    Some(ReadFrame::List { items, .. }) => items.push(val),
+                    Some(ReadFrame::ListDotTail { .. }) => {
+                        let Some(ReadFrame::ListDotTail { open_span, items }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        frames.push(ReadFrame::ListAfterDot {
+                            open_span,
+                            items,
+                            tail: val,
+                        });
+                    }
+                    Some(ReadFrame::ListAfterDot { .. }) => unreachable!("handled before reading"),
+                    Some(ReadFrame::Vector { elems, .. }) => elems.push(val),
+                    Some(ReadFrame::Bytevector { bytes, .. }) => {
+                        bytes.push(self.validate_bytevector_elem(val)?);
+                    }
+                    Some(ReadFrame::Dict {
+                        forms: dict_forms, ..
+                    }) => dict_forms.push(val),
+                    Some(ReadFrame::Shorthand { .. }) => {
+                        let Some(ReadFrame::Shorthand { head_name, op_span }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        let head = self.arena.alloc_symbol(head_name);
+                        self.arena.set_span(head, op_span);
+                        let end = self.arena.span(val).map_or(op_span[1], |s| s[1]);
+                        let pair = self.arena.alloc_list(&[head, val]);
+                        self.arena.set_span(pair, [op_span[0], end]);
+                        completed = Some(pair);
+                    }
+                    Some(ReadFrame::DatumLabel { .. }) => {
+                        let Some(ReadFrame::DatumLabel { placeholder }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        self.arena.tie_knot(placeholder, val);
+                        completed = Some(placeholder);
+                    }
+                }
+            }
         }
     }
 
-    fn read_vector(
-        &mut self,
-        open_span: Span,
-        closing: TokenKind,
-        flags: u16,
-    ) -> Result<ValueId, ArrivalError> {
-        let mut elems = Vec::new();
-        loop {
-            self.skip_datum_comments()?;
-            let Some(next) = self.peek() else {
-                return Err(ArrivalError::syntax("unterminated vector").with_span(open_span));
-            };
-            if next.kind == closing {
-                let close_span = next.span;
-                self.bump();
-                let id = self.arena.alloc_vector(&elems, flags);
-                self.arena.set_span(id, [open_span[0], close_span[1]]);
-                return Ok(id);
-            }
-            elems.push(self.read_datum()?);
-        }
-    }
-
-    fn read_bytevector(&mut self, open_span: Span) -> Result<ValueId, ArrivalError> {
-        let mut bytes = Vec::new();
-        loop {
-            self.skip_datum_comments()?;
-            let Some(next) = self.peek() else {
-                return Err(
-                    ArrivalError::syntax("unterminated bytevector '#u8('").with_span(open_span)
-                );
-            };
-            if next.kind == TokenKind::RParen {
-                let close_span = next.span;
-                self.bump();
-                let id = self.arena.alloc_bytevector(&bytes);
-                self.arena.set_span(id, [open_span[0], close_span[1]]);
-                return Ok(id);
-            }
-            let elem_id = self.read_datum()?;
-            let elem_span = self.arena.span(elem_id);
-            let Some(exact) = self.arena.as_exact(elem_id) else {
-                let mut err = ArrivalError::syntax(
-                    "bytevector element must be an exact integer in 0..255",
-                );
-                if let Some(sp) = elem_span {
-                    err = err.with_span(sp);
-                }
-                return Err(err);
-            };
-            if !exact.is_integer() || exact.num() < 0 || exact.num() > 255 {
-                let mut err = ArrivalError::syntax(format!(
-                    "bytevector element {} out of range 0..255",
-                    exact
-                ));
-                if let Some(sp) = elem_span {
-                    err = err.with_span(sp);
-                }
-                return Err(err);
-            }
-            bytes.push(u8::try_from(exact.num()).expect("range checked 0..=255"));
-        }
-    }
-
-    fn read_dict(&mut self, open_span: Span) -> Result<ValueId, ArrivalError> {
-        let mut forms = Vec::new();
-        loop {
-            self.skip_datum_comments()?;
-            let Some(next) = self.peek() else {
-                return Err(ArrivalError::syntax("unterminated dict '{'").with_span(open_span));
-            };
-            if next.kind == TokenKind::RBrace {
-                let close_span = next.span;
-                self.bump();
-                if forms.len() % 2 != 0 {
-                    return Err(ArrivalError::syntax(
-                        "dict literal requires an even number of key/value forms",
-                    )
-                    .with_span([open_span[0], close_span[1]]));
-                }
-                let mut entries = Vec::with_capacity(forms.len() / 2);
-                let mut iter = forms.into_iter();
-                while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                    entries.push((k, v));
-                }
-                let id = self.arena.alloc_dict(&entries, ValueFlags::DICT_LITERAL);
-                self.arena.set_span(id, [open_span[0], close_span[1]]);
-                return Ok(id);
-            }
-            forms.push(self.read_datum()?);
-        }
-    }
-
-    fn read_shorthand(&mut self, head_name: &str, op_span: Span) -> Result<ValueId, ArrivalError> {
+    fn push_shorthand(
+        &self,
+        frames: &mut Vec<ReadFrame>,
+        head_name: &'static str,
+        op_span: Span,
+    ) -> Result<(), ArrivalError> {
+        self.check_depth(frames, op_span)?;
         if self.is_eof() {
             return Err(
                 ArrivalError::syntax(format!("expected datum after '{head_name}' shorthand"))
                     .with_span(op_span),
             );
         }
-        let head = self.arena.alloc_symbol(head_name);
-        self.arena.set_span(head, op_span);
-        let inner = self.read_datum()?;
-        let end = self.arena.span(inner).map_or(op_span[1], |s| s[1]);
-        let pair = self.arena.alloc_list(&[head, inner]);
-        self.arena.set_span(pair, [op_span[0], end]);
-        Ok(pair)
+        frames.push(ReadFrame::Shorthand { head_name, op_span });
+        Ok(())
     }
 
-    fn read_datum_label_def(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
-        let label = parse_datum_label(&tok.raw, '#', '=')
-            .map_err(|e| e.with_span(tok.span))?;
-        if self.labels.contains_key(&label) {
-            return Err(ArrivalError::syntax(format!("duplicate datum label '#{label}='"))
-                .with_span(tok.span));
+    fn validate_bytevector_elem(&self, elem_id: ValueId) -> Result<u8, ArrivalError> {
+        let elem_span = self.arena.span(elem_id);
+        let Some(exact) = self.arena.as_exact(elem_id) else {
+            let mut err =
+                ArrivalError::syntax("bytevector element must be an exact integer in 0..255");
+            if let Some(sp) = elem_span {
+                err = err.with_span(sp);
+            }
+            return Err(err);
+        };
+        if !exact.is_integer() || exact.num() < 0 || exact.num() > 255 {
+            let mut err = ArrivalError::syntax(format!(
+                "bytevector element {} out of range 0..255",
+                exact
+            ));
+            if let Some(sp) = elem_span {
+                err = err.with_span(sp);
+            }
+            return Err(err);
         }
-        let placeholder = self.arena.alloc_placeholder();
-        self.labels.insert(label, placeholder);
-        let target = self.read_datum()?;
-        self.arena.tie_knot(placeholder, target);
-        Ok(placeholder)
+        Ok(u8::try_from(exact.num()).expect("range checked 0..=255"))
+    }
+
+    fn finish_dict(
+        &mut self,
+        open_span: Span,
+        close_span: Span,
+        forms: Vec<ValueId>,
+    ) -> Result<ValueId, ArrivalError> {
+        let full_span = [open_span[0], close_span[1]];
+        // R6 infix-ban door: reject SRFI-105 n-expression shapes like `{a * b}`
+        // before odd-arity reporting.
+        if forms.len() >= 3
+            && forms.len() % 2 == 1
+            && !self.is_dict_key_like(forms[0])
+            && let Some(op_sym) = self.arena.as_symbol(forms[1])
+        {
+            let op = self.arena.symbol_name(op_sym);
+            return Err(ArrivalError::syntax_with_code(
+                "E-DICT-INFIX-BANNED",
+                format!(
+                    "`{{...}}` is a dict literal (not SRFI-105 curly-infix). Operator '{op}' is not valid here; write `({op} …)` in prefix Scheme, or use `arrival-sugarcoat` for infix syntax."
+                ),
+            )
+            .with_span(full_span));
+        }
+        if forms.len() % 2 != 0 {
+            return Err(ArrivalError::syntax(
+                "dict literal requires an even number of key/value forms",
+            )
+            .with_span(full_span));
+        }
+        let mut entries = Vec::with_capacity(forms.len() / 2);
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut iter = forms.into_iter();
+        while let (Some(raw_k), Some(v)) = (iter.next(), iter.next()) {
+            let (k, key_name) = self.normalize_dict_key(raw_k)?;
+            if let Some(name) = key_name
+                && !seen_keys.insert(name.clone())
+            {
+                return Err(ArrivalError::syntax_with_code(
+                    "E-DICT-DUP-KEY",
+                    format!("duplicate dict key '{name}'"),
+                )
+                .with_span(self.arena.span(raw_k).unwrap_or(full_span)));
+            }
+            entries.push((k, v));
+        }
+        let id = self.arena.alloc_dict(&entries, ValueFlags::DICT_LITERAL);
+        self.arena.set_span(id, full_span);
+        Ok(id)
+    }
+
+    fn is_unquote_form(&self, id: ValueId) -> bool {
+        let Some((car, _)) = self.arena.as_pair(id) else {
+            return false;
+        };
+        let Some(sym) = self.arena.as_symbol(car) else {
+            return false;
+        };
+        matches!(
+            self.arena.symbol_name(sym),
+            "unquote" | "unquote-splicing"
+        )
+    }
+
+    fn is_dict_key_like(&self, id: ValueId) -> bool {
+        if self.arena.as_keyword(id).is_some()
+            || self.arena.as_string(id).is_some()
+            || self.is_unquote_form(id)
+        {
+            return true;
+        }
+        if let Some(sym) = self.arena.as_symbol(id) {
+            let name = self.arena.symbol_name(sym);
+            return name.len() > 1
+                && name.ends_with(':')
+                && !name.ends_with("::")
+                && !name.starts_with(':');
+        }
+        false
+    }
+
+    fn normalize_dict_key(&mut self, id: ValueId) -> Result<(ValueId, Option<String>), ArrivalError> {
+        if let Some(kw) = self.arena.as_keyword(id) {
+            let name = self.arena.symbol_name(kw).to_owned();
+            return Ok((id, Some(name)));
+        }
+        if let Some(s) = self.arena.as_string(id) {
+            return Ok((id, Some(s.to_owned())));
+        }
+        if self.is_unquote_form(id) {
+            return Ok((id, None));
+        }
+        if let Some(sym) = self.arena.as_symbol(id) {
+            let name = self.arena.symbol_name(sym).to_owned();
+            if name.len() > 1
+                && name.ends_with(':')
+                && !name.ends_with("::")
+                && !name.starts_with(':')
+            {
+                let trimmed = name[..name.len() - 1].to_owned();
+                let kw = self.arena.alloc_keyword(&trimmed);
+                if let Some(sp) = self.arena.span(id) {
+                    self.arena.set_span(kw, sp);
+                }
+                return Ok((kw, Some(trimmed)));
+            }
+        }
+        let mut err = ArrivalError::syntax_with_code(
+            "E-DICT-BAD-KEY",
+            "dict key must be a :keyword, \"string\", or trailing colon key (name:)",
+        );
+        if let Some(sp) = self.arena.span(id) {
+            err = err.with_span(sp);
+        }
+        Err(err)
     }
 
     fn read_datum_label_ref(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
@@ -374,15 +707,6 @@ impl<'a> Reader<'a> {
         let id = self.arena.alloc_bool_fresh(val);
         self.arena.set_span(id, tok.span);
         Ok(id)
-    }
-
-    fn read_special_lit(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
-        match tok.raw.to_ascii_lowercase().as_str() {
-            "#null" => Ok(self.arena.nil()),
-            "#void" => Ok(self.arena.void()),
-            other => Err(ArrivalError::syntax(format!("unsupported special literal '{other}'"))
-                .with_span(tok.span)),
-        }
     }
 
     fn read_char(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
@@ -432,6 +756,7 @@ impl<'a> Reader<'a> {
     fn read_symbol_or_number(&mut self, tok: &Token) -> Result<ValueId, ArrivalError> {
         let has_escape =
             (tok.flags & (TokenFlags::HAS_BAR_ESCAPE | TokenFlags::HAS_BACKSLASH_ESCAPE)) != 0;
+        let case_folded = (tok.flags & TokenFlags::CASE_FOLDED) != 0;
         if !has_escape && looks_like_number(&tok.raw) {
             let num = parse_scheme_number(&tok.raw).map_err(|e| e.with_span(tok.span))?;
             let id = match num {
@@ -443,12 +768,37 @@ impl<'a> Reader<'a> {
         }
 
         let name = if has_escape {
-            match decode_composed_symbol(&tok.raw) {
-                DecodeResult::Ok { value, .. } => value,
-                DecodeResult::Err(f) => {
-                    return Err(ArrivalError::syntax_with_code(f.code, f.message).with_span(tok.span));
+            if case_folded {
+                match decode_composed_symbol_segments(&tok.raw) {
+                    arrival_syntax::decode::ComposedSymbolSegmentsResult::Ok { segments, .. } => {
+                        let mut out = String::new();
+                        for seg in segments {
+                            if seg.quoted {
+                                out.push_str(&seg.text);
+                            } else {
+                                out.push_str(&seg.text.to_lowercase());
+                            }
+                        }
+                        out
+                    }
+                    arrival_syntax::decode::ComposedSymbolSegmentsResult::Err(f) => {
+                        return Err(
+                            ArrivalError::syntax_with_code(f.code, f.message).with_span(tok.span)
+                        );
+                    }
+                }
+            } else {
+                match decode_composed_symbol(&tok.raw) {
+                    DecodeResult::Ok { value, .. } => value,
+                    DecodeResult::Err(f) => {
+                        return Err(
+                            ArrivalError::syntax_with_code(f.code, f.message).with_span(tok.span)
+                        );
+                    }
                 }
             }
+        } else if case_folded {
+            tok.raw.to_lowercase()
         } else {
             tok.raw.clone()
         };
@@ -570,5 +920,19 @@ mod tests {
         let forms = read_program(r#""😀" 42"#, &mut arena).unwrap();
         assert_eq!(arena.span(forms[0]), Some([0, 4]));
         assert_eq!(arena.span(forms[1]), Some([5, 7]));
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth_without_overflow() {
+        let mut arena = ValueArena::new();
+        let deep = format!("{}1{}", "(".repeat(10_000), ")".repeat(10_000));
+        let err = read_datum(&deep, &mut arena).unwrap_err();
+        let msg = err.message().to_lowercase();
+        assert!(msg.contains("nesting depth"), "got: {msg}");
+        assert!(!msg.contains("maximum call stack"), "got: {msg}");
+
+        let deep_quotes = format!("{}1", "'".repeat(10_000));
+        let err_q = read_datum(&deep_quotes, &mut arena).unwrap_err();
+        assert!(err_q.message().to_lowercase().contains("nesting depth"));
     }
 }

@@ -1,7 +1,8 @@
 //! R7RS §6.4 pairs and lists capability (`scheme/lists`).
 
 use crate::helpers::{
-    apply_cxr, as_exact_index, prohibited_door, require_len_i64, require_proper_list,
+    apply_cxr, as_exact_index, assert_allocatable, circular_list_error, is_circular_list,
+    prohibited_door, require_len_i64, require_proper_list,
 };
 use arrival_core::{ArrivalError, ValuePayload};
 use arrival_eval::{NativeOutcome, RustCapability};
@@ -51,15 +52,19 @@ pub fn lists_capability() -> RustCapability {
     for (name, reason) in [
         (
             "set-car!",
-            "pair mutation is prohibited in Arrival; construct a new pair with cons",
+            "set-car!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (cons / list)",
         ),
         (
             "set-cdr!",
-            "pair mutation is prohibited in Arrival; construct a new pair with cons",
+            "set-cdr!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (cons / list)",
+        ),
+        (
+            "append!",
+            "append!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (append, which builds a fresh list)",
         ),
         (
             "list-set!",
-            "list mutation is prohibited in Arrival; rebuild with map, take/drop, or cons",
+            "list-set!: every value is frozen by design — mutating a list in place would falsify the provenance lineage its spine carries; build the updated list instead (e.g. (append (take lst k) (list obj) (drop lst (+ k 1))))",
         ),
     ] {
         b = b.door(name, prohibited_door(reason));
@@ -135,6 +140,11 @@ pub fn lists_capability() -> RustCapability {
             .with_narrows(true)
             .with_ref_policy(RefPolicy::Eta),
         Arc::new(|ctx, args| {
+            if is_circular_list(ctx.arena, args[0]) {
+                return Ok(NativeOutcome::Value(
+                    ctx.merge_prov(args, ctx.arena.bool_val(false)),
+                ));
+            }
             let (_, tail) = ctx.arena.split_list(args[0]);
             let ok = matches!(ctx.arena.slot(tail).payload, ValuePayload::Nil);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
@@ -147,6 +157,7 @@ pub fn lists_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let k = as_exact_index(ctx.arena, args[0], "make-list")?;
+            assert_allocatable(k, "make-list")?;
             let fill = if args.len() == 2 {
                 args[1]
             } else {
@@ -260,6 +271,9 @@ pub fn lists_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
+            if is_circular_list(ctx.arena, args[0]) {
+                return Err(circular_list_error("list-copy"));
+            }
             let (items, tail) = ctx.arena.split_list(args[0]);
             let res = if items.is_empty() {
                 tail
@@ -278,6 +292,7 @@ pub fn lists_capability() -> RustCapability {
             Arc::new(move |ctx, args| {
                 let needle = args[0];
                 let mut cur = args[1];
+                let mut fast = Some(args[1]);
                 while let Some((car, cdr)) = ctx.arena.as_pair(cur) {
                     let matched = match mode {
                         0 => ctx.arena.eq(car, needle),
@@ -288,6 +303,14 @@ pub fn lists_capability() -> RustCapability {
                         return Ok(NativeOutcome::Value(ctx.merge_prov(args, cur)));
                     }
                     cur = cdr;
+                    fast = fast.and_then(|f| {
+                        let (_, f1) = ctx.arena.as_pair(f)?;
+                        let (_, f2) = ctx.arena.as_pair(f1)?;
+                        Some(f2)
+                    });
+                    if fast == Some(cur) {
+                        return Err(circular_list_error(name));
+                    }
                 }
                 Ok(NativeOutcome::Value(
                     ctx.merge_prov(args, ctx.arena.bool_val(false)),
@@ -304,6 +327,7 @@ pub fn lists_capability() -> RustCapability {
             Arc::new(move |ctx, args| {
                 let needle = args[0];
                 let mut cur = args[1];
+                let mut fast = Some(args[1]);
                 while let Some((car, cdr)) = ctx.arena.as_pair(cur) {
                     let Some((k, _)) = ctx.arena.as_pair(car) else {
                         return Err(ArrivalError::type_error(
@@ -321,6 +345,14 @@ pub fn lists_capability() -> RustCapability {
                         return Ok(NativeOutcome::Value(ctx.merge_prov(args, car)));
                     }
                     cur = cdr;
+                    fast = fast.and_then(|f| {
+                        let (_, f1) = ctx.arena.as_pair(f)?;
+                        let (_, f2) = ctx.arena.as_pair(f1)?;
+                        Some(f2)
+                    });
+                    if fast == Some(cur) {
+                        return Err(circular_list_error(name));
+                    }
                 }
                 Ok(NativeOutcome::Value(
                     ctx.merge_prov(args, ctx.arena.bool_val(false)),

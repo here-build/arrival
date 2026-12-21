@@ -8,6 +8,51 @@ use arrival_eval::{EvalContext, NativeOutcome};
 use arrival_semantic_model::{DoorCategory, DoorMeta};
 use std::cmp::Ordering;
 
+/// Allocation cap matching TS `op-helpers.ts` (`1 << 24`).
+/// Prevents DoS allocations on size-parameterized constructors (`make-string`,
+/// `make-vector`, `make-bytevector`, `make-list`).
+pub(crate) const ALLOCATION_LIMIT: usize = 1 << 24;
+
+pub(crate) fn assert_allocatable(len: usize, op: &str) -> Result<(), ArrivalError> {
+    if len > ALLOCATION_LIMIT {
+        return Err(ArrivalError::door_with_code(
+            "E-ALLOC-LIMIT",
+            format!("{op}: requested length {len} exceeds allocation limit {ALLOCATION_LIMIT}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Detect a cyclic pair spine using Floyd's tortoise-and-hare algorithm (O(n) time, O(1) space).
+pub(crate) fn is_circular_list(arena: &ValueArena, id: ValueId) -> bool {
+    let mut slow = id;
+    let mut fast = id;
+    loop {
+        let Some((_, f1)) = arena.as_pair(fast) else {
+            return false;
+        };
+        let Some((_, f2)) = arena.as_pair(f1) else {
+            return false;
+        };
+        let Some((_, s1)) = arena.as_pair(slow) else {
+            return false;
+        };
+        slow = s1;
+        fast = f2;
+        if slow == fast {
+            return true;
+        }
+    }
+}
+
+pub(crate) fn circular_list_error(op: &str) -> ArrivalError {
+    ArrivalError::type_error(
+        "proper list",
+        "circular list",
+        format!("{op}: circular list is not allowed"),
+    )
+}
+
 pub(crate) fn prohibited_door(reason: &str) -> DoorMeta {
     DoorMeta {
         category: DoorCategory::ProhibitedDynamics,
@@ -151,18 +196,43 @@ pub(crate) fn require_bytevector(
     })
 }
 
+pub(crate) fn carrier_phrase(arena: &ValueArena, id: ValueId) -> &'static str {
+    match arena.slot(id).payload {
+        ValuePayload::Pair { .. } => "a pair/list",
+        ValuePayload::Vector { .. } => "a vector",
+        ValuePayload::String(_) => "a string",
+        ValuePayload::Exact(_) | ValuePayload::Inexact(_) => "a number",
+        ValuePayload::Nil => "'() (empty list)",
+        ValuePayload::Lambda(_) | ValuePayload::NativeProc(_) | ValuePayload::HostProc(_) => {
+            "a procedure"
+        }
+        _ => "a foreign/membrane value",
+    }
+}
+
+pub(crate) fn require_dict_guarded<'a>(
+    arena: &'a ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<&'a [(ValueId, ValueId)], ArrivalError> {
+    arena.as_dict(id).ok_or_else(|| {
+        let carrier = carrier_phrase(arena, id);
+        ArrivalError::type_error(
+            "dict",
+            carrier,
+            format!(
+                "{op}: expected a dict (native {{…}} / (dict …) record), got {carrier} — {op} guards the dict shape so a wrong-shaped argument fails loudly instead of silently reading nil; use @ for an origin-agnostic read across dict/array/foreign values instead"
+            ),
+        )
+    })
+}
+
 pub(crate) fn require_dict(
     arena: &ValueArena,
     id: ValueId,
     op: &str,
 ) -> Result<Vec<(ValueId, ValueId)>, ArrivalError> {
-    arena.as_dict(id).map(|s| s.to_vec()).ok_or_else(|| {
-        ArrivalError::type_error(
-            "dict",
-            arena.kind(id).as_str(),
-            format!("{op}: expected dict, got {}", arena.kind(id).as_str()),
-        )
-    })
+    require_dict_guarded(arena, id, op).map(|s| s.to_vec())
 }
 
 pub(crate) fn require_proper_list(
@@ -170,6 +240,9 @@ pub(crate) fn require_proper_list(
     id: ValueId,
     op: &str,
 ) -> Result<Vec<ValueId>, ArrivalError> {
+    if is_circular_list(arena, id) {
+        return Err(circular_list_error(op));
+    }
     let (items, tail) = arena.split_list(id);
     if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
         return Err(ArrivalError::type_error(
@@ -355,7 +428,7 @@ pub(crate) fn format_int_radix(n: i64, radix: u32) -> String {
     if mag == 0 {
         return "0".to_owned();
     }
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let base = u64::from(radix);
     let mut buf = Vec::new();
     while mag > 0 {
@@ -367,6 +440,57 @@ pub(crate) fn format_int_radix(n: i64, radix: u32) -> String {
         buf.push('-');
     }
     buf.into_iter().rev().collect()
+}
+
+pub(crate) fn format_float_radix(x: f64, radix: u32) -> String {
+    if radix == 10 {
+        return format!("{x}");
+    }
+    if x.is_nan() {
+        return "+nan.0".to_owned();
+    }
+    if x.is_infinite() {
+        return if x.is_sign_negative() {
+            "-inf.0".to_owned()
+        } else {
+            "+inf.0".to_owned()
+        };
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let base = f64::from(radix);
+    let mut out = String::new();
+    if x.is_sign_negative() {
+        out.push('-');
+    }
+    let abs = x.abs();
+    let int_part = abs.trunc();
+    let mut frac = abs - int_part;
+    if int_part == 0.0 {
+        out.push('0');
+    } else {
+        let mut q = int_part;
+        let mut buf = Vec::new();
+        while q > 0.0 {
+            let rem = (q % base) as usize;
+            buf.push(DIGITS[rem] as char);
+            q = (q / base).trunc();
+        }
+        out.extend(buf.into_iter().rev());
+    }
+    if frac > 0.0 {
+        out.push('.');
+        let max_digits = if radix == 2 { 53 } else { 32 };
+        for _ in 0..max_digits {
+            if frac <= 0.0 {
+                break;
+            }
+            frac *= base;
+            let digit = frac.trunc() as usize;
+            out.push(DIGITS[digit.min(radix as usize - 1)] as char);
+            frac -= digit as f64;
+        }
+    }
+    out
 }
 
 pub(crate) fn require_len_i64(len: usize, op: &str) -> Result<i64, ArrivalError> {

@@ -3,9 +3,9 @@
 
 use crate::helpers::{
     alloc_number, as_exact_index, as_number, format_datum_display, format_datum_write,
-    require_string,
+    prohibited_door, require_char, require_string,
 };
-use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueId, ValuePayload};
+use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability};
 use arrival_semantic_model::{DoorCategory, DoorMeta};
 use std::sync::Arc;
@@ -142,12 +142,24 @@ const SRFI_1_PRELUDE: &str = r#"
                knil
                (apply kons (append (%srfi1-cars ls) (list (rec (%srfi1-cdrs ls))))))))))
 
-(define (unfold p f g seed . maybe-tail)
-  (let ((tail-gen (if (null? maybe-tail) (lambda (x) '()) (car maybe-tail))))
-    (let rec ((s seed))
-      (if (p s)
-          (tail-gen s)
-          (cons (f s) (rec (g s)))))))
+(define (unfold arg1 arg2 . rest)
+  (if (null? rest)
+      ;; 2-arg Arrival/Clojure form: (unfold step seed) where step returns (val . next) or #f
+      (let rec ((s arg2))
+        (let ((res (arg1 s)))
+          (if res
+              (cons (car res) (rec (cdr res)))
+              '())))
+      ;; 4/5-arg SRFI-1 form: (unfold p f g seed [tail-gen])
+      (let ((p arg1)
+            (f arg2)
+            (g (car rest))
+            (seed (cadr rest))
+            (tail-gen (if (null? (cddr rest)) (lambda (x) '()) (caddr rest))))
+        (let rec ((s seed))
+          (if (p s)
+              (tail-gen s)
+              (cons (f s) (rec (g s))))))))
 
 (define (map f . lists)
   (cond ((null? lists) (error "map: expected at least one list"))
@@ -205,35 +217,136 @@ const SRFI_1_PRELUDE: &str = r#"
           ((pred (car rest)) (car rest))
           (else (loop (cdr rest))))))
 
+(define (find-tail pred xs)
+  (let loop ((rest xs))
+    (cond ((null? rest) #f)
+          ((pred (car rest)) rest)
+          (else (loop (cdr rest))))))
+
+(define (%srfi1-to-list seq op)
+  (cond ((list? seq) seq)
+        ((pair? seq) seq)
+        ((vector? seq) (vector->list seq))
+        (else (error (string-append op ": value does not support " op) seq))))
+
+(define (take-while pred xs)
+  (cond ((vector? xs)
+         (list->vector (take-while pred (vector->list xs))))
+        ((or (null? xs) (pair? xs))
+         (let loop ((rest xs) (acc '()))
+           (if (and (pair? rest) (pred (car rest)))
+               (loop (cdr rest) (cons (car rest) acc))
+               (reverse acc))))
+        (else (error "take-while: value does not support take-while" xs))))
+
+(define (drop-while pred xs)
+  (cond ((vector? xs)
+         (list->vector (drop-while pred (vector->list xs))))
+        ((or (null? xs) (pair? xs))
+         (let loop ((rest xs))
+           (if (and (pair? rest) (pred (car rest)))
+               (loop (cdr rest))
+               rest)))
+        (else (error "drop-while: value does not support drop-while" xs))))
+
+(define (span pred xs)
+  (let loop ((rest xs) (acc '()))
+    (if (and (pair? rest) (pred (car rest)))
+        (loop (cdr rest) (cons (car rest) acc))
+        (list (reverse acc) rest))))
+
+(define (break pred xs)
+  (span (lambda (x) (not (pred x))) xs))
+
+(define (reduce-right f ridentity xs)
+  (if (null? xs)
+      ridentity
+      (let rec ((rest xs))
+        (if (null? (cdr rest))
+            (car rest)
+            (f (car rest) (rec (cdr rest)))))))
+
+(define (concatenate lists)
+  (apply append lists))
+
+(define (list-tabulate n init-proc)
+  (let loop ((i (- n 1)) (acc '()))
+    (if (< i 0)
+        acc
+        (loop (- i 1) (cons (init-proc i) acc)))))
+
+(define (delete x xs . maybe-eq)
+  (let ((eq-fn (if (null? maybe-eq) equal? (car maybe-eq))))
+    (remove (lambda (e) (eq-fn x e)) xs)))
+
+(define (append-reverse rev-head tail)
+  (append (reverse rev-head) tail))
+
+(define (length+ xs)
+  (cond ((null? xs) 0)
+        ((pair? xs)
+         (let loop ((slow xs) (fast xs) (n 0) (step #f))
+           (cond ((not (pair? slow)) n)
+                 ((and step (eq? slow fast)) #f)
+                 (else
+                  (let ((next-slow (cdr slow))
+                        (next-fast (if (and (pair? fast) (pair? (cdr fast)))
+                                       (cddr fast)
+                                       'not-a-pair)))
+                    (if (and (pair? next-fast) (eq? next-slow next-fast))
+                        #f
+                        (loop next-slow next-fast (+ n 1) #t)))))))
+        (else (error "length+: expected list or pair" xs))))
+
+(define (first? xs)
+  (cond ((pair? xs) (car xs))
+        ((and (vector? xs) (> (vector-length xs) 0)) (vector-ref xs 0))
+        (else #f)))
+
+(define (first-or xs default)
+  (cond ((pair? xs) (car xs))
+        ((and (vector? xs) (> (vector-length xs) 0)) (vector-ref xs 0))
+        (else default)))
+
 (define (any pred . lists)
   (cond ((null? lists) #f)
         ((null? (cdr lists))
-         (let loop ((xs (car lists)))
+         (let loop ((xs (if (vector? (car lists)) (vector->list (car lists)) (car lists))))
            (if (null? xs)
                #f
                (let ((v (pred (car xs))))
                  (if v v (loop (cdr xs)))))))
         (else
-         (let loop ((ls lists))
-           (if (%srfi1-any-null? ls)
-               #f
-               (let ((v (apply pred (%srfi1-cars ls))))
-                 (if v v (loop (%srfi1-cdrs ls)))))))))
+         (let ((norm (map (lambda (c) (if (vector? c) (vector->list c) c)) lists)))
+           (let loop ((ls norm))
+             (if (%srfi1-any-null? ls)
+                 #f
+                 (let ((v (apply pred (%srfi1-cars ls))))
+                   (if v v (loop (%srfi1-cdrs ls))))))))))
 
 (define (every pred . lists)
   (cond ((null? lists) #t)
         ((null? (cdr lists))
-         (let loop ((xs (car lists)) (last-val #t))
+         (let loop ((xs (if (vector? (car lists)) (vector->list (car lists)) (car lists))) (last-val #t))
            (if (null? xs)
                last-val
                (let ((v (pred (car xs))))
                  (if v (loop (cdr xs) v) #f)))))
         (else
-         (let loop ((ls lists) (last-val #t))
-           (if (%srfi1-any-null? ls)
-               last-val
-               (let ((v (apply pred (%srfi1-cars ls))))
-                 (if v (loop (%srfi1-cdrs ls) v) #f)))))))
+         (let ((norm (map (lambda (c) (if (vector? c) (vector->list c) c)) lists)))
+           (let loop ((ls norm) (last-val #t))
+             (if (%srfi1-any-null? ls)
+                 last-val
+                 (let ((v (apply pred (%srfi1-cars ls))))
+                   (if v (loop (%srfi1-cdrs ls) v) #f))))))))
+
+(define (some pred . lists)
+  (if (apply any (cons pred lists)) #t #f))
+
+(define any? some)
+
+(define (every? pred . lists)
+  (if (apply every (cons pred lists)) #t #f))
 
 (define (%srfi1-contains? eq-fn x xs)
   (let loop ((rest xs))
@@ -242,8 +355,11 @@ const SRFI_1_PRELUDE: &str = r#"
           (else (loop (cdr rest))))))
 
 (define (delete-duplicates xs . maybe-eq)
-  (let ((eq-fn (if (null? maybe-eq) equal? (car maybe-eq))))
-    (let loop ((rest xs) (seen '()))
+  (let ((items (cond ((vector? xs) (vector->list xs))
+                     ((or (null? xs) (pair? xs)) xs)
+                     (else (error "delete-duplicates: expected list or vector" xs))))
+        (eq-fn (if (null? maybe-eq) equal? (car maybe-eq))))
+    (let loop ((rest items) (seen '()))
       (if (null? rest)
           (reverse seen)
           (let ((h (car rest)))
@@ -267,15 +383,16 @@ const SRFI_1_PRELUDE: &str = r#"
 (define (count pred . lists)
   (cond ((null? lists) (error "count: expected at least one list"))
         ((null? (cdr lists))
-         (let loop ((xs (car lists)) (n 0))
+         (let loop ((xs (if (vector? (car lists)) (vector->list (car lists)) (car lists))) (n 0))
            (if (null? xs)
                n
                (loop (cdr xs) (if (pred (car xs)) (+ n 1) n)))))
         (else
-         (let loop ((ls lists) (n 0))
-           (if (%srfi1-any-null? ls)
-               n
-               (loop (%srfi1-cdrs ls) (if (apply pred (%srfi1-cars ls)) (+ n 1) n)))))))
+         (let ((norm (map (lambda (c) (if (vector? c) (vector->list c) c)) lists)))
+           (let loop ((ls norm) (n 0))
+             (if (%srfi1-any-null? ls)
+                 n
+                 (loop (%srfi1-cdrs ls) (if (apply pred (%srfi1-cars ls)) (+ n 1) n))))))))
 
 (define (list-index pred . lists)
   (cond ((null? lists) (error "list-index: expected at least one list"))
@@ -421,15 +538,290 @@ const SRFI_235_PRELUDE: &str = r#"
   (lambda args x))
 
 (define (complement fn)
-  (lambda args (not (apply fn args))))
+  (if (not (procedure? fn))
+      (error "complement: expected procedure" fn)
+      (lambda args (not (apply fn args)))))
 
 (define (flip fn)
   (lambda (a b . rest) (apply fn b a rest)))
 
 (define (curry fn . args)
-  (if (>= (length args) (procedure-min-arity fn))
-      (apply fn args)
-      (lambda more (apply curry fn (append args more)))))
+  (if (not (procedure? fn))
+      (error "curry: expected procedure" fn)
+      (if (>= (length args) (procedure-min-arity fn))
+          (apply fn args)
+          (lambda more (apply curry fn (append args more))))))
+"#;
+
+const SRFI_13_PRELUDE: &str = r#"
+(define (%srfi13-pred op crit)
+  (cond ((char? crit) (lambda (c) (char=? c crit)))
+        ((procedure? crit) crit)
+        (else (error (string-append op ": criterion must be a char or procedure") crit))))
+
+(define (string-index s crit)
+  (let ((pred (%srfi13-pred "string-index" crit))
+        (chars (string->list s)))
+    (let loop ((cs chars) (i 0))
+      (cond ((null? cs) #f)
+            ((pred (car cs)) i)
+            (else (loop (cdr cs) (+ i 1)))))))
+
+(define (string-count s crit)
+  (let ((pred (%srfi13-pred "string-count" crit))
+        (chars (string->list s)))
+    (let loop ((cs chars) (n 0))
+      (if (null? cs)
+          n
+          (loop (cdr cs) (if (pred (car cs)) (+ n 1) n))))))
+
+(define (string-trim s . maybe-crit)
+  (let ((pred (if (null? maybe-crit)
+                  char-whitespace?
+                  (%srfi13-pred "string-trim" (car maybe-crit)))))
+    (let loop ((cs (string->list s)))
+      (if (and (pair? cs) (pred (car cs)))
+          (loop (cdr cs))
+          (list->string cs)))))
+
+(define string-trim-left string-trim)
+
+(define (string-trim-right s . maybe-crit)
+  (let ((pred (if (null? maybe-crit)
+                  char-whitespace?
+                  (%srfi13-pred "string-trim-right" (car maybe-crit)))))
+    (let loop ((cs (reverse (string->list s))))
+      (if (and (pair? cs) (pred (car cs)))
+          (loop (cdr cs))
+          (list->string (reverse cs))))))
+
+(define (string-trim-both s . maybe-crit)
+  (let ((pred (if (null? maybe-crit)
+                  char-whitespace?
+                  (%srfi13-pred "string-trim-both" (car maybe-crit)))))
+    (string-trim-right (string-trim s pred) pred)))
+
+(define (string-tokenize s . maybe-crit)
+  (let ((pred (if (null? maybe-crit)
+                  (lambda (c) (not (char-whitespace? c)))
+                  (%srfi13-pred "string-tokenize" (car maybe-crit)))))
+    (let loop ((cs (string->list s)) (cur '()) (tokens '()))
+      (cond ((null? cs)
+             (reverse (if (null? cur)
+                          tokens
+                          (cons (list->string (reverse cur)) tokens))))
+            ((pred (car cs))
+             (loop (cdr cs) (cons (car cs) cur) tokens))
+            (else
+             (loop (cdr cs)
+                   '()
+                   (if (null? cur)
+                       tokens
+                       (cons (list->string (reverse cur)) tokens))))))))
+"#;
+
+const SRFI_43_PRELUDE: &str = r#"
+(define (vector-fold kons knil vec)
+  (if (not (vector? vec))
+      (error "vector-fold: expected vector" vec)
+      (let ((len (vector-length vec)))
+        (let loop ((i 0) (acc knil))
+          (if (= i len)
+              acc
+              (loop (+ i 1) (kons acc (vector-ref vec i))))))))
+
+(define (vector-fold-right kons knil vec)
+  (if (not (vector? vec))
+      (error "vector-fold-right: expected vector" vec)
+      (let loop ((i (- (vector-length vec) 1)) (acc knil))
+        (if (< i 0)
+            acc
+            (loop (- i 1) (kons acc (vector-ref vec i)))))))
+
+(define (vector-count pred vec)
+  (if (not (procedure? pred))
+      (error "vector-count: expected procedure" pred)
+      (let ((len (vector-length vec)))
+        (let loop ((i 0) (n 0))
+          (if (= i len)
+              n
+              (loop (+ i 1) (if (pred (vector-ref vec i)) (+ n 1) n)))))))
+
+(define (vector-index pred vec)
+  (let ((len (vector-length vec)))
+    (let loop ((i 0))
+      (cond ((= i len) #f)
+            ((pred (vector-ref vec i)) i)
+            (else (loop (+ i 1)))))))
+
+(define (vector-empty? vec)
+  (= (vector-length vec) 0))
+
+(define (vector-any pred vec)
+  (let ((len (vector-length vec)))
+    (let loop ((i 0))
+      (if (= i len)
+          #f
+          (let ((v (pred (vector-ref vec i))))
+            (if v v (loop (+ i 1))))))))
+
+(define (vector-every pred vec)
+  (let ((len (vector-length vec)))
+    (let loop ((i 0) (last #t))
+      (if (= i len)
+          last
+          (let ((v (pred (vector-ref vec i))))
+            (if v (loop (+ i 1) v) #f))))))
+
+(define (vector-binary-search vec value cmp)
+  (if (not (procedure? cmp))
+      (error "vector-binary-search: expected comparator procedure" cmp)
+      (let loop ((lo 0) (hi (- (vector-length vec) 1)))
+        (if (> lo hi)
+            #f
+            (let* ((mid (quotient (+ lo hi) 2))
+                   (diff (cmp (vector-ref vec mid) value)))
+              (cond ((= diff 0) mid)
+                    ((< diff 0) (loop (+ mid 1) hi))
+                    (else (loop lo (- mid 1)))))))))
+"#;
+
+const SRFI_128_PRELUDE: &str = r#"
+(define (make-comparator type-test equality ordering . hash)
+  (cond ((not (procedure? type-test))
+         (error "make-comparator: type-test must be a procedure" type-test))
+        ((not (procedure? equality))
+         (error "make-comparator: equality must be a procedure" equality))
+        ((and ordering (not (procedure? ordering)))
+         (error "make-comparator: ordering must be a procedure or #f" ordering))
+        (else (list 'comparator type-test equality ordering))))
+
+(define (comparator? x)
+  (and (pair? x)
+       (eq? (car x) 'comparator)
+       (pair? (cdr x))
+       (procedure? (cadr x))
+       (pair? (cddr x))
+       (procedure? (caddr x))
+       (pair? (cdddr x))
+       (or (not (cadddr x)) (procedure? (cadddr x)))
+       (null? (cddddr x))))
+
+(define (%require-comparator op c)
+  (if (comparator? c)
+      c
+      (error (string-append op ": expected comparator") c)))
+
+(define (comparator-ordered? c)
+  (if (cadddr (%require-comparator "comparator-ordered?" c)) #t #f))
+
+(define (comparator-type-test-predicate c)
+  (cadr (%require-comparator "comparator-type-test-predicate" c)))
+
+(define (comparator-equality-predicate c)
+  (caddr (%require-comparator "comparator-equality-predicate" c)))
+
+(define (comparator-ordering-predicate c)
+  (cadddr (%require-comparator "comparator-ordering-predicate" c)))
+
+(define (comparator-test-type c obj)
+  (if ((comparator-type-test-predicate c) obj) #t #f))
+
+(define (comparator-check-type c obj)
+  (if ((comparator-type-test-predicate c) obj)
+      #t
+      (error "comparator-check-type: object failed comparator type test" obj)))
+
+(define (comparator-hashable? c)
+  (%require-comparator "comparator-hashable?" c)
+  #f)
+
+(define (%srfi128-require-ordering c)
+  (let ((lt (comparator-ordering-predicate c)))
+    (if lt lt (error "comparator has no ordering predicate" c))))
+
+(define (%srfi128-chain rel a b rest)
+  (if (rel a b)
+      (if (null? rest) #t (%srfi128-chain rel b (car rest) (cdr rest)))
+      #f))
+
+(define (=? c a b . rest)
+  (%srfi128-chain (comparator-equality-predicate c) a b rest))
+
+(define (<? c a b . rest)
+  (%srfi128-chain (%srfi128-require-ordering c) a b rest))
+
+(define (>? c a b . rest)
+  (let ((lt (%srfi128-require-ordering c)))
+    (%srfi128-chain (lambda (x y) (lt y x)) a b rest)))
+
+(define (<=? c a b . rest)
+  (let ((lt (%srfi128-require-ordering c))
+        (eq (comparator-equality-predicate c)))
+    (%srfi128-chain (lambda (x y) (or (lt x y) (eq x y))) a b rest)))
+
+(define (>=? c a b . rest)
+  (let ((lt (%srfi128-require-ordering c))
+        (eq (comparator-equality-predicate c)))
+    (%srfi128-chain (lambda (x y) (or (lt y x) (eq x y))) a b rest)))
+
+(define (%srfi128-type-rank x)
+  (cond ((boolean? x) 0)
+        ((number? x) 1)
+        ((char? x) 2)
+        ((string? x) 3)
+        ((symbol? x) 4)
+        ((null? x) 5)
+        ((pair? x) 6)
+        ((vector? x) 7)
+        (else 8)))
+
+(define (%srfi128-default-equal a b)
+  (cond ((and (number? a) (number? b)) (= a b))
+        ((and (pair? a) (pair? b))
+         (and (%srfi128-default-equal (car a) (car b))
+              (%srfi128-default-equal (cdr a) (cdr b))))
+        ((and (vector? a) (vector? b))
+         (let ((len (vector-length a)))
+           (and (= len (vector-length b))
+                (let loop ((i 0))
+                  (or (= i len)
+                      (and (%srfi128-default-equal (vector-ref a i) (vector-ref b i))
+                           (loop (+ i 1))))))))
+        (else (equal? a b))))
+
+(define (%srfi128-default-less a b)
+  (let ((ra (%srfi128-type-rank a))
+        (rb (%srfi128-type-rank b)))
+    (if (not (= ra rb))
+        (< ra rb)
+        (cond ((number? a) (< a b))
+              ((char? a) (char<? a b))
+              ((string? a) (string<? a b))
+              ((symbol? a) (string<? (symbol->string a) (symbol->string b)))
+              ((boolean? a) (and (not a) b))
+              ((pair? a)
+               (cond ((%srfi128-default-less (car a) (car b)) #t)
+                     ((%srfi128-default-less (car b) (car a)) #f)
+                     (else (%srfi128-default-less (cdr a) (cdr b)))))
+              ((vector? a)
+               (let ((la (vector-length a)) (lb (vector-length b)))
+                 (if (not (= la lb))
+                     (< la lb)
+                     (let loop ((i 0))
+                       (if (= i la)
+                           #f
+                           (let ((va (vector-ref a i)) (vb (vector-ref b i)))
+                             (cond ((%srfi128-default-less va vb) #t)
+                                   ((%srfi128-default-less vb va) #f)
+                                   (else (loop (+ i 1))))))))))
+              (else #f)))))
+
+(define (make-default-comparator)
+  (make-comparator (lambda (x) #t) %srfi128-default-equal %srfi128-default-less))
+
+(define (default-comparator)
+  (make-default-comparator))
 "#;
 
 /// Static symbol names defined by SRFI preludes (for `base_roster_manifest()`).
@@ -442,14 +834,64 @@ pub(crate) const SRFI_PRELUDE_SYMBOLS: &[&str] = &[
     "partition",
     "remove",
     "find",
+    "find-tail",
+    "take-while",
+    "drop-while",
+    "span",
+    "break",
+    "reduce-right",
+    "concatenate",
+    "list-tabulate",
+    "delete",
+    "append-reverse",
+    "length+",
+    "first?",
+    "first-or",
     "any",
     "every",
+    "some",
+    "any?",
+    "every?",
     "delete-duplicates",
     "append-map",
     "count",
     "list-index",
+    // SRFI-13
+    "string-index",
+    "string-count",
+    "string-trim",
+    "string-trim-left",
+    "string-trim-right",
+    "string-trim-both",
+    "string-tokenize",
+    // SRFI-43
+    "vector-fold",
+    "vector-fold-right",
+    "vector-count",
+    "vector-index",
+    "vector-empty?",
+    "vector-any",
+    "vector-every",
+    "vector-binary-search",
     // SRFI-95
     "sort",
+    // SRFI-128
+    "make-comparator",
+    "comparator?",
+    "comparator-ordered?",
+    "comparator-type-test-predicate",
+    "comparator-equality-predicate",
+    "comparator-ordering-predicate",
+    "comparator-test-type",
+    "comparator-check-type",
+    "comparator-hashable?",
+    "=?",
+    "<?",
+    ">?",
+    "<=?",
+    ">=?",
+    "make-default-comparator",
+    "default-comparator",
     // SRFI-189
     "maybe-ref",
     "maybe-ref/default",
@@ -480,6 +922,16 @@ fn apply_nth(
     index: usize,
     name: &str,
 ) -> Result<NativeOutcome, ArrivalError> {
+    if let Some(elems) = ctx.arena.as_vector(args[0]) {
+        if let Some(&elem) = elems.get(index) {
+            return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], elem], elem)));
+        }
+        return Err(ArrivalError::type_error(
+            format!("vector of length > {index}"),
+            elems.len().to_string(),
+            format!("{name}: list too short"),
+        ));
+    }
     let mut cur = args[0];
     let mut sources = vec![args[0]];
     for _ in 0..index {
@@ -507,6 +959,19 @@ fn apply_nth(
 pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
     let mut b = RustCapability::define("scheme/srfi-1").deps(deps);
 
+    const LINEAR_UPDATE_REASON: &str = "every value is frozen by design — linear-update / mutating list ops would falsify the provenance lineage the spine carries; use the pure twin (drop the !) or rebuild with cons / append / filter / reverse / …";
+    for (name, reason) in [
+        ("take!", format!("take!: {LINEAR_UPDATE_REASON}")),
+        ("filter!", format!("filter!: {LINEAR_UPDATE_REASON}")),
+        ("reverse!", format!("reverse!: {LINEAR_UPDATE_REASON}")),
+        ("xcons", "xcons: not shipped in arrival's SRFI-1 subset — use (cons d a) directly".to_string()),
+        ("lset-union", "lset-union: list-as-set algebra is not shipped in arrival's SRFI-1 subset — use delete-duplicates and append".to_string()),
+        ("car+cdr", "car+cdr: multi-return values are omitted from arrival by design — call car and cdr directly".to_string()),
+        ("split-at", "split-at: multi-return values are omitted from arrival by design — use (list (take xs k) (drop xs k))".to_string()),
+    ] {
+        b = b.door(name, prohibited_door(&reason));
+    }
+
     for (i, name) in [
         "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
         "tenth",
@@ -528,15 +993,27 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let n = as_exact_index(ctx.arena, args[1], "take")?;
+            if let Some(elems) = ctx.arena.as_vector(args[0]) {
+                let end = n.min(elems.len());
+                let slice = elems[..end].to_vec();
+                let res = ctx.arena.alloc_vector(&slice, ValueFlags::NONE);
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+            }
+            if !matches!(
+                ctx.arena.slot(args[0]).payload,
+                ValuePayload::Nil | ValuePayload::Pair { .. }
+            ) {
+                return Err(ArrivalError::type_error(
+                    "list or vector",
+                    ctx.arena.kind(args[0]).as_str(),
+                    format!("take: value does not support take: {}", ctx.arena.kind(args[0]).as_str()),
+                ));
+            }
             let mut cur = args[0];
-            let mut out = Vec::with_capacity(n);
+            let mut out = Vec::new();
             for _ in 0..n {
                 let Some((car, cdr)) = ctx.arena.as_pair(cur) else {
-                    return Err(ArrivalError::type_error(
-                        format!("list of length >= {n}"),
-                        ctx.arena.kind(cur).as_str(),
-                        format!("take: cannot take {n} elements"),
-                    ));
+                    break;
                 };
                 out.push(car);
                 cur = cdr;
@@ -552,14 +1029,26 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let n = as_exact_index(ctx.arena, args[1], "drop")?;
+            if let Some(elems) = ctx.arena.as_vector(args[0]) {
+                let start = n.min(elems.len());
+                let slice = elems[start..].to_vec();
+                let res = ctx.arena.alloc_vector(&slice, ValueFlags::NONE);
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+            }
+            if !matches!(
+                ctx.arena.slot(args[0]).payload,
+                ValuePayload::Nil | ValuePayload::Pair { .. }
+            ) {
+                return Err(ArrivalError::type_error(
+                    "list or vector",
+                    ctx.arena.kind(args[0]).as_str(),
+                    format!("drop: value does not support drop: {}", ctx.arena.kind(args[0]).as_str()),
+                ));
+            }
             let mut cur = args[0];
             for _ in 0..n {
                 let Some((_, cdr)) = ctx.arena.as_pair(cur) else {
-                    return Err(ArrivalError::type_error(
-                        format!("list of length >= {n}"),
-                        ctx.arena.kind(cur).as_str(),
-                        format!("drop: cannot drop {n} elements"),
-                    ));
+                    break;
                 };
                 cur = cdr;
             }
@@ -587,6 +1076,27 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
             }
             let _ = cur;
             Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], car], car)))
+        }),
+    );
+
+    b = b.native_pure(
+        "last-pair",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let mut cur = args[0];
+            let Some((_, mut cdr)) = ctx.arena.as_pair(cur) else {
+                return Err(ArrivalError::type_error(
+                    "non-empty list",
+                    ctx.arena.kind(cur).as_str(),
+                    "last-pair: expected non-empty list",
+                ));
+            };
+            while let Some((_, next_cdr)) = ctx.arena.as_pair(cdr) {
+                cur = cdr;
+                cdr = next_cdr;
+            }
+            Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], cur], cur)))
         }),
     );
 
@@ -619,9 +1129,12 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
 
     b = b.native_pure(
         "zip",
-        1,
+        0,
         None,
         Arc::new(|ctx, args| {
+            if args.is_empty() {
+                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+            }
             let mut cursors: Vec<ValueId> = args.to_vec();
             let mut rows = Vec::new();
             loop {
@@ -742,14 +1255,222 @@ fn parse_fixed_point_directive(chars: &[char], pos: usize) -> Option<(usize, Opt
     }
 }
 
+/// `scheme/srfi-13` — SRFI-13 string library (immutable subset).
+pub fn srfi_13_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    let mut b = RustCapability::define("scheme/srfi-13").deps(deps);
+
+    b = b.door(
+        "string-filter",
+        prohibited_door(
+            "string-filter is not available in Arrival's SRFI-13 subset — use (list->string (filter pred (string->list s))) instead",
+        ),
+    );
+
+    b = b.native_pure(
+        "string-null?",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let ok = require_string(ctx.arena, args[0], "string-null?")?.is_empty();
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
+        }),
+    );
+
+    b = b.native_pure(
+        "string-reverse",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let rev: String = require_string(ctx.arena, args[0], "string-reverse")?
+                .chars()
+                .rev()
+                .collect();
+            let res = ctx.arena.alloc_string(rev);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    for (name, from_right, is_drop) in [
+        ("string-take", false, false),
+        ("string-drop", false, true),
+        ("string-take-right", true, false),
+        ("string-drop-right", true, true),
+    ] {
+        b = b.native_pure(
+            name,
+            2,
+            Some(2),
+            Arc::new(move |ctx, args| {
+                let s = require_string(ctx.arena, args[0], name)?;
+                let chars: Vec<char> = s.chars().collect();
+                let n = as_exact_index(ctx.arena, args[1], name)?;
+                if n > chars.len() {
+                    return Err(ArrivalError::type_error(
+                        format!("0 <= n <= {}", chars.len()),
+                        n.to_string(),
+                        format!("{name}: index {n} out of range for string of length {}", chars.len()),
+                    ));
+                }
+                let slice: String = match (from_right, is_drop) {
+                    (false, false) => chars[..n].iter().collect(),
+                    (false, true) => chars[n..].iter().collect(),
+                    (true, false) => chars[chars.len() - n..].iter().collect(),
+                    (true, true) => chars[..chars.len() - n].iter().collect(),
+                };
+                let res = ctx.arena.alloc_string(slice);
+                Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            }),
+        );
+    }
+
+    for (name, right) in [("string-pad", false), ("string-pad-right", true)] {
+        b = b.native_pure(
+            name,
+            2,
+            Some(3),
+            Arc::new(move |ctx, args| {
+                let s = require_string(ctx.arena, args[0], name)?;
+                let len = as_exact_index(ctx.arena, args[1], name).map_err(|_| {
+                    ArrivalError::type_error(
+                        "non-negative integer",
+                        ctx.arena.kind(args[1]).as_str(),
+                        format!("{name}: length must be a non-negative integer"),
+                    )
+                })?;
+                let fill = if args.len() == 3 {
+                    require_char(ctx.arena, args[2], name)?
+                } else {
+                    ' '
+                };
+                let chars: Vec<char> = s.chars().collect();
+                let out: String = if chars.len() == len {
+                    s.to_owned()
+                } else if chars.len() > len {
+                    if right {
+                        chars[..len].iter().collect()
+                    } else {
+                        chars[chars.len() - len..].iter().collect()
+                    }
+                } else {
+                    let pad_len = len - chars.len();
+                    let pad = std::iter::repeat_n(fill, pad_len);
+                    if right {
+                        chars.into_iter().chain(pad).collect()
+                    } else {
+                        pad.chain(chars).collect()
+                    }
+                };
+                let res = ctx.arena.alloc_string(out);
+                Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            }),
+        );
+    }
+
+    b = b.prelude(SRFI_13_PRELUDE);
+    b.build()
+}
+
+/// `scheme/srfi-43` — SRFI-43 vector library (immutable subset).
+pub fn srfi_43_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    RustCapability::define("scheme/srfi-43")
+        .deps(deps)
+        .prelude(SRFI_43_PRELUDE)
+        .build()
+}
+
+/// `scheme/srfi-128` — SRFI-128 comparators (no hash).
+pub fn srfi_128_capability(deps: Vec<CapabilityNode>) -> RustCapability {
+    RustCapability::define("scheme/srfi-128")
+        .deps(deps)
+        .prelude(SRFI_128_PRELUDE)
+        .build()
+}
+
+/// `scheme/srfi-stubs` — teaching doors for unshipped SRFI families.
+pub fn srfi_stubs_capability() -> RustCapability {
+    const HASH_TABLE_REASON: &str = "is not available — hash tables are not implemented; dicts are native and immutable here: build with {:key value ...} or (dict :key value ...), read with (:key d) or (@ d :key), enumerate keys with (@keys d)";
+    const RANDOM_REASON: &str = "is not available — randomness is ambient non-determinism with no construction-site lineage; pass any needed choice or seed in explicitly";
+    const CHAR_SET_REASON: &str = "is not available — char-sets are not implemented; the string library here takes a char or a one-arg predicate instead, e.g. (string-index s char-numeric?)";
+    const TIME_DATE_REASON: &str = "is not available — the date/time library is ambient and non-deterministic; pass timestamps in explicitly";
+    const SET_REASON: &str = "is not available — sets are not implemented (SRFI-113); this sandbox has no set type, only lists and dicts; use (delete-duplicates xs) and (member x xs) for lists";
+    const STRING_PORT_REASON: &str = "is not available — string ports are omitted from arrival by design (R7RS §6.13.2 / SRFI-6); operate on the string directly";
+
+    let mut b = RustCapability::define("scheme/srfi-stubs");
+    for (name, reason) in [
+        ("make-hash-table", HASH_TABLE_REASON),
+        ("hash-table?", HASH_TABLE_REASON),
+        ("hash-table-ref", HASH_TABLE_REASON),
+        ("hash-table-ref/default", HASH_TABLE_REASON),
+        ("hash-table-set!", HASH_TABLE_REASON),
+        ("hash-table-delete!", HASH_TABLE_REASON),
+        ("hash-table-update!", HASH_TABLE_REASON),
+        ("hash-table->alist", HASH_TABLE_REASON),
+        ("alist->hash-table", HASH_TABLE_REASON),
+        ("hash-table-keys", HASH_TABLE_REASON),
+        ("hash-table-values", HASH_TABLE_REASON),
+        ("hash-table-walk", HASH_TABLE_REASON),
+        ("hash-table-fold", HASH_TABLE_REASON),
+        ("hash-table-count", HASH_TABLE_REASON),
+        ("hash-table-exists?", HASH_TABLE_REASON),
+        ("hash-table-contains?", HASH_TABLE_REASON),
+        ("random-integer", RANDOM_REASON),
+        ("random-real", RANDOM_REASON),
+        ("random-source-make-integers", RANDOM_REASON),
+        ("char-set", CHAR_SET_REASON),
+        ("char-set?", CHAR_SET_REASON),
+        ("char-set-contains?", CHAR_SET_REASON),
+        ("string->char-set", CHAR_SET_REASON),
+        ("char-set:whitespace", CHAR_SET_REASON),
+        ("char-set:alphabetic", CHAR_SET_REASON),
+        ("char-set:numeric", CHAR_SET_REASON),
+        ("current-date", TIME_DATE_REASON),
+        ("current-time", TIME_DATE_REASON),
+        ("date->string", TIME_DATE_REASON),
+        ("string->date", TIME_DATE_REASON),
+        ("time-utc->date", TIME_DATE_REASON),
+        ("current-julian-day", TIME_DATE_REASON),
+        ("list->set", SET_REASON),
+        ("set-contains?", SET_REASON),
+        ("call-with-input-string", STRING_PORT_REASON),
+    ] {
+        b = b.door(name, prohibited_door(&format!("{name}: {reason}")));
+    }
+    b.build()
+}
+
+/// Format a float with JS `Number.prototype.toFixed` semantics (half-away-from-zero).
+fn format_fixed_half_up(num: f64, decimals: usize) -> String {
+    let prec = decimals.min(100);
+    if !num.is_finite() {
+        return format!("{num}");
+    }
+    let scale = 10_f64.powi(prec as i32);
+    let rounded = if scale.is_finite() {
+        let v = num * scale;
+        let r = if v >= 0.0 { (v + 0.5).floor() } else { (v - 0.5).ceil() };
+        r / scale
+    } else {
+        num
+    };
+    let s = format!("{rounded:.prec$}");
+    if s == "-0" { "0".to_owned() } else { s }
+}
+
 /// `scheme/srfi-28` — SRFI-28/48 basic string formatting (`format`).
 pub fn srfi_28_capability() -> RustCapability {
     RustCapability::define("scheme/srfi-28")
         .native_pure(
             "format",
-            1,
+            0,
             None,
             Arc::new(|ctx, args| {
+                if args.is_empty() {
+                    return Err(ArrivalError::type_error(
+                        "format string",
+                        "missing",
+                        "format: expected a format string",
+                    ));
+                }
                 let (fmt_id, fmt_args, prov_inputs): (ValueId, &[ValueId], &[ValueId]) =
                     if ctx.arena.as_string(args[0]).is_some() {
                         (args[0], &args[1..], args)
@@ -769,7 +1490,7 @@ pub fn srfi_28_capability() -> RustCapability {
                     } else {
                         return Err(ArrivalError::door_with_code(
                             "E-FORMAT-DEST",
-                            "format is string-only: pass a format string or #f as destination",
+                            "format is string-only (arrival has no IO surface): pass a format string or #f as destination",
                         ));
                     };
 
@@ -805,10 +1526,22 @@ pub fn srfi_28_capability() -> RustCapability {
                         ));
                     }
                     if let Some((consumed, width, decimals)) = parse_fixed_point_directive(&chars, i + 1) {
-                        let val = next_arg("~f")?;
-                        let num = as_number(ctx.arena, val, "format")?.to_inexact().value();
+                        let dir_text: String = std::iter::once('~')
+                            .chain(chars[i + 1..i + 1 + consumed].iter().copied())
+                            .collect();
+                        let val = next_arg(&dir_text)?;
+                        let num = as_number(ctx.arena, val, "format")
+                            .map_err(|_| {
+                                ArrivalError::type_error(
+                                    "number",
+                                    ctx.arena.kind(val).as_str(),
+                                    format!("format: {dir_text} directive expects a number"),
+                                )
+                            })?
+                            .to_inexact()
+                            .value();
                         let mut rendered = match decimals {
-                            Some(d) => format!("{num:.prec$}", prec = d.min(100)),
+                            Some(d) => format_fixed_half_up(num, d),
                             None => format!("{num}"),
                         };
                         if let Some(w) = width
@@ -835,16 +1568,24 @@ pub fn srfi_28_capability() -> RustCapability {
                         }
                         'd' | 'D' => {
                             let val = next_arg("~d")?;
-                            let n = as_number(ctx.arena, val, "format")?;
+                            let n = as_number(ctx.arena, val, "format").map_err(|_| {
+                                ArrivalError::type_error(
+                                    "number",
+                                    ctx.arena.kind(val).as_str(),
+                                    "format: ~d directive expects a number",
+                                )
+                            })?;
                             out.push_str(&n.to_string());
                         }
                         '%' => out.push('\n'),
                         '~' => out.push('~'),
                         other => {
                             return Err(ArrivalError::type_error(
-                                "~a, ~s, ~d, ~f, ~%, or ~~",
+                                "~a, ~s, ~d, ~f (~F), ~%, or ~~",
                                 format!("~{other}"),
-                                format!("format: unknown directive ~{other} in \"{fmt}\""),
+                                format!(
+                                    "format: unknown directive ~{other} in \"{fmt}\" (supported: ~a, ~s, ~d, ~F, ~%, ~~)"
+                                ),
                             ));
                         }
                     }
@@ -875,7 +1616,7 @@ pub fn srfi_95_capability(deps: Vec<CapabilityNode>) -> RustCapability {
 
 /// `scheme/srfi-151` — SRFI-151 bitwise operations (doored to match TS one-number representation).
 pub fn srfi_151_capability() -> RustCapability {
-    const BITWISE_DOOR: &str = "doored under the one-number representation (safe-integer exacts, no bigints): JS bitwise operators truncate to 32 bits — silent corruption above 2^31; here lieth the dragons. See env/srfi/srfi-151.ts and env/r7rs/numeric.ts";
+    const BITWISE_DOOR: &str = "is not available — doored under the one-number representation (safe-integer exacts, no bigints): JS bitwise operators truncate to 32 bits — silent corruption above 2^31; here lieth the dragons. See env/srfi/srfi-151.ts and env/r7rs/numeric.ts";
 
     let mut b = RustCapability::define("scheme/srfi-151");
     for name in [
@@ -885,12 +1626,17 @@ pub fn srfi_151_capability() -> RustCapability {
         "bitwise-not",
         "arithmetic-shift",
         "bit-count",
+        "&",
+        "|",
+        "~",
+        ">>",
+        "<<",
     ] {
         b = b.door(
             name,
             DoorMeta {
                 category: DoorCategory::NotImplemented,
-                reason: BITWISE_DOOR.to_string(),
+                reason: format!("{name}: {BITWISE_DOOR} (truncates to 32 bits)"),
                 owner: Some("scheme/srfi-151".to_string()),
                 needs_config: None,
             },

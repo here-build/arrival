@@ -546,6 +546,12 @@ fn body_to_expr(body: &[CoreForm], span: Span) -> CoreForm {
 enum Lowered {
     Cut(usize),
     Pure,
+    /// Pure expression wrapping one or more lowered cut sub-expressions.
+    /// `wire_expr` has each cut sub-expression replaced by a synthetic `Ref` named in `node_cuts`.
+    Residual {
+        wire_expr: CoreForm,
+        node_cuts: Vec<(String, usize)>,
+    },
 }
 
 struct GraphBuilder<'a> {
@@ -592,10 +598,13 @@ impl<'a> GraphBuilder<'a> {
             }
         }
 
-        // Remaining free lexical variables (not prelude, not base) become slot parameters.
+        // Remaining free lexical variables (not prelude, not base — unless shadowed by a local)
+        // become slot parameters.
         let body_fvs = free_vars(expr, &BTreeSet::new());
         for fv in body_fvs {
-            if self.prelude.prelude_names.contains(&fv) || self.manifest.is_base_name(&fv) {
+            if !self.locals.contains(&fv)
+                && (self.prelude.prelude_names.contains(&fv) || self.manifest.is_base_name(&fv))
+            {
                 continue;
             }
             if seen.insert(fv.clone()) {
@@ -604,7 +613,7 @@ impl<'a> GraphBuilder<'a> {
             }
         }
 
-        let fact = detect_fact_tag(expr, &params);
+        let fact = detect_fact_tag(expr, &self.locals);
         let body_src = render_core_form(expr);
         let source = format!("(lambda ({}) {body_src})", params.join(" "));
 
@@ -658,6 +667,21 @@ impl<'a> GraphBuilder<'a> {
                     );
                     Some(out_idx)
                 }
+            }
+            Lowered::Residual {
+                wire_expr,
+                node_cuts,
+            } => {
+                let out_idx = self.push_node(WireframeNode::OutPort { span });
+                self.emit_wire(
+                    WireConsumer {
+                        node: out_idx,
+                        slot: "out".to_string(),
+                    },
+                    &wire_expr,
+                    &node_cuts,
+                );
+                Some(out_idx)
             }
             Lowered::Pure => {
                 let out_idx = self.push_node(WireframeNode::OutPort { span });
@@ -1012,18 +1036,46 @@ impl<'a> GraphBuilder<'a> {
                 Lowered::Cut(idx)
             }
             PortRole::Pure => {
-                // Pure op: only cut if any argument itself reaches a port.
+                // Pure op: only cut if any argument itself reaches a port, preserving
+                // the outer pure expression as a residual wire over the cut inputs.
                 if args.iter().any(|a| self.reaches_port(a)) {
-                    let mut lowered_cuts = Vec::new();
+                    let mut node_cuts: Vec<(String, usize)> = Vec::new();
+                    let mut rewritten_args: Vec<CoreForm> = Vec::with_capacity(args.len());
                     for arg in args {
-                        if let Lowered::Cut(cut_idx) = self.lower(arg) {
-                            lowered_cuts.push(cut_idx);
+                        match self.lower(arg) {
+                            Lowered::Cut(cut_idx) => {
+                                let pname = format!("n{cut_idx}");
+                                node_cuts.push((pname.clone(), cut_idx));
+                                rewritten_args.push(CoreForm {
+                                    id: arg.id,
+                                    span: arg.span,
+                                    kind: CoreFormKind::Ref { name: pname },
+                                });
+                            }
+                            Lowered::Residual {
+                                wire_expr,
+                                node_cuts: sub_cuts,
+                            } => {
+                                node_cuts.extend(sub_cuts);
+                                rewritten_args.push(wire_expr);
+                            }
+                            Lowered::Pure => rewritten_args.push(arg.clone()),
                         }
                     }
-                    if let Some(&last_cut) = lowered_cuts.last() {
-                        Lowered::Cut(last_cut)
-                    } else {
+                    if node_cuts.is_empty() {
                         Lowered::Pure
+                    } else {
+                        Lowered::Residual {
+                            wire_expr: CoreForm {
+                                id: full.id,
+                                span: full.span,
+                                kind: CoreFormKind::App {
+                                    callee: Box::new(callee.clone()),
+                                    args: rewritten_args,
+                                },
+                            },
+                            node_cuts,
+                        }
                     }
                 } else {
                     Lowered::Pure
@@ -1039,6 +1091,10 @@ impl<'a> GraphBuilder<'a> {
         };
         match self.lower(expr) {
             Lowered::Cut(cut_idx) => self.emit_cut_wire(consumer, cut_idx, expr.span),
+            Lowered::Residual {
+                wire_expr,
+                node_cuts,
+            } => self.emit_wire(consumer, &wire_expr, &node_cuts),
             Lowered::Pure => self.emit_wire(consumer, expr, &[]),
         }
     }
@@ -1076,10 +1132,7 @@ fn projection_step(op: &str, args: &[CoreForm]) -> Option<WirePathStep> {
     }
 }
 
-fn detect_fact_tag(expr: &CoreForm, params: &[String]) -> Option<WireFact> {
-    if params.len() != 1 {
-        return None;
-    }
+fn detect_fact_tag(expr: &CoreForm, locals: &BTreeSet<String>) -> Option<WireFact> {
     let CoreFormKind::App { callee, args } = &expr.kind else {
         return None;
     };
@@ -1089,15 +1142,8 @@ fn detect_fact_tag(expr: &CoreForm, params: &[String]) -> Option<WireFact> {
     let CoreFormKind::Ref { name: op } = &callee.kind else {
         return None;
     };
-    if !FACT_LENGTH_OPS.contains(&op.as_str()) {
+    if !FACT_LENGTH_OPS.contains(&op.as_str()) || locals.contains(op.as_str()) {
         return None;
     }
-    let CoreFormKind::Ref { name: arg_name } = &args[0].kind else {
-        return None;
-    };
-    if arg_name == &params[0] {
-        Some(WireFact::length())
-    } else {
-        None
-    }
+    Some(WireFact::length())
 }

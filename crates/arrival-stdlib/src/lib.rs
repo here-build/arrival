@@ -25,8 +25,9 @@ pub use r7rs_lists::lists_capability;
 pub use r7rs_numeric::numeric_capability;
 pub use srfis::{
     SRFI_2_MACRO_PRELUDE, SRFI_26_MACRO_PRELUDE, srfi_1_capability, srfi_2_capability,
-    srfi_26_capability, srfi_28_capability, srfi_95_capability, srfi_151_capability,
-    srfi_189_capability, srfi_235_capability,
+    srfi_13_capability, srfi_26_capability, srfi_28_capability, srfi_43_capability,
+    srfi_95_capability, srfi_128_capability, srfi_151_capability, srfi_189_capability,
+    srfi_235_capability, srfi_stubs_capability,
 };
 
 use arrival_core::{ArrivalError, ExtensionRegistry, ValueArena};
@@ -82,14 +83,36 @@ pub fn base_roster() -> Vec<Arc<RustCapability>> {
         n(&exceptions),
         n(&lists),
     ]));
+    let srfi_13 = Arc::new(srfi_13_capability(vec![
+        n(&characters),
+        n(&exceptions),
+        n(&strings),
+        n(&lists),
+    ]));
     let srfi_28 = Arc::new(srfi_28_capability());
+    let srfi_43 = Arc::new(srfi_43_capability(vec![
+        n(&equality),
+        n(&numeric),
+        n(&exceptions),
+        n(&vectors),
+    ]));
     let srfi_95 = Arc::new(srfi_95_capability(vec![
         n(&equality),
         n(&numeric),
         n(&vectors),
         n(&lists),
     ]));
+    let srfi_128 = Arc::new(srfi_128_capability(vec![
+        n(&characters),
+        n(&equality),
+        n(&numeric),
+        n(&exceptions),
+        n(&strings),
+        n(&vectors),
+        n(&lists),
+    ]));
     let srfi_151 = Arc::new(srfi_151_capability());
+    let srfi_stubs = Arc::new(srfi_stubs_capability());
     let srfi_189 = Arc::new(srfi_189_capability(vec![
         n(&equality),
         n(&exceptions),
@@ -134,6 +157,10 @@ pub fn base_roster() -> Vec<Arc<RustCapability>> {
 
     // Root order = C3 precedence (highest first; `scheme/core` is the precedence floor).
     vec![
+        srfi_stubs,
+        srfi_128,
+        srfi_43,
+        srfi_13,
         srfi_28,
         srfi_151,
         srfi_95,

@@ -320,6 +320,17 @@ enum Frame {
         env: FrameId,
         tail: bool,
     },
+    WhileTest {
+        test: ValueId,
+        body: Vec<ValueId>,
+        env: FrameId,
+    },
+    WhileBody {
+        test: ValueId,
+        body: Vec<ValueId>,
+        idx: usize,
+        env: FrameId,
+    },
     Quasiquote {
         tasks: Vec<QqTask>,
         values: Vec<ValueId>,
@@ -443,6 +454,7 @@ struct WellKnownSymbols {
     when: SymbolId,
     unless: SymbolId,
     s_do: SymbolId,
+    s_while: SymbolId,
     guard: SymbolId,
     s_try: SymbolId,
     catch: SymbolId,
@@ -496,6 +508,7 @@ impl WellKnownSymbols {
         let when = arena.intern_symbol("when");
         let unless = arena.intern_symbol("unless");
         let s_do = arena.intern_symbol("do");
+        let s_while = arena.intern_symbol("while");
         let guard = arena.intern_symbol("guard");
         let s_try = arena.intern_symbol("try");
         let catch = arena.intern_symbol("catch");
@@ -544,6 +557,7 @@ impl WellKnownSymbols {
             when,
             unless,
             s_do,
+            s_while,
             guard,
             s_try,
             delay,
@@ -604,6 +618,7 @@ impl WellKnownSymbols {
             when,
             unless,
             s_do,
+            s_while,
             guard,
             s_try,
             catch,
@@ -1095,6 +1110,7 @@ impl Evaluator {
                 || hsym == self.syms.when
                 || hsym == self.syms.unless
                 || hsym == self.syms.s_do
+                || hsym == self.syms.s_while
                 || hsym == self.syms.guard
                 || hsym == self.syms.s_try
                 || hsym == self.syms.delay
@@ -1261,6 +1277,9 @@ impl Evaluator {
                     }
                     if hsym == self.syms.s_do {
                         return self.start_do(&args, env, tail);
+                    }
+                    if hsym == self.syms.s_while {
+                        return self.start_while(&args, env);
                     }
                     if hsym == self.syms.guard {
                         return self.start_guard(&args, env, tail);
@@ -1885,6 +1904,20 @@ impl Evaluator {
         }
     }
 
+    fn start_while(&mut self, args: &[ValueId], env: FrameId) -> Control {
+        if args.is_empty() {
+            return self.syntax_err("while expects (while <test> <body> ...)");
+        }
+        let test = args[0];
+        let body = args[1..].to_vec();
+        self.frames.push(Frame::WhileTest { test, body, env });
+        Control::Eval {
+            expr: test,
+            env,
+            tail: false,
+        }
+    }
+
     fn start_guard(&mut self, args: &[ValueId], env: FrameId, tail: bool) -> Control {
         if args.len() < 2 {
             return self.syntax_err("guard expects (guard (<var> <cond-clause> ...) <body> ...)");
@@ -2449,25 +2482,16 @@ impl Evaluator {
                     ))));
                 };
                 let param_count = lam.params.len();
-                if arg_slice.len() < param_count {
-                    return Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                        format!("at least {param_count} argument(s)"),
-                        format!("{} argument(s)", arg_slice.len()),
-                        format!(
-                            "arity mismatch: expected at least {param_count} argument(s), got {}",
-                            arg_slice.len()
-                        ),
-                    )));
-                }
-                if lam.rest_param.is_none() && arg_slice.len() > param_count {
-                    return Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                        format!("{param_count} argument(s)"),
-                        format!("{} argument(s)", arg_slice.len()),
-                        format!(
-                            "arity mismatch: expected {param_count} argument(s), got {}",
-                            arg_slice.len()
-                        ),
-                    )));
+                if arg_slice.len() < param_count
+                    || (lam.rest_param.is_none() && arg_slice.len() > param_count)
+                {
+                    let err = self.format_lambda_arity_error(
+                        lam.name,
+                        &lam.params,
+                        lam.rest_param,
+                        arg_slice.len(),
+                    );
+                    return Control::Raise(RaisedValue::Host(err));
                 }
 
                 // Zero-clone fast path for lambdas with <= 4 params, no rest arg, single body expr.
@@ -2634,12 +2658,128 @@ impl Evaluator {
                 }
             }
             ValuePayload::Keyword(key_sym) => self.apply_keyword(key_sym, arg_slice),
-            other => Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                "procedure or keyword",
-                other.kind().as_str(),
-                format!("cannot call value of type {}", other.kind().as_str()),
-            ))),
+            ValuePayload::String(_) => {
+                let content = self.arena.as_string(callee).unwrap_or("").to_owned();
+                Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                    "procedure or keyword",
+                    "string",
+                    format!(
+                        "\"{content}\" is a string, not a function — a quoted name is data, it is never called. \
+                         Drop the quotes and call the symbol directly: ({content} …)."
+                    ),
+                )))
+            }
+            ValuePayload::Dict { .. } => Control::Raise(RaisedValue::Host(
+                ArrivalError::type_error(
+                    "procedure or keyword",
+                    "dict",
+                    "Not callable: a dict sits in operator/call-head position, and a dict is not a function \
+                     (unlike Clojure maps) — read keys with `(:key d)` or `(@ d :key)` instead of `(d :key)`.",
+                ),
+            )),
+            ValuePayload::Vector { .. } => Control::Raise(RaisedValue::Host(
+                ArrivalError::type_error(
+                    "procedure or keyword",
+                    "vector",
+                    "Not callable: a vector sits in operator/call-head position, and a vector is not a function — \
+                     `#(...)` is an R7RS constant vector literal, not a Clojure anonymous function. Write `(lambda (x) ...)` or `(cut ...)`.",
+                ),
+            )),
+            other => {
+                let kind = other.kind().as_str();
+                Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                    "procedure or keyword",
+                    kind,
+                    format!(
+                        "Not callable: a {kind} sits in operator/call-head position, and a {kind} is not a function \
+                         — common cause: extra parentheses — ((f x)) calls f's RESULT, not f; write (f x)."
+                    ),
+                )))
+            }
         }
+    }
+
+    fn format_lambda_arity_error(
+        &self,
+        lam_name: Option<SymbolId>,
+        params: &[SymbolId],
+        rest_param: Option<SymbolId>,
+        got: usize,
+    ) -> ArrivalError {
+        let who = match lam_name {
+            Some(sym) => format!("`{}`", self.arena.symbol_name(sym)),
+            None => "this lambda".to_owned(),
+        };
+        let n = params.len();
+        let variadic = rest_param.is_some();
+        let plural = |k: usize| {
+            if k == 1 {
+                "1 argument".to_owned()
+            } else {
+                format!("{k} arguments")
+            }
+        };
+        let param_names: Vec<&str> = params
+            .iter()
+            .map(|&s| self.arena.symbol_name(s))
+            .collect();
+        let list = if variadic {
+            let rest_name = rest_param
+                .map(|s| self.arena.symbol_name(s))
+                .unwrap_or("rest");
+            if param_names.is_empty() {
+                rest_name.to_owned()
+            } else {
+                format!("({} . {rest_name})", param_names.join(" "))
+            }
+        } else {
+            format!("({})", param_names.join(" "))
+        };
+        let takes = format!(
+            "{who} takes {} {} {list}, got {got}",
+            if variadic { "at least" } else { "exactly" },
+            plural(n),
+        );
+        let with_rest = |ps: &[&str]| {
+            if ps.is_empty() {
+                "rest".to_owned()
+            } else {
+                format!("({} . rest)", ps.join(" "))
+            }
+        };
+        let message = if got < n {
+            let supply = param_names[got..]
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if variadic {
+                format!("{takes} — supply {supply}")
+            } else {
+                format!(
+                    "{takes} — supply {supply}, or accept optional args with `{}`",
+                    with_rest(&param_names[..got])
+                )
+            }
+        } else {
+            format!(
+                "{takes} — drop the extras or accept them with `{}`",
+                with_rest(&param_names)
+            )
+        };
+        let expected = if variadic {
+            format!("at least {}", plural(n))
+        } else {
+            plural(n)
+        };
+        ArrivalError::type_error(expected, plural(got), message)
+    }
+
+    fn is_procedure(&self, val: ValueId) -> bool {
+        matches!(
+            self.arena.slot(val).payload,
+            ValuePayload::Lambda(_) | ValuePayload::NativeProc(_) | ValuePayload::HostProc(_)
+        )
     }
 
     fn apply_keyword(&mut self, key_sym: SymbolId, args: &[ValueId]) -> Control {
@@ -2834,6 +2974,26 @@ impl Evaluator {
         if name == self.syms.with_exception_handler {
             let handler = args[0];
             let thunk = args[1];
+            if !self.is_procedure(handler) {
+                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                    "procedure",
+                    self.arena.kind(handler).as_str(),
+                    format!(
+                        "with-exception-handler: handler must be a procedure, got {}",
+                        self.arena.kind(handler).as_str()
+                    ),
+                ))));
+            }
+            if !self.is_procedure(thunk) {
+                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                    "procedure",
+                    self.arena.kind(thunk).as_str(),
+                    format!(
+                        "with-exception-handler: thunk must be a procedure, got {}",
+                        self.arena.kind(thunk).as_str()
+                    ),
+                ))));
+            }
             let prev = Arc::clone(&self.handlers);
             let mut next = (*prev).clone();
             next.push(handler);
@@ -3536,7 +3696,32 @@ impl Evaluator {
                         true
                     } else {
                         let (datums, _) = self.arena.split_list(c_items[0]);
-                        datums.iter().any(|&d| self.arena.eqv(val, d))
+                        let mut hit = false;
+                        for &d in &datums {
+                            match self.arena.slot(d).payload {
+                                ValuePayload::Dict { .. } => {
+                                    return self.syntax_err(
+                                        "`case` compares with eqv?, which never matches a dict literal — \
+                                         use `(cond ((equal? x …) …))` or destructure with `:key`",
+                                    );
+                                }
+                                ValuePayload::String(_)
+                                | ValuePayload::Pair { .. }
+                                | ValuePayload::Vector { .. }
+                                | ValuePayload::Bytevector { .. } => {
+                                    return self.syntax_err(
+                                        "`case` compares with eqv?, which never matches a string/list literal — \
+                                         use `(cond ((string=? s \"foo\") …))` or `(member s '(…))`",
+                                    );
+                                }
+                                _ => {}
+                            }
+                            if self.arena.eqv(val, d) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
                     };
                     if matched {
                         if c_items.len() == 3
@@ -3777,6 +3962,58 @@ impl Evaluator {
                 Control::Eval {
                     expr: test_expr,
                     env: next_env,
+                    tail: false,
+                }
+            }
+            Frame::WhileTest { test, body, env } => {
+                if !self.is_truthy(val) {
+                    return Control::Return(self.arena.void());
+                }
+                if body.is_empty() {
+                    self.frames.push(Frame::WhileTest { test, body, env });
+                    return Control::Eval {
+                        expr: test,
+                        env,
+                        tail: false,
+                    };
+                }
+                let first = body[0];
+                self.frames.push(Frame::WhileBody {
+                    test,
+                    body,
+                    idx: 0,
+                    env,
+                });
+                Control::Eval {
+                    expr: first,
+                    env,
+                    tail: false,
+                }
+            }
+            Frame::WhileBody {
+                test,
+                body,
+                idx,
+                env,
+            } => {
+                if idx + 1 < body.len() {
+                    let next = body[idx + 1];
+                    self.frames.push(Frame::WhileBody {
+                        test,
+                        body,
+                        idx: idx + 1,
+                        env,
+                    });
+                    return Control::Eval {
+                        expr: next,
+                        env,
+                        tail: false,
+                    };
+                }
+                self.frames.push(Frame::WhileTest { test, body, env });
+                Control::Eval {
+                    expr: test,
+                    env,
                     tail: false,
                 }
             }

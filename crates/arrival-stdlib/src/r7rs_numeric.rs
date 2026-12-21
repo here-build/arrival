@@ -1,7 +1,8 @@
 //! R7RS §6.2 numeric tower capability (`scheme/r7rs/numeric`).
 
 use crate::helpers::{
-    alloc_number, apply_numeric_cmp, as_exact_index, as_number, format_int_radix,
+    alloc_number, apply_numeric_cmp, as_exact_index, as_number, format_float_radix,
+    format_int_radix,
 };
 use arrival_core::{
     AExact, AInexact, ArrivalError, SchemeNumber, ValuePayload, parse_scheme_number_with_radix,
@@ -228,6 +229,59 @@ pub fn numeric_capability() -> RustCapability {
             let c = as_number(ctx.arena, args[1], "truncate-quotient")?;
             let res = alloc_number(ctx.arena, a.quotient(c)?);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "floor/",
+        2,
+        Some(2),
+        Arc::new(|ctx, args| {
+            let a = as_number(ctx.arena, args[0], "floor/")?;
+            let c = as_number(ctx.arena, args[1], "floor/")?;
+            let q = alloc_number(ctx.arena, floor_quotient(a, c)?);
+            let r = alloc_number(ctx.arena, a.modulo(c)?);
+            let pair = ctx.arena.cons(q, r);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, pair)))
+        }),
+    );
+
+    b = b.native_pure(
+        "truncate/",
+        2,
+        Some(2),
+        Arc::new(|ctx, args| {
+            let a = as_number(ctx.arena, args[0], "truncate/")?;
+            let c = as_number(ctx.arena, args[1], "truncate/")?;
+            let q = alloc_number(ctx.arena, a.quotient(c)?);
+            let r = alloc_number(ctx.arena, a.remainder(c)?);
+            let pair = ctx.arena.cons(q, r);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, pair)))
+        }),
+    );
+
+    b = b.native_pure(
+        "exact-integer-sqrt",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let n = as_exact_index(ctx.arena, args[0], "exact-integer-sqrt")? as u128;
+            let mut s = (n as f64).sqrt() as u128;
+            while (s + 1) * (s + 1) <= n {
+                s += 1;
+            }
+            while s * s > n {
+                s -= 1;
+            }
+            let r = n - s * s;
+            let s_val = ctx.alloc_exact_i64(i64::try_from(s).map_err(|_| {
+                ArrivalError::numeric_overflow("exact-integer-sqrt", "sqrt overflows i64")
+            })?)?;
+            let r_val = ctx.alloc_exact_i64(i64::try_from(r).map_err(|_| {
+                ArrivalError::numeric_overflow("exact-integer-sqrt", "remainder overflows i64")
+            })?)?;
+            let pair = ctx.arena.cons(s_val, r_val);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, pair)))
         }),
     );
 
@@ -790,15 +844,14 @@ pub fn numeric_capability() -> RustCapability {
             let n = as_number(ctx.arena, args[0], "number->string")?;
             let radix = if args.len() == 2 {
                 let r = as_exact_index(ctx.arena, args[1], "number->string")?;
-                match r {
-                    2 | 8 | 10 | 16 => u32::try_from(r).unwrap_or(10),
-                    _ => {
-                        return Err(ArrivalError::type_error(
-                            "radix 2, 8, 10, or 16",
-                            r.to_string(),
-                            format!("number->string: invalid radix {r}"),
-                        ));
-                    }
+                if (2..=36).contains(&r) {
+                    u32::try_from(r).unwrap_or(10)
+                } else {
+                    return Err(ArrivalError::type_error(
+                        "radix 2..=36",
+                        r.to_string(),
+                        format!("number->string: invalid radix {r}"),
+                    ));
                 }
             } else {
                 10
@@ -815,13 +868,7 @@ pub fn numeric_capability() -> RustCapability {
                         )
                     }
                 }
-                SchemeNumber::Inexact(_) if radix != 10 => {
-                    return Err(ArrivalError::type_error(
-                        "radix 10 for inexact number",
-                        radix.to_string(),
-                        format!("number->string: non-decimal radix {radix} requires an exact number"),
-                    ));
-                }
+                SchemeNumber::Inexact(i) if radix != 10 => format_float_radix(i.value(), radix),
                 other => other.to_string(),
             };
             let res = ctx.arena.alloc_string(s);

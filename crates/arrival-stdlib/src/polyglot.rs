@@ -79,6 +79,8 @@ pub const OVERRIDABLE_MACRO_PRELUDE: &str = r#"
 "#;
 
 const POLYGLOT_CORE_PRELUDE: &str = r#"
+(define nil '())
+
 (define (compose . fns)
   (if (null? fns)
       (lambda (x) x)
@@ -94,11 +96,7 @@ const POLYGLOT_CORE_PRELUDE: &str = r#"
 (define (pipe . fns)
   (apply compose (reverse fns)))
 
-(define (flow x . fns)
-  (let loop ((v x) (fs fns))
-    (if (null? fs)
-        v
-        (loop ((car fs) v) (cdr fs)))))
+(define flow pipe)
 
 (define (join sep xs)
   (string-join xs sep))
@@ -127,15 +125,23 @@ const CLOJURE_PRELUDE: &str = r#"
 
 (define (assoc-in m ks v)
   (cond ((null? ks) v)
-        ((null? (cdr ks)) (dict-assoc m (car ks) v))
+        ((null? (cdr ks))
+         (dict-assoc (if (null? m) (dict) m) (car ks) v))
         (else
          (let* ((k (car ks))
-                (child (dict-ref m k (dict))))
-           (dict-assoc m k (assoc-in child (cdr ks) v))))))
+                (base (if (null? m) (dict) m))
+                (child (dict-ref base k (dict))))
+           (dict-assoc base k (assoc-in (if (null? child) (dict) child) (cdr ks) v))))))
 
 (define (update-in m ks f . args)
   (let ((old (get-in m ks)))
     (assoc-in m ks (apply f (cons old args)))))
+
+(define (into to from)
+  (let ((items (if (vector? from) (vector->list from) from)))
+    (if (null? items)
+        to
+        (apply conj (cons to items)))))
 
 (define (mapv f coll)
   (list->vector (map f (if (vector? coll) (vector->list coll) coll))))
@@ -159,7 +165,24 @@ const CLOJURE_PRELUDE: &str = r#"
 (define (string-map f . strs)
   (if (null? strs)
       (error "string-map: expected at least one string")
-      (list->string (apply map (cons f (map string->list strs))))))
+      (list->string
+       (apply map
+              (cons (lambda chars
+                      (let ((res (apply f chars)))
+                        (if (char? res)
+                            res
+                            (error "string-map: procedure must return a character" res))))
+                    (map string->list strs))))))
+
+(define (string-for-each f . strs)
+  (if (null? strs)
+      (error "string-for-each: expected at least one string")
+      (let loop ((lists (map string->list strs)))
+        (if (any null? lists)
+            (void)
+            (begin
+              (apply f (map car lists))
+              (loop (map cdr lists)))))))
 
 (define (vector-map f . vecs)
   (if (null? vecs)
@@ -220,6 +243,7 @@ const SCHEMA_PRELUDE: &str = r#"
 
 pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
     // polyglot core
+    "nil",
     "compose",
     "pipe",
     "flow",
@@ -231,9 +255,11 @@ pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
     "group-by",
     "assoc-in",
     "update-in",
+    "into",
     "mapv",
     "filterv",
     "string-map",
+    "string-for-each",
     "vector-map",
     // lisp
     "mapcar",
@@ -674,17 +700,17 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         2,
         Some(3),
         Arc::new(|ctx, args| {
-            let idx = as_exact_index(ctx.arena, args[1], "nth")?;
-            let items = collection_to_vec(ctx.arena, args[0], "nth")?;
+            let idx = as_exact_index(ctx.arena, args[0], "nth")?;
+            let items = collection_to_vec(ctx.arena, args[1], "nth")?;
             if let Some(&val) = items.get(idx) {
-                Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)))
+                Ok(NativeOutcome::Value(ctx.merge_prov(&[args[1], val], val)))
             } else if args.len() == 3 {
                 Ok(NativeOutcome::Value(ctx.merge_prov(args, args[2])))
             } else {
                 Err(ArrivalError::type_error(
                     format!("index < {}", items.len()),
                     idx.to_string(),
-                    format!("nth: index {idx} out of bounds"),
+                    format!("nth: index {idx} out of range for length {}", items.len()),
                 ))
             }
         }),
