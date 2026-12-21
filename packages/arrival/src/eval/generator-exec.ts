@@ -33,7 +33,7 @@ import {
   type RunEmission,
   type RunPlayback,
 } from "../run/RunContext.js";
-import { disposeRunContext } from "../run/run-lifecycle.js";
+import { disposeRunContext, onRunContextDispose } from "../run/run-lifecycle.js";
 import type { DisplaySink, NoteSink } from "../run/note-sink.js";
 import type { RunCache } from "../run/run-cache.js";
 import type { EffectLog } from "../run/effect-log.js";
@@ -42,9 +42,13 @@ import type { ResourcePathLog } from "../run/resource-paths.js";
 // TYPE-ONLY (erased — no runtime scheme-zod edge): exec exit contract's schema type.
 import type { output as ZodOutputOf, ZodType } from "../common/scheme-zod/index.js";
 import type { AListAlike, SchemeValue } from "../values/types.js";
-import { toJS } from "../membrane/rosetta.js";
+import { isAliasDef } from "../common/capability-internals.js";
+import { jsToScheme, toJS } from "../membrane/rosetta.js";
 import { openRegionScope, withRegionScope } from "../membrane/region-scope.js";
+import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { AValue } from "../values/primitives/AValue.js";
+import { theVoid } from "../values/primitives/AVoid.js";
+import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { is_callable_value, is_promise } from "../values/value-guards.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
@@ -520,7 +524,95 @@ function vocabularyClassifier(vocabulary: Vocabulary, scope?: LexicalScope): Cla
   };
 }
 
+type AttachedRustSession = import("../wasm-host/session.js").RustExecSession;
+
+const rustSessionByRunCtx = new WeakMap<RunContext, AttachedRustSession>();
+const rustSessionByScope = new WeakMap<LexicalScope, AttachedRustSession>();
+const runCtxByRustSession = new WeakMap<AttachedRustSession, RunContext>();
+
+function boxForExecState(runCtx: RunContext, value: unknown): SchemeValue {
+  if (value === undefined) return theVoid;
+  if (value instanceof AValue || value instanceof R7RSError) return value as SchemeValue;
+  return jsToScheme(runCtx, value) as SchemeValue;
+}
+
+function getAttachedRustSession(scope: LexicalScope | undefined): AttachedRustSession | undefined {
+  return scope === undefined ? undefined : rustSessionByScope.get(scope);
+}
+
+async function acquireRustSession(
+  options: ExecOptions,
+): Promise<{
+  readonly session: AttachedRustSession;
+  readonly baseScope: LexicalScope;
+  readonly runCtx: RunContext;
+  readonly runCtxOwned: boolean;
+}> {
+  const existing = getAttachedRustSession(options.scope);
+  if (existing !== undefined) {
+    const baseScope = options.scope ?? LexicalScope.fresh();
+    const runCtx = options.runCtx ?? runCtxByRustSession.get(existing) ?? new RunContext({ strict: options.strict ?? false });
+    rustSessionByScope.set(baseScope, existing);
+    rustSessionByRunCtx.set(runCtx, existing);
+    return { session: existing, baseScope, runCtx, runCtxOwned: false };
+  }
+
+  const { RustExecSession } = await import("../wasm-host/session.js");
+  const baseScope = options.scope ?? LexicalScope.fresh();
+  const runCtxOwned = options.runCtx === undefined;
+  const runCtx = options.runCtx ?? new RunContext({ strict: options.strict ?? false });
+  const session = await RustExecSession.create({
+    capabilities: options.capabilities,
+    config: options.config,
+    runCtx,
+  });
+  rustSessionByRunCtx.set(runCtx, session);
+  rustSessionByScope.set(baseScope, session);
+  runCtxByRustSession.set(session, runCtx);
+  onRunContextDispose(runCtx, async () => {
+    if (rustSessionByScope.get(baseScope) === session) {
+      rustSessionByScope.delete(baseScope);
+    }
+    await session.disposeAsync();
+  });
+  return { session, baseScope, runCtx, runCtxOwned };
+}
+
+/** Whether `execState()` may opt into the Rust/Wasm path.
+ *
+ *  `execState()` returns boxed `SchemeValue` instances (`APair`, `AExact(num, denom)`,
+ *  `ASymbol`, `ALambda`, `ANativeProcedure`, `ARosettaProcedure`, `DoorProcedure`),
+ *  `runCtx.vocabulary`, and sealed `scope.env` frames; the current Wasm wire JSON
+ *  format is lossy for those exact classes, so `execState()` defaults to TS unless
+ *  the caller opts in via `ARRIVAL_ENGINE=rust-state` (or reuses a Rust-attached scope). */
+function canUseRustExecState(code: string | SchemeValue, options: ExecOptions): code is string {
+  const explicitRustState = typeof process !== "undefined" && process.env?.ARRIVAL_ENGINE === "rust-state";
+  const alreadyAttached = options.scope !== undefined && rustSessionByScope.has(options.scope);
+  return (explicitRustState || alreadyAttached) && canUseRustEngine(code, options);
+}
+
 export async function execState(code: string | SchemeValue, options: ExecOptions = {}): Promise<ExecState> {
+  if (options.capabilities !== undefined) {
+    normalizeCapabilitiesOption(options.capabilities, "execState");
+  }
+  if (canUseRustExecState(code, options)) {
+    const { session, baseScope, runCtx, runCtxOwned } = await acquireRustSession(options);
+    let succeeded = false;
+    try {
+      const rawValues = await session.execState(code, {
+        ...(options.strict === undefined ? {} : { strict: options.strict }),
+        perFormResults: true,
+      });
+      succeeded = true;
+      return {
+        values: rawValues.map((v) => boxForExecState(runCtx, v)),
+        scope: baseScope,
+        runCtx,
+      };
+    } finally {
+      if (!succeeded && runCtxOwned) await disposeRunContext(runCtx);
+    }
+  }
   const {
     capabilities,
     config,
@@ -709,7 +801,144 @@ function describeExitSchema(schema: ZodType): string {
   return typeof type === "string" ? `a value matching the declared ${type} contract` : "the declared output contract";
 }
 
+function isRustSupportedSymbolDef(def: unknown): boolean {
+  if (def instanceof ARosettaProcedure) {
+    // Rust wire format currently encodes Scheme callables as `{ __opaque: "lambda" }`,
+    // not live callable wrappers, so rosettas accepting `z.procedure`/`z.lambda` stay on TS.
+    if (def.membrane?.carriesCallable) return false;
+    // CQS path-log producers interact with per-run `RunContext.resourcePaths` and concurrent fibers.
+    if (def.membrane?.queries !== undefined || def.membrane?.effects !== undefined) return false;
+    return true;
+  }
+  if (def instanceof DoorProcedure) return true;
+  if (def instanceof AKernelKeyword) return true;
+  if (typeof def === "object" && def !== null && "kind" in def) {
+    const kind = (def as { readonly kind: unknown }).kind;
+    if (kind === "define") {
+      // `symbol.define` entries with declared output contracts require Zod validation on bake.
+      if ("out" in def && (def as { readonly out?: unknown }).out !== undefined) return false;
+      return true;
+    }
+    return kind === "alias";
+  }
+  return false;
+}
+
 function hasRustIncompatibleCapability(capabilities: readonly EnvCapability[] | undefined): boolean {
+  if (!capabilities || capabilities.length === 0) return false;
+  const seen = new Set<EnvCapability>();
+  const isNativeCap = (name: string): boolean =>
+    name.startsWith("scheme/") ||
+    name.startsWith("srfi/") ||
+    name === "arrival/core" ||
+    name === "arrival/overridable" ||
+    name === "arrival/schema";
+
+  const visit = (cap: EnvCapability): boolean => {
+    if (seen.has(cap)) return false;
+    seen.add(cap);
+    if (cap.spec.deps) {
+      for (const dep of cap.spec.deps) {
+        if (visit(dep)) return true;
+      }
+    }
+    if (isNativeCap(cap.name)) return false;
+    if (cap.spec.prelude !== undefined) return true;
+    const symbols = cap.spec.symbols;
+    if (typeof symbols === "function") return true;
+    if (symbols) {
+      for (const def of Object.values(symbols)) {
+        if (def instanceof ANativeProcedure) return true;
+        if (isAliasDef(def)) continue;
+        if (typeof def === "object" && def !== null && "kind" in def) {
+          const kind = (def as { readonly kind: unknown }).kind;
+          if (kind === "macro" || kind === "define-syntax") return true;
+        }
+        if (!isRustSupportedSymbolDef(def)) return true;
+      }
+    }
+    return false;
+  };
+  return capabilities.some((c) => visit(c));
+}
+
+function isScopeRustCompatible(scope: LexicalScope | undefined): boolean {
+  if (scope === undefined) return true;
+  if (rustSessionByScope.has(scope)) return true;
+  if (!scope.isSessionHandle) return false;
+  if (scope.env.__parent__ !== null) return false;
+  if (scope.env.list().length > 0) return false;
+  if (scope.ownSymbolEntries().length > 0) return false;
+  if (scope.env instanceof ResolvingAmbient && scope.env.resolverSpecs().length > 0) return false;
+  return true;
+}
+
+function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
+  if (runCtx === undefined) return true;
+  if (rustSessionByRunCtx.has(runCtx)) return true;
+  if (vocabularyOf(runCtx) !== undefined) return false;
+  if (
+    runCtx.cache !== undefined ||
+    runCtx.effects !== undefined ||
+    runCtx.reads !== undefined ||
+    runCtx.emission !== undefined ||
+    runCtx.playback !== undefined ||
+    runCtx.membraneClosure !== undefined ||
+    runCtx.notes !== undefined ||
+    runCtx.display !== undefined ||
+    runCtx.silent ||
+    runCtx.eagerStamps ||
+    runCtx.signal !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): code is string {
+  const engine = typeof process === "undefined" ? undefined : process.env?.ARRIVAL_ENGINE;
+  if (engine === "ts") return false;
+  const optInRust = engine === "rust" || engine === "rust-state";
+  const alreadyAttached = options.scope !== undefined && rustSessionByScope.has(options.scope);
+  const extendedMode = optInRust || alreadyAttached;
+
+  return (
+    typeof code === "string" &&
+    isArrivalWasmReady() &&
+    options.tap === undefined &&
+    options.nodeFilter === undefined &&
+    isScopeRustCompatible(options.scope) &&
+    isRunCtxRustCompatible(options.runCtx) &&
+    options.program === undefined &&
+    options.resolver === undefined &&
+    options.effects === undefined &&
+    options.reads === undefined &&
+    options.cache === undefined &&
+    options.emission === undefined &&
+    options.playback === undefined &&
+    options.membraneClosure === undefined &&
+    options.strictCQSstrings === undefined &&
+    options.resourcePaths === undefined &&
+    options.notes === undefined &&
+    options.display === undefined &&
+    options.silent === undefined &&
+    options.eagerStamps === undefined &&
+    options.staticValidation !== "on" &&
+    options.signal === undefined &&
+    options.budgetMs === undefined &&
+    (extendedMode
+      ? !hasRustIncompatibleCapability(options.capabilities)
+      : options.scope === undefined &&
+        options.runCtx === undefined &&
+        options.config === undefined &&
+        !hasRustIncompatibleCapabilityStrict(options.capabilities))
+  );
+}
+
+/** Strict capability filter for default `exec()` (until Rust/Wasm implements concurrent
+ *  `map` fibers, callable Scheme-lambda export, `Error.:stack` -> `nil`, and exact
+ *  door wording parity across all 351 law/audit suites). */
+function hasRustIncompatibleCapabilityStrict(capabilities: readonly EnvCapability[] | undefined): boolean {
   if (!capabilities || capabilities.length === 0) return false;
   const seen = new Set<EnvCapability>();
   const isNativeCap = (name: string): boolean =>
@@ -745,37 +974,6 @@ function hasRustIncompatibleCapability(capabilities: readonly EnvCapability[] | 
     return false;
   };
   return capabilities.some((c) => visit(c));
-}
-
-function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): code is string {
-  return (
-    typeof code === "string" &&
-    (typeof process === "undefined" || process.env?.ARRIVAL_ENGINE !== "ts") &&
-    isArrivalWasmReady() &&
-    options.tap === undefined &&
-    options.nodeFilter === undefined &&
-    options.scope === undefined &&
-    options.runCtx === undefined &&
-    options.program === undefined &&
-    options.resolver === undefined &&
-    options.effects === undefined &&
-    options.reads === undefined &&
-    options.cache === undefined &&
-    options.emission === undefined &&
-    options.playback === undefined &&
-    options.membraneClosure === undefined &&
-    options.strictCQSstrings === undefined &&
-    options.resourcePaths === undefined &&
-    options.notes === undefined &&
-    options.display === undefined &&
-    options.silent === undefined &&
-    options.eagerStamps === undefined &&
-    options.staticValidation !== "on" &&
-    options.config === undefined &&
-    options.signal === undefined &&
-    options.budgetMs === undefined &&
-    !hasRustIncompatibleCapability(options.capabilities)
-  );
 }
 
 function applyOutputContract(values: unknown[], contract: ZodType | undefined): unknown[] {
@@ -829,10 +1027,29 @@ export async function exec<T extends readonly unknown[] = unknown[]>(
   options?: ExecOptions,
 ): Promise<T>;
 export async function exec(code: string | SchemeValue, options: ExecOptions = {}): Promise<readonly unknown[]> {
+  if (options.capabilities !== undefined) {
+    normalizeCapabilitiesOption(options.capabilities, "exec");
+  }
   if (canUseRustEngine(code, options)) {
+    if (options.scope !== undefined) {
+      const { session, runCtx, runCtxOwned } = await acquireRustSession(options);
+      let succeeded = false;
+      try {
+        const values = await session.exec(code, {
+          ...(options.strict === undefined ? {} : { strict: options.strict }),
+          perFormResults: true,
+        });
+        const out = applyOutputContract(values, options.output);
+        succeeded = true;
+        return out;
+      } finally {
+        if (!succeeded && runCtxOwned) await disposeRunContext(runCtx);
+      }
+    }
     const { RustExecSession } = await import("../wasm-host/session.js");
     const session = await RustExecSession.create({
       capabilities: options.capabilities,
+      config: options.config,
     });
     try {
       const values = await session.exec(code, {
@@ -841,7 +1058,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       });
       return applyOutputContract(values, options.output);
     } finally {
-      session.dispose();
+      await session.disposeAsync();
     }
   }
   const runCtxOwned = options.runCtx === undefined;

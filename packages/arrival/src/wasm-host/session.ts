@@ -1,7 +1,23 @@
+import { z, ZodError } from "zod";
+import invariant from "tiny-invariant";
 import type { EnvCapability } from "../common/capability.js";
-import { isAliasDef } from "../common/capability-internals.js";
-import type { DefineSymbolDef } from "../common/symbols/_bake.js";
 import {
+  isAliasDef,
+  missingRequiresConfig,
+  requiresConfigNeeds,
+  requiresConfigReason,
+} from "../common/capability-internals.js";
+import * as schemeZod from "../common/scheme-zod/index.js";
+import { decodeKwargsStrict, drainDroppedKwargNotes } from "../common/kwargs-rejection.js";
+import {
+  collectKwargsObject,
+  normalizeVector,
+  type DefineSymbolDef,
+  type RosettaSymbolDef,
+} from "../common/symbols/_bake.js";
+import { formatPositionalRejection } from "../common/symbols/positional-rejection.js";
+import {
+  AliasTargetError,
   ArityMismatchError,
   ArrivalError,
   BudgetExceededError,
@@ -19,15 +35,32 @@ import {
   type SourceLocation,
   SpecialFormShapeError,
   UnboundVariableError,
+  WorldFlipError,
 } from "../errors.js";
 import { SyntaxRulesError } from "../eval/syntax-rules/error.js";
+import { RunContext } from "../run/RunContext.js";
+import { disposeRunContext } from "../run/run-lifecycle.js";
+import { applyResourcePathCqs } from "../run/resource-paths.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
+import { ABool } from "../values/primitives/ABool.js";
+import { ABytevector } from "../values/primitives/ABytevector.js";
+import { ACharacter } from "../values/primitives/ACharacter.js";
 import { DoorProcedure } from "../values/primitives/ACallable.js";
+import { ADict, type DictKey } from "../values/primitives/ADict.js";
+import { AExact } from "../values/primitives/AExact.js";
+import { AInexact } from "../values/primitives/AInexact.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
-import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
+import { nil } from "../values/primitives/ANil.js";
+import { APair } from "../values/primitives/APair.js";
+import { ARosettaProcedure, type RosettaMembrane } from "../values/primitives/ARosettaProcedure.js";
+import { AString } from "../values/primitives/AString.js";
+import { ASymbol } from "../values/primitives/ASymbol.js";
+import { AVector } from "../values/primitives/AVector.js";
+import { theVoid } from "../values/primitives/AVoid.js";
 import { AJSObject } from "../membrane/AJSObject.js";
 import { AOpaqueHandle } from "../values/primitives/AOpaqueHandle.js";
 import { AValue } from "../values/primitives/AValue.js";
+import type { SchemeValue } from "../values/types.js";
 import type { WasmEngineSession } from "../../wasm/arrival_engine_wasm.js";
 import { getArrivalWasmSync, initArrivalWasm } from "./engine-loader.js";
 import { HostSlab, isHostHandleWire } from "./host-slab.js";
@@ -119,6 +152,8 @@ export interface RustExecSessionOptions {
   readonly remoteCapabilities?: readonly RemoteCapabilitySpec[];
   readonly extensions?: readonly DefinedValueExtension<any, any, any>[];
   readonly overridableParams?: Record<string, unknown> | null;
+  readonly config?: object;
+  readonly runCtx?: RunContext;
   readonly capabilityConfigs?:
     | ReadonlyMap<EnvCapability, Record<string, unknown>>
     | Record<string, Record<string, unknown>>;
@@ -399,8 +434,14 @@ function isBaseRosterCapabilityName(name: string): boolean {
   return name.startsWith("scheme/") || name.startsWith("srfi/") || name === "arrival/core";
 }
 
-function makeStubCallCtx(configuration: Record<string, unknown>, resources: unknown): unknown {
+function makeHostCallCtx(
+  runCtx: RunContext,
+  configuration: Record<string, unknown>,
+  resources: unknown,
+): unknown {
   return {
+    runCtx,
+    invocation: { currentInvocation: undefined },
     configuration,
     resources,
   };
@@ -409,12 +450,260 @@ function makeStubCallCtx(configuration: Record<string, unknown>, resources: unkn
 function resolveCapConfig(
   cap: EnvCapability,
   configs: RustExecSessionOptions["capabilityConfigs"],
+  flatConfig: RustExecSessionOptions["config"],
 ): Record<string, unknown> {
-  if (!configs) return {};
+  let raw: Record<string, unknown>;
   if (configs instanceof Map) {
-    return configs.get(cap) ?? {};
+    raw = configs.get(cap) ?? (flatConfig as Record<string, unknown> | undefined) ?? {};
+  } else if (configs) {
+    raw =
+      (configs as Record<string, Record<string, unknown>>)[cap.name] ??
+      (flatConfig as Record<string, unknown> | undefined) ??
+      {};
+  } else {
+    raw = (flatConfig as Record<string, unknown> | undefined) ?? {};
   }
-  return (configs as Record<string, Record<string, unknown>>)[cap.name] ?? {};
+  const schema = cap.spec.configuration ? z.object(cap.spec.configuration) : z.object({});
+  return schema.parse(raw);
+}
+
+function missingConfigDoor(
+  capName: string,
+  symbolName: string,
+  missing: readonly (string | readonly string[])[],
+  doc: string | undefined,
+): DoorSpecWire {
+  const needs = requiresConfigNeeds(missing);
+  return {
+    name: symbolName,
+    category: "missing-configuration",
+    reason: requiresConfigReason(missing, doc),
+    owner: capName,
+    ...(needs[0] === undefined ? {} : { needsConfig: needs[0] }),
+  };
+}
+
+function assertNoWorldFlip(symbolName: string, value: unknown, seen?: WeakSet<object>): void {
+  if (value instanceof AValue) throw new WorldFlipError(symbolName, value.constructor.name);
+  if (value === null || typeof value !== "object") return;
+  const marked = seen ?? new WeakSet<object>();
+  if (marked.has(value)) return;
+  marked.add(value);
+  if (Array.isArray(value)) {
+    for (const element of value) assertNoWorldFlip(symbolName, element, marked);
+    return;
+  }
+  const proto = Object.getPrototypeOf(value) as object | null;
+  if (proto === Object.prototype || proto === null) {
+    for (const element of Object.values(value)) assertNoWorldFlip(symbolName, element, marked);
+  }
+}
+
+function slotSchemaAt(inSchema: unknown, index: number): unknown {
+  const def = schemeZod.defOf(inSchema);
+  if (def?.type === "tuple") {
+    const items = def.items ?? [];
+    return index < items.length ? items[index] : def.rest;
+  }
+  if (def?.type === "array") return def.element;
+  return inSchema;
+}
+
+function schemaAcceptsUndefined(schema: unknown): boolean {
+  if (!schema || typeof schema !== "object") return false;
+  const name = schemeZod.lookupName(schema);
+  if (name === "undefinedResult") return false;
+  const def = schemeZod.defOf(schema);
+  if (!def) return false;
+  if (def.type === "optional" || def.type === "default") return true;
+  if (def.type === "union" && def.options) {
+    return def.options.some((opt) => schemaAcceptsUndefined(opt));
+  }
+  return false;
+}
+
+function boxWireValue(runCtx: RunContext, value: unknown, schema: unknown, seen = new WeakSet<object>()): unknown {
+  if (value instanceof AValue || value instanceof R7RSError) return value;
+  if (typeof value === "function") return value;
+  if (value === null) return nil;
+  if (value === undefined) {
+    return schemaAcceptsUndefined(schema) ? undefined : theVoid;
+  }
+  if (typeof value === "boolean") return new ABool(value);
+  if (typeof value === "number") return Number.isSafeInteger(value) ? new AExact(value) : new AInexact(value);
+
+  const schemaName = schemeZod.lookupName(schema);
+  const def = schemeZod.defOf(schema);
+
+  if (typeof value === "string") {
+    if (schemaName === "char" && value.length === 1) return new ACharacter(value);
+    if (schemaName === "symbol" || schemaName === "foldName") return new ASymbol(value);
+    if (def?.type === "union" && def.options) {
+      for (const opt of def.options) {
+        const optName = schemeZod.lookupName(opt);
+        if (optName === "symbol" || optName === "foldName") return new ASymbol(value);
+        if (optName === "char" && value.length === 1) return new ACharacter(value);
+      }
+    }
+    return new AString(value);
+  }
+  if (value instanceof Uint8Array) return new ABytevector(value);
+  if (typeof value === "object") {
+    if (seen.has(value)) return value;
+    if (schemaName === "dynamic" || schemaName === "instance") {
+      return AOpaqueHandle.for(runCtx, value);
+    }
+    if (schemaName === "error" && value instanceof Error) {
+      return new R7RSError(value.message);
+    }
+    if (def?.innerType !== undefined) {
+      return boxWireValue(runCtx, value, def.innerType, seen);
+    }
+    if (def?.type === "union" && def.options) {
+      const proto = Object.getPrototypeOf(value) as object | null;
+      const isPlain = proto === Object.prototype || proto === null;
+      if (!isPlain && !Array.isArray(value)) {
+        if (
+          def.options.some((opt) => {
+            const n = schemeZod.lookupName(opt);
+            return n === "dynamic" || n === "instance";
+          })
+        ) {
+          return AOpaqueHandle.for(runCtx, value);
+        }
+      }
+    }
+    if (Array.isArray(value)) {
+      if (value.length === 0) {
+        if (schemaName === "nil" || schemaName === "list") return nil;
+        if (def?.type === "union" && def.options) {
+          if (def.options.some((opt) => schemeZod.lookupName(opt) === "nil")) return nil;
+        }
+      }
+      seen.add(value);
+      if (
+        schemaName === "bytevector" &&
+        value.every((x) => typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 255)
+      ) {
+        return new ABytevector(Uint8Array.from(value as number[]));
+      }
+      if (schemaName === "list") {
+        const elemSchema = schemeZod.lookupCollectionElement(schema);
+        const items = value.map((el, i) => {
+          const sub = Array.isArray(elemSchema) ? elemSchema[i] : elemSchema;
+          return boxWireValue(runCtx, el, sub, seen) as SchemeValue;
+        });
+        return APair.fromArray(runCtx, items, false);
+      }
+      if (schemaName === "cons") {
+        const pairSchemas = schemeZod.lookupCollectionElement(schema);
+        const carS = Array.isArray(pairSchemas) ? pairSchemas[0] : undefined;
+        const cdrS = Array.isArray(pairSchemas) ? pairSchemas[1] : undefined;
+        const car = boxWireValue(runCtx, value[0], carS, seen) as SchemeValue;
+        const cdr = value.length === 2 ? (boxWireValue(runCtx, value[1], cdrS, seen) as SchemeValue) : nil;
+        return new APair(car, cdr);
+      }
+      const elemSchema = def?.element ?? (def?.out ? schemeZod.defOf(def.out)?.element : undefined);
+      const items = value.map((el) => boxWireValue(runCtx, el, elemSchema, seen) as SchemeValue);
+      return new AVector(items);
+    }
+    if (isPlainObject(value)) {
+      seen.add(value);
+      if (schemaName === "box") {
+        return new AJSObject(value);
+      }
+      const outDef = def?.out ? schemeZod.defOf(def.out) : undefined;
+      const shape = outDef?.shape;
+      const valueType = outDef?.valueType;
+      const entries: [DictKey, SchemeValue][] = [];
+      for (const [k, v] of Object.entries(value)) {
+        const sub = shape?.[k] ?? valueType;
+        entries.push([new ASymbol(k), boxWireValue(runCtx, v, sub, seen) as SchemeValue]);
+      }
+      return new ADict(entries);
+    }
+    return AOpaqueHandle.for(runCtx, value);
+  }
+  return value;
+}
+
+async function invokeRosettaThroughMembrane(
+  name: string,
+  membrane: RosettaMembrane,
+  rawArgs: readonly unknown[],
+  runCtx: RunContext,
+  configuration: Record<string, unknown>,
+  resources: unknown,
+): Promise<unknown> {
+  let decodedArgs: readonly unknown[];
+  if (membrane.kwargsShape) {
+    const kwargsShape = membrane.kwargsShape;
+    const boxedArgs = rawArgs.map((arg, i) => {
+      if (i % 2 === 0) return arg;
+      const key = String(rawArgs[i - 1]).replace(/^:/, "");
+      return boxWireValue(runCtx, arg, kwargsShape[key]);
+    });
+    const decoded = decodeKwargsStrict(name, kwargsShape, collectKwargsObject(boxedArgs));
+    const dropped = drainDroppedKwargNotes(decoded);
+    if (dropped !== undefined) {
+      const sink = runCtx.notes;
+      for (const line of dropped) sink?.push(`${name}: ${line}`);
+    }
+    decodedArgs = [decoded];
+  } else {
+    const boxedArgs = rawArgs.map((arg, i) => boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i)));
+    try {
+      decodedArgs = schemeZod.decode(membrane.inSchema, boxedArgs) as readonly unknown[];
+    } catch (error) {
+      if (error instanceof ZodError) {
+        throw new Error(formatPositionalRejection(name, error, boxedArgs, membrane.inSchema));
+      }
+      throw error;
+    }
+  }
+
+    if (membrane.unwrapOpaqueHandles) {
+      decodedArgs = membrane.unwrapOpaqueHandles(decodedArgs);
+    }
+    membrane.checkDynamicSlots?.(decodedArgs);
+
+    if (membrane.queries !== undefined || membrane.effects !== undefined) {
+      applyResourcePathCqs({
+        verbName: name,
+        decodedArgs,
+        queries: membrane.queries,
+        effects: membrane.effects,
+        log: runCtx.resourcePaths,
+        strictCQSstrings: runCtx.strictCQSstrings,
+      });
+    }
+
+    const callCtx = makeHostCallCtx(runCtx, configuration, resources);
+  const result = await membrane.hostImpl.call(callCtx as never, ...decodedArgs);
+  assertNoWorldFlip(name, result);
+
+  if (membrane.voidOut) {
+    return undefined;
+  }
+  if (membrane.singleOut) {
+    if (membrane.escapeSlots[0]) {
+      return result;
+    }
+    return (schemeZod.withMarshalCtx(runCtx, () => schemeZod.encode(membrane.outSchema, [result])) as unknown[])[0];
+  }
+  invariant(Array.isArray(result), `${name}: multi-value rosetta impl must return an array`);
+  const resultVector: readonly unknown[] = result;
+  const outputSlots = membrane.outputSlots;
+  return schemeZod.withMarshalCtx(runCtx, () =>
+    membrane.escapeSlots.some(Boolean) && outputSlots
+      ? resultVector.map((v, i) => {
+          const slot = outputSlots[i];
+          return membrane.escapeSlots[i] || slot === undefined
+            ? v
+            : (schemeZod.encode(normalizeVector([slot]), [v]) as unknown[])[0];
+        })
+      : (schemeZod.encode(membrane.outSchema, resultVector) as unknown[]),
+  );
 }
 
 function isRustNativeOverridableName(name: string): boolean {
@@ -424,6 +713,7 @@ function isRustNativeOverridableName(name: string): boolean {
 function findOverridableParams(
   capabilities: readonly EnvCapability[],
   configs: RustExecSessionOptions["capabilityConfigs"],
+  flatConfig: RustExecSessionOptions["config"],
   explicitParams: RustExecSessionOptions["overridableParams"],
 ): Record<string, unknown> | null {
   if (explicitParams !== undefined && explicitParams !== null) {
@@ -445,7 +735,7 @@ function findOverridableParams(
   for (const cap of capabilities) {
     const found = find(cap);
     if (found) {
-      const cfg = resolveCapConfig(found, configs);
+      const cfg = resolveCapConfig(found, configs, flatConfig);
       const params = cfg.params;
       if (typeof params === "object" && params !== null && !Array.isArray(params)) {
         return params as Record<string, unknown>;
@@ -460,8 +750,11 @@ function compileCapabilities(
   capabilities: readonly EnvCapability[],
   remoteCapabilities: readonly RemoteCapabilitySpec[],
   configs: RustExecSessionOptions["capabilityConfigs"],
+  flatConfig: RustExecSessionOptions["config"],
   invokeRemoteHostFn: RustExecSessionOptions["invokeRemoteHostFn"],
   useNativeOverridable: boolean,
+  getRunCtx: () => RunContext,
+  getCapResources: (cap: EnvCapability, cfg: Record<string, unknown>) => unknown,
 ): {
   hostCapsWire: HostCapabilitySpecWire[];
   hostFns: Map<number, CompiledHostFn>;
@@ -489,8 +782,7 @@ function compileCapabilities(
     const fnSpecs: HostFnSpecWire[] = [];
     const doors: DoorSpecWire[] = [];
     const keywords: string[] = [];
-    const cfg = resolveCapConfig(cap, configs);
-    const callCtx = makeStubCallCtx(cfg, {});
+    const cfg = resolveCapConfig(cap, configs, flatConfig);
 
     if (cap.spec.prelude && !isBaseRosterCapabilityName(cap.name)) {
       preludes.push(cap.spec.prelude);
@@ -498,13 +790,24 @@ function compileCapabilities(
 
     const symbols = cap.spec.symbols;
     if (symbols) {
-      for (const [key, def] of Object.entries(symbols)) {
-        if (isAliasDef(def)) continue;
+      for (const [key, rawDef] of Object.entries(symbols)) {
+        let def = rawDef;
+        if (isAliasDef(rawDef)) {
+          const targetDef = symbols[rawDef.target];
+          if (targetDef === undefined) {
+            throw new AliasTargetError(cap.name, key, rawDef.target, "missing-target");
+          }
+          if (isAliasDef(targetDef)) {
+            throw new AliasTargetError(cap.name, key, rawDef.target, "chained-alias");
+          }
+          def = targetDef;
+        }
         if (def instanceof AKernelKeyword) {
           keywords.push(def.name);
           continue;
         }
         if (def instanceof DoorProcedure) {
+          if (def.door.preludeOnly) continue;
           const needs = def.door.cause?.needs?.[0]?.key;
           doors.push({
             name: key,
@@ -519,6 +822,12 @@ function compileCapabilities(
           const kind = (def as { readonly kind: unknown }).kind;
           if (kind === "define") {
             const defineDef = def as DefineSymbolDef;
+            if (defineDef.preludeOnly) continue;
+            const missing = missingRequiresConfig(defineDef.requiresConfig, cfg);
+            if (missing !== undefined) {
+              doors.push(missingConfigDoor(cap.name, key, missing, defineDef.doc));
+              continue;
+            }
             preludes.push(`(define ${key} ${defineDef.body})`);
             continue;
           }
@@ -527,6 +836,13 @@ function compileCapabilities(
           }
         }
         if (def instanceof ARosettaProcedure) {
+          const contract = def.contract as RosettaSymbolDef | undefined;
+          if (contract?.preludeOnly) continue;
+          const missing = missingRequiresConfig(contract?.requiresConfig, cfg);
+          if (missing !== undefined) {
+            doors.push(missingConfigDoor(cap.name, key, missing, contract?.doc));
+            continue;
+          }
           const hostFnId = nextHostFnId++;
           const membrane = def.membrane;
           fnSpecs.push({
@@ -542,18 +858,32 @@ function compileCapabilities(
             capName: cap.name,
             name: key,
             isRosetta: true,
-            invoke: (args) => {
+            invoke: async (args) => {
+              const maybeResources = getCapResources(cap, cfg);
+              const resources = maybeResources instanceof Promise ? await maybeResources : maybeResources;
+              const runCtx = getRunCtx();
               if (membrane) {
-                return membrane.hostImpl.apply(callCtx as never, args);
+                return invokeRosettaThroughMembrane(key, membrane, args, runCtx, cfg, resources);
               }
-              return def["arrival/tagless-final/apply"](args as never, callCtx as never);
+              return def["arrival/tagless-final/apply"](
+                args as never,
+                makeHostCallCtx(runCtx, cfg, resources) as never,
+              );
             },
           });
           continue;
         }
         if (def instanceof ANativeProcedure) {
-          const hostFnId = nextHostFnId++;
           const contract = def.contract;
+          if (contract && "preludeOnly" in contract && contract.preludeOnly) continue;
+          if (contract && (contract.kind === "native" || contract.kind === "sequence")) {
+            const missing = missingRequiresConfig(contract.requiresConfig, cfg);
+            if (missing !== undefined) {
+              doors.push(missingConfigDoor(cap.name, key, missing, contract.doc));
+              continue;
+            }
+          }
+          const hostFnId = nextHostFnId++;
           fnSpecs.push({
             hostFnId,
             name: key,
@@ -567,7 +897,11 @@ function compileCapabilities(
             capName: cap.name,
             name: key,
             isRosetta: false,
-            invoke: (args) => {
+            invoke: async (args) => {
+              const maybeResources = getCapResources(cap, cfg);
+              const resources = maybeResources instanceof Promise ? await maybeResources : maybeResources;
+              const runCtx = getRunCtx();
+              const callCtx = makeHostCallCtx(runCtx, cfg, resources);
               if (contract && contract.kind === "native" && typeof contract.impl === "function") {
                 return contract.impl.apply(callCtx as never, args);
               }
@@ -855,6 +1189,11 @@ export class RustExecSession {
   private readonly extensionsByName = new Map<string, DefinedValueExtension<any, any, any>>();
   private readonly invokeRemoteHostProc?: RustExecSessionOptions["invokeRemoteHostProc"];
   private readonly readRemoteField?: RustExecSessionOptions["readRemoteField"];
+  private readonly runCtx: RunContext;
+  private readonly ownRunCtx: boolean;
+  private readonly capabilityResources = new Map<EnvCapability, unknown>();
+  private readonly resourceDisposables = new Set<object>();
+  private readonly disposedResources = new WeakSet<object>();
   private disposed = false;
 
   constructor(options: RustExecSessionOptions = {}) {
@@ -867,6 +1206,8 @@ export class RustExecSession {
     this.slab = new HostSlab(options.realmId ?? 1);
     this.invokeRemoteHostProc = options.invokeRemoteHostProc;
     this.readRemoteField = options.readRemoteField;
+    this.ownRunCtx = options.runCtx === undefined;
+    this.runCtx = options.runCtx ?? new RunContext({ strict: false });
 
     const extensions = options.extensions ?? [];
     for (const ext of extensions) {
@@ -876,19 +1217,50 @@ export class RustExecSession {
     const overridableParams = findOverridableParams(
       options.capabilities ?? [],
       options.capabilityConfigs,
+      options.config,
       options.overridableParams,
     );
     const { hostCapsWire, hostFns } = compileCapabilities(
       options.capabilities ?? [],
       options.remoteCapabilities ?? [],
       options.capabilityConfigs,
+      options.config,
       options.invokeRemoteHostFn,
       overridableParams !== null,
+      () => this.runCtx,
+      (cap, cfg) => this.resolveCapResources(cap, cfg),
     );
     this.hostFns = hostFns;
 
     const extSpecsWire = extensions.map((ext) => ext.toWasmSpec());
     this.wasmSession = new api.WasmEngineSession(hostCapsWire, extSpecsWire, overridableParams);
+  }
+
+  private resolveCapResources(cap: EnvCapability, cfg: Record<string, unknown>): unknown {
+    if (!cap.producesRunResources()) return undefined;
+    if (this.capabilityResources.has(cap)) {
+      return this.capabilityResources.get(cap);
+    }
+    const produced = cap["arrival/get-resources"](this.runCtx, cfg);
+    this.capabilityResources.set(cap, produced);
+    const track = (bag: unknown): void => {
+      if (typeof bag !== "object" || bag === null) return;
+      const d = bag as { dispose?: unknown };
+      // `onRunContextDispose` handles `ResourceCell` wind-down and `DefinedEnvCapability`'s
+      // `[Symbol.asyncDispose]` when `disposeRunContext(this.runCtx)` runs; only track plain `.dispose()`.
+      if (typeof d.dispose === "function") {
+        this.resourceDisposables.add(bag);
+      }
+    };
+    if (produced instanceof Promise) {
+      void produced.then((resolved) => {
+        this.capabilityResources.set(cap, resolved);
+        track(resolved);
+      });
+    } else {
+      track(produced);
+    }
+    return produced;
   }
 
   /** Asynchronously ensure Wasm is initialized (for browser/Worker/SharedWorker) and create a session. */
@@ -910,6 +1282,7 @@ export class RustExecSession {
       if (v !== undefined) wireOpts[k] = v;
     }
     let outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
+    let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
 
     while (
       outcome.kind === "yieldHostCall" ||
@@ -934,6 +1307,9 @@ export class RustExecSession {
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
+          if (errCode === "E-HOST-ERROR") {
+            lastHostError = { error, message };
+          }
           outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
         }
       } else if (outcome.kind === "yieldHostProcCall") {
@@ -962,6 +1338,9 @@ export class RustExecSession {
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
+          if (errCode === "E-HOST-ERROR") {
+            lastHostError = { error, message };
+          }
           outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
         }
       } else {
@@ -981,12 +1360,22 @@ export class RustExecSession {
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
+          if (errCode === "E-HOST-ERROR") {
+            lastHostError = { error, message };
+          }
           outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
         }
       }
     }
 
     if (outcome.kind === "error") {
+      if (
+        lastHostError !== undefined &&
+        outcome.error.code === "E-HOST-ERROR" &&
+        outcome.error.message === lastHostError.message
+      ) {
+        throw lastHostError.error;
+      }
       throw rustErrorToArrivalError(outcome.error, code);
     }
     return outcome.values;
@@ -1037,9 +1426,47 @@ export class RustExecSession {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const bag of this.resourceDisposables) {
+      if (this.disposedResources.has(bag)) continue;
+      this.disposedResources.add(bag);
+      const d = bag as { dispose?: () => unknown };
+      if (typeof d.dispose === "function") {
+        void Promise.resolve()
+          .then(() => d.dispose!())
+          .catch(() => {});
+      }
+    }
+    this.resourceDisposables.clear();
+    this.capabilityResources.clear();
+    if (this.ownRunCtx) {
+      void disposeRunContext(this.runCtx).catch(() => {});
+    }
     this.wasmSession.dispose();
     this.wasmSession.free();
     this.slab.dispose();
+  }
+
+  async disposeAsync(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    const tasks: Promise<unknown>[] = [];
+    for (const bag of this.resourceDisposables) {
+      if (this.disposedResources.has(bag)) continue;
+      this.disposedResources.add(bag);
+      const d = bag as { dispose?: () => unknown };
+      if (typeof d.dispose === "function") {
+        tasks.push(Promise.resolve().then(() => d.dispose!()));
+      }
+    }
+    this.resourceDisposables.clear();
+    this.capabilityResources.clear();
+    if (this.ownRunCtx) {
+      tasks.push(disposeRunContext(this.runCtx));
+    }
+    this.wasmSession.dispose();
+    this.wasmSession.free();
+    this.slab.dispose();
+    await Promise.allSettled(tasks);
   }
 
   [Symbol.dispose](): void {

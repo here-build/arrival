@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { exec } from "../../eval/generator-exec.js";
+import { z } from "zod";
+import { exec, execState } from "../../eval/generator-exec.js";
+import { LexicalScope } from "../../eval/LexicalScope.js";
+import { disposeRunContext } from "../../run/run-lifecycle.js";
 import { EnvCapability } from "../../common/capability.js";
 import { ArityMismatchError, ArrivalError, PurityError, UnboundVariableError } from "../../errors.js";
 import { overridableCapability } from "../../env/overridable/overridable.js";
@@ -298,6 +301,106 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
 
       process.env.ARRIVAL_ENGINE = "ts";
       expect(await exec("(define x 10) (+ x 5)")).toEqual([undefined, 15]);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.ARRIVAL_ENGINE;
+      } else {
+        process.env.ARRIVAL_ENGINE = prev;
+      }
+    }
+  });
+
+  it("persistent multi-turn execState over LexicalScope.fresh() runs on RustExecSession and disposes cleanly", async () => {
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "rust-state";
+    try {
+      const scope = LexicalScope.fresh("rust-parity-session");
+      const first = await execState("(define x 10)", { scope });
+      expect(first.scope).toBe(scope);
+      expect(first.runCtx.vocabulary).toBeUndefined();
+
+      const second = await execState("(+ x 5)", { scope, runCtx: first.runCtx });
+      expect(second.scope).toBe(scope);
+      expect(second.runCtx).toBe(first.runCtx);
+      expect(second.values).toHaveLength(1);
+      expect(second.values[0]?.["arrival/toJS"]()).toBe(15);
+
+      await disposeRunContext(first.runCtx);
+      // Disposing the RunContext tears down the attached session cleanly (subsequent call starts fresh, x is unbound).
+      await expect(execState("x", { scope })).rejects.toBeInstanceOf(UnboundVariableError);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.ARRIVAL_ENGINE;
+      } else {
+        process.env.ARRIVAL_ENGINE = prev;
+      }
+    }
+  });
+
+  it("exec() and RustExecSession with custom EnvCapability.define (rosetta + flat config + Zod validation + auto-doors + aliases + lazy resources) match end-to-end", async () => {
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "rust-state";
+    let resourceSpawns = 0;
+    let resourceDisposed = 0;
+    try {
+      const cap = EnvCapability.define("parity/config-rosetta", {
+        configuration: {
+          prefix: z.string(),
+          factor: z.number().default(2),
+          secret: z.string().optional(),
+        },
+        resources: () => {
+          resourceSpawns += 1;
+          return {
+            tag: "live-res",
+            dispose() {
+              resourceDisposed += 1;
+            },
+          };
+        },
+        symbols: (symbol, sz) => ({
+          "fmt-scale": symbol.rosetta`fmt-scale: scales and labels`(
+            { input: [sz.number], output: [sz.string] },
+            function (n: number) {
+              return `${this.configuration.prefix}:${this.resources.tag}:${n * this.configuration.factor}`;
+            },
+          ),
+          "fmt-alias": symbol.alias`fmt-scale`,
+          "gated-op": symbol.rosetta`gated-op: needs secret`(
+            { input: [], output: [sz.string], requiresConfig: ["secret"] },
+            function () {
+              return String(this.configuration.secret);
+            },
+          ),
+        }),
+      });
+
+      const res = await exec("(list (fmt-scale 7) (fmt-alias 3))", {
+        capabilities: [cap],
+        config: { prefix: "ok", factor: 3, unrelatedKey: true },
+      });
+      expect(res).toEqual([["ok:live-res:21", "ok:live-res:9"]]);
+      expect(resourceSpawns).toBe(1);
+      expect(resourceDisposed).toBe(1);
+
+      // Missing required config key throws ZodError during config slicing.
+      await expect(exec("(fmt-scale 1)", { capabilities: [cap], config: {} })).rejects.toThrow();
+
+      // Missing requiresConfig key auto-doors.
+      await expect(exec("(gated-op)", { capabilities: [cap], config: { prefix: "ok" } })).rejects.toThrow(/secret/);
+
+      // Direct RustExecSession enforces the same config slicing, Zod validation, auto-doors, and disposal.
+      const session = await RustExecSession.create({
+        capabilities: [cap],
+        config: { prefix: "direct", factor: 4 },
+      });
+      try {
+        expect(await session.exec("(fmt-alias 5)")).toEqual(["direct:live-res:20"]);
+      } finally {
+        await session.disposeAsync();
+      }
+      expect(resourceSpawns).toBe(2);
+      expect(resourceDisposed).toBe(2);
     } finally {
       if (prev === undefined) {
         delete process.env.ARRIVAL_ENGINE;
