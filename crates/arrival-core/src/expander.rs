@@ -9,7 +9,7 @@
 //! - data-position restoration inside `quote` / `quasiquote`
 //! - deterministic structural `site_id: u32` assignment on every expanded AST node.
 
-use crate::arena::ValueArena;
+use crate::arena::{FastIntBuildHasher, FastIntMap, ValueArena};
 use crate::error::ArrivalError;
 use crate::value::{SymbolId, ValueFlags, ValueId, ValuePayload};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3549,7 +3549,8 @@ impl<'a> Expander<'a> {
         if rename_map.is_empty() && self.hygiene_bindings.is_empty() {
             return node;
         }
-        let mut reverse = HashMap::with_capacity(rename_map.len());
+        let mut reverse: FastIntMap<SymbolId, SymbolId> =
+            HashMap::with_capacity_and_hasher(rename_map.len(), FastIntBuildHasher);
         for (&orig, &hyg) in rename_map {
             reverse.insert(hyg, orig);
         }
@@ -3564,7 +3565,7 @@ impl<'a> Expander<'a> {
     fn restore_inner(
         &mut self,
         node: ValueId,
-        reverse: &HashMap<SymbolId, SymbolId>,
+        reverse: &FastIntMap<SymbolId, SymbolId>,
         mode: RestoreMode,
     ) -> ValueId {
         match self.arena.slot(node).payload {

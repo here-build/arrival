@@ -4,6 +4,7 @@
 //! `wasm32-unknown-unknown`-compatible with zero `unsafe`.
 
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 pub mod analysis;
 pub mod cqs;
@@ -26,7 +27,8 @@ pub use cqs::{
 pub use gamma::{
     DegradedExtension, GammaError, PendingLiveCall, PlaybackSession, ReplayResult, ResumeOutcome,
     UnrecordedCrossing, hash_host_args, hermetic_apply_wire, hermetic_apply_wire_json,
-    json_to_value, replay_with_playback, resume_exec, value_to_json,
+    hermetic_apply_wire_json_with_prov, json_to_value, replay_with_playback, resume_exec,
+    value_to_json,
 };
 pub use ids::{
     EvidenceTier, OrdinalPath, PARALLEL_BRANCH_MARKER, RecordId, RegionEpoch, RegionId,

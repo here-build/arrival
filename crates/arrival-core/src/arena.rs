@@ -213,6 +213,14 @@ impl ValueArena {
         Self::EOF_ID
     }
 
+    #[inline]
+    pub const fn is_canonical_singleton(id: ValueId) -> bool {
+        matches!(
+            id,
+            Self::NIL_ID | Self::TRUE_ID | Self::FALSE_ID | Self::VOID_ID | Self::EOF_ID
+        )
+    }
+
     pub fn slot_count(&self) -> usize {
         self.slots.len()
     }

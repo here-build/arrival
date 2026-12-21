@@ -312,7 +312,23 @@ pub fn hermetic_apply_wire(
             bindings.push((name.as_str(), IngressArg::Existing(val_id)));
         }
     }
-    hermetic_apply_inner(wire, &bindings, prelude_source, chain, exts, caller_slab, scratch)
+    let any_ingress_prov = bindings.iter().any(|(_, b)| {
+        matches!(
+            b,
+            IngressArg::Existing(id)
+                if !caller_slab.arena().prov.is_empty(caller_slab.arena().prov(*id))
+        )
+    });
+    hermetic_apply_inner(
+        wire,
+        &bindings,
+        prelude_source,
+        chain,
+        exts,
+        caller_slab,
+        scratch,
+        any_ingress_prov,
+    )
 }
 
 /// Like [`hermetic_apply_wire`], but decodes JSON ingress directly inside `scratch` so
@@ -326,6 +342,31 @@ pub fn hermetic_apply_wire_json(
     caller_slab: &mut SessionSlab,
     scratch: &mut WireScratchArena,
 ) -> Result<ValueId, ArrivalError> {
+    hermetic_apply_wire_json_with_prov(
+        wire,
+        ingress,
+        prelude_source,
+        chain,
+        exts,
+        caller_slab,
+        scratch,
+        false,
+    )
+}
+
+/// Like [`hermetic_apply_wire_json`], with explicit control over provenance arming inside the
+/// hermetic wire evaluation.
+#[allow(clippy::too_many_arguments)]
+pub fn hermetic_apply_wire_json_with_prov(
+    wire: &EmittedWire,
+    ingress: &BTreeMap<String, serde_json::Value>,
+    prelude_source: &str,
+    chain: &Arc<CompiledResolutionChain>,
+    exts: &Arc<ExtensionRegistry>,
+    caller_slab: &mut SessionSlab,
+    scratch: &mut WireScratchArena,
+    prov_armed: bool,
+) -> Result<ValueId, ArrivalError> {
     assert_ingress_covers(wire, ingress)?;
     let mut bindings = Vec::with_capacity(wire.params.len());
     for name in &wire.params {
@@ -333,7 +374,16 @@ pub fn hermetic_apply_wire_json(
             bindings.push((name.as_str(), IngressArg::Json(json_val)));
         }
     }
-    hermetic_apply_inner(wire, &bindings, prelude_source, chain, exts, caller_slab, scratch)
+    hermetic_apply_inner(
+        wire,
+        &bindings,
+        prelude_source,
+        chain,
+        exts,
+        caller_slab,
+        scratch,
+        prov_armed,
+    )
 }
 
 enum IngressArg<'a> {
@@ -381,6 +431,7 @@ fn wire_application(wire: &EmittedWire) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hermetic_apply_inner(
     wire: &EmittedWire,
     bindings: &[(&str, IngressArg<'_>)],
@@ -389,15 +440,14 @@ fn hermetic_apply_inner(
     exts: &Arc<ExtensionRegistry>,
     caller_slab: &mut SessionSlab,
     scratch: &mut WireScratchArena,
+    prov_armed: bool,
 ) -> Result<ValueId, ArrivalError> {
-    scratch.reset();
-    // Seed scratch with caller_slab's vocabulary slots/symbols/extensions so `chain`
+    // Seed scratch evaluator with caller_slab's vocabulary slots/symbols/extensions so `chain`
     // handles and existing ingress `ValueId`s stay valid while all intermediate
     // allocations remain confined to `scratch`.
-    *scratch.deref_mut() = caller_slab.arena().clone();
+    let owned_arena = caller_slab.arena().clone();
 
     let result = (|| -> Result<ValueId, ArrivalError> {
-        let owned_arena = std::mem::take(scratch.deref_mut());
         let mut envs = EnvStore::new();
         let root_frame = envs.alloc_root_from_chain(chain);
         let mut current_frame = root_frame;
@@ -407,7 +457,7 @@ fn hermetic_apply_inner(
             envs,
             Arc::clone(chain),
             Arc::clone(exts),
-            false,
+            prov_armed,
         );
 
         let eval_res = (|| -> Result<ValueId, ArrivalError> {
@@ -687,12 +737,13 @@ fn decode_mint_value(
     record: &MintRecord,
     degraded_out: &mut Vec<DegradedExtension>,
 ) -> Result<ValueId, ArrivalError> {
-    let needs_fresh_slot =
-        record.ext.is_some() || record.site_id.is_some() || !record.stamp_ids.is_empty();
+    // `merge_provenance` below mints a fresh slot on its own when `stamp_ids` is non-empty,
+    // so only `ext` / `site_id` require pre-allocating a fresh slot during JSON decode.
+    let needs_fresh_slot = record.ext.is_some() || record.site_id.is_some();
     let mut val_id = json_to_value(arena, &record.payload, needs_fresh_slot)?;
 
     if let Some(sid) = record.site_id
-        && !is_singleton(arena, val_id)
+        && !ValueArena::is_canonical_singleton(val_id)
     {
         arena.set_site_id(val_id, sid);
     }
@@ -700,7 +751,7 @@ fn decode_mint_value(
     if let Some(encoded) = &record.ext {
         match exts.decode_sigma(encoded) {
             Ok(entry) => {
-                if !is_singleton(arena, val_id) {
+                if !ValueArena::is_canonical_singleton(val_id) {
                     arena.attach_extension(val_id, entry);
                 } else {
                     degraded_out.push(DegradedExtension {
@@ -733,14 +784,6 @@ fn decode_mint_value(
     }
 
     Ok(val_id)
-}
-
-fn is_singleton(arena: &ValueArena, id: ValueId) -> bool {
-    id == arena.nil()
-        || id == arena.bool_val(true)
-        || id == arena.bool_val(false)
-        || id == arena.void()
-        || id == arena.eof()
 }
 
 /// Deterministic FNV-1a 64-bit hash over `(op, args)` using canonical sorted-key JSON
