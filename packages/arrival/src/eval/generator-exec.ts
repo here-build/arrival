@@ -695,6 +695,44 @@ function describeExitSchema(schema: ZodType): string {
   return typeof type === "string" ? `a value matching the declared ${type} contract` : "the declared output contract";
 }
 
+function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): code is string {
+  return (
+    typeof code === "string" &&
+    typeof process !== "undefined" &&
+    process.env?.ARRIVAL_ENGINE === "rust" &&
+    options.tap === undefined &&
+    options.scope === undefined &&
+    options.runCtx === undefined &&
+    options.program === undefined &&
+    options.resolver === undefined &&
+    options.effects === undefined &&
+    options.reads === undefined &&
+    options.cache === undefined &&
+    options.emission === undefined &&
+    options.playback === undefined &&
+    options.strict !== true &&
+    options.staticValidation !== "on"
+  );
+}
+
+function applyOutputContract(values: unknown[], contract: ZodType | undefined): unknown[] {
+  if (contract === undefined) return values;
+  // THE EXIT DOOR — outbound twin of define/overridable's validation.
+  if (values.length === 0) {
+    throw new OutputContractError(describeExitSchema(contract), "no-forms");
+  }
+  const last = values.length - 1;
+  const outcome = contract.safeParse(values[last]);
+  if (!outcome.success) {
+    const issues = outcome.error.issues
+      .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
+      .join("; ");
+    throw new OutputContractError(describeExitSchema(contract), describeExitValue(values[last]), issues);
+  }
+  values[last] = outcome.data; // parse result — transforms apply
+  return values;
+}
+
 /**
  * SIMPLE tier — THE default exec surface, "run, get JS". Delegates to
  * {@link execState} and fully unwraps each result through {@link toJS} — a true
@@ -728,27 +766,24 @@ export async function exec<T extends readonly unknown[] = unknown[]>(
   options?: ExecOptions,
 ): Promise<T>;
 export async function exec(code: string | SchemeValue, options: ExecOptions = {}): Promise<readonly unknown[]> {
+  if (canUseRustEngine(code, options)) {
+    const { RustExecSession } = await import("../wasm-host/session.js");
+    const session = await RustExecSession.create({
+      capabilities: options.capabilities,
+    });
+    try {
+      const values = await session.exec(code);
+      return applyOutputContract(values, options.output);
+    } finally {
+      session.dispose();
+    }
+  }
   const runCtxOwned = options.runCtx === undefined;
   const state = await execState(code, options);
   let keepRunCtx = false;
   try {
     const { jsValues: values, hasCallable } = egressExecValues(state.values, state.runCtx);
-    const contract = options.output;
-    if (contract !== undefined) {
-      // THE EXIT DOOR — outbound twin of define/overridable's validation.
-      if (values.length === 0) {
-        throw new OutputContractError(describeExitSchema(contract), "no-forms");
-      }
-      const last = values.length - 1;
-      const outcome = contract.safeParse(values[last]);
-      if (!outcome.success) {
-        const issues = outcome.error.issues
-          .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
-          .join("; ");
-        throw new OutputContractError(describeExitSchema(contract), describeExitValue(values[last]), issues);
-      }
-      values[last] = outcome.data; // parse result — transforms apply
-    }
+    applyOutputContract(values, options.output);
     keepRunCtx = hasCallable;
     return values;
   } finally {

@@ -43,6 +43,7 @@ const MODULE_LET_ALLOWLIST = JSON.parse(
 ).map((entry) => entry.path);
 
 export default [
+  { ignores: ["wasm/**"] },
   ...nodejs,
   ...arrivalOverlay({
     tsconfigRootDir: import.meta.dirname,

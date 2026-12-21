@@ -81,11 +81,17 @@ describe("V0 pin — barrel surface", () => {
         "EnvCapability",
         "LexicalScope",
         "RunContext",
+        "RustExecSession",
+        "ValueExtension",
         "deepProvenance",
         "disposeRunContext",
         "exec",
         "execExpr",
         "execState",
+        // Rust/Wasm engine initialization helpers (see index.ts).
+        "initArrivalWasm",
+        "initArrivalWasmSync",
+        "isArrivalWasmReady",
         // Membrane: public outbound exit + double-wrap predicate (see index.ts).
         "isSchemeValue",
         "jsToScheme",

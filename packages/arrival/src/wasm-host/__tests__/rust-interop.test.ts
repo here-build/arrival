@@ -1,0 +1,979 @@
+import { describe, expect, it } from "vitest";
+import { EnvCapability } from "../../common/capability.js";
+import { CONSTANT_CTX } from "../../run/RunContext.js";
+import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
+import { connectArrivalWorker } from "../client.js";
+import { HostSlab } from "../host-slab.js";
+import type { MessagePortLike, SharedWorkerScopeLike } from "../rpc-protocol.js";
+import { RustExecSession } from "../session.js";
+import { attachArrivalSharedWorker, attachArrivalWorker } from "../worker.js";
+
+/**
+ * Simulated MessagePort using `structuredClone` to faithfully enforce Worker
+ * serialization boundaries (any leaked function / WeakMap / class instance fails).
+ */
+function createStructuredCloneMessagePair(): { portA: MessagePortLike; portB: MessagePortLike } {
+  const listenersA = new Set<(event: { readonly data: unknown }) => void>();
+  const listenersB = new Set<(event: { readonly data: unknown }) => void>();
+
+  const portA: MessagePortLike = {
+    postMessage(message: unknown) {
+      const cloned = structuredClone(message);
+      queueMicrotask(() => {
+        for (const l of listenersB) l({ data: cloned });
+      });
+    },
+    addEventListener(_type, listener) {
+      listenersA.add(listener);
+    },
+    removeEventListener(_type, listener) {
+      listenersA.delete(listener);
+    },
+  };
+
+  const portB: MessagePortLike = {
+    postMessage(message: unknown) {
+      const cloned = structuredClone(message);
+      queueMicrotask(() => {
+        for (const l of listenersA) l({ data: cloned });
+      });
+    },
+    addEventListener(_type, listener) {
+      listenersB.add(listener);
+    },
+    removeEventListener(_type, listener) {
+      listenersB.delete(listener);
+    },
+  };
+
+  return { portA, portB };
+}
+
+const ENTITY_SYM = Symbol("entityTag");
+const secretRegistry = new WeakMap<object, string>();
+
+class DomainEntity {
+  readonly id: string;
+  readonly score: number;
+  readonly active: boolean;
+  readonly meta: { readonly tier: string; readonly region: string };
+  readonly [ENTITY_SYM]: string;
+  // Non-cloneable own function property so `structuredClone` fails if it ever escapes HostSlab.
+  readonly computeLabel: () => string;
+
+  constructor(
+    id: string,
+    score: number,
+    active: boolean,
+    meta: { readonly tier: string; readonly region: string },
+    hiddenNote: string,
+  ) {
+    this.id = id;
+    this.score = score;
+    this.active = active;
+    this.meta = meta;
+    this[ENTITY_SYM] = `sym:${id}`;
+    this.computeLabel = () => `${id}:${score}`;
+    Object.defineProperty(this, "hiddenNote", {
+      value: hiddenNote,
+      enumerable: false,
+      configurable: false,
+    });
+    secretRegistry.set(this, `secret:${id}`);
+  }
+
+  describe(): string {
+    return `DomainEntity(${this.id}, score=${this.score}, active=${this.active})`;
+  }
+}
+
+describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
+  describe("1. Strict === identity round-trip across Scheme data structures & HOFs", () => {
+    it("preserves === identity, prototype, methods, Symbol props, and WeakMap membership through Scheme HOFs", async () => {
+      const e1 = new DomainEntity("e1", 90, true, { tier: "gold", region: "eu" }, "note-1");
+      const e2 = new DomainEntity("e2", 30, false, { tier: "bronze", region: "us" }, "note-2");
+      const e3 = new DomainEntity("e3", 75, true, { tier: "silver", region: "ap" }, "note-3");
+      const plain = { kind: "plain", active: true, score: 50 };
+      const mapObj = new Map<string, number>([["x", 1]]);
+      const setObj = new Set<string>(["a", "b"]);
+      const dateObj = new Date("2026-01-01T00:00:00.000Z");
+      const bytesObj = new Uint8Array([1, 2, 3, 4]);
+      const fnObj = (n: number) => n + 100;
+
+      const cap = EnvCapability.define("interop/all-kinds", {
+        symbols: (symbol, z) => ({
+          "get-entities": symbol.rosetta`get-entities: returns class instances`(
+            { input: [], output: [z.dynamic] },
+            () => [e1, e2, e3],
+          ),
+          "get-plain": symbol.rosetta`get-plain: returns plain object`(
+            { input: [], output: [z.dynamic] },
+            () => plain,
+          ),
+          "get-map": symbol.rosetta`get-map: returns Map`({ input: [], output: [z.dynamic] }, () => mapObj),
+          "get-set": symbol.rosetta`get-set: returns Set`({ input: [], output: [z.dynamic] }, () => setObj),
+          "get-date": symbol.rosetta`get-date: returns Date`({ input: [], output: [z.dynamic] }, () => dateObj),
+          "get-bytes": symbol.rosetta`get-bytes: returns Uint8Array`(
+            { input: [], output: [z.dynamic] },
+            () => bytesObj,
+          ),
+          "get-fn": symbol.rosetta`get-fn: returns JS function`(
+            { input: [], output: [z.dynamic] },
+            () => fnObj,
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [result] = (await session.exec(`
+          (let* ((xs (vector->list (get-entities)))
+                 (active (filter (lambda (x) (:active x)) xs))
+                 (mapped (map (lambda (x) x) active))
+                 (rev (reverse mapped))
+                 (picked (car (cdr rev)))
+                 (recons (cons (car rev) (list (list-ref xs 1) picked)))
+                 (choose (case-lambda
+                           ((a) a)
+                           ((a b) (list a b))))
+                 (p (get-plain))
+                 (m (get-map))
+                 (s (get-set))
+                 (d (get-date))
+                 (bv (get-bytes))
+                 (f (get-fn)))
+            (list
+              (choose p)
+              (choose m s)
+              d
+              bv
+              f
+              recons))
+        `)) as [[unknown, [unknown, unknown], unknown, unknown, unknown, unknown[]]];
+
+        const [outPlain, [outMap, outSet], outDate, outBytes, outFn, outRecons] = result;
+        expect(outPlain).toBe(plain);
+        expect(outMap).toBe(mapObj);
+        expect(outSet).toBe(setObj);
+        expect(outDate).toBe(dateObj);
+        expect(outBytes).toBe(bytesObj);
+        expect(outFn).toBe(fnObj);
+        expect((outFn as (n: number) => number)(7)).toBe(107);
+
+        expect(outRecons).toHaveLength(3);
+        expect(outRecons[0]).toBe(e3);
+        expect(outRecons[1]).toBe(e2);
+        expect(outRecons[2]).toBe(e1);
+
+        const winner = outRecons[2] as DomainEntity;
+        expect(winner).toBeInstanceOf(DomainEntity);
+        expect(winner.describe()).toBe("DomainEntity(e1, score=90, active=true)");
+        expect(winner.computeLabel()).toBe("e1:90");
+        expect(winner[ENTITY_SYM]).toBe("sym:e1");
+        expect(secretRegistry.get(winner)).toBe("secret:e1");
+        expect((winner as unknown as { hiddenNote: string }).hiddenNote).toBe("note-1");
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("preserves opaque host handle identity for non-plain objects returned from symbol.native", async () => {
+      const mapObj = new Map<string, string>([["k", "v"]]);
+      const dateObj = new Date("2026-06-15T12:00:00.000Z");
+
+      const nativeCap = EnvCapability.define("interop/native-opaque", {
+        symbols: (symbol, z) => ({
+          "native-map": symbol.native`native-map: returns Map via native contract`(
+            { input: [], output: [z.schemeValue] },
+            () => AOpaqueHandle.for(CONSTANT_CTX, mapObj),
+          ),
+          "native-date": symbol.native`native-date: returns Date via native contract`(
+            { input: [], output: [z.schemeValue] },
+            () => AOpaqueHandle.for(CONSTANT_CTX, dateObj),
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [nativeCap] });
+      try {
+        const [pair] = (await session.exec("(list (native-map) (native-date))")) as [[unknown, unknown]];
+        expect(pair[0]).toBe(mapObj);
+        expect(pair[1]).toBe(dateObj);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("2. JS -> Scheme -> JS pass-by-reference between two capabilities", () => {
+    it("passes live DomainEntity references from capA through Scheme into capB with intact identity and WeakMap tag", async () => {
+      const alpha = new DomainEntity("alpha", 15, false, { tier: "bronze", region: "us" }, "h-alpha");
+      const beta = new DomainEntity("beta", 95, true, { tier: "gold", region: "eu" }, "h-beta");
+      const gamma = new DomainEntity("gamma", 60, true, { tier: "silver", region: "ap" }, "h-gamma");
+
+      let receivedByB: unknown;
+
+      const capA = EnvCapability.define("interop/cap-a", {
+        symbols: (symbol, z) => ({
+          "cap-a": symbol.rosetta`cap-a: emit live entities`(
+            { input: [], output: [z.dynamic] },
+            async () => {
+              await Promise.resolve();
+              return [alpha, beta, gamma];
+            },
+          ),
+        }),
+      });
+
+      const capB = EnvCapability.define("interop/cap-b", {
+        symbols: (symbol, z) => ({
+          "cap-b": symbol.rosetta`cap-b: verify live entity identity`(
+            { input: [z.dynamic], output: [z.dynamic] },
+            (arg: unknown) => {
+              receivedByB = arg;
+              expect(arg).toBe(beta);
+              expect(arg).toBeInstanceOf(DomainEntity);
+              expect(secretRegistry.get(arg as object)).toBe("secret:beta");
+              expect((arg as DomainEntity).describe()).toBe("DomainEntity(beta, score=95, active=true)");
+              return arg;
+            },
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [capA, capB] });
+      try {
+        const [out] = (await session.exec(`
+          (->> (cap-a)
+               vector->list
+               (filter (lambda (x) (and (:active x) (>= (:score x) 80))))
+               car
+               cap-b)
+        `)) as [unknown];
+
+        expect(receivedByB).toBe(beta);
+        expect(out).toBe(beta);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("3. Field projection (:key / nested :a :b) without cloning or stripping", () => {
+    it("reads nested fields during filtering and returns the untouched original JS object", async () => {
+      const winner = new DomainEntity("win", 99, true, { tier: "platinum", region: "eu" }, "untouched-hidden");
+      const runnerUp = new DomainEntity("run", 80, true, { tier: "silver", region: "eu" }, "hidden-2");
+      const inactive = new DomainEntity("off", 100, false, { tier: "platinum", region: "eu" }, "hidden-3");
+
+      const cap = EnvCapability.define("interop/projection", {
+        symbols: (symbol, z) => ({
+          "list-candidates": symbol.rosetta`list-candidates: return candidates`(
+            { input: [], output: [z.dynamic] },
+            () => [inactive, runnerUp, winner],
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [res] = (await session.exec(`
+          (let* ((selected (->> (list-candidates)
+                                vector->list
+                                (filter (lambda (it)
+                                          (and (:active it)
+                                               (>= (:score it) 90)
+                                               (string=? (:tier (:meta it)) "platinum"))))
+                                car))
+                 (missing (:nonexistent selected)))
+            (list selected missing))
+        `)) as [[unknown, unknown]];
+
+        const [selected, missing] = res;
+        expect(selected).toBe(winner);
+        expect(missing).toEqual([]);
+        expect((selected as DomainEntity).meta).toBe(winner.meta);
+        expect((selected as DomainEntity)[ENTITY_SYM]).toBe("sym:win");
+        expect((selected as unknown as { hiddenNote: string }).hiddenNote).toBe("untouched-hidden");
+        expect((selected as DomainEntity).describe()).toBe("DomainEntity(win, score=99, active=true)");
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("4. Live reference semantics (external mutation visible on subsequent reads)", () => {
+    it("mutates the live HostSlab target and exposes updated fields on a fresh handle view", async () => {
+      const liveObj = { count: 1, tag: "mutable" };
+
+      const capA = EnvCapability.define("interop/live-a", {
+        symbols: (symbol, z) => ({
+          "get-live": symbol.rosetta`get-live: return mutable object`(
+            { input: [], output: [z.dynamic] },
+            () => liveObj,
+          ),
+        }),
+      });
+
+      const capB = EnvCapability.define("interop/live-b", {
+        symbols: (symbol, z) => ({
+          "mutate-live": symbol.rosetta`mutate-live: mutate count to 42`(
+            { input: [z.dynamic], output: [z.dynamic] },
+            (target: unknown) => {
+              expect(target).toBe(liveObj);
+              (target as { count: number }).count = 42;
+              return target;
+            },
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [capA, capB] });
+      try {
+        // NOTE: Within a single Scheme binding (same arena OriginId), Rust's OriginReadCache
+        // intentionally memoizes field reads to match TS AJSObject.rawReadCaches
+        // (see crates/arrival-eval/tests/eval_suite.rs). Re-observing via the returned/re-fetched
+        // handle reads the live mutated JS object (never frozen or copied).
+        const [out] = (await session.exec(`
+          (let* ((obj (get-live))
+                 (before (:count obj))
+                 (updated (mutate-live obj))
+                 (same-binding-after (:count obj))
+                 (fresh-handle-after (:count updated))
+                 (refetched-after (:count (get-live))))
+            (list before same-binding-after fresh-handle-after refetched-after obj updated))
+        `)) as [[number, number, number, number, unknown, unknown]];
+
+        expect(liveObj.count).toBe(42);
+        expect(out[0]).toBe(1);
+        expect(out[1]).toBe(1); // OriginReadCache memoized per arena OriginId
+        expect(out[2]).toBe(42); // Live HostSlab dereference via returned handle
+        expect(out[3]).toBe(42); // Live HostSlab dereference via re-fetched handle
+        expect(out[4]).toBe(liveObj);
+        expect(out[5]).toBe(liveObj);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("5. Nested Scheme containers holding JS references", () => {
+    it("preserves === on every embedded and duplicated JS reference inside dicts, nested lists, and vectors", async () => {
+      const a = new DomainEntity("a", 10, true, { tier: "gold", region: "eu" }, "ha");
+      const b = new DomainEntity("b", 20, true, { tier: "silver", region: "us" }, "hb");
+
+      const cap = EnvCapability.define("interop/containers", {
+        symbols: (symbol, z) => ({
+          "get-a": symbol.rosetta`get-a`({ input: [], output: [z.dynamic] }, () => a),
+          "get-b": symbol.rosetta`get-b`({ input: [], output: [z.dynamic] }, () => b),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [result] = (await session.exec(`
+          (let ((a (get-a))
+                (b (get-b)))
+            (list
+              {:primary a :secondary b :all (list a b) :nested {:dup a}}
+              (list (list a) (list b a))
+              (vector a b a)))
+        `)) as [
+          [
+            { primary: unknown; secondary: unknown; all: unknown[]; nested: { dup: unknown } },
+            [[unknown], [unknown, unknown]],
+            unknown[],
+          ],
+        ];
+
+        const [dictOut, nestedListOut, vecOut] = result;
+        expect(dictOut.primary).toBe(a);
+        expect(dictOut.secondary).toBe(b);
+        expect(dictOut.all[0]).toBe(a);
+        expect(dictOut.all[1]).toBe(b);
+        expect(dictOut.nested.dup).toBe(a);
+
+        expect(nestedListOut[0][0]).toBe(a);
+        expect(nestedListOut[1][0]).toBe(b);
+        expect(nestedListOut[1][1]).toBe(a);
+
+        expect(vecOut[0]).toBe(a);
+        expect(vecOut[1]).toBe(b);
+        expect(vecOut[2]).toBe(a);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("6. Scheme-side identity (eq? / equal?) on host handles", () => {
+    it("treats same JS object handle as eq?/equal? and distinct structurally identical objects as non-eq?/non-equal?", async () => {
+      const shared = { id: 1 };
+      const clone1 = { id: 1 };
+      const clone2 = { id: 1 };
+
+      const cap = EnvCapability.define("interop/identity", {
+        symbols: (symbol, z) => ({
+          "get-shared-1": symbol.rosetta`get-shared-1`({ input: [], output: [z.dynamic] }, () => shared),
+          "get-shared-2": symbol.rosetta`get-shared-2`({ input: [], output: [z.dynamic] }, () => shared),
+          "get-clone-1": symbol.rosetta`get-clone-1`({ input: [], output: [z.dynamic] }, () => clone1),
+          "get-clone-2": symbol.rosetta`get-clone-2`({ input: [], output: [z.dynamic] }, () => clone2),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [flags] = (await session.exec(`
+          (let* ((s1 (get-shared-1))
+                 (s1-alias s1)
+                 (s2 (get-shared-2))
+                 (c1 (get-clone-1))
+                 (c2 (get-clone-2)))
+            (list
+              (eq? s1 s1-alias)
+              (eq? s1 s2)
+              (equal? s1 s2)
+              (eqv? s1 s2)
+              (eq? c1 c2)
+              (equal? c1 c2)
+              (eq? s1 c1)
+              (equal? s1 c1)))
+        `)) as [boolean[]];
+
+        expect(flags).toEqual([true, true, true, true, false, false, false, false]);
+        expect(session.slab.intern(clone1).handleId).not.toBe(session.slab.intern(clone2).handleId);
+        expect(session.slab.intern(shared).handleId).toBe(session.slab.intern(shared).handleId);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("7. Async capability interleaving & error/guard recovery with live handles", () => {
+    it("recovers with strict === fallbackObj inside guard when an async capability rejects", async () => {
+      const liveObj = new DomainEntity("live", 50, true, { tier: "gold", region: "eu" }, "live-note");
+      const fallbackObj = new DomainEntity("fallback", 0, false, { tier: "none", region: "none" }, "fb-note");
+      const seenBeforeThrow: unknown[] = [];
+
+      const cap = EnvCapability.define("interop/async-guard", {
+        symbols: (symbol, z) => ({
+          "get-live": symbol.rosetta`get-live`({ input: [], output: [z.dynamic] }, async () => {
+            await Promise.resolve();
+            return liveObj;
+          }),
+          "get-fallback": symbol.rosetta`get-fallback`({ input: [], output: [z.dynamic] }, async () => {
+            await Promise.resolve();
+            return fallbackObj;
+          }),
+          "boom-with": symbol.rosetta`boom-with`({ input: [z.dynamic], output: [z.dynamic] }, async (arg: unknown) => {
+            seenBeforeThrow.push(arg);
+            await Promise.resolve();
+            throw new Error("async boom");
+          }),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [out] = (await session.exec(`
+          (let ((live (get-live))
+                (fb (get-fallback)))
+            (list
+              (guard (e (else fb))
+                (boom-with live))
+              (try
+                (boom-with live)
+                (catch (e) live))
+              (guard (e (else fb))
+                (:__proto__ live))))
+        `)) as [[unknown, unknown, unknown]];
+
+        expect(seenBeforeThrow).toHaveLength(2);
+        expect(seenBeforeThrow[0]).toBe(liveObj);
+        expect(seenBeforeThrow[1]).toBe(liveObj);
+        expect(out[0]).toBe(fallbackObj);
+        expect(out[1]).toBe(liveObj);
+        expect(out[2]).toBe(fallbackObj);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("8. Dedicated Worker & SharedWorker pass-by-reference", () => {
+    it("preserves === on non-cloneable main-thread class instances over Dedicated Worker RPC (structuredClone)", async () => {
+      const e1 = new DomainEntity("w1", 95, true, { tier: "gold", region: "eu" }, "worker-hidden-1");
+      const e2 = new DomainEntity("w2", 20, false, { tier: "bronze", region: "us" }, "worker-hidden-2");
+      // Sanity check: confirm the object really cannot survive structuredClone directly.
+      expect(() => structuredClone(e1)).toThrow();
+
+      let capBArg: unknown;
+
+      const capA = EnvCapability.define("worker/cap-a", {
+        symbols: (symbol, z) => ({
+          "fetch-worker-entities": symbol.rosetta`fetch-worker-entities`(
+            { input: [], output: [z.dynamic] },
+            async () => {
+              await Promise.resolve();
+              return [e1, e2];
+            },
+          ),
+        }),
+      });
+
+      const capB = EnvCapability.define("worker/cap-b", {
+        symbols: (symbol, z) => ({
+          "verify-worker-entity": symbol.rosetta`verify-worker-entity`(
+            { input: [z.dynamic], output: [z.dynamic] },
+            (arg: unknown) => {
+              capBArg = arg;
+              expect(arg).toBe(e1);
+              expect(arg).toBeInstanceOf(DomainEntity);
+              expect(secretRegistry.get(arg as object)).toBe("secret:w1");
+              return arg;
+            },
+          ),
+        }),
+      });
+
+      const { portA: mainPort, portB: workerPort } = createStructuredCloneMessagePair();
+      const detach = attachArrivalWorker(workerPort, { workerRealmId: 2 });
+      const client = connectArrivalWorker(mainPort);
+      try {
+        const session = await client.createSession({
+          realmId: 1,
+          capabilities: [capA, capB],
+        });
+        try {
+          const [out] = (await session.exec(`
+            (->> (fetch-worker-entities)
+                 vector->list
+                 (filter (lambda (x) (:active x)))
+                 car
+                 verify-worker-entity)
+          `)) as [unknown];
+
+          expect(capBArg).toBe(e1);
+          expect(out).toBe(e1);
+        } finally {
+          await session.dispose();
+        }
+      } finally {
+        client.dispose();
+        detach();
+      }
+    });
+
+    it("keeps independent HostSlab spaces with zero handle collisions across SharedWorker clients", async () => {
+      const connectListeners: Array<(event: { readonly ports: readonly MessagePortLike[] }) => void> = [];
+      const scope: SharedWorkerScopeLike = {
+        addEventListener(_type, listener) {
+          connectListeners.push(listener);
+        },
+      };
+      attachArrivalSharedWorker(scope, { workerRealmId: 3 });
+
+      const connectClient = () => {
+        const { portA, portB } = createStructuredCloneMessagePair();
+        for (const listener of connectListeners) {
+          listener({ ports: [portB] });
+        }
+        return connectArrivalWorker(portA);
+      };
+
+      const obj1 = new DomainEntity("shared-1", 100, true, { tier: "gold", region: "eu" }, "s1");
+      const obj2 = new DomainEntity("shared-2", 200, true, { tier: "platinum", region: "us" }, "s2");
+
+      const makeCap = (name: string, obj: DomainEntity) =>
+        EnvCapability.define(name, {
+          symbols: (symbol, z) => ({
+            "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, () => obj),
+            "echo-obj": symbol.rosetta`echo-obj`({ input: [z.dynamic], output: [z.dynamic] }, (x: unknown) => {
+              expect(x).toBe(obj);
+              return x;
+            }),
+          }),
+        });
+
+      const client1 = connectClient();
+      const client2 = connectClient();
+      try {
+        const s1 = await client1.createSession({ realmId: 10, capabilities: [makeCap("sw/c1", obj1)] });
+        const s2 = await client2.createSession({ realmId: 20, capabilities: [makeCap("sw/c2", obj2)] });
+        try {
+          const [r1, r2] = await Promise.all([
+            s1.exec('(let ((o (get-obj))) (list (:score o) (echo-obj o)))'),
+            s2.exec('(let ((o (get-obj))) (list (:score o) (echo-obj o)))'),
+          ]);
+
+          const [pair1] = r1 as [[number, unknown]];
+          const [pair2] = r2 as [[number, unknown]];
+
+          // Both clients intern their first object at handleId 0 without colliding.
+          expect(s1.slab.intern(obj1).handleId).toBe(0);
+          expect(s2.slab.intern(obj2).handleId).toBe(0);
+          expect(pair1[0]).toBe(100);
+          expect(pair1[1]).toBe(obj1);
+          expect(pair2[0]).toBe(200);
+          expect(pair2[1]).toBe(obj2);
+        } finally {
+          await s1.dispose();
+          await s2.dispose();
+        }
+      } finally {
+        client1.dispose();
+        client2.dispose();
+      }
+    });
+  });
+
+  describe("9. Multi-call session reuse & HostSlab disposal", () => {
+    it("preserves === across sequential exec() turns and isolates disposal per session", async () => {
+      const entity = new DomainEntity("persist", 77, true, { tier: "gold", region: "eu" }, "persist-note");
+      const otherEntity = new DomainEntity("other", 88, true, { tier: "silver", region: "us" }, "other-note");
+      let verifiedByOther: unknown;
+
+      const makeCap = (name: string, target: DomainEntity, onVerify?: (v: unknown) => void) =>
+        EnvCapability.define(name, {
+          symbols: (symbol, z) => ({
+            "get-target": symbol.rosetta`get-target`({ input: [], output: [z.dynamic] }, () => target),
+            "check-target": symbol.rosetta`check-target`({ input: [z.dynamic], output: [z.dynamic] }, (v: unknown) => {
+              onVerify?.(v);
+              return v;
+            }),
+          }),
+        });
+
+      const s1 = await RustExecSession.create({
+        realmId: 41,
+        capabilities: [makeCap("reuse/s1", entity)],
+      });
+      const s2 = await RustExecSession.create({
+        realmId: 42,
+        capabilities: [
+          makeCap("reuse/s2", otherEntity, (v) => {
+            verifiedByOther = v;
+          }),
+        ],
+      });
+
+      try {
+        await s1.exec("(define saved (get-target))");
+        const [score] = (await s1.exec("(:score saved)")) as [number];
+        const [roundTripped] = (await s1.exec("(check-target saved)")) as [unknown];
+        expect(score).toBe(77);
+        expect(roundTripped).toBe(entity);
+
+        await s2.exec("(define saved (get-target))");
+
+        // Disposing s1 must invalidate s1 and its slab without affecting s2.
+        s1.dispose();
+        await expect(s1.exec("saved")).rejects.toThrow(/disposed/i);
+        expect(() => s1.slab.resolve(0)).toThrow(/disposed/i);
+        expect(s1.slab.has(0)).toBe(false);
+
+        const [otherOut] = (await s2.exec("(check-target saved)")) as [unknown];
+        expect(verifiedByOther).toBe(otherEntity);
+        expect(otherOut).toBe(otherEntity);
+      } finally {
+        s1.dispose();
+        s2.dispose();
+      }
+    });
+
+    it("enforces HostSlab deduplication and rejects operations after dispose()", () => {
+      const slab = new HostSlab(7);
+      const obj = { label: "x" };
+      const h1 = slab.intern(obj, "object");
+      const h2 = slab.intern(obj, "object");
+      expect(h1).toEqual(h2);
+      expect(slab.size).toBe(1);
+      expect(slab.has(h1.handleId)).toBe(true);
+      expect(slab.resolve(h1.handleId)).toBe(obj);
+      expect(slab.readField(h1.handleId, "label")).toBe("x");
+
+      slab.dispose();
+      expect(slab.has(h1.handleId)).toBe(false);
+      expect(() => slab.intern(obj)).toThrow(/disposed/i);
+      expect(() => slab.resolve(h1.handleId)).toThrow(/disposed/i);
+      expect(() => slab.readField(h1.handleId, "label")).toThrow(/disposed/i);
+    });
+  });
+
+  describe("HostProc — calling JS callbacks passed by reference", () => {
+    it("invokes sync and async JS callbacks directly with (procedure? cb) -> #t and zero hostFnId collision", async () => {
+      const syncAdd = (a: number, b: number) => a + b;
+      const asyncMul = async (a: number, b: number) => {
+        await Promise.resolve();
+        return a * b;
+      };
+
+      const cap = EnvCapability.define("hostproc/direct", {
+        symbols: (symbol, z) => ({
+          "get-sync-add": symbol.rosetta`get-sync-add`({ input: [], output: [z.dynamic] }, () => syncAdd),
+          "get-async-mul": symbol.rosetta`get-async-mul`({ input: [], output: [z.dynamic] }, () => asyncMul),
+          "cap-sentinel": symbol.rosetta`cap-sentinel`({ input: [], output: [z.number] }, () => 999),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        // Ensure callbacks are interned at handleIds overlapping capability hostFnIds (1, 2, 3).
+        const [res] = (await session.exec(`
+          (let ((add (get-sync-add))
+                (mul (get-async-mul)))
+            (list (procedure? add)
+                  (procedure? mul)
+                  (add 10 20)
+                  (mul 6 7)
+                  (cap-sentinel)))
+        `)) as [[boolean, boolean, number, number, number]];
+
+        expect(res).toEqual([true, true, 30, 42, 999]);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("supports filter, map, apply, for-each, fold, and fold-right with JS callbacks preserving === identity", async () => {
+      const e1 = new DomainEntity("hp1", 90, true, { tier: "gold", region: "eu" }, "n1");
+      const e2 = new DomainEntity("hp2", 30, false, { tier: "bronze", region: "us" }, "n2");
+      const e3 = new DomainEntity("hp3", 75, true, { tier: "silver", region: "ap" }, "n3");
+
+      const seenPred: unknown[] = [];
+      const seenMap: unknown[] = [];
+      const seenVisit: unknown[] = [];
+      const seenApply: unknown[] = [];
+
+      const pred = (x: unknown) => {
+        seenPred.push(x);
+        return x instanceof DomainEntity && x.active;
+      };
+      const transform = (x: unknown) => {
+        seenMap.push(x);
+        expect(x).toBeInstanceOf(DomainEntity);
+        return x;
+      };
+      const visit = (x: unknown) => {
+        seenVisit.push(x);
+      };
+      const combine = (a: unknown, b: unknown) => {
+        seenApply.push(a, b);
+        expect(a).toBe(e1);
+        expect(b).toBe(e3);
+        return [a, b];
+      };
+      // SRFI-1 `fold` calls `(kons elem acc)`.
+      const sumScore = (x: DomainEntity, acc: number) => acc + x.score;
+      const rightTag = (x: DomainEntity, acc: string[]) => [x.id, ...acc];
+
+      const cap = EnvCapability.define("hostproc/hofs", {
+        symbols: (symbol, z) => ({
+          "get-items": symbol.rosetta`get-items`({ input: [], output: [z.dynamic] }, () => [e1, e2, e3]),
+          "get-pred": symbol.rosetta`get-pred`({ input: [], output: [z.dynamic] }, () => pred),
+          "get-transform": symbol.rosetta`get-transform`({ input: [], output: [z.dynamic] }, () => transform),
+          "get-visit": symbol.rosetta`get-visit`({ input: [], output: [z.dynamic] }, () => visit),
+          "get-combine": symbol.rosetta`get-combine`({ input: [], output: [z.dynamic] }, () => combine),
+          "get-sum": symbol.rosetta`get-sum`({ input: [], output: [z.dynamic] }, () => sumScore),
+          "get-right": symbol.rosetta`get-right`({ input: [], output: [z.dynamic] }, () => rightTag),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [out] = (await session.exec(`
+          (let* ((items (vector->list (get-items)))
+                 (kept (filter (get-pred) items))
+                 (mapped (map (get-transform) kept))
+                 (applied (apply (get-combine) mapped))
+                 (folded (fold (get-sum) 0 kept))
+                 (rfolded (fold-right (get-right) '() kept)))
+            (for-each (get-visit) mapped)
+            (list mapped applied folded rfolded))
+        `)) as [[unknown[], unknown[], number, string[]]];
+
+        const [mapped, applied, folded, rfolded] = out;
+        expect(seenPred).toHaveLength(3);
+        expect(seenPred[0]).toBe(e1);
+        expect(seenPred[1]).toBe(e2);
+        expect(seenPred[2]).toBe(e3);
+
+        expect(seenMap).toHaveLength(2);
+        expect(seenMap[0]).toBe(e1);
+        expect(seenMap[1]).toBe(e3);
+
+        expect(seenVisit).toHaveLength(2);
+        expect(seenVisit[0]).toBe(e1);
+        expect(seenVisit[1]).toBe(e3);
+
+        expect(seenApply).toHaveLength(2);
+        expect(seenApply[0]).toBe(e1);
+        expect(seenApply[1]).toBe(e3);
+
+        expect(mapped[0]).toBe(e1);
+        expect(mapped[1]).toBe(e3);
+        expect(applied[0]).toBe(e1);
+        expect(applied[1]).toBe(e3);
+        expect(folded).toBe(165);
+        expect(rfolded).toEqual(["hp1", "hp3"]);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("supports higher-order curried JS callbacks returning another JS callback", async () => {
+      const makeAdder = (n: number) => (x: number) => n + x;
+      const cap = EnvCapability.define("hostproc/curried", {
+        symbols: (symbol, z) => ({
+          "make-adder": symbol.rosetta`make-adder`({ input: [z.number], output: [z.dynamic] }, makeAdder),
+          "get-make-adder": symbol.rosetta`get-make-adder`({ input: [], output: [z.dynamic] }, () => makeAdder),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [[direct, viaProc]] = (await session.exec(`
+          (list
+            ((make-adder 10) 5)
+            (((get-make-adder) 20) 7))
+        `)) as [[number, number]];
+        expect(direct).toBe(15);
+        expect(viaProc).toBe(27);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("catches sync throws and async rejections from JS callbacks with guard and try/catch", async () => {
+      const syncFail = () => {
+        const err = new Error("sync boom") as Error & { code: string };
+        err.code = "E-SYNC-BOOM";
+        throw err;
+      };
+      const asyncFail = async () => {
+        await Promise.resolve();
+        const err = new Error("async boom") as Error & { code: string };
+        err.code = "E-ASYNC-BOOM";
+        throw err;
+      };
+
+      const cap = EnvCapability.define("hostproc/errors", {
+        symbols: (symbol, z) => ({
+          "get-sync-fail": symbol.rosetta`get-sync-fail`({ input: [], output: [z.dynamic] }, () => syncFail),
+          "get-async-fail": symbol.rosetta`get-async-fail`({ input: [], output: [z.dynamic] }, () => asyncFail),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [out] = (await session.exec(`
+          (list
+            (guard (e (else (:code e))) ((get-sync-fail)))
+            (guard (e (else (:code e))) ((get-async-fail)))
+            (try ((get-sync-fail)) (catch (e) (:message e)))
+            (try ((get-async-fail)) (catch (e) (:message e))))
+        `)) as [[string, string, string, string]];
+
+        expect(out).toEqual(["E-SYNC-BOOM", "E-ASYNC-BOOM", "sync boom", "async boom"]);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("invokes non-cloneable main-thread JS closures over Dedicated Worker and SharedWorker RPC preserving ===", async () => {
+      const runScenario = async (makeConnection: () => { client: ReturnType<typeof connectArrivalWorker>; cleanup: () => void }, workerRealmId: number, clientRealmId: number) => {
+        const e1 = new DomainEntity("wc1", 95, true, { tier: "gold", region: "eu" }, "wh1");
+        const e2 = new DomainEntity("wc2", 20, false, { tier: "bronze", region: "us" }, "wh2");
+        const e3 = new DomainEntity("wc3", 80, true, { tier: "silver", region: "ap" }, "wh3");
+
+        const log: string[] = [];
+        let callCount = 0;
+        const pred = (x: unknown) => {
+          callCount += 1;
+          expect(x).toBeInstanceOf(DomainEntity);
+          const ent = x as DomainEntity;
+          expect(ent === e1 || ent === e2 || ent === e3).toBe(true);
+          log.push(`pred:${ent.id}`);
+          return ent.active;
+        };
+        const mapper = async (x: unknown) => {
+          await Promise.resolve();
+          expect(x).toBeInstanceOf(DomainEntity);
+          const ent = x as DomainEntity;
+          expect(ent === e1 || ent === e3).toBe(true);
+          log.push(`map:${ent.id}`);
+          return ent;
+        };
+        // Sanity check: confirm closures cannot cross structuredClone directly.
+        expect(() => structuredClone(pred)).toThrow();
+        expect(() => structuredClone(mapper)).toThrow();
+
+        const cap = EnvCapability.define(`worker/hostproc-${workerRealmId}-${clientRealmId}`, {
+          symbols: (symbol, z) => ({
+            "get-entities": symbol.rosetta`get-entities`({ input: [], output: [z.dynamic] }, () => [e1, e2, e3]),
+            "get-pred": symbol.rosetta`get-pred`({ input: [], output: [z.dynamic] }, () => pred),
+            "get-mapper": symbol.rosetta`get-mapper`({ input: [], output: [z.dynamic] }, () => mapper),
+          }),
+        });
+
+        const { client, cleanup } = makeConnection();
+        try {
+          const session = await client.createSession({ realmId: clientRealmId, capabilities: [cap] });
+          try {
+            const [res] = (await session.exec(`
+              (let ((xs (vector->list (get-entities)))
+                    (p (get-pred))
+                    (m (get-mapper)))
+                (list (procedure? p) (map m (filter p xs))))
+            `)) as [[boolean, unknown[]]];
+
+            expect(res[0]).toBe(true);
+            expect(res[1]).toHaveLength(2);
+            expect(res[1][0]).toBe(e1);
+            expect(res[1][1]).toBe(e3);
+            expect(callCount).toBe(3);
+            expect(log).toEqual(["pred:wc1", "pred:wc2", "pred:wc3", "map:wc1", "map:wc3"]);
+          } finally {
+            await session.dispose();
+          }
+        } finally {
+          cleanup();
+        }
+      };
+
+      // 1. Dedicated Worker
+      await runScenario(() => {
+        const { portA, portB } = createStructuredCloneMessagePair();
+        const detach = attachArrivalWorker(portB, { workerRealmId: 2 });
+        const client = connectArrivalWorker(portA);
+        return {
+          client,
+          cleanup: () => {
+            client.dispose();
+            detach();
+          },
+        };
+      }, 2, 1);
+
+      // 2. SharedWorker
+      const connectListeners: Array<(event: { readonly ports: readonly MessagePortLike[] }) => void> = [];
+      const scope: SharedWorkerScopeLike = {
+        addEventListener(_type, listener) {
+          connectListeners.push(listener);
+        },
+      };
+      attachArrivalSharedWorker(scope, { workerRealmId: 3 });
+
+      await runScenario(() => {
+        const { portA, portB } = createStructuredCloneMessagePair();
+        for (const l of connectListeners) l({ ports: [portB] });
+        const client = connectArrivalWorker(portA);
+        return {
+          client,
+          cleanup: () => {
+            client.dispose();
+          },
+        };
+      }, 3, 10);
+    });
+  });
+});

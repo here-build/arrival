@@ -1,0 +1,190 @@
+import type { ExecOptions, RemoteCapabilitySpec, ReplayOutcome } from "./session.js";
+import type { WasmValueExtensionSpec } from "./value-extension.js";
+
+/** Minimal structural MessagePort / Worker interface working in Browser Worker, SharedWorker, and Node MessageChannel. */
+export interface MessagePortLike {
+  postMessage(message: unknown): void;
+  addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
+  removeEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
+  start?(): void;
+}
+
+export interface SharedWorkerScopeLike {
+  addEventListener(type: "connect", listener: (event: { readonly ports: readonly MessagePortLike[] }) => void): void;
+}
+
+export interface CreateSessionRpcPayload {
+  readonly realmId?: number;
+  readonly remoteCapabilities?: readonly RemoteCapabilitySpec[];
+  readonly extensions?: readonly WasmValueExtensionSpec[];
+  readonly overridableParams?: Record<string, unknown> | null;
+}
+
+export type EngineRpcMethod =
+  | "ping"
+  | "createSession"
+  | "execWire"
+  | "exportSigmaJson"
+  | "importSigmaJson"
+  | "replayFromSigmaWire"
+  | "disposeSession"
+  | "modelCreate"
+  | "modelSetSource"
+  | "modelViewStats"
+  | "modelValidate"
+  | "modelScanOracle"
+  | "modelWireframe"
+  | "modelCompileTs"
+  | "modelEmitVirtualTs"
+  | "modelDispose";
+
+export interface EngineRpcRequestMap {
+  readonly ping: readonly [];
+  readonly createSession: readonly [payload: CreateSessionRpcPayload];
+  readonly execWire: readonly [sessionId: string, code: string, opts?: ExecOptions];
+  readonly exportSigmaJson: readonly [sessionId: string];
+  readonly importSigmaJson: readonly [sessionId: string, json: string];
+  readonly replayFromSigmaWire: readonly [sessionId: string, code: string, regionId: string];
+  readonly disposeSession: readonly [sessionId: string];
+  readonly modelCreate: readonly [source: string, manifest?: unknown];
+  readonly modelSetSource: readonly [modelId: string, source: string];
+  readonly modelViewStats: readonly [modelId: string];
+  readonly modelValidate: readonly [modelId: string];
+  readonly modelScanOracle: readonly [modelId: string, prefix: string];
+  readonly modelWireframe: readonly [modelId: string];
+  readonly modelCompileTs: readonly [modelId: string, register: "run" | "read", typeFacts?: unknown];
+  readonly modelEmitVirtualTs: readonly [modelId: string];
+  readonly modelDispose: readonly [modelId: string];
+}
+
+export interface EngineRpcResponseMap {
+  readonly ping: { readonly ready: boolean };
+  readonly createSession: { readonly sessionId: string; readonly workerRealmId: number };
+  readonly execWire: { readonly values: unknown[] };
+  readonly exportSigmaJson: string;
+  readonly importSigmaJson: true;
+  readonly replayFromSigmaWire: ReplayOutcome;
+  readonly disposeSession: true;
+  readonly modelCreate: { readonly modelId: string };
+  readonly modelSetSource: true;
+  readonly modelViewStats: unknown;
+  readonly modelValidate: unknown;
+  readonly modelScanOracle: unknown;
+  readonly modelWireframe: unknown;
+  readonly modelCompileTs: unknown;
+  readonly modelEmitVirtualTs: unknown;
+  readonly modelDispose: true;
+}
+
+export interface EngineRpcRequest<M extends EngineRpcMethod = EngineRpcMethod> {
+  readonly kind: "arrival-engine-rpc:req";
+  readonly id: number;
+  readonly method: M;
+  readonly args: EngineRpcRequestMap[M];
+}
+
+export interface SerializedEngineError {
+  readonly kind: "RustEngineError" | "Error";
+  readonly code?: string;
+  readonly errorKind?: string;
+  readonly message: string;
+  readonly span?: readonly [number, number];
+  readonly hint?: string;
+}
+
+export type EngineRpcResponse =
+  | {
+      readonly kind: "arrival-engine-rpc:res";
+      readonly id: number;
+      readonly ok: true;
+      readonly value: unknown;
+    }
+  | {
+      readonly kind: "arrival-engine-rpc:res";
+      readonly id: number;
+      readonly ok: false;
+      readonly error: SerializedEngineError;
+    };
+
+/** Reverse RPC from Worker back to main thread to execute host-only capabilities, HostProc callbacks, or read main-thread HostSlab fields. */
+export type HostReverseRpcRequest =
+  | {
+      readonly kind: "arrival-engine-rpc:host-req";
+      readonly id: number;
+      readonly sessionId: string;
+      readonly op: "hostCall";
+      readonly capName: string;
+      readonly fnName: string;
+      readonly args: readonly unknown[];
+    }
+  | {
+      readonly kind: "arrival-engine-rpc:host-req";
+      readonly id: number;
+      readonly sessionId: string;
+      readonly op: "callHostProc";
+      readonly realmId: number;
+      readonly handleId: number;
+      readonly args: readonly unknown[];
+    }
+  | {
+      readonly kind: "arrival-engine-rpc:host-req";
+      readonly id: number;
+      readonly sessionId: string;
+      readonly op: "readField";
+      readonly realmId: number;
+      readonly handleId: number;
+      readonly key: string;
+    };
+
+export type HostReverseRpcResponse =
+  | {
+      readonly kind: "arrival-engine-rpc:host-res";
+      readonly id: number;
+      readonly ok: true;
+      readonly value: unknown;
+      readonly ext: { readonly typeName: string; readonly payload: unknown } | null;
+    }
+  | {
+      readonly kind: "arrival-engine-rpc:host-res";
+      readonly id: number;
+      readonly ok: false;
+      readonly error: SerializedEngineError;
+    };
+
+export function isEngineRpcRequest(value: unknown): value is EngineRpcRequest {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === "arrival-engine-rpc:req" &&
+    typeof (value as { id?: unknown }).id === "number" &&
+    typeof (value as { method?: unknown }).method === "string"
+  );
+}
+
+export function isEngineRpcResponse(value: unknown): value is EngineRpcResponse {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === "arrival-engine-rpc:res" &&
+    typeof (value as { id?: unknown }).id === "number"
+  );
+}
+
+export function isHostReverseRpcRequest(value: unknown): value is HostReverseRpcRequest {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === "arrival-engine-rpc:host-req" &&
+    typeof (value as { id?: unknown }).id === "number" &&
+    typeof (value as { sessionId?: unknown }).sessionId === "string"
+  );
+}
+
+export function isHostReverseRpcResponse(value: unknown): value is HostReverseRpcResponse {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === "arrival-engine-rpc:host-res" &&
+    typeof (value as { id?: unknown }).id === "number"
+  );
+}

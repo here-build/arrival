@@ -111,3 +111,12 @@ export type { Invocation } from "./eval/dynamic-call-site.js";
 // Errors — every public Arrival error class (for `instanceof`) plus `formatRunError`
 // and `ErrorClass`. Also exposed standalone as `@here.build/arrival/errors`.
 export * from "./errors-surface/index.js";
+
+// ── RUST / WASM ENGINE HOST ──────────────────────────────────────────────────────────────────
+export {
+  ValueExtension,
+  RustExecSession,
+  initArrivalWasm,
+  initArrivalWasmSync,
+  isArrivalWasmReady,
+} from "./wasm-host/index.js";

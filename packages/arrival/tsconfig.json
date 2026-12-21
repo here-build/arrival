@@ -19,5 +19,5 @@
   // `__benchmarks__`, `__experiments__`, `__research__`, `__visual__`, and the root
   // `*.ts` configs. Emit is the separate src-only `tsconfig.build.json`.
   "include": ["src/**/*", "*.ts", "*.mjs", "scripts/**/*"],
-  "exclude": ["node_modules", "dist"]
+  "exclude": ["node_modules", "dist", "wasm"]
 }

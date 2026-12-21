@@ -90,12 +90,26 @@
       "types": "./dist/errors-surface/index.d.ts",
       "default": "./dist/errors-surface/index.js"
     },
+    "./wasm-host": {
+      "types": "./dist/wasm-host/index.d.ts",
+      "default": "./dist/wasm-host/index.js"
+    },
+    "./worker": {
+      "types": "./dist/wasm-host/worker.d.ts",
+      "default": "./dist/wasm-host/worker.js"
+    },
+    "./client": {
+      "types": "./dist/wasm-host/client.d.ts",
+      "default": "./dist/wasm-host/client.js"
+    },
+    "./wasm/*": "./wasm/*",
     "./grammar.ebnf": "./src/reader/grammar.ebnf"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "wasm",
     "src/reader/grammar.ebnf",
     "docs",
     "!**/__tests__",
@@ -110,6 +124,7 @@
   ],
   "scripts": {
     "build": "node scripts/gen-carriers-text.mjs && node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"for (const f of ['dist/common/resources.d.ts', 'dist/run/RunContext.d.ts']) fs.writeFileSync(f, '/// <reference lib=\\\"esnext.disposable\\\" />\\n' + fs.readFileSync(f, 'utf8'))\"",
+    "build:wasm": "cargo build --manifest-path ../../Cargo.toml -p arrival-engine-wasm --target wasm32-unknown-unknown --release && wasm-bindgen ../../target/wasm32-unknown-unknown/release/arrival_engine_wasm.wasm --target web --out-dir ./wasm && wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --strip-debug ./wasm/arrival_engine_wasm_bg.wasm -o ./wasm/arrival_engine_wasm_bg.wasm",
     "dev": "tsc -p tsconfig.build.json --watch",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
