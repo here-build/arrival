@@ -175,7 +175,8 @@ fn r7rs_lists_strings_chars_vectors_bytevectors_dicts_and_doors() {
     // Strings & symbols
     assert_eq!(eval_str("(string-split \"a,b,c\" \",\")"), "(\"a\" \"b\" \"c\")");
     assert_eq!(eval_str("(string-join '(\"a\" \"b\" \"c\") \"-\")"), "\"a-b-c\"");
-    assert_eq!(eval_str("(string-trim \"  hi  \")"), "\"hi\"");
+    assert_eq!(eval_str("(string-trim \"  hi  \")"), "\"hi  \"");
+    assert_eq!(eval_str("(string-trim-both \"  hi  \")"), "\"hi\"");
     assert_eq!(eval_str("(string-contains \"hello world\" \"world\")"), "6");
     assert_eq!(eval_str("(string-prefix? \"he\" \"hello\")"), "#t");
     assert_eq!(eval_str("(string-suffix? \"lo\" \"hello\")"), "#t");
