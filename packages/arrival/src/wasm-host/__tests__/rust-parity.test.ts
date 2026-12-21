@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { exec } from "../../eval/generator-exec.js";
 import { EnvCapability } from "../../common/capability.js";
+import { ArityMismatchError, ArrivalError, PurityError, UnboundVariableError } from "../../errors.js";
 import { overridableCapability } from "../../env/overridable/overridable.js";
 import srfi151 from "../../env/srfi/srfi-151.js";
 import { RustExecSession } from "../session.js";
@@ -281,12 +282,22 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
     }
   });
 
-  it("exec() routes through RustExecSession when ARRIVAL_ENGINE=rust", async () => {
+  it("exec() defaults to Rust/Wasm with per-form results and ARRIVAL_ENGINE=ts opt-out", async () => {
     const prev = process.env.ARRIVAL_ENGINE;
-    process.env.ARRIVAL_ENGINE = "rust";
+    delete process.env.ARRIVAL_ENGINE;
     try {
-      const res = await exec("(+ (/ 1 3) (/ 2 3))");
-      expect(res).toEqual([1]);
+      const res = await exec("(define x 10) (+ x 5)");
+      expect(res).toEqual([undefined, 15]);
+      expect(await exec("(+ (/ 1 3) (/ 2 3))")).toEqual([1]);
+      expect(await exec("")).toEqual([]);
+
+      await expect(exec("(nonexistent-rust-var)")).rejects.toBeInstanceOf(ArrivalError);
+      await expect(exec("(nonexistent-rust-var)")).rejects.toBeInstanceOf(UnboundVariableError);
+      await expect(exec("((lambda (a b) a) 1)")).rejects.toBeInstanceOf(ArityMismatchError);
+      await expect(exec("(call/cc (lambda (k) (k 1)))")).rejects.toBeInstanceOf(PurityError);
+
+      process.env.ARRIVAL_ENGINE = "ts";
+      expect(await exec("(define x 10) (+ x 5)")).toEqual([undefined, 15]);
     } finally {
       if (prev === undefined) {
         delete process.env.ARRIVAL_ENGINE;

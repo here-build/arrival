@@ -66,6 +66,13 @@ struct DoVar {
     step: Option<ValueId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapOutputKind {
+    List,
+    Vector,
+    String,
+}
+
 #[derive(Debug, Clone)]
 enum QqTask {
     EvalNode { node: ValueId, depth: usize },
@@ -84,6 +91,14 @@ enum QqTask {
         depth: usize,
         expect_splice: bool,
         pending_elem: bool,
+        flags: u16,
+    },
+    BuildDict {
+        remaining: Vec<(ValueId, ValueId)>,
+        acc: Vec<(ValueId, ValueId)>,
+        depth: usize,
+        pending_pair: Option<ValueId>,
+        awaiting_val: bool,
         flags: u16,
     },
     FinishQuotedHead { head: ValueId },
@@ -184,6 +199,8 @@ impl ArgBuf {
 enum Frame {
     TopLevelForms {
         remaining: Vec<ValueId>,
+        results: Vec<ValueId>,
+        collect: bool,
     },
     Sequence {
         remaining: Vec<ValueId>,
@@ -369,6 +386,7 @@ enum Frame {
         idx: usize,
         acc: Vec<ValueId>,
         input_prov: ProvSetId,
+        output_kind: MapOutputKind,
     },
     FilterStep {
         proc: ValueId,
@@ -386,9 +404,206 @@ enum Frame {
     },
     ForEachStep {
         proc: ValueId,
-        inputs: Vec<ValueId>,
+        lists: Vec<Vec<ValueId>>,
+        min_len: usize,
         idx: usize,
     },
+}
+
+const DOOR_PROC_ID_BIT: u32 = 0x8000_0000;
+
+fn canonicalize_ident(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '-' && *c != '_' && !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn edit_distance_at_most(a: &str, b: &str, max: usize) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    if m.abs_diff(n) > max {
+        return max + 1;
+    }
+    let mut prev_prev: Option<Vec<usize>> = None;
+    let mut prev: Vec<usize> = (0..=n).collect();
+    for i in 1..=m {
+        let mut cur = Vec::with_capacity(n + 1);
+        cur.push(i);
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1
+                && j > 1
+                && let Some(ref pp) = prev_prev
+                && ac[i - 1] == bc[j - 2]
+                && ac[i - 2] == bc[j - 1]
+            {
+                v = v.min(pp[j - 2] + 1);
+            }
+            cur.push(v);
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max {
+            return max + 1;
+        }
+        prev_prev = Some(prev);
+        prev = cur;
+    }
+    prev[n]
+}
+
+fn suggest_from_vocabulary(unbound_name: &str, vocab: &HashSet<String>) -> Vec<String> {
+    const SYNTH_NAMES: [&str; 2] = ["car", "cdr"];
+    const MAX_SUGGESTIONS: usize = 3;
+
+    let mut candidates: HashSet<&str> = HashSet::with_capacity(vocab.len() + SYNTH_NAMES.len());
+    for &s in &SYNTH_NAMES {
+        candidates.insert(s);
+    }
+    for key in vocab {
+        if !key.starts_with('%') {
+            candidates.insert(key.as_str());
+        }
+    }
+    candidates.remove(unbound_name);
+
+    let canonical = canonicalize_ident(unbound_name);
+    let mut canonical_hits: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|c| canonicalize_ident(c) == canonical)
+        .collect();
+    if !canonical_hits.is_empty() {
+        canonical_hits.sort_unstable();
+        canonical_hits.truncate(MAX_SUGGESTIONS);
+        return canonical_hits.into_iter().map(str::to_owned).collect();
+    }
+
+    if unbound_name.chars().count() < 3 {
+        return Vec::new();
+    }
+    let mut near_hits: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.chars().count() >= 3 && edit_distance_at_most(unbound_name, c, 1) <= 1)
+        .collect();
+    near_hits.sort_unstable();
+    near_hits.truncate(MAX_SUGGESTIONS);
+    near_hits.into_iter().map(str::to_owned).collect()
+}
+
+fn idiom_routing_code(name: &str) -> Option<&'static str> {
+    match name {
+        "fn" => Some("E-POLYGLOT-FN"),
+        "defn" => Some("E-POLYGLOT-DEFN"),
+        "" | "&&" | "===" | "!==" | "!=" | "!" => Some("E-UNBOUND-JS-OPERATOR"),
+        "t" => Some("E-UNBOUND-CL-T"),
+        _ if name.starts_with('@') && name.len() > 1 => Some("E-UNBOUND-AT-DEREF"),
+        _ => None,
+    }
+}
+
+fn idiom_routing_hint(name: &str, vocab: &HashSet<String>) -> Option<String> {
+    match name {
+        "require" => {
+            let parsers: Vec<&str> = ["parse-json", "detect-parse"]
+                .into_iter()
+                .filter(|p| vocab.contains(*p))
+                .collect();
+            if !parsers.is_empty() {
+                let list = parsers
+                    .iter()
+                    .map(|p| format!("({p} s)"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                Some(format!(
+                    "the parsers are already bound here — try {list}, not require."
+                ))
+            } else {
+                Some(
+                    "there is no `require' or module import in this sandbox — all available primitives and tools are already bound directly in scope."
+                        .to_string(),
+                )
+            }
+        }
+        "read-all" => {
+            if vocab.contains("detect-parse") {
+                Some(
+                    "there is no file/port IO in this sandbox; the tool's own result is already the data — parse it with (detect-parse s)."
+                        .to_string(),
+                )
+            } else {
+                Some(
+                    "there is no file/port IO in this sandbox — tool results arrive directly as in-memory values."
+                        .to_string(),
+                )
+            }
+        }
+        "unquote" => Some(
+            "`,` is R7RS unquote — only legal inside quasiquote (`…`). A free `,x` or `(unquote x)` \
+             is evaluated as a call and fails. Scheme lists use spaces, not JS commas: write \
+             (list 1 2 3), not (list 1, 2, 3). Inside `[…]` / `{…}` one comma per element \
+             boundary is absorbed as a separator (docs/grammar.md §COMMA)."
+                .to_string(),
+        ),
+        "unquote-splicing" => Some(
+            "`,@` is R7RS unquote-splicing — only legal inside quasiquote (`…`). Free `,@xs` outside \
+             ` is evaluated as a call and fails."
+                .to_string(),
+        ),
+        "fn" => Some("Clojure `fn' is not bound — write `(lambda (x) ...)'.".to_string()),
+        "defn" => Some(
+            "Clojure `defn' is not bound — write `(define (name args ...) body ...)'.".to_string(),
+        ),
+        "" => Some(
+            "`||' reads as an empty bar-quoted symbol, not logical OR — write `(or a b)'."
+                .to_string(),
+        ),
+        "&&" => Some("`&&' is JS syntax — write `(and a b)'.".to_string()),
+        "===" => Some(
+            "`===' is JS syntax — write `(equal? a b)' (or `(= a b)' for numbers).".to_string(),
+        ),
+        "!==" => Some("`!==' is JS syntax — write `(not (equal? a b))'.".to_string()),
+        "!=" => Some(
+            "`!=' is JS/Python syntax — write `(not (equal? a b))' (or `(not (= a b))' for numbers)."
+                .to_string(),
+        ),
+        "!" => Some("`!' is JS negation — write `(not x)'.".to_string()),
+        "t" => Some(
+            "Common Lisp `t' is not bound in Scheme — write `#t' for true, or `else' as the final branch of `(cond ...)'."
+                .to_string(),
+        ),
+        _ if name.starts_with('@') && name.len() > 1 => {
+            let target = &name[1..];
+            Some(format!(
+                "`{name}' looks like Clojure @deref — in Arrival, `@' is the dict/field accessor function: write (@ {target} :key) or (:key {target})."
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn js_type_name(payload: ValuePayload) -> &'static str {
+    match payload {
+        ValuePayload::Exact(_) | ValuePayload::Inexact(_) => "number",
+        ValuePayload::Bool(_) => "boolean",
+        ValuePayload::String(_) => "string",
+        ValuePayload::Symbol(_) => "symbol",
+        ValuePayload::Keyword(_) => "keyword",
+        ValuePayload::Char(_) => "char",
+        ValuePayload::Nil => "nil",
+        ValuePayload::Pair { .. } => "pair",
+        ValuePayload::Vector { .. } => "vector",
+        ValuePayload::Bytevector { .. } => "bytevector",
+        ValuePayload::Dict { .. } => "dict",
+        other => other.kind().as_str(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +653,7 @@ enum SpecialForm {
     While,
     Guard,
     Try,
+    SyntaxError,
     ProhibitedDynamics,
 }
 
@@ -520,6 +736,32 @@ impl WellKnownSymbols {
         let call_cc = arena.intern_symbol("call/cc");
         let call_with_cc = arena.intern_symbol("call-with-current-continuation");
         let dynamic_wind = arena.intern_symbol("dynamic-wind");
+        let syntax_error = arena.intern_symbol("__srfi26-syntax-error$");
+        let prohibited_extra: Vec<SymbolId> = [
+            "define-macro",
+            "defmacro",
+            "define-record-type",
+            "define-library",
+            "import",
+            "include",
+            "include-ci",
+            "cond-expand",
+            "syntax-error",
+            "parameterize",
+            "let-values",
+            "let*-values",
+            "define-values",
+            "syntax-case",
+            "syntax-parse",
+            "datum->syntax",
+            "syntax->datum",
+            "define-for-syntax",
+            "begin-for-syntax",
+            "receive",
+        ]
+        .into_iter()
+        .map(|s| arena.intern_symbol(s))
+        .collect();
 
         let mut special_bloom = sym_bloom(case_lambda_dispatch);
         let mut special_forms: FastIntMap<SymbolId, SpecialForm> =
@@ -556,9 +798,14 @@ impl WellKnownSymbols {
             (call_cc, SpecialForm::ProhibitedDynamics),
             (call_with_cc, SpecialForm::ProhibitedDynamics),
             (dynamic_wind, SpecialForm::ProhibitedDynamics),
+            (syntax_error, SpecialForm::SyntaxError),
         ] {
             special_bloom |= sym_bloom(s);
             special_forms.insert(s, form);
+        }
+        for s in prohibited_extra {
+            special_bloom |= sym_bloom(s);
+            special_forms.insert(s, SpecialForm::ProhibitedDynamics);
         }
 
         let mut trampoline_bloom = 0u64;
@@ -629,6 +876,7 @@ pub struct Evaluator {
     syms: WellKnownSymbols,
     prov_armed: bool,
     pub strict: bool,
+    per_form_results: bool,
     frames: Vec<Frame>,
     control: Control,
     /// Ruling 3: fiber-local immutable exception handler stack.
@@ -638,6 +886,7 @@ pub struct Evaluator {
     turn_defines: HashSet<SymbolId>,
     total_steps: u64,
     step_budget: Option<u64>,
+    last_error_stack: Vec<String>,
 }
 
 impl Evaluator {
@@ -659,6 +908,7 @@ impl Evaluator {
             syms,
             prov_armed,
             strict: false,
+            per_form_results: false,
             frames: Vec::new(),
             control: Control::Idle(StepOutcome::Done(Vec::new())),
             handlers: Arc::new(Vec::new()),
@@ -667,6 +917,7 @@ impl Evaluator {
             turn_defines: HashSet::new(),
             total_steps: 0,
             step_budget: None,
+            last_error_stack: Vec::new(),
         }
     }
 
@@ -706,12 +957,29 @@ impl Evaluator {
         self.strict
     }
 
+    pub fn with_per_form_results(mut self, enabled: bool) -> Self {
+        self.per_form_results = enabled;
+        self
+    }
+
+    pub fn set_per_form_results(&mut self, enabled: bool) {
+        self.per_form_results = enabled;
+    }
+
+    pub fn per_form_results(&self) -> bool {
+        self.per_form_results
+    }
+
     pub fn set_step_budget(&mut self, budget: Option<u64>) {
         self.step_budget = budget;
     }
 
     pub fn total_steps(&self) -> u64 {
         self.total_steps
+    }
+
+    pub fn last_error_stack(&self) -> &[String] {
+        &self.last_error_stack
     }
 
     pub fn arena(&self) -> &ValueArena {
@@ -774,15 +1042,25 @@ impl Evaluator {
         self.turn_frame = turn_frame;
         self.turn_ran_expr = false;
         self.turn_defines.clear();
+        self.last_error_stack.clear();
 
         if forms.is_empty() {
-            self.control = Control::Idle(StepOutcome::Done(vec![self.arena.void()]));
+            let out = if self.per_form_results {
+                Vec::new()
+            } else {
+                vec![self.arena.void()]
+            };
+            self.control = Control::Idle(StepOutcome::Done(out));
             return;
         }
         let first = forms[0];
         let remaining = forms[1..].to_vec();
-        if !remaining.is_empty() {
-            self.frames.push(Frame::TopLevelForms { remaining });
+        if !remaining.is_empty() || self.per_form_results {
+            self.frames.push(Frame::TopLevelForms {
+                remaining,
+                results: Vec::new(),
+                collect: self.per_form_results,
+            });
         }
         self.control = Control::Eval {
             expr: first,
@@ -936,44 +1214,98 @@ impl Evaluator {
         )
     }
 
+    fn door_error(&self, sym: SymbolId, span: Option<[u32; 2]>) -> ArrivalError {
+        let name = self.arena.symbol_name(sym);
+        let message = match self.chain.door_for(sym) {
+            Some(door) => match &door.owner {
+                Some(owner) => {
+                    format!("{name} @ {owner} is not available.\n  Why: {}", door.reason)
+                }
+                None => format!("{name} is not available.\n  Why: {}", door.reason),
+            },
+            None => format!(
+                "'{name}' is omitted from arrival by design.\n  Why: prohibited in Arrival's pure immutable core — use immutable bindings (define/let), cons/dict-set, or guard/try for control flow."
+            ),
+        };
+        ArrivalError::ProhibitedDynamics {
+            message,
+            span,
+            hint: None,
+        }
+    }
+
+    fn unbound_error(&self, sym: SymbolId, env: FrameId, span: Option<[u32; 2]>) -> ArrivalError {
+        let name = self.arena.symbol_name(sym).to_owned();
+        let mut vocab_syms = Vec::new();
+        self.envs.collect_bound_symbols(env, &mut vocab_syms);
+        let mut vocab = HashSet::with_capacity(
+            vocab_syms.len() + self.chain.bindings().len() + self.chain.doors().len(),
+        );
+        for s in vocab_syms {
+            vocab.insert(self.arena.symbol_name(s).to_owned());
+        }
+        for &s in self.chain.bindings().keys() {
+            vocab.insert(self.arena.symbol_name(s).to_owned());
+        }
+        for &s in self.chain.doors().keys() {
+            vocab.insert(self.arena.symbol_name(s).to_owned());
+        }
+        let mut err = if let Some(code) = idiom_routing_code(&name) {
+            ArrivalError::Door {
+                door_code: code.to_string(),
+                message: format!("unbound variable: {name}"),
+                span: None,
+                hint: None,
+            }
+        } else {
+            ArrivalError::unbound(&name)
+        };
+        if let Some(hint) = idiom_routing_hint(&name, &vocab) {
+            err = err.with_hint(hint);
+        } else {
+            let suggestions = suggest_from_vocabulary(&name, &vocab);
+            if !suggestions.is_empty() {
+                let joined = suggestions
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                err = err.with_hint(format!("did you mean {joined}?"));
+            }
+        }
+        if let Some(sp) = span {
+            err = err.with_span(sp);
+        }
+        err
+    }
+
     fn step_eval(&mut self, expr: ValueId, env: FrameId, tail: bool) -> Control {
         let slot = *self.arena.slot(expr);
         match slot.payload {
             ValuePayload::Symbol(sym) => {
-                if let Some(door) = self.chain.door_for(sym) {
-                    return Control::Raise(RaisedValue::Host(ArrivalError::ProhibitedDynamics {
-                        message: format!("{}: {}", self.arena.symbol_name(sym), door.reason),
-                        span: slot.span,
-                        hint: None,
-                    }));
-                }
                 match self.envs.lookup_cell(env, sym) {
                     LookupResult::Bound(val) => Control::Return(val),
                     LookupResult::Uninitialized => {
+                        let name = self.arena.symbol_name(sym);
                         Control::Raise(RaisedValue::Host(ArrivalError::door_with_code(
                             "E-UNINITIALIZED-BINDING",
                             format!(
-                                "cannot read letrec binding '{}' before its initializer completes",
-                                self.arena.symbol_name(sym)
+                                "letrec binding `{name}' read before initialization — reference it inside a lambda (read late, after every binding is set), or order the bindings with let*"
                             ),
                         )))
                     }
                     LookupResult::Missing => {
-                        if sym == self.syms.unquote || sym == self.syms.unquote_splicing {
-                            let name = self.arena.symbol_name(sym).to_owned();
-                            let mut err = ArrivalError::syntax(format!(
-                                "{name} may only appear inside quasiquote"
-                            ));
-                            if let Some(sp) = slot.span {
-                                err = err.with_span(sp);
-                            }
-                            return Control::Raise(RaisedValue::Host(err));
+                        if self.chain.door_for(sym).is_some() {
+                            let door_proc =
+                                self.arena.alloc_native_proc(arrival_core::NativeProcValue {
+                                    name: sym,
+                                    proc_id: DOOR_PROC_ID_BIT | sym.0,
+                                    min_arity: 0,
+                                    max_arity: None,
+                                });
+                            return Control::Return(door_proc);
                         }
-                        let name = self.arena.symbol_name(sym).to_owned();
-                        let mut err = ArrivalError::unbound(name);
-                        if let Some(sp) = slot.span {
-                            err = err.with_span(sp);
-                        }
+                        let err = self.unbound_error(sym, env, slot.span);
                         Control::Raise(RaisedValue::Host(err))
                     }
                 }
@@ -1141,10 +1473,9 @@ impl Evaluator {
         let form = self.syms.classify_special(hsym)?;
 
         if matches!(form, SpecialForm::Unquote | SpecialForm::UnquoteSplicing) {
-            let name = self.arena.symbol_name(hsym).to_owned();
-            return Some(Control::Raise(RaisedValue::Host(ArrivalError::syntax(
-                format!("{name} may only appear inside quasiquote"),
-            ))));
+            self.last_error_stack.push(self.arena.format_datum(expr));
+            let err = self.unbound_error(hsym, env, self.arena.span(expr));
+            return Some(Control::Raise(RaisedValue::Host(err)));
         }
 
         if !self.is_proper_list(arg_list) {
@@ -1199,19 +1530,21 @@ impl Evaluator {
                 }
                 Some(Control::Return(datum))
             }
+            SpecialForm::SyntaxError => {
+                let (args, _) = self.arena.split_list(arg_list);
+                let msg = if let Some(&first) = args.first() {
+                    self.arena
+                        .as_string(first)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.arena.format_datum(first))
+                } else {
+                    "syntax-error".to_owned()
+                };
+                Some(self.syntax_err(msg))
+            }
             SpecialForm::ProhibitedDynamics => {
-                let name = self.arena.symbol_name(hsym).to_owned();
                 Some(Control::Raise(RaisedValue::Host(
-                    ArrivalError::ProhibitedDynamics {
-                        message: format!(
-                            "'{name}' is prohibited in Arrival's pure immutable core"
-                        ),
-                        span: self.arena.span(expr),
-                        hint: Some(
-                            "use immutable bindings (define/let), cons/dict-set, or guard/try for control flow"
-                                .to_string(),
-                        ),
-                    },
+                    self.door_error(hsym, self.arena.span(expr)),
                 )))
             }
             other => {
@@ -1245,6 +1578,7 @@ impl Evaluator {
                     | SpecialForm::Quote
                     | SpecialForm::Unquote
                     | SpecialForm::UnquoteSplicing
+                    | SpecialForm::SyntaxError
                     | SpecialForm::ProhibitedDynamics => unreachable!(),
                 };
                 Some(ctrl)
@@ -1280,6 +1614,8 @@ impl Evaluator {
         if is_top {
             self.frames.push(Frame::TopLevelForms {
                 remaining: args[1..].to_vec(),
+                results: Vec::new(),
+                collect: false,
             });
             return Control::Eval {
                 expr: first,
@@ -1656,7 +1992,17 @@ impl Evaluator {
         }
         let else_shadowed = self.envs.lookup_cell(env, self.syms.s_else) != LookupResult::Missing
             && self.chain.door_for(self.syms.s_else).is_none();
-        if !else_shadowed && self.arena.as_symbol(c_items[0]) == Some(self.syms.s_else) {
+        if self.strict && self.arena.as_keyword(c_items[0]) == Some(self.syms.s_else) {
+            return Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                door_code: "E-PORTABILITY".to_string(),
+                message: "cond: `:else` keyword is a loose-mode Clojure extension — use bare `else` in strict R7RS mode".to_string(),
+                span: None,
+                hint: Some("replace `:else` with `else`".to_string()),
+            }));
+        }
+        let is_else = (!else_shadowed && self.arena.as_symbol(c_items[0]) == Some(self.syms.s_else))
+            || (!self.strict && self.arena.as_keyword(c_items[0]) == Some(self.syms.s_else));
+        if is_else {
             return self.eval_body(c_items[1..].to_vec(), env, tail);
         }
         let test = c_items[0];
@@ -1892,10 +2238,14 @@ impl Evaluator {
         let mut catch_body: Option<Vec<ValueId>> = None;
         let mut finally_body: Option<Vec<ValueId>> = None;
 
+        let catch_shadowed =
+            self.envs.lookup_cell(env, self.syms.catch) != LookupResult::Missing;
+        let finally_shadowed =
+            self.envs.lookup_cell(env, self.syms.finally) != LookupResult::Missing;
         for &item in args {
             if let Some((head, _)) = self.arena.as_pair(item) {
                 let hsym = self.arena.as_symbol(head);
-                if hsym == Some(self.syms.catch) {
+                if !catch_shadowed && hsym == Some(self.syms.catch) {
                     let (c_items, c_tail) = self.arena.split_list(item);
                     if !matches!(self.arena.slot(c_tail).payload, ValuePayload::Nil)
                         || c_items.len() < 3
@@ -1924,7 +2274,7 @@ impl Evaluator {
                     catch_body = Some(c_items[2..].to_vec());
                     continue;
                 }
-                if hsym == Some(self.syms.finally) {
+                if !finally_shadowed && hsym == Some(self.syms.finally) {
                     let (f_items, f_tail) = self.arena.split_list(item);
                     if !matches!(self.arena.slot(f_tail).payload, ValuePayload::Nil)
                         || f_items.len() < 2
@@ -1961,7 +2311,7 @@ impl Evaluator {
             });
             self.eval_body(body, env, false)
         } else {
-            self.eval_body(body, env, tail)
+            return self.syntax_err("try requires a catch or finally clause");
         }
     }
 
@@ -2044,6 +2394,18 @@ impl Evaluator {
                             depth,
                             expect_splice: false,
                             pending_elem: false,
+                            flags,
+                        });
+                    }
+                    ValuePayload::Dict { .. } => {
+                        let flags = self.arena.flags(node);
+                        let entries = self.arena.as_dict(node).unwrap_or(&[]).to_vec();
+                        tasks.push(QqTask::BuildDict {
+                            remaining: entries,
+                            acc: Vec::new(),
+                            depth,
+                            pending_pair: None,
+                            awaiting_val: false,
                             flags,
                         });
                     }
@@ -2186,6 +2548,51 @@ impl Evaluator {
                             flags,
                         });
                         tasks.push(QqTask::EvalNode { node: next, depth });
+                    }
+                }
+                QqTask::BuildDict {
+                    mut remaining,
+                    mut acc,
+                    depth,
+                    pending_pair,
+                    awaiting_val,
+                    flags,
+                } => {
+                    if awaiting_val
+                        && let (Some(k), Some(v)) = (pending_pair, values.pop())
+                    {
+                        acc.push((k, v));
+                    } else if let Some(val_node) = pending_pair
+                        && let Some(k) = values.pop()
+                    {
+                        tasks.push(QqTask::BuildDict {
+                            remaining,
+                            acc,
+                            depth,
+                            pending_pair: Some(k),
+                            awaiting_val: true,
+                            flags,
+                        });
+                        tasks.push(QqTask::EvalNode {
+                            node: val_node,
+                            depth,
+                        });
+                        continue;
+                    }
+                    if remaining.is_empty() {
+                        let dict_id = self.arena.alloc_dict(&acc, flags);
+                        values.push(dict_id);
+                    } else {
+                        let (k, v) = remaining.remove(0);
+                        tasks.push(QqTask::BuildDict {
+                            remaining,
+                            acc,
+                            depth,
+                            pending_pair: Some(v),
+                            awaiting_val: false,
+                            flags,
+                        });
+                        tasks.push(QqTask::EvalNode { node: k, depth });
                     }
                 }
             }
@@ -2507,6 +2914,10 @@ impl Evaluator {
                 let np_proc_id = np.proc_id;
                 let np_min_arity = np.min_arity;
                 let np_max_arity = np.max_arity;
+                if (np_proc_id & DOOR_PROC_ID_BIT) != 0 {
+                    let door_sym = SymbolId(np_proc_id & !DOOR_PROC_ID_BIT);
+                    return Control::Raise(RaisedValue::Host(self.door_error(door_sym, None)));
+                }
                 if arg_slice.len() < np_min_arity as usize {
                     let name = self.arena.symbol_name(np_name);
                     return Control::Raise(RaisedValue::Host(ArrivalError::type_error(
@@ -2578,7 +2989,39 @@ impl Evaluator {
                     Ok(NativeOutcome::YieldReadField { handle, key }) => {
                         self.yield_read_field(handle, key)
                     }
-                    Err(err) => Control::Raise(RaisedValue::Host(err)),
+                    Err(err) => {
+                        let op_name = self.arena.symbol_name(np_name);
+                        let rewritten = if matches!(op_name, "+" | "-" | "*" | "/")
+                            && matches!(err, ArrivalError::TypeError { .. })
+                            && err.message().contains("expected number")
+                        {
+                            let arg_types = arg_slice
+                                .iter()
+                                .map(|&id| js_type_name(self.arena.slot(id).payload))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            ArrivalError::type_error(
+                                "number",
+                                arg_types.clone(),
+                                format!("cannot apply {op_name} to ({arg_types})"),
+                            )
+                        } else if self.strict
+                            && matches!(op_name, "<" | ">" | "<=" | ">=" | "=")
+                            && matches!(err, ArrivalError::TypeError { .. })
+                            && err.message().contains("expected number")
+                        {
+                            ArrivalError::type_error(
+                                "number",
+                                "non-number",
+                                format!(
+                                    "{op_name}: strict mode is R7RS-numeric — a non-number operand is rejected."
+                                ),
+                            )
+                        } else {
+                            err
+                        };
+                        Control::Raise(RaisedValue::Host(rewritten))
+                    }
                 }
             }
             ValuePayload::HostProc(handle) => {
@@ -2622,24 +3065,48 @@ impl Evaluator {
                     ),
                 )))
             }
-            ValuePayload::Dict { .. } => Control::Raise(RaisedValue::Host(
-                ArrivalError::type_error(
-                    "procedure or keyword",
-                    "dict",
-                    "Not callable: a dict sits in operator/call-head position, and a dict is not a function \
-                     (unlike Clojure maps) — read keys with `(:key d)` or `(@ d :key)` instead of `(d :key)`.",
-                ),
-            )),
-            ValuePayload::Vector { .. } => Control::Raise(RaisedValue::Host(
-                ArrivalError::type_error(
-                    "procedure or keyword",
-                    "vector",
-                    "Not callable: a vector sits in operator/call-head position, and a vector is not a function — \
-                     `#(...)` is an R7RS constant vector literal, not a Clojure anonymous function. Write `(lambda (x) ...)` or `(cut ...)`.",
-                ),
-            )),
+            ValuePayload::Pair { .. } if arg_slice.is_empty() && {
+                let (items, tail) = self.arena.split_list(callee);
+                matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
+                    && items.len() == 4
+                    && self
+                        .arena
+                        .as_symbol(items[0])
+                        .is_some_and(|s| self.arena.symbol_name(s) == "comparator")
+            } =>
+            {
+                if self.strict {
+                    Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                        door_code: "E-PORTABILITY".to_string(),
+                        message: "default-comparator is a value, not a 0-arg thunk — pass `default-comparator` directly without parentheses".to_string(),
+                        span: None,
+                        hint: Some("replace `(default-comparator)` with `default-comparator`".to_string()),
+                    }))
+                } else {
+                    Control::Return(callee)
+                }
+            }
+            ValuePayload::Dict { .. } => Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                door_code: "E-DICT-AS-OPERATOR".to_string(),
+                message: "Not callable: a dict sits in operator/call-head position, and a dict is not a function \
+                     (unlike Clojure maps) — read keys with `(:key d)` or `(@ d :key)` instead of `(d :key)`."
+                    .to_string(),
+                span: None,
+                hint: None,
+            })),
+            ValuePayload::Vector { .. } => Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                door_code: "E-CLOJURE-ANON-FN-VECTOR".to_string(),
+                message: "Not callable: a vector sits in operator/call-head position, and a vector is not a function — \
+                     `#(...)` is an R7RS constant vector literal, not a Clojure anonymous function. Write `(lambda (x) ...)` or `(cut ...)`."
+                    .to_string(),
+                span: None,
+                hint: None,
+            })),
             other => {
-                let kind = other.kind().as_str();
+                let kind = match other.kind().as_str() {
+                    "exact" | "inexact" => "number",
+                    s => s,
+                };
                 Control::Raise(RaisedValue::Host(ArrivalError::type_error(
                     "procedure or keyword",
                     kind,
@@ -2786,15 +3253,20 @@ impl Evaluator {
                     key: self.arena.symbol_name(key_sym).to_owned(),
                 })
             }
-            other => Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                "dict or host-object",
-                other.kind().as_str(),
-                format!(
-                    ":{}: cannot access field on {}",
-                    self.arena.symbol_name(key_sym),
-                    other.kind().as_str()
-                ),
-            ))),
+            other => {
+                let kind_name = match other {
+                    ValuePayload::Exact(_) | ValuePayload::Inexact(_) => "number",
+                    _ => other.kind().as_str(),
+                };
+                Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                    "dict or host-object",
+                    kind_name,
+                    format!(
+                        ":{}: cannot access field on {kind_name}",
+                        self.arena.symbol_name(key_sym),
+                    ),
+                )))
+            }
         }
     }
 
@@ -2958,24 +3430,62 @@ impl Evaluator {
                 }
             }
             TrampolineBuiltin::Map => {
-                let (items, t) = self.arena.split_list(args[1]);
-                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                        "proper list",
-                        self.arena.kind(t).as_str(),
-                        "map: expected proper list",
-                    ))));
+                if matches!(self.arena.slot(args[0]).payload, ValuePayload::Vector { .. }) {
+                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                        door_code: "E-CLOJURE-ANON-FN-VECTOR".to_string(),
+                        message: "Not callable: a vector sits in operator/call-head position, and a vector is not a function — `#(...)` is an R7RS constant vector literal, not a Clojure anonymous function. Write `(lambda (x) ...)` or `(cut ...)`.".to_string(),
+                        span: None,
+                        hint: None,
+                    })));
                 }
+                let (items, output_kind) = match self.arena.slot(args[1]).payload {
+                    ValuePayload::Vector { .. } => {
+                        let elems = self.arena.as_vector(args[1]).unwrap_or(&[]).to_vec();
+                        (elems, MapOutputKind::Vector)
+                    }
+                    ValuePayload::String(_) => {
+                        if self.strict {
+                            return Some(Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                                door_code: "E-PORTABILITY".to_string(),
+                                message: "map on a string is a loose-mode extension — use `string-map` in strict R7RS mode".to_string(),
+                                span: None,
+                                hint: Some("use (string-map fn str)".to_string()),
+                            })));
+                        }
+                        let s = self.arena.as_string(args[1]).unwrap_or("").to_owned();
+                        let chars: Vec<ValueId> =
+                            s.chars().map(|c| self.arena.alloc_char(c)).collect();
+                        (chars, MapOutputKind::String)
+                    }
+                    _ => {
+                        let (items, t) = self.arena.split_list(args[1]);
+                        if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                            return Some(Control::Raise(RaisedValue::Host(
+                                ArrivalError::type_error(
+                                    "proper list",
+                                    self.arena.kind(t).as_str(),
+                                    "map: expected proper list",
+                                ),
+                            )));
+                        }
+                        (items, MapOutputKind::List)
+                    }
+                };
                 let input_prov = if self.prov_armed {
                     self.arena.prov(args[1])
                 } else {
                     arrival_core::EMPTY_PROVENANCE
                 };
                 if items.is_empty() {
+                    let empty = match output_kind {
+                        MapOutputKind::List => ValueArena::NIL_ID,
+                        MapOutputKind::Vector => self.arena.alloc_vector(&[], ValueFlags::NONE),
+                        MapOutputKind::String => self.arena.alloc_string(""),
+                    };
                     let out = if self.prov_armed {
-                        self.arena.merge_provenance(ValueArena::NIL_ID, input_prov)
+                        self.arena.merge_provenance(empty, input_prov)
                     } else {
-                        ValueArena::NIL_ID
+                        empty
                     };
                     return Some(Control::Return(out));
                 }
@@ -2988,6 +3498,7 @@ impl Evaluator {
                     idx: 0,
                     acc: Vec::with_capacity(cap),
                     input_prov,
+                    output_kind,
                 });
                 Control::Apply {
                     callee: proc,
@@ -3072,27 +3583,36 @@ impl Evaluator {
                 }
             }
             TrampolineBuiltin::ForEach => {
-                let (items, t) = self.arena.split_list(args[1]);
-                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                        "proper list",
-                        self.arena.kind(t).as_str(),
-                        "for-each: expected proper list",
-                    ))));
+                let mut lists = Vec::with_capacity(args.len() - 1);
+                let mut min_len = usize::MAX;
+                for &list_val in &args[1..] {
+                    let (items, t) = self.arena.split_list(list_val);
+                    if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                        return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                            "proper list",
+                            self.arena.kind(t).as_str(),
+                            "for-each: expected proper list",
+                        ))));
+                    }
+                    if items.len() < min_len {
+                        min_len = items.len();
+                    }
+                    lists.push(items);
                 }
-                if items.is_empty() {
+                if lists.is_empty() || min_len == 0 {
                     return Some(Control::Return(self.arena.void()));
                 }
-                let first = items[0];
+                let first_args: Vec<ValueId> = lists.iter().map(|l| l[0]).collect();
                 let proc = args[0];
                 self.frames.push(Frame::ForEachStep {
                     proc,
-                    inputs: items,
+                    lists,
+                    min_len,
                     idx: 0,
                 });
                 Control::Apply {
                     callee: proc,
-                    args: ArgBuf::from_1(first),
+                    args: ArgBuf::from_vec(first_args),
                     tail: false,
                 }
             }
@@ -3118,6 +3638,10 @@ impl Evaluator {
     }
 
     fn step_raise(&mut self, raised: RaisedValue) -> Control {
+        let has_outer_guard = self
+            .frames
+            .iter()
+            .any(|f| matches!(f, Frame::Guard { .. }));
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::Guard {
@@ -3148,6 +3672,9 @@ impl Evaluator {
                     tail,
                 } => {
                     self.handlers = saved_handlers;
+                    if has_outer_guard {
+                        continue;
+                    }
                     if let (Some(var), Some(cbody)) = (catch_var, catch_body) {
                         let scheme_val = match &raised {
                             RaisedValue::Scheme(v) => *v,
@@ -3246,15 +3773,35 @@ impl Evaluator {
         };
 
         match frame {
-            Frame::TopLevelForms { mut remaining } => {
+            Frame::TopLevelForms {
+                mut remaining,
+                mut results,
+                collect,
+            } => {
                 self.turn_ran_expr = true;
+                let was_multi = multi.is_some();
                 let vals = multi.unwrap_or_else(|| vec![val]);
+                if collect {
+                    // Match TS exec() contract: one slot per top-level form.
+                    results.push(vals.first().copied().unwrap_or_else(|| self.arena.void()));
+                }
                 if remaining.is_empty() {
-                    return Control::Idle(StepOutcome::Done(vals));
+                    if !self.frames.is_empty() {
+                        return if was_multi {
+                            Control::ReturnValues(vals)
+                        } else {
+                            Control::Return(val)
+                        };
+                    }
+                    return Control::Idle(StepOutcome::Done(if collect { results } else { vals }));
                 }
                 let next = remaining.remove(0);
-                if !remaining.is_empty() {
-                    self.frames.push(Frame::TopLevelForms { remaining });
+                if !remaining.is_empty() || collect {
+                    self.frames.push(Frame::TopLevelForms {
+                        remaining,
+                        results,
+                        collect,
+                    });
                 }
                 Control::Eval {
                     expr: next,
@@ -3564,10 +4111,15 @@ impl Evaluator {
                     let arrow_shadowed =
                         self.envs.lookup_cell(env, self.syms.arrow) != LookupResult::Missing
                             && self.chain.door_for(self.syms.arrow).is_none();
-                    if current_clause.len() == 3
-                        && !arrow_shadowed
+                    if !arrow_shadowed
+                        && current_clause.len() >= 2
                         && self.arena.as_symbol(current_clause[1]) == Some(self.syms.arrow)
                     {
+                        if current_clause.len() != 3 {
+                            return self.syntax_err(
+                                "cond => clause must have the form (test => recipient)",
+                            );
+                        }
                         self.frames.push(Frame::CondArrow {
                             tested_val: val,
                             tail,
@@ -3601,11 +4153,26 @@ impl Evaluator {
                     {
                         return self.syntax_err("case clause must be a non-empty proper list");
                     }
-                    let is_else = !else_shadowed
-                        && self.arena.as_symbol(c_items[0]) == Some(self.syms.s_else);
+                    if self.strict && self.arena.as_keyword(c_items[0]) == Some(self.syms.s_else) {
+                        return Control::Raise(RaisedValue::Host(ArrivalError::Door {
+                            door_code: "E-PORTABILITY".to_string(),
+                            message: "case: `:else` keyword is a loose-mode Clojure extension — use bare `else` in strict R7RS mode".to_string(),
+                            span: None,
+                            hint: Some("replace `:else` with `else`".to_string()),
+                        }));
+                    }
+                    let is_else = (!else_shadowed
+                        && self.arena.as_symbol(c_items[0]) == Some(self.syms.s_else))
+                        || (!self.strict
+                            && self.arena.as_keyword(c_items[0]) == Some(self.syms.s_else));
                     let matched = if is_else {
                         true
                     } else {
+                        if self.arena.as_pair(c_items[0]).is_none()
+                            && !matches!(self.arena.slot(c_items[0]).payload, ValuePayload::Nil)
+                        {
+                            return self.syntax_err("case: expected list of datums");
+                        }
                         let (datums, _) = self.arena.split_list(c_items[0]);
                         let mut hit = false;
                         for &d in &datums {
@@ -4007,6 +4574,7 @@ impl Evaluator {
                 idx,
                 mut acc,
                 input_prov,
+                output_kind,
             } => {
                 acc.push(val);
                 if idx + 1 < inputs.len() {
@@ -4017,6 +4585,7 @@ impl Evaluator {
                         idx: idx + 1,
                         acc,
                         input_prov,
+                        output_kind,
                     });
                     return Control::Apply {
                         callee: proc,
@@ -4024,11 +4593,33 @@ impl Evaluator {
                         tail: false,
                     };
                 }
-                let list = self.arena.alloc_list(&acc);
+                let result = match output_kind {
+                    MapOutputKind::List => self.arena.alloc_list(&acc),
+                    MapOutputKind::Vector => self.arena.alloc_vector(&acc, ValueFlags::NONE),
+                    MapOutputKind::String => {
+                        let mut s = String::with_capacity(acc.len());
+                        for &item in &acc {
+                            if let Some(c) = self.arena.as_char(item) {
+                                s.push(c);
+                            } else if let Some(part) = self.arena.as_string(item) {
+                                s.push_str(part);
+                            } else {
+                                return Control::Raise(RaisedValue::Host(
+                                    ArrivalError::type_error(
+                                        "char",
+                                        self.arena.kind(item).as_str(),
+                                        "map on string: callback must return a char",
+                                    ),
+                                ));
+                            }
+                        }
+                        self.arena.alloc_string(s)
+                    }
+                };
                 let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
-                    self.arena.merge_provenance(list, input_prov)
+                    self.arena.merge_provenance(result, input_prov)
                 } else {
-                    list
+                    result
                 };
                 Control::Return(out)
             }
@@ -4094,17 +4685,24 @@ impl Evaluator {
                 };
                 Control::Return(out)
             }
-            Frame::ForEachStep { proc, inputs, idx } => {
-                if idx + 1 < inputs.len() {
-                    let next = inputs[idx + 1];
+            Frame::ForEachStep {
+                proc,
+                lists,
+                min_len,
+                idx,
+            } => {
+                if idx + 1 < min_len {
+                    let next_idx = idx + 1;
+                    let next_args: Vec<ValueId> = lists.iter().map(|l| l[next_idx]).collect();
                     self.frames.push(Frame::ForEachStep {
                         proc,
-                        inputs,
-                        idx: idx + 1,
+                        lists,
+                        min_len,
+                        idx: next_idx,
                     });
                     return Control::Apply {
                         callee: proc,
-                        args: ArgBuf::from_1(next),
+                        args: ArgBuf::from_vec(next_args),
                         tail: false,
                     };
                 }

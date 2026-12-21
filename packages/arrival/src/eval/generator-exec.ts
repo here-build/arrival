@@ -46,6 +46,9 @@ import { toJS } from "../membrane/rosetta.js";
 import { openRegionScope, withRegionScope } from "../membrane/region-scope.js";
 import { AValue } from "../values/primitives/AValue.js";
 import { is_callable_value, is_promise } from "../values/value-guards.js";
+import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
+import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
+import { isArrivalWasmReady } from "../wasm-host/engine-loader.js";
 
 // ── CALL BOUND ARMING ───────────────────────────────────────────────────────
 // Bounds are per CALL (docs/execution.md §5). Each entry computes the absolute deadline ONCE,
@@ -695,12 +698,51 @@ function describeExitSchema(schema: ZodType): string {
   return typeof type === "string" ? `a value matching the declared ${type} contract` : "the declared output contract";
 }
 
+function hasRustIncompatibleCapability(capabilities: readonly EnvCapability[] | undefined): boolean {
+  if (!capabilities || capabilities.length === 0) return false;
+  const seen = new Set<EnvCapability>();
+  const isNativeCap = (name: string): boolean =>
+    name.startsWith("scheme/") ||
+    name.startsWith("srfi/") ||
+    name === "arrival/core" ||
+    name === "arrival/overridable" ||
+    name === "arrival/schema";
+
+  const visit = (cap: EnvCapability): boolean => {
+    if (seen.has(cap)) return false;
+    seen.add(cap);
+    if (cap.spec.deps) {
+      for (const dep of cap.spec.deps) {
+        if (visit(dep)) return true;
+      }
+    }
+    if (isNativeCap(cap.name)) return false;
+    if (cap.producesRunResources()) return true;
+    if (cap.spec.prelude !== undefined) return true;
+    const symbols = cap.spec.symbols;
+    if (typeof symbols === "function") return true;
+    if (symbols) {
+      for (const def of Object.values(symbols)) {
+        if (def instanceof ANativeProcedure) return true;
+        if (def instanceof ARosettaProcedure) return true;
+        if (typeof def === "object" && def !== null && "kind" in def) {
+          const kind = (def as { readonly kind: unknown }).kind;
+          if (kind === "macro" || kind === "define-syntax") return true;
+        }
+      }
+    }
+    return false;
+  };
+  return capabilities.some((c) => visit(c));
+}
+
 function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): code is string {
   return (
     typeof code === "string" &&
-    typeof process !== "undefined" &&
-    process.env?.ARRIVAL_ENGINE === "rust" &&
+    (typeof process === "undefined" || process.env?.ARRIVAL_ENGINE !== "ts") &&
+    isArrivalWasmReady() &&
     options.tap === undefined &&
+    options.nodeFilter === undefined &&
     options.scope === undefined &&
     options.runCtx === undefined &&
     options.program === undefined &&
@@ -710,8 +752,18 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): cod
     options.cache === undefined &&
     options.emission === undefined &&
     options.playback === undefined &&
-    options.strict !== true &&
-    options.staticValidation !== "on"
+    options.membraneClosure === undefined &&
+    options.strictCQSstrings === undefined &&
+    options.resourcePaths === undefined &&
+    options.notes === undefined &&
+    options.display === undefined &&
+    options.silent === undefined &&
+    options.eagerStamps === undefined &&
+    options.staticValidation !== "on" &&
+    options.config === undefined &&
+    options.signal === undefined &&
+    options.budgetMs === undefined &&
+    !hasRustIncompatibleCapability(options.capabilities)
   );
 }
 
@@ -772,7 +824,10 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       capabilities: options.capabilities,
     });
     try {
-      const values = await session.exec(code);
+      const values = await session.exec(code, {
+        ...(options.strict === undefined ? {} : { strict: options.strict }),
+        perFormResults: true,
+      });
       return applyOutputContract(values, options.output);
     } finally {
       session.dispose();

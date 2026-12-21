@@ -242,7 +242,7 @@ fn r7rs_lists_strings_chars_vectors_bytevectors_dicts_and_doors() {
         "receive",
     ] {
         assert_eq!(
-            eval_err(doored),
+            eval_err(&format!("({doored})")),
             "E-PROHIBITED-DYNAMICS",
             "expected prohibited dynamics door for '{doored}'"
         );

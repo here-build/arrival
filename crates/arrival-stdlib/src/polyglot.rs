@@ -3,7 +3,8 @@
 
 use crate::helpers::{
     add_exact_delta, alloc_number, as_exact_index, as_number, dict_assoc_entries,
-    dict_key_matches, format_datum_display, require_dict, require_proper_list, require_string,
+    dict_key_matches, format_datum_display, owned_door, require_dict, require_proper_list,
+    require_string,
 };
 use arrival_core::{
     AExact, AInexact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
@@ -80,6 +81,9 @@ pub const OVERRIDABLE_MACRO_PRELUDE: &str = r#"
 
 const POLYGLOT_CORE_PRELUDE: &str = r#"
 (define nil '())
+(define null '())
+(define true #t)
+(define false #f)
 
 (define (compose . fns)
   (if (null? fns)
@@ -215,7 +219,7 @@ const SUGARCOAT_PRELUDE: &str = r#"
 const SCHEMA_PRELUDE: &str = r#"
 (define (s/object . fields) (cons "object" fields))
 (define (s/array element) (list "array" element))
-(define (s/enum . values) (cons "enum" values))
+(define (s/enum . vals) (cons "enum" vals))
 (define (s/optional tag)
   (if (pair? tag)
       (cons (string-append (car tag) "/optional") (cdr tag))
@@ -244,6 +248,9 @@ const SCHEMA_PRELUDE: &str = r#"
 pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
     // polyglot core
     "nil",
+    "null",
+    "true",
+    "false",
     "compose",
     "pipe",
     "flow",
@@ -834,12 +841,117 @@ pub fn polyglot_lisp_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         .build()
 }
 
-/// `scheme/sugarcoat` — JS/Python-shaped sugar aliases (`**`, `%`, `==`, `!=`).
+/// `scheme/sugarcoat` — JS/Python-shaped sugar aliases (`**`, `%`, `==`, `!=`) plus
+/// doored bitwise operator spellings (`|`, `&`, `~`, `>>`, `<<`).
 pub fn sugarcoat_capability(deps: Vec<CapabilityNode>) -> RustCapability {
-    RustCapability::define("scheme/sugarcoat")
+    const BITWISE_DOOR: &str = "doored under the one-number representation (safe-integer exacts, no bigints): JS bitwise operators truncate to 32 bits — silent corruption above 2^31; here lieth the dragons. Use the SRFI-151 names (bitwise-and / bitwise-ior / bitwise-xor / bitwise-not / arithmetic-shift) when those land, not the JS spellings";
+
+    let mut b = RustCapability::define("scheme/sugarcoat")
         .deps(deps)
-        .prelude(SUGARCOAT_PRELUDE)
-        .build()
+        .prelude(SUGARCOAT_PRELUDE);
+    for (name, label) in [
+        ("|", "bitwise-or"),
+        ("&", "bitwise-and"),
+        ("~", "bitwise-not"),
+        (">>", "right-shift"),
+        ("<<", "left-shift"),
+    ] {
+        b = b.door(
+            name,
+            owned_door(
+                "scheme/sugarcoat",
+                &format!("{name}: {label} sugarcoat spelling — {BITWISE_DOOR}"),
+            ),
+        );
+    }
+    b.build()
+}
+
+/// `scheme/polyglot-stubs` — cross-dialect teaching doors (Common Lisp / Clojure / Racket / shared).
+pub fn polyglot_stubs_capability() -> RustCapability {
+    const HASH_LIBRARY_REASON: &str = "hash tables are not implemented — dicts are native and immutable here: build with {:key value ...} or (dict :key value ...), read with (:key d) or (@ d :key), enumerate keys with (@keys d); for iteration fold over (@keys d), and rebuild a fresh dict instead of mutating one in place";
+    const IO_REASON: &str = "output is omitted from arrival by design — ambient IO has no construction-site to root a value's lineage at, the same reason random/date are omitted (see srfi-stubs.ts); return the value instead of printing it, it flows to the caller directly";
+
+    let mut b = RustCapability::define("scheme/polyglot-stubs");
+    for (name, reason) in [
+        (
+            "<>",
+            "<> is not a standalone bound symbol — it has two real readings and neither is a bare value: (1) SRFI-26's cut/cute placeholder token, valid ONLY inside a (cut ...) / (cute ...) form, e.g. (cut f <>) — referenced bare it means nothing; (2) SQL's not-equal operator — if that's what you meant, use (not (equal? a b)) or (not (= a b))",
+        ),
+        (
+            "type-of",
+            "type-of is not implemented — this runtime has no single reflective type-of-object function (Common Lisp CLHS); use the granular type predicates instead: pair?, string?, number?, symbol?, boolean?, vector?, dict?, procedure?, null?",
+        ),
+        ("gethash", HASH_LIBRARY_REASON),
+        ("getf", HASH_LIBRARY_REASON),
+        (
+            "setf",
+            "setf is not implemented — this is a pure sandbox with no in-place mutation of bindings or structures; rebind with (define ...) or thread a new value through instead of mutating one in place",
+        ),
+        (
+            "defun",
+            "defun is not implemented — Common Lisp's function-definition form; use (define (name args ...) body ...) instead",
+        ),
+        (
+            "loop",
+            "loop is not implemented — Common Lisp's iteration macro has no single compositional equivalent here; use named let, map/filter/reduce, or the SRFI-1 iteration helpers (iota, unfold, fold-right) instead",
+        ),
+        (
+            "nreverse",
+            "nreverse is not implemented — it reverses a list destructively (in place); reverse (R7RS) is bound and returns a fresh reversed list instead",
+        ),
+        (
+            "with-open-file",
+            "no file ports in this sandbox — files arrive through tools, not streams; call the filesystem tool bound in this environment (e.g. (filesystem/read_file :path \"...\")) and use the returned value directly",
+        ),
+        ("print", IO_REASON),
+        ("println", IO_REASON),
+        (
+            "defmacro",
+            "unhygienic defmacro (Common Lisp / Clojure) is omitted from the Scheme sandbox — procedural and unhygienic transformers live on the host outside Scheme; inside Scheme use hygienic pattern macros (define-syntax name (syntax-rules () ((name x ...) template))) or (define-syntax-rule (name x ...) template)",
+        ),
+        ("make-hash", HASH_LIBRARY_REASON),
+        ("make-hasheq", HASH_LIBRARY_REASON),
+        ("hash-ref", HASH_LIBRARY_REASON),
+        (
+            "for/list",
+            "for/list is not implemented — Racket's iteration-comprehension macro (binding clauses like ([x lst]) over a body) has no direct equivalent here; use (map (lambda (x) body) lst) instead",
+        ),
+        (
+            "for/fold",
+            "for/fold is not implemented — Racket's accumulating-iteration macro has no direct equivalent here; use (reduce (lambda (x acc) body) initial lst) instead (see env/polyglot-clojure.ts's frequencies/group-by for worked examples)",
+        ),
+        (
+            "syntax-case",
+            "Racket/R6RS phase-1 syntax-case transformers are omitted from the Scheme sandbox — use hygienic pattern rules (define-syntax name (syntax-rules () ((name x ...) template))) or (define-syntax-rule (name x ...) template)",
+        ),
+        (
+            "syntax-parse",
+            "Racket phase-1 syntax-parse transformers are omitted from the Scheme sandbox — use hygienic pattern rules (define-syntax name (syntax-rules () ((name x ...) template))) or (define-syntax-rule (name x ...) template)",
+        ),
+        (
+            "datum->syntax",
+            "Racket/R6RS syntax-object coercion is omitted from the Scheme sandbox (hygienic macros use syntax-rules pattern variables without a syntax-object phase)",
+        ),
+        (
+            "syntax->datum",
+            "Racket/R6RS syntax-object unboxing is omitted from the Scheme sandbox (syntax-rules matches S-expression patterns directly without a syntax-object phase)",
+        ),
+        (
+            "define-for-syntax",
+            "separate compile-time phase definitions are omitted from the Scheme sandbox — author procedural transformers on the host or use hygienic pattern rules via (define-syntax name (syntax-rules () ...))",
+        ),
+        (
+            "begin-for-syntax",
+            "separate compile-time phase blocks are omitted from the Scheme sandbox — author procedural transformers on the host or use hygienic pattern rules via (define-syntax name (syntax-rules () ...))",
+        ),
+    ] {
+        b = b.door(
+            name,
+            owned_door("scheme/polyglot-stubs", &format!("{name}: {reason}")),
+        );
+    }
+    b.build()
 }
 
 /// Opt-in `arrival/schema` capability providing `s/*` schema constructors.

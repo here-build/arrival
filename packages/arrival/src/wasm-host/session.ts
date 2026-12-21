@@ -1,6 +1,26 @@
 import type { EnvCapability } from "../common/capability.js";
 import { isAliasDef } from "../common/capability-internals.js";
 import type { DefineSymbolDef } from "../common/symbols/_bake.js";
+import {
+  ArityMismatchError,
+  ArrivalError,
+  BudgetExceededError,
+  ComplexNumberError,
+  type ErrorClass,
+  EvalError,
+  LetrecUnassignedError,
+  NotCallableError,
+  PortabilityError,
+  PurityError,
+  R7RSError,
+  RedefinitionError,
+  RegionEscapeError,
+  RunDisposedError,
+  type SourceLocation,
+  SpecialFormShapeError,
+  UnboundVariableError,
+} from "../errors.js";
+import { SyntaxRulesError } from "../eval/syntax-rules/error.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
@@ -71,6 +91,7 @@ export interface ExecOptions {
   readonly maxSteps?: number;
   readonly provArmed?: boolean;
   readonly strict?: boolean;
+  readonly perFormResults?: boolean;
   readonly regionId?: string;
   readonly recordSigma?: boolean;
   readonly templateHash?: string;
@@ -148,6 +169,7 @@ interface StepOutcomeError {
     readonly kind: string;
     readonly span?: readonly [number, number];
     readonly hint?: string;
+    readonly stack?: readonly string[];
   };
 }
 
@@ -158,19 +180,213 @@ type StepOutcome =
   | StepOutcomeYieldReadField
   | StepOutcomeError;
 
-export class RustEngineError extends Error {
+function classifyRustErrorCategory(err: StepOutcomeError["error"]): ErrorClass {
+  switch (err.kind) {
+    case "unboundVariable":
+      return "unbound-variable";
+    case "redefinitionError":
+    case "prohibitedDynamics":
+      return "prohibited-dynamics";
+    case "typeError":
+      return "type-mismatch";
+    case "numericOverflow":
+      return "exact-overflow";
+    case "contractPurityError":
+      return "contract-shape";
+    case "schemeRaise":
+      return "user-error";
+    default:
+      break;
+  }
+  switch (err.code) {
+    case "E-UNBOUND":
+      return "unbound-variable";
+    case "E-REDEFINE":
+    case "E-PROHIBITED-DYNAMICS":
+      return "prohibited-dynamics";
+    case "E-TYPE-ERROR":
+      return "type-mismatch";
+    case "E-NUMERIC-OVERFLOW":
+      return "exact-overflow";
+    case "E-CONTRACT-PURITY":
+      return "contract-shape";
+    case "E-SCHEME-RAISE":
+      return "user-error";
+    default:
+      return "other";
+  }
+}
+
+export class RustEngineError extends ArrivalError {
+  public readonly name = "RustEngineError";
+  readonly "arrival/error-category": ErrorClass;
   readonly code: string;
   readonly kind: string;
   readonly span?: readonly [number, number];
   readonly hint?: string;
 
   constructor(err: StepOutcomeError["error"]) {
-    super(`[${err.code}] ${err.message}`);
-    this.name = "RustEngineError";
+    super(`[${err.code}] ${err.message}${err.hint ? ` — ${err.hint}` : ""}`);
     this.code = err.code;
     this.kind = err.kind;
     this.span = err.span;
     this.hint = err.hint;
+    this["arrival/error-category"] = classifyRustErrorCategory(err);
+  }
+}
+
+function attachRustMeta(target: ArrivalError, err: StepOutcomeError["error"]): ArrivalError {
+  const meta = target as unknown as {
+    code?: string;
+    kind?: string;
+    span?: readonly [number, number];
+    hint?: string;
+  };
+  if (meta.code === undefined) meta.code = err.code;
+  if (meta.kind === undefined) meta.kind = err.kind;
+  if (meta.span === undefined && err.span !== undefined) meta.span = err.span;
+  if (meta.hint === undefined && err.hint !== undefined) meta.hint = err.hint;
+  if (err.stack && err.stack.length > 0 && target.schemeStack.length === 0) {
+    for (const form of err.stack) {
+      target.schemeStack.push({ code: { toString: () => form } } as never);
+    }
+  }
+  return target;
+}
+
+function spanToSourceLocation(code: string, span?: readonly [number, number]): SourceLocation | undefined {
+  if (!span) return undefined;
+  const offset = Math.max(0, Math.min(span[0], code.length));
+  let line = 1;
+  let col = 0;
+  for (let i = 0; i < offset; i++) {
+    if (code.charCodeAt(i) === 10) {
+      line++;
+      col = 0;
+    } else {
+      col++;
+    }
+  }
+  return { line, col, offset };
+}
+
+function isSyntaxRulesMessage(message: string): boolean {
+  return (
+    /^syntax-rules\b/.test(message) ||
+    /^no matching syntax in macro\b/.test(message) ||
+    /^macro expansion\b/.test(message)
+  );
+}
+
+export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCode?: string): Error {
+  const location = sourceCode !== undefined ? spanToSourceLocation(sourceCode, err.span) : undefined;
+  switch (true) {
+    case err.code === "E-UNBOUND" || err.kind === "unboundVariable": {
+      const m = err.message.match(/^unbound variable:\s*(.+)$/);
+      const name = m ? m[1]!.trim() : err.message;
+      return attachRustMeta(new UnboundVariableError(name, [], err.hint, err.code), err);
+    }
+    case err.code === "E-UNINITIALIZED-BINDING": {
+      const m = err.message.match(/letrec binding `([^']+)'|cannot read letrec binding '([^']+)'/);
+      const name = m ? (m[1] ?? m[2] ?? err.message) : err.message;
+      return attachRustMeta(new LetrecUnassignedError(name), err);
+    }
+    case err.code === "E-REDEFINE" || err.kind === "redefinitionError": {
+      const m = err.message.match(/^cannot redefine immutable binding:\s*(.+)$/);
+      const name = m ? m[1]!.trim() : err.message;
+      return attachRustMeta(new RedefinitionError(name), err);
+    }
+    case err.code === "E-PROHIBITED-DYNAMICS" || err.kind === "prohibitedDynamics":
+      return attachRustMeta(new PurityError(`[${err.code}] ${err.message}`, err.code), err);
+    case err.code === "E-PORTABILITY":
+      return attachRustMeta(new PortabilityError(err.message, err.hint ?? err.message), err);
+    case err.code === "E-BUDGET-EXCEEDED" || err.kind === "budgetExceeded":
+      return attachRustMeta(new BudgetExceededError(`[${err.code}] ${err.message}`), err);
+    case err.code === "E-COMPLEX-UNSUPPORTED":
+      return attachRustMeta(new ComplexNumberError(), err);
+    case err.code === "E-REGION-ESCAPE" || err.kind === "regionEscapeError":
+      return attachRustMeta(new RegionEscapeError(), err);
+    case err.code === "E-RUN-DISPOSED" || err.kind === "runDisposedError":
+      return attachRustMeta(new RunDisposedError(), err);
+    case err.code === "E-SYNTAX" || err.kind === "syntax": {
+      const cleanMessage = err.message.replace(/^syntax:\s*/, "");
+      if (isSyntaxRulesMessage(cleanMessage)) {
+        return attachRustMeta(
+          new SyntaxRulesError(cleanMessage, {
+            hint: err.hint,
+            location,
+            macro: /^syntax-rules\b/.test(cleanMessage) ? cleanMessage : undefined,
+          }),
+          err,
+        );
+      }
+      const colonIdx = cleanMessage.indexOf(":");
+      const cause = new EvalError(cleanMessage, {
+        code: err.code,
+        hint: err.hint,
+        location,
+      });
+      if (colonIdx > 0 && colonIdx < 32 && /^[a-zA-Z0-9_*\-+!?]+$/.test(cleanMessage.slice(0, colonIdx))) {
+        const form = cleanMessage.slice(0, colonIdx);
+        const problem = cleanMessage.slice(colonIdx + 1).trimStart();
+        const shapeErr = new SpecialFormShapeError(form, problem, err.code, location);
+        (shapeErr as { cause?: Error }).cause = cause;
+        return attachRustMeta(shapeErr, err);
+      }
+      const shapeErr = new SpecialFormShapeError("syntax", cleanMessage, err.code, location);
+      shapeErr.message = location
+        ? `${cleanMessage} at ${location.line}:${location.col}`
+        : cleanMessage;
+      (shapeErr as { cause?: Error }).cause = cause;
+      return attachRustMeta(shapeErr, err);
+    }
+    case err.code === "E-CLOJURE-ANON-FN-VECTOR":
+      return attachRustMeta(new NotCallableError("clojure-anon-fn", "vector"), err);
+    case err.code === "E-DICT-AS-OPERATOR":
+      return attachRustMeta(new NotCallableError("dict", "dict"), err);
+    case err.code === "E-TYPE-ERROR" || err.kind === "typeError": {
+      const notCallVec = err.message.match(/^Not callable: a vector sits in operator\/call-head position/);
+      if (notCallVec) {
+        return attachRustMeta(new NotCallableError("clojure-anon-fn", "vector"), err);
+      }
+      const notCallDict = err.message.match(/^Not callable: a dict sits in operator\/call-head position/);
+      if (notCallDict) {
+        return attachRustMeta(new NotCallableError("dict", "dict"), err);
+      }
+      const notCallStr = err.message.match(/^"([^"]*)" is a string, not a function/);
+      if (notCallStr) {
+        return attachRustMeta(new NotCallableError("quoted-string", "string", notCallStr[1]), err);
+      }
+      const notCallType = err.message.match(/^Not callable: a (\S+) sits in operator\/call-head position/);
+      if (notCallType) {
+        return attachRustMeta(new NotCallableError("type", notCallType[1]!), err);
+      }
+      const wrapMatch = err.message.match(/^cannot apply ([+\-*/]) to \((.*)\)$/);
+      if (wrapMatch) {
+        const cause = new Error(`Cannot convert to SchemeNumeric (args: ${wrapMatch[2]})`);
+        return new TypeError(err.message, { cause });
+      }
+      const arityMatch = err.message.match(
+        /^(?:`([^`]+)`|this lambda) takes (exactly|at least) \d+ arguments? \(([^)]*)\), got (\d+)/,
+      );
+      if (arityMatch) {
+        const procName = arityMatch[1];
+        const variadic = arityMatch[2] === "at least";
+        const rawParams = arityMatch[3]!.trim();
+        const params = rawParams
+          ? rawParams
+              .replace(/\s*\.\s*\S+$/, "")
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean)
+          : [];
+        const got = Number(arityMatch[4]);
+        return attachRustMeta(new ArityMismatchError(procName, params, variadic, got), err);
+      }
+      return attachRustMeta(new RustEngineError(err), err);
+    }
+    default:
+      return attachRustMeta(new RustEngineError(err), err);
   }
 }
 
@@ -555,12 +771,61 @@ export function decodeValueFromWasm(
     return wire.map((el) => decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions));
   }
   const obj = wire as Record<string, unknown>;
+  if ("__void" in obj && Object.keys(obj).length === 1) {
+    return undefined;
+  }
+  if ("__float" in obj && Object.keys(obj).length === 1) {
+    const tag = obj.__float;
+    if (tag === "NaN") return Number.NaN;
+    if (tag === "Infinity") return Number.POSITIVE_INFINITY;
+    if (tag === "-Infinity") return Number.NEGATIVE_INFINITY;
+  }
   if ("__opaque" in obj || "__cycle" in obj) {
     return obj;
   }
+  if (
+    obj.error === true &&
+    typeof obj.message === "string" &&
+    Array.isArray(obj.irritants) &&
+    Object.keys(obj).length === 3
+  ) {
+    const irritants = obj.irritants.map((el) =>
+      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions),
+    );
+    return new R7RSError(obj.message, ...irritants);
+  }
+  if ("__protoEntries" in obj && Object.keys(obj).length === 1 && Array.isArray(obj.__protoEntries)) {
+    const out: Record<string, unknown> = {};
+    for (const entry of obj.__protoEntries) {
+      if (!Array.isArray(entry) || entry.length !== 2) continue;
+      const [k, v] = entry as [string, unknown];
+      const decoded = decodeValueFromWasm(v, slab, extensionsByName, materializeExtensions);
+      if (k === "__proto__") {
+        Object.defineProperty(out, k, {
+          value: decoded,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[k] = decoded;
+      }
+    }
+    return out;
+  }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    out[k] = decodeValueFromWasm(v, slab, extensionsByName, materializeExtensions);
+    const decoded = decodeValueFromWasm(v, slab, extensionsByName, materializeExtensions);
+    if (k === "__proto__") {
+      Object.defineProperty(out, k, {
+        value: decoded,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = decoded;
+    }
   }
   return out;
 }
@@ -640,7 +905,11 @@ export class RustExecSession {
 
   private async runTrampoline(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
     this.assertAlive();
-    let outcome = this.wasmSession.start_exec(code, opts) as StepOutcome;
+    const wireOpts: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(opts)) {
+      if (v !== undefined) wireOpts[k] = v;
+    }
+    let outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
 
     while (
       outcome.kind === "yieldHostCall" ||
@@ -718,7 +987,7 @@ export class RustExecSession {
     }
 
     if (outcome.kind === "error") {
-      throw new RustEngineError(outcome.error);
+      throw rustErrorToArrivalError(outcome.error, code);
     }
     return outcome.values;
   }

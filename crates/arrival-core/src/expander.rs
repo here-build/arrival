@@ -80,6 +80,13 @@ impl MacroEnv {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreMode {
+    Normal,
+    Quote,
+    Quasiquote(usize),
+}
+
 enum ExpandFrame {
     List {
         orig: ValueId,
@@ -145,6 +152,7 @@ struct Expander<'a> {
     s_begin: SymbolId,
     s_cond: SymbolId,
     s_case: SymbolId,
+    s_do: SymbolId,
     s_else: SymbolId,
     s_arrow: SymbolId,
     s_guard: SymbolId,
@@ -178,6 +186,7 @@ pub fn expand_program(
         s_begin: arena.intern_symbol("begin"),
         s_cond: arena.intern_symbol("cond"),
         s_case: arena.intern_symbol("case"),
+        s_do: arena.intern_symbol("do"),
         s_else: arena.intern_symbol("else"),
         s_arrow: arena.intern_symbol("=>"),
         s_guard: arena.intern_symbol("guard"),
@@ -391,6 +400,22 @@ impl<'a> Expander<'a> {
                 }
             }
             let expanded = self.expand_expr(form, env, depth)?;
+            if let Some((head, _)) = self.arena.as_pair(expanded)
+                && let Some(hsym) = self.arena.as_symbol(head)
+                && hsym == self.s_define
+                && self.is_core_form(head, hsym, env)
+            {
+                let (items, _) = self.arena.split_list(expanded);
+                if items.len() >= 2 {
+                    if let Some(name) = self.arena.as_symbol(items[1]) {
+                        env.shadows.insert(name);
+                    } else if let Some((fn_name, _)) = self.arena.as_pair(items[1])
+                        && let Some(name) = self.arena.as_symbol(fn_name)
+                    {
+                        env.shadows.insert(name);
+                    }
+                }
+            }
             return Ok(Some(expanded));
         }
     }
@@ -421,7 +446,18 @@ impl<'a> Expander<'a> {
         env: &mut MacroEnv,
     ) -> Result<(), ArrivalError> {
         let (items, tail) = self.arena.split_list(form);
-        if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) || items.len() != 3 {
+        if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) || items.len() < 2 {
+            return Err(ArrivalError::syntax(
+                "define-syntax expects (define-syntax <name> (syntax-rules ...))",
+            ));
+        }
+        if self.arena.as_pair(items[1]).is_some() {
+            return Err(ArrivalError::syntax_with_code(
+                "E-DEFINE-SYNTAX-PROCEDURAL",
+                "`(define-syntax (name stx) ...)` is Racket procedural syntax-transformer shorthand. Procedural and unhygienic macros are omitted from the Scheme sandbox; use hygienic pattern rules `(define-syntax name (syntax-rules () ((name arg ...) template)))` or `(define-syntax-rule (name arg ...) template)` instead.",
+            ));
+        }
+        if items.len() != 3 {
             return Err(ArrivalError::syntax(
                 "define-syntax expects (define-syntax <name> (syntax-rules ...))",
             ));
@@ -444,29 +480,55 @@ impl<'a> Expander<'a> {
     ) -> Result<(), ArrivalError> {
         let (items, tail) = self.arena.split_list(form);
         if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) || items.len() != 3 {
-            return Err(ArrivalError::syntax(
-                "define-syntax-rule expects (define-syntax-rule (<name> <pat> ...) <template>)",
+            return Err(ArrivalError::syntax_with_code(
+                "E-DEFINE-SYNTAX-RULE-SHAPE",
+                "define-syntax-rule: expected `(define-syntax-rule (name arg ...) template)` — write `(define-syntax-rule (my-mac x) (+ x 1))` or `(define-syntax name (syntax-rules () ((name x) ...)))`",
             ));
         }
-        let (pat_items, _) = self.arena.split_list(items[1]);
+        let pattern = if self.arena.as_pair(items[1]).is_some() {
+            items[1]
+        } else if matches!(self.arena.slot(items[1]).payload, ValuePayload::Vector { .. })
+            && (self.arena.flags(items[1]) & ValueFlags::EVAL_ELEMENTS) != 0
+        {
+            let elems = self.arena.as_vector(items[1]).unwrap_or(&[]).to_vec();
+            if elems.is_empty() {
+                return Err(ArrivalError::syntax_with_code(
+                    "E-DEFINE-SYNTAX-RULE-SHAPE",
+                    "define-syntax-rule: pattern must start with a macro name symbol `(name arg ...)` or `[name arg ...]` — write `(define-syntax-rule (my-mac x) (+ x 1))` or `(define-syntax name (syntax-rules () ((name x) ...)))`",
+                ));
+            }
+            self.arena.alloc_list(&elems)
+        } else {
+            return Err(ArrivalError::syntax_with_code(
+                "E-DEFINE-SYNTAX-RULE-SHAPE",
+                "define-syntax-rule: pattern must start with a macro name symbol `(name arg ...)` or `[name arg ...]` — write `(define-syntax-rule (my-mac x) (+ x 1))` or `(define-syntax name (syntax-rules () ((name x) ...)))`",
+            ));
+        };
+        let (pat_items, _) = self.arena.split_list(pattern);
         let Some(&head) = pat_items.first() else {
-            return Err(ArrivalError::syntax("define-syntax-rule pattern must be a list"));
+            return Err(ArrivalError::syntax_with_code(
+                "E-DEFINE-SYNTAX-RULE-SHAPE",
+                "define-syntax-rule: pattern must start with a macro name symbol `(name arg ...)` or `[name arg ...]`",
+            ));
         };
         let Some(name) = self.arena.as_symbol(head) else {
-            return Err(ArrivalError::syntax("define-syntax-rule name must be a symbol"));
+            return Err(ArrivalError::syntax_with_code(
+                "E-DEFINE-SYNTAX-RULE-SHAPE",
+                "define-syntax-rule: pattern must start with a macro name symbol `(name arg ...)` or `[name arg ...]`",
+            ));
         };
         let mut transformer = SyntaxRulesTransformer {
             ellipsis: Some(self.s_ellipsis),
             underscore: self.s_underscore,
             literals: HashMap::new(),
             rules: vec![SyntaxRule {
-                pattern: items[1],
+                pattern,
                 template: items[2],
             }],
             free_vars: HashSet::new(),
             def_renames: env.renames.clone(),
         };
-        if let Some((_, pat_cdr)) = self.arena.as_pair(items[1]) {
+        if let Some((_, pat_cdr)) = self.arena.as_pair(pattern) {
             self.check_linear_pattern(pat_cdr, &transformer)?;
         }
         transformer.free_vars = self.collect_transformer_free_vars(&transformer);
@@ -504,12 +566,19 @@ impl<'a> Expander<'a> {
                 (self.s_ellipsis, 1, 2)
             };
 
-        let (lit_items, lit_tail) = self.arena.split_list(items[lit_idx]);
-        if !matches!(self.arena.slot(lit_tail).payload, ValuePayload::Nil) {
-            return Err(ArrivalError::syntax(
-                "syntax-rules: wrong identifier in literal list (expected a proper list of symbols)",
-            ));
-        }
+        let lit_items = if matches!(self.arena.slot(items[lit_idx]).payload, ValuePayload::Vector { .. })
+            && (self.arena.flags(items[lit_idx]) & ValueFlags::EVAL_ELEMENTS) != 0
+        {
+            self.arena.as_vector(items[lit_idx]).unwrap_or(&[]).to_vec()
+        } else {
+            let (li, lit_tail) = self.arena.split_list(items[lit_idx]);
+            if !matches!(self.arena.slot(lit_tail).payload, ValuePayload::Nil) {
+                return Err(ArrivalError::syntax(
+                    "syntax-rules: wrong identifier in literal list (expected a proper list of symbols)",
+                ));
+            }
+            li
+        };
         let mut literals = HashMap::new();
         for &lit in &lit_items {
             let Some(sym) = self.arena.as_symbol(lit) else {
@@ -531,10 +600,25 @@ impl<'a> Expander<'a> {
 
         let mut rules = Vec::new();
         for &rule_node in &items[rules_start..] {
-            let (r_items, r_tail) = self.arena.split_list(rule_node);
-            if !matches!(self.arena.slot(r_tail).payload, ValuePayload::Nil) || r_items.len() != 2 {
-                return Err(ArrivalError::syntax("syntax-rules rule must be (<pattern> <template>)"));
-            }
+            let r_items = if matches!(self.arena.slot(rule_node).payload, ValuePayload::Vector { .. })
+                && (self.arena.flags(rule_node) & ValueFlags::EVAL_ELEMENTS) != 0
+            {
+                let v = self.arena.as_vector(rule_node).unwrap_or(&[]).to_vec();
+                if v.len() != 2 {
+                    return Err(ArrivalError::syntax(
+                        "syntax-rules rule must be (<pattern> <template>)",
+                    ));
+                }
+                v
+            } else {
+                let (ri, r_tail) = self.arena.split_list(rule_node);
+                if !matches!(self.arena.slot(r_tail).payload, ValuePayload::Nil) || ri.len() != 2 {
+                    return Err(ArrivalError::syntax(
+                        "syntax-rules rule must be (<pattern> <template>)",
+                    ));
+                }
+                ri
+            };
             rules.push(SyntaxRule {
                 pattern: r_items[0],
                 template: r_items[1],
@@ -595,6 +679,15 @@ impl<'a> Expander<'a> {
                         }
                         break;
                     }
+                    ValuePayload::Dict { .. } => {
+                        if let Some(entries) = self.arena.as_dict(cur) {
+                            for &(k, v) in entries {
+                                stack.push(k);
+                                stack.push(v);
+                            }
+                        }
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -642,6 +735,11 @@ impl<'a> Expander<'a> {
                     }
                     ValuePayload::Pair { car, cdr } => {
                         if self.arena.as_symbol(car) == Some(self.s_quote) {
+                            if !pat_vars.contains(&self.s_quote)
+                                && !binders.contains(&self.s_quote)
+                            {
+                                out.insert(self.s_quote);
+                            }
                             break;
                         }
                         stack.push(car);
@@ -650,6 +748,15 @@ impl<'a> Expander<'a> {
                     ValuePayload::Vector { .. } => {
                         if let Some(elems) = self.arena.as_vector(cur) {
                             stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    ValuePayload::Dict { .. } => {
+                        if let Some(entries) = self.arena.as_dict(cur) {
+                            for &(k, v) in entries {
+                                stack.push(k);
+                                stack.push(v);
+                            }
                         }
                         break;
                     }
@@ -687,6 +794,21 @@ impl<'a> Expander<'a> {
                         }
                         id
                     } else {
+                        if let ValuePayload::Symbol(s) = self.arena.slot(cur_expr).payload
+                            && (self.arena.flags(cur_expr) & ValueFlags::MACRO_MINTED) == 0
+                            && !env.shadows.contains(&s)
+                            && !env.renames.contains_key(&s)
+                            && env.lookup_macro(s).is_some()
+                        {
+                            let mname = self.arena.symbol_name(s);
+                            return Err(ArrivalError::type_error(
+                                "procedure",
+                                "macro",
+                                format!(
+                                    "Not callable: a macro sits in operator/call-head position, and a macro (`{mname}`) is not a first-class function"
+                                ),
+                            ));
+                        }
                         cur_expr
                     }
                 }
@@ -706,15 +828,23 @@ impl<'a> Expander<'a> {
                             && env.renames.contains_key(&hsym);
 
                         if !is_renamed_call {
-                            // Check macro invocation first (respecting local shadows).
-                            if let Some(transformer) = env.lookup_macro(hsym).cloned() {
+                            // Check macro invocation first (respecting local shadows for user code;
+                            // macro-minted heads stay hygienically bound to their macro definition).
+                            let macro_opt = if (self.arena.flags(head) & ValueFlags::MACRO_MINTED)
+                                != 0
+                            {
+                                env.macros.get(&hsym)
+                            } else {
+                                env.lookup_macro(hsym)
+                            };
+                            if let Some(transformer) = macro_opt.cloned() {
                                 let renamed_input = self.rename_macro_args(cur_expr, &env.renames);
                                 let rewritten =
                                     self.apply_transformer(&transformer, renamed_input, env)?;
                                 macro_rewritten = Some(rewritten);
                             } else if self.is_core_form(head, hsym, env) {
                                 if hsym == self.s_quote {
-                                    handled = Some(cur_expr);
+                                    handled = Some(self.restore_quoted_hygiene(cur_expr));
                                 } else if hsym == self.s_quasiquote {
                                     handled =
                                         Some(self.expand_quasiquote(cur_expr, env, cur_depth)?);
@@ -744,6 +874,8 @@ impl<'a> Expander<'a> {
                                 {
                                     handled =
                                         Some(self.expand_letrec_like(cur_expr, env, cur_depth)?);
+                                } else if hsym == self.s_do && proper {
+                                    handled = Some(self.expand_do(cur_expr, env, cur_depth)?);
                                 } else if hsym == self.s_define && proper {
                                     if items.len() >= 3
                                         && self.arena.as_pair(items[1]).is_none()
@@ -1050,7 +1182,12 @@ impl<'a> Expander<'a> {
                 let is_renamed_call = (self.arena.flags(head) & ValueFlags::MACRO_MINTED) == 0
                     && cur_env.renames.contains_key(&hsym);
                 if !is_renamed_call {
-                    if let Some(transformer) = cur_env.lookup_macro(hsym).cloned() {
+                    let macro_opt = if (self.arena.flags(head) & ValueFlags::MACRO_MINTED) != 0 {
+                        cur_env.macros.get(&hsym)
+                    } else {
+                        cur_env.lookup_macro(hsym)
+                    };
+                    if let Some(transformer) = macro_opt.cloned() {
                         let renamed_input = self.rename_macro_args(form, &cur_env.renames);
                         let rewritten =
                             self.apply_transformer(&transformer, renamed_input, &cur_env)?;
@@ -1235,6 +1372,333 @@ impl<'a> Expander<'a> {
         (acc, changed)
     }
 
+    fn value_type_label(&self, id: ValueId) -> &'static str {
+        match self.arena.slot(id).payload {
+            ValuePayload::Nil => "null",
+            ValuePayload::Bool(_) => "boolean",
+            ValuePayload::Exact(_) | ValuePayload::Inexact(_) => "number",
+            ValuePayload::Char(_) => "char",
+            ValuePayload::Symbol(_) => "symbol",
+            ValuePayload::Keyword(_) => "keyword",
+            ValuePayload::KernelKeyword(_) => "keyword",
+            ValuePayload::String(_) => "string",
+            ValuePayload::Pair { .. } => "pair",
+            ValuePayload::Vector { .. } => "vector",
+            ValuePayload::Bytevector { .. } => "bytevector",
+            ValuePayload::Dict { .. } => "dict",
+            _ => "value",
+        }
+    }
+
+    fn is_eval_vector(&self, id: ValueId) -> bool {
+        matches!(self.arena.slot(id).payload, ValuePayload::Vector { .. })
+            && (self.arena.flags(id) & ValueFlags::EVAL_ELEMENTS) != 0
+    }
+
+    fn is_non_kw_symbol(&self, id: ValueId) -> Option<SymbolId> {
+        self.arena.as_symbol(id)
+    }
+
+    fn binding_name_error(&self, name: ValueId, form: &str) -> ArrivalError {
+        match self.arena.slot(name).payload {
+            ValuePayload::Vector { .. } => ArrivalError::syntax_with_code(
+                "E-LET-BRACKET-BINDING",
+                format!(
+                    "{form}: destructuring is not supported — bind the whole value to one name, then read parts with accessors (e.g. car / cadr or vector-ref)."
+                ),
+            ),
+            ValuePayload::Dict { .. } => ArrivalError::syntax_with_code(
+                "E-LET-BRACKET-BINDING",
+                format!(
+                    "{form}: dict destructuring is not supported — bind the whole dict to one name, then read keys with (:key d) or (@ d :key)."
+                ),
+            ),
+            _ => ArrivalError::syntax_with_code(
+                "E-LET-BRACKET-BINDING",
+                format!(
+                    "{form} binding name must be a symbol, got {} ({}) — each binding is (name value); give the value a plain symbol name.",
+                    self.value_type_label(name),
+                    self.arena.format_datum(name)
+                ),
+            ),
+        }
+    }
+
+    fn build_binding_pair(&mut self, form: &str, parts: &[ValueId]) -> Result<ValueId, ArrivalError> {
+        let name = parts[0];
+        if self.is_non_kw_symbol(name).is_none() {
+            return Err(self.binding_name_error(name, form));
+        }
+        let id = self.arena.alloc_list(parts);
+        if let Some(sp) = self.arena.span(name) {
+            self.arena.set_span(id, sp);
+        }
+        Ok(id)
+    }
+
+    fn normalize_bindings(
+        &mut self,
+        bindings: ValueId,
+        form: &str,
+        allow_whole_list: bool,
+        min_len: usize,
+        max_len: usize,
+    ) -> Result<(ValueId, bool), ArrivalError> {
+        if self.is_eval_vector(bindings) {
+            let els = self.arena.as_vector(bindings).unwrap_or(&[]).to_vec();
+            let rendered = els
+                .iter()
+                .map(|&e| self.arena.format_datum(e))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !allow_whole_list {
+                let mut pairs = Vec::new();
+                let mut i = 0;
+                while i < els.len() {
+                    if i + 1 < els.len() {
+                        pairs.push(format!(
+                            "({} {})",
+                            self.arena.format_datum(els[i]),
+                            self.arena.format_datum(els[i + 1])
+                        ));
+                    } else {
+                        pairs.push(self.arena.format_datum(els[i]));
+                    }
+                    i += 2;
+                }
+                let hint = format!("({})", pairs.join(" "));
+                return Err(ArrivalError::syntax_with_code(
+                    "E-LET-BRACKET-BINDINGS-LIST",
+                    format!(
+                        "{form} bindings must be a parenthesized list of pairs — [{rendered}] here is a […] vector literal, not binding syntax. Wrap each binding in parens and the list in parens: {hint}."
+                    ),
+                )
+                .with_hint(hint));
+            }
+            if els.len() % 2 != 0 {
+                return Err(ArrivalError::syntax_with_code(
+                    "E-LET-BRACKET-BINDINGS-LIST",
+                    format!(
+                        "{form} bindings [{rendered}] has an odd number of elements ({}) — a whole-list binding vector is name/value pairs (`[s1 v1 s2 v2 …]`), so the count must be even. Add the missing value, or write the bindings as a parenthesized list of pairs.",
+                        els.len()
+                    ),
+                )
+                .with_hint(format!("[{rendered} <value>]")));
+            }
+            let mut pairs = Vec::with_capacity(els.len() / 2);
+            let mut i = 0;
+            while i < els.len() {
+                pairs.push(self.build_binding_pair(form, &[els[i], els[i + 1]])?);
+                i += 2;
+            }
+            let id = self.arena.alloc_list(&pairs);
+            if let Some(sp) = self.arena.span(bindings) {
+                self.arena.set_span(id, sp);
+            }
+            return Ok((id, true));
+        }
+
+        let (items, tail) = self.arena.split_list(bindings);
+        if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
+            return Ok((bindings, false));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        let mut changed = false;
+        for &b in &items {
+            if self.is_eval_vector(b) {
+                let els = self.arena.as_vector(b).unwrap_or(&[]).to_vec();
+                if els.len() < min_len || els.len() > max_len {
+                    let rendered = els
+                        .iter()
+                        .map(|&e| self.arena.format_datum(e))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let arity = if min_len == max_len {
+                        format!("exactly {min_len}")
+                    } else {
+                        format!("{min_len}–{max_len}")
+                    };
+                    let shape = if max_len > min_len {
+                        "[name init] or [name init step]"
+                    } else {
+                        "[name value]"
+                    };
+                    let plural = if els.len() == 1 { "" } else { "s" };
+                    return Err(ArrivalError::syntax_with_code(
+                        "E-LET-BRACKET-BINDING",
+                        format!(
+                            "{form} binding [{rendered}] has {} element{plural} — a bracketed {form} binding is {shape} ({arity}), not {}. Fix the count, or write the binding with parens: ({rendered}).",
+                            els.len(),
+                            els.len()
+                        ),
+                    )
+                    .with_hint(format!("({rendered})")));
+                }
+                out.push(self.build_binding_pair(form, &els)?);
+                changed = true;
+            } else if let Some((b_name, _)) = self.arena.as_pair(b)
+                && matches!(
+                    self.arena.slot(b_name).payload,
+                    ValuePayload::Vector { .. } | ValuePayload::Dict { .. }
+                )
+            {
+                let (pair_els, pair_tail) = self.arena.split_list(b);
+                if matches!(self.arena.slot(pair_tail).payload, ValuePayload::Nil)
+                    && pair_els.len() == 2
+                {
+                    let _ = self.build_binding_pair(form, &pair_els)?;
+                }
+                out.push(b);
+            } else {
+                out.push(b);
+            }
+        }
+        if !changed {
+            return Ok((bindings, false));
+        }
+        let id = self.arena.alloc_list(&out);
+        if let Some(sp) = self.arena.span(bindings) {
+            self.arena.set_span(id, sp);
+        }
+        Ok((id, true))
+    }
+
+    fn normalize_clause(&mut self, clause: ValueId, form: &str) -> Result<(ValueId, bool), ArrivalError> {
+        if !self.is_eval_vector(clause) {
+            return Ok((clause, false));
+        }
+        let els = self.arena.as_vector(clause).unwrap_or(&[]).to_vec();
+        if els.is_empty() {
+            let hint = if form == "case" {
+                "[(datum…) expr…]"
+            } else {
+                "[test expr…]"
+            };
+            return Err(ArrivalError::syntax_with_code(
+                "E-COND-BRACKET-CLAUSE",
+                format!(
+                    "{form} clause [] is empty — a bracketed clause needs at least a test/datum slot (`[test expr…]` for cond/do, `[(datum…) expr…]` or `[else expr…]` for case). Add the missing slot, or remove the empty clause."
+                ),
+            )
+            .with_hint(hint));
+        }
+        let id = self.arena.alloc_list(&els);
+        if let Some(sp) = self.arena.span(clause) {
+            self.arena.set_span(id, sp);
+        }
+        Ok((id, true))
+    }
+
+    fn reject_bad_param(
+        &self,
+        p: ValueId,
+        form_label: &str,
+        defined_name: Option<&str>,
+    ) -> ArrivalError {
+        match self.arena.slot(p).payload {
+            ValuePayload::Vector { .. } => {
+                let els = self.arena.as_vector(p).unwrap_or(&[]);
+                if els.len() == 2
+                    && self.is_non_kw_symbol(els[0]).is_some()
+                    && self.is_non_kw_symbol(els[1]).is_none()
+                {
+                    let param_name = self
+                        .arena
+                        .as_symbol(els[0])
+                        .map(|s| self.arena.symbol_name(s))
+                        .unwrap_or("x");
+                    let fix = match defined_name {
+                        Some(dn) => format!(
+                            "write `(define ({dn} . args) ...)` and check `(null? args)` for default values"
+                        ),
+                        None => "write `(lambda (. args) ...)` and check `(null? args)` for default values"
+                            .to_string(),
+                    };
+                    return ArrivalError::syntax_with_code(
+                        "E-DEFINE-DEFAULT-PARAM",
+                        format!(
+                            "Default parameter `[{param_name} {}]` is not supported — {fix}.",
+                            self.arena.format_datum(els[1])
+                        ),
+                    );
+                }
+                ArrivalError::syntax_with_code(
+                    "E-DESTRUCTURING-UNSUPPORTED",
+                    "Vector destructuring in parameters is not supported — bind a single symbol (e.g. (lambda (xs) ...)) and extract elements with car / cadr or vector-ref.",
+                )
+            }
+            ValuePayload::Dict { .. } => ArrivalError::syntax_with_code(
+                "E-DESTRUCTURING-UNSUPPORTED",
+                "Dict destructuring in parameters is not supported — bind a single symbol (e.g. (lambda (d) ...)) and read fields with (:key d) or (@ d :key).",
+            ),
+            _ => ArrivalError::syntax_with_code(
+                "E-LAMBDA-BRACKET-FORMALS",
+                format!(
+                    "{form_label}: parameter must be a symbol, got {} ({})",
+                    self.value_type_label(p),
+                    self.arena.format_datum(p)
+                ),
+            ),
+        }
+    }
+
+    fn normalize_lambda_params(
+        &mut self,
+        args: ValueId,
+        form_label: &str,
+        defined_name: Option<&str>,
+    ) -> Result<(ValueId, bool), ArrivalError> {
+        match self.arena.slot(args).payload {
+            ValuePayload::Vector { .. } => {
+                if (self.arena.flags(args) & ValueFlags::EVAL_ELEMENTS) == 0 {
+                    return Err(ArrivalError::syntax_with_code(
+                        "E-LAMBDA-BRACKET-FORMALS",
+                        "Constant vector `#(...)' is not a valid parameter list — use parentheses: `(lambda (x y) ...)`.",
+                    ));
+                }
+                let els = self.arena.as_vector(args).unwrap_or(&[]).to_vec();
+                for &el in &els {
+                    if matches!(
+                        self.arena.slot(el).payload,
+                        ValuePayload::Vector { .. } | ValuePayload::Dict { .. }
+                    ) {
+                        return Err(self.reject_bad_param(el, form_label, defined_name));
+                    }
+                }
+                if els.len() == 2
+                    && self.is_non_kw_symbol(els[0]).is_some()
+                    && self.is_non_kw_symbol(els[1]).is_none()
+                {
+                    return Err(self.reject_bad_param(args, form_label, defined_name));
+                }
+                for &el in &els {
+                    if self.is_non_kw_symbol(el).is_none() {
+                        return Err(self.reject_bad_param(el, form_label, defined_name));
+                    }
+                }
+                let id = self.arena.alloc_list(&els);
+                if let Some(sp) = self.arena.span(args) {
+                    self.arena.set_span(id, sp);
+                }
+                Ok((id, true))
+            }
+            ValuePayload::Pair { .. } => {
+                let mut cur = args;
+                while let ValuePayload::Pair { car, cdr } = self.arena.slot(cur).payload {
+                    if matches!(
+                        self.arena.slot(car).payload,
+                        ValuePayload::Vector { .. } | ValuePayload::Dict { .. }
+                    ) {
+                        return Err(self.reject_bad_param(car, form_label, defined_name));
+                    }
+                    cur = cdr;
+                }
+                Ok((args, false))
+            }
+            _ => Ok((args, false)),
+        }
+    }
+
     fn expand_lambda(
         &mut self,
         expr: ValueId,
@@ -1245,8 +1709,11 @@ impl<'a> Expander<'a> {
         if items.len() < 3 {
             return Ok(expr);
         }
+        let (norm_formals, norm_changed) =
+            self.normalize_lambda_params(items[1], "lambda", None)?;
         let mut body_env = env.clone();
-        let (new_formals, mut changed) = self.bind_formal_renames(items[1], env, &mut body_env);
+        let (new_formals, mut changed) = self.bind_formal_renames(norm_formals, env, &mut body_env);
+        changed |= norm_changed;
         let (next_body, body_changed, _) = self.expand_body(&items[2..], &body_env, depth)?;
         changed |= body_changed;
         if !changed {
@@ -1323,10 +1790,22 @@ impl<'a> Expander<'a> {
             (None, 1, 2)
         };
 
-        let (bindings, _) = self.arena.split_list(items[bind_idx]);
+        let form_label = if is_star { "let*" } else { "let" };
+        let (norm_bindings, norm_changed) =
+            self.normalize_bindings(items[bind_idx], form_label, true, 2, 2)?;
+        let (bindings, b_tail) = self.arena.split_list(norm_bindings);
+        if matches!(self.arena.slot(b_tail).payload, ValuePayload::Nil) {
+            for &b in &bindings {
+                if self.arena.as_pair(b).is_none() {
+                    return Err(ArrivalError::syntax(format!(
+                        "{form_label}: invalid binding"
+                    )));
+                }
+            }
+        }
         let mut cur_env = env.clone();
         let mut body_env = env.clone();
-        let mut changed = false;
+        let mut changed = norm_changed;
         let mut next_named_node = named_opt.map(|_| items[1]);
         if let Some(n) = named_opt {
             let is_minted = (self.arena.flags(items[1]) & ValueFlags::MACRO_MINTED) != 0;
@@ -1412,9 +1891,24 @@ impl<'a> Expander<'a> {
         if items.len() < 3 {
             return Ok(expr);
         }
-        let (bindings, _) = self.arena.split_list(items[1]);
+        let form_label = match self.arena.as_symbol(items[0]) {
+            Some(s) if s == self.s_letrec_star => "letrec*",
+            _ => "letrec",
+        };
+        let (norm_bindings, norm_changed) =
+            self.normalize_bindings(items[1], form_label, true, 2, 2)?;
+        let (bindings, b_tail) = self.arena.split_list(norm_bindings);
+        if matches!(self.arena.slot(b_tail).payload, ValuePayload::Nil) {
+            for &b in &bindings {
+                if self.arena.as_pair(b).is_none() {
+                    return Err(ArrivalError::syntax(format!(
+                        "{form_label}: invalid binding"
+                    )));
+                }
+            }
+        }
         let mut inner_env = env.clone();
-        let mut changed = false;
+        let mut changed = norm_changed;
         let mut renamed_binders: Vec<Option<ValueId>> = Vec::with_capacity(bindings.len());
         for &b in &bindings {
             let (pair, _) = self.arena.split_list(b);
@@ -1481,12 +1975,20 @@ impl<'a> Expander<'a> {
             return Ok(expr);
         }
         if let Some((fname, fparams)) = self.arena.as_pair(items[1]) {
+            let def_name = self
+                .arena
+                .as_symbol(fname)
+                .map(|s| self.arena.symbol_name(s).to_owned());
+            let (norm_params, norm_changed) =
+                self.normalize_lambda_params(fparams, "define", def_name.as_deref())?;
             let mut body_env = env.clone();
             if let Some(fsym) = self.arena.as_symbol(fname) {
                 body_env.shadows.insert(fsym);
                 body_env.renames.remove(&fsym);
             }
-            let (new_params, p_changed) = self.bind_formal_renames(fparams, env, &mut body_env);
+            let (new_params, p_changed) =
+                self.bind_formal_renames(norm_params, env, &mut body_env);
+            let p_changed = p_changed || norm_changed;
             let (next_body, b_changed, _) = self.expand_body(&items[2..], &body_env, depth)?;
             if !p_changed && !b_changed {
                 return Ok(expr);
@@ -1518,6 +2020,130 @@ impl<'a> Expander<'a> {
         }
     }
 
+    fn expand_do(
+        &mut self,
+        expr: ValueId,
+        env: &MacroEnv,
+        depth: usize,
+    ) -> Result<ValueId, ArrivalError> {
+        let (items, _) = self.arena.split_list(expr);
+        if items.len() < 3 {
+            return Ok(expr);
+        }
+        let (norm_bindings, b_norm_changed) =
+            self.normalize_bindings(items[1], "do", false, 2, 3)?;
+        let (bindings, b_tail) = self.arena.split_list(norm_bindings);
+        if matches!(self.arena.slot(b_tail).payload, ValuePayload::Nil) {
+            for &b in &bindings {
+                if self.arena.as_pair(b).is_none() {
+                    return Err(ArrivalError::syntax("do: invalid binding"));
+                }
+            }
+        }
+        let (norm_test, t_norm_changed) = self.normalize_clause(items[2], "do")?;
+        let mut changed = b_norm_changed || t_norm_changed;
+
+        let mut body_env = env.clone();
+        let mut renamed_vars: Vec<Option<ValueId>> = Vec::with_capacity(bindings.len());
+        for &b in &bindings {
+            let (spec, _) = self.arena.split_list(b);
+            if let Some(&var_node) = spec.first()
+                && let Some(sym) = self.arena.as_symbol(var_node)
+            {
+                let is_minted = (self.arena.flags(var_node) & ValueFlags::MACRO_MINTED) != 0;
+                if !is_minted && self.needs_alpha_rename(sym, env) {
+                    let hyg = self.fresh_hyg_sym(sym);
+                    let node = self.alloc_hyg_sym_node(hyg, self.arena.span(var_node));
+                    body_env.renames.insert(sym, hyg);
+                    body_env.shadows.insert(hyg);
+                    renamed_vars.push(Some(node));
+                    changed = true;
+                } else {
+                    body_env.shadows.insert(sym);
+                    body_env.renames.remove(&sym);
+                    renamed_vars.push(None);
+                }
+            } else {
+                renamed_vars.push(None);
+            }
+        }
+
+        let mut next_bindings = Vec::with_capacity(bindings.len());
+        for (idx, &b) in bindings.iter().enumerate() {
+            let (spec, s_tail) = self.arena.split_list(b);
+            if matches!(self.arena.slot(s_tail).payload, ValuePayload::Nil)
+                && (spec.len() == 2 || spec.len() == 3)
+            {
+                let e_init = self.expand_expr(spec[1], env, depth)?;
+                let e_step = if spec.len() == 3 {
+                    Some(self.expand_expr(spec[2], &body_env, depth)?)
+                } else {
+                    None
+                };
+                let b_name = renamed_vars[idx].unwrap_or(spec[0]);
+                let step_changed = e_step.is_some_and(|s| s != spec[2]);
+                if e_init != spec[1] || step_changed || renamed_vars[idx].is_some() {
+                    changed = true;
+                    let mut parts = vec![b_name, e_init];
+                    if let Some(s) = e_step {
+                        parts.push(s);
+                    }
+                    next_bindings.push(self.arena.alloc_list(&parts));
+                } else {
+                    next_bindings.push(b);
+                }
+            } else {
+                next_bindings.push(b);
+            }
+        }
+
+        let (test_items, test_tail) = self.arena.split_list(norm_test);
+        let next_test = if matches!(self.arena.slot(test_tail).payload, ValuePayload::Nil)
+            && !test_items.is_empty()
+        {
+            let mut nt = Vec::with_capacity(test_items.len());
+            let mut tc = false;
+            for &el in &test_items {
+                let e = self.expand_expr(el, &body_env, depth)?;
+                if e != el {
+                    tc = true;
+                }
+                nt.push(e);
+            }
+            if tc {
+                changed = true;
+                self.arena.alloc_list(&nt)
+            } else {
+                norm_test
+            }
+        } else {
+            norm_test
+        };
+
+        let mut next_body = Vec::with_capacity(items.len().saturating_sub(3));
+        for &cmd in &items[3..] {
+            let e = self.expand_expr(cmd, &body_env, depth)?;
+            if e != cmd {
+                changed = true;
+            }
+            next_body.push(e);
+        }
+
+        if !changed {
+            return Ok(expr);
+        }
+        let mut out = Vec::with_capacity(3 + next_body.len());
+        out.push(items[0]);
+        out.push(self.arena.alloc_list(&next_bindings));
+        out.push(next_test);
+        out.extend(next_body);
+        let id = self.arena.alloc_list(&out);
+        if let Some(sp) = self.arena.span(expr) {
+            self.arena.set_span(id, sp);
+        }
+        Ok(id)
+    }
+
     fn expand_cond(
         &mut self,
         expr: ValueId,
@@ -1525,9 +2151,39 @@ impl<'a> Expander<'a> {
         depth: usize,
     ) -> Result<ValueId, ArrivalError> {
         let (items, _) = self.arena.split_list(expr);
+        let clauses = &items[1..];
+        for (ci, &raw) in clauses.iter().enumerate() {
+            if self.arena.as_pair(raw).is_some()
+                || matches!(self.arena.slot(raw).payload, ValuePayload::Vector { .. })
+            {
+                continue;
+            }
+            let is_trailing_unshadowed_else = ci + 1 == clauses.len()
+                && self.arena.as_symbol(raw) == Some(self.s_else)
+                && !env.shadows.contains(&self.s_else)
+                && !env.renames.contains_key(&self.s_else);
+            if is_trailing_unshadowed_else {
+                continue;
+            }
+            return Err(ArrivalError::syntax_with_code(
+                "E-COND-FLAT-CLAUSES",
+                "cond clauses must each be wrapped in parentheses or brackets `((test expr) ...)` — flat Clojure-style `(cond test expr ...)` is not valid in Scheme; wrap each test/result pair: `(cond ((> x 0) \"pos\") (else \"zero\"))`",
+            )
+            .with_hint(
+                "wrap each test and expression in parens/brackets: (cond ((test1) expr1) (else expr2))",
+            ));
+        }
+
         let mut out = vec![items[0]];
         let mut changed = false;
-        for &clause in &items[1..] {
+        for &raw_clause in clauses {
+            let (clause, c_norm_changed) = self.normalize_clause(raw_clause, "cond")?;
+            if c_norm_changed {
+                changed = true;
+            }
+            if self.arena.as_pair(clause).is_none() {
+                return Err(ArrivalError::syntax("cond: invalid clause"));
+            }
             let (c_items, c_tail) = self.arena.split_list(clause);
             if !matches!(self.arena.slot(c_tail).payload, ValuePayload::Nil) || c_items.is_empty() {
                 out.push(clause);
@@ -1536,9 +2192,17 @@ impl<'a> Expander<'a> {
             let mut next_c = Vec::with_capacity(c_items.len());
             let mut c_changed = false;
             for (idx, &el) in c_items.iter().enumerate() {
-                // Preserve auxiliary keywords `else` and `=>` in cond clauses.
-                let is_aux = (idx == 0 && self.arena.as_symbol(el) == Some(self.s_else))
-                    || (idx == 1 && self.arena.as_symbol(el) == Some(self.s_arrow));
+                // Preserve unshadowed / macro-minted auxiliary keywords `else` and `=>` in cond clauses.
+                let is_aux = (idx == 0
+                    && self.arena.as_symbol(el) == Some(self.s_else)
+                    && ((self.arena.flags(el) & ValueFlags::MACRO_MINTED) != 0
+                        || (!env.shadows.contains(&self.s_else)
+                            && !env.renames.contains_key(&self.s_else))))
+                    || (idx == 1
+                        && self.arena.as_symbol(el) == Some(self.s_arrow)
+                        && ((self.arena.flags(el) & ValueFlags::MACRO_MINTED) != 0
+                            || (!env.shadows.contains(&self.s_arrow)
+                                && !env.renames.contains_key(&self.s_arrow))));
                 let next_el = if is_aux {
                     el
                 } else {
@@ -1583,13 +2247,47 @@ impl<'a> Expander<'a> {
             changed = true;
         }
         out.push(key);
-        for &clause in &items[2..] {
+        for &raw_clause in &items[2..] {
+            let (clause, c_norm_changed) = self.normalize_clause(raw_clause, "case")?;
+            if c_norm_changed {
+                changed = true;
+            }
+            if self.arena.as_pair(clause).is_none() {
+                return Err(ArrivalError::syntax("case: invalid clause"));
+            }
             let (c_items, c_tail) = self.arena.split_list(clause);
             if !matches!(self.arena.slot(c_tail).payload, ValuePayload::Nil) || c_items.is_empty() {
                 out.push(clause);
                 continue;
             }
-            let mut next_c = vec![c_items[0]]; // datum list or `else` preserved
+            let head = c_items[0];
+            if self.is_eval_vector(head) {
+                let rendered = self
+                    .arena
+                    .as_vector(head)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&e| self.arena.format_datum(e))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Err(ArrivalError::syntax_with_code(
+                    "E-CASE-BRACKET-DATUM-LIST",
+                    format!(
+                        "case clause datum list [{rendered}] is a vector — the datum-list head is data and is never bracket-converted, even inside a bracketed clause. Write it as a parenthesized list: ({rendered})."
+                    ),
+                )
+                .with_hint(format!("({rendered})")));
+            }
+            let is_valid_head = self.arena.as_pair(head).is_some()
+                || matches!(self.arena.slot(head).payload, ValuePayload::Nil)
+                || self.arena.as_symbol(head) == Some(self.s_else)
+                || self.arena.as_keyword(head).is_some_and(|kw| {
+                    self.arena.symbol_name(kw) == "else"
+                });
+            if !is_valid_head {
+                return Err(ArrivalError::syntax("case: expected list of datums"));
+            }
+            let mut next_c = vec![head]; // datum list or `else` preserved
             let mut c_changed = false;
             for (idx, &el) in c_items[1..].iter().enumerate() {
                 let next_el = if idx == 0 && self.arena.as_symbol(el) == Some(self.s_arrow) {
@@ -1645,8 +2343,16 @@ impl<'a> Expander<'a> {
                 let mut next_c = Vec::with_capacity(c_items.len());
                 let mut c_changed = false;
                 for (idx, &el) in c_items.iter().enumerate() {
-                    let is_aux = (idx == 0 && self.arena.as_symbol(el) == Some(self.s_else))
-                        || (idx == 1 && self.arena.as_symbol(el) == Some(self.s_arrow));
+                    let is_aux = (idx == 0
+                        && self.arena.as_symbol(el) == Some(self.s_else)
+                        && ((self.arena.flags(el) & ValueFlags::MACRO_MINTED) != 0
+                            || (!clause_env.shadows.contains(&self.s_else)
+                                && !clause_env.renames.contains_key(&self.s_else))))
+                        || (idx == 1
+                            && self.arena.as_symbol(el) == Some(self.s_arrow)
+                            && ((self.arena.flags(el) & ValueFlags::MACRO_MINTED) != 0
+                                || (!clause_env.shadows.contains(&self.s_arrow)
+                                    && !clause_env.renames.contains_key(&self.s_arrow))));
                     let next_el = if is_aux {
                         el
                     } else {
@@ -1750,6 +2456,47 @@ impl<'a> Expander<'a> {
                     spine.push((cur, car, nc));
                     cur = cdr;
                 }
+                ValuePayload::Vector { .. } => {
+                    let orig = self.arena.as_vector(cur).unwrap_or(&[]).to_vec();
+                    let mut next = Vec::with_capacity(orig.len());
+                    let mut changed = false;
+                    for el in orig {
+                        let e = self.expand_qq_inner(el, env, qq_depth, depth)?;
+                        if e != el {
+                            changed = true;
+                        }
+                        next.push(e);
+                    }
+                    if !changed {
+                        break cur;
+                    }
+                    let id = self.arena.alloc_vector(&next, self.arena.flags(cur));
+                    if let Some(sp) = self.arena.span(cur) {
+                        self.arena.set_span(id, sp);
+                    }
+                    break id;
+                }
+                ValuePayload::Dict { .. } => {
+                    let entries = self.arena.as_dict(cur).unwrap_or(&[]).to_vec();
+                    let mut next = Vec::with_capacity(entries.len());
+                    let mut changed = false;
+                    for (k, v) in entries {
+                        let nk = self.expand_qq_inner(k, env, qq_depth, depth)?;
+                        let nv = self.expand_qq_inner(v, env, qq_depth, depth)?;
+                        if nk != k || nv != v {
+                            changed = true;
+                        }
+                        next.push((nk, nv));
+                    }
+                    if !changed {
+                        break cur;
+                    }
+                    let id = self.arena.alloc_dict(&next, self.arena.flags(cur));
+                    if let Some(sp) = self.arena.span(cur) {
+                        self.arena.set_span(id, sp);
+                    }
+                    break id;
+                }
                 _ => break cur,
             }
         };
@@ -1800,15 +2547,24 @@ impl<'a> Expander<'a> {
 
                 let use_span = self.arena.span(input);
                 let mut indices = Vec::new();
-                let transcribed = self.transcribe(
-                    rule.template,
-                    &bindings,
-                    &mut indices,
-                    tr,
-                    &rename_map,
-                    use_span,
-                    true,
-                )?;
+                let transcribed = self
+                    .transcribe(
+                        rule.template,
+                        &bindings,
+                        &mut indices,
+                        tr,
+                        &rename_map,
+                        use_span,
+                        true,
+                    )
+                    .map_err(|mut e| {
+                        if e.span().is_none()
+                            && let Some(sp) = use_span
+                        {
+                            e = e.with_span(sp);
+                        }
+                        e
+                    })?;
                 let restored = self.restore_data_gensyms(transcribed, &rename_map, false);
                 return Ok(restored);
             }
@@ -1825,6 +2581,9 @@ impl<'a> Expander<'a> {
             .map(|r| self.arena.format_datum(r.pattern))
             .collect();
         let mut err = ArrivalError::syntax(format!("no matching syntax in macro ({head_name})"));
+        if let Some(sp) = self.arena.span(input) {
+            err = err.with_span(sp);
+        }
         if !patterns.is_empty() {
             err = err.with_hint(format!("this macro accepts: {}", patterns.join(" | ")));
         }
@@ -1857,6 +2616,15 @@ impl<'a> Expander<'a> {
                     ValuePayload::Vector { .. } => {
                         if let Some(elems) = self.arena.as_vector(cur) {
                             stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    ValuePayload::Dict { .. } => {
+                        if let Some(entries) = self.arena.as_dict(cur) {
+                            for &(k, v) in entries {
+                                stack.push(k);
+                                stack.push(v);
+                            }
                         }
                         break;
                     }
@@ -2020,6 +2788,15 @@ impl<'a> Expander<'a> {
                         }
                         break;
                     }
+                    ValuePayload::Dict { .. } => {
+                        if let Some(entries) = self.arena.as_dict(cur) {
+                            for &(k, v) in entries {
+                                stack.push(k);
+                                stack.push(v);
+                            }
+                        }
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -2164,6 +2941,11 @@ impl<'a> Expander<'a> {
                 self.match_pattern(p_tail, i_tail, tr, bindings)
             }
             ValuePayload::Vector { .. } => {
+                if (self.arena.flags(pat) & ValueFlags::EVAL_ELEMENTS)
+                    != (self.arena.flags(input) & ValueFlags::EVAL_ELEMENTS)
+                {
+                    return false;
+                }
                 let Some(p_elems) = self.arena.as_vector(pat) else {
                     return false;
                 };
@@ -2225,6 +3007,64 @@ impl<'a> Expander<'a> {
                     .zip(i_elems.iter())
                     .all(|(p, i)| self.match_pattern(*p, *i, tr, bindings))
             }
+            ValuePayload::Dict { .. } => {
+                let Some(p_entries) = self.arena.as_dict(pat) else {
+                    return false;
+                };
+                let Some(i_entries) = self.arena.as_dict(input) else {
+                    return false;
+                };
+                if p_entries.len() != i_entries.len() {
+                    return false;
+                }
+                let static_key = |id: ValueId| -> Option<&str> {
+                    if let Some(kw) = self.arena.as_keyword(id) {
+                        Some(self.arena.symbol_name(kw))
+                    } else {
+                        self.arena.as_string(id)
+                    }
+                };
+                let mut used = vec![false; i_entries.len()];
+                let mut dynamic_pats = Vec::new();
+                for &(pk, pv) in p_entries {
+                    if let Some(pkey) = static_key(pk) {
+                        let Some((idx, &(_, iv))) = i_entries
+                            .iter()
+                            .enumerate()
+                            .find(|&(idx, &(ik, _))| !used[idx] && static_key(ik) == Some(pkey))
+                        else {
+                            return false;
+                        };
+                        used[idx] = true;
+                        if !self.match_pattern(pv, iv, tr, bindings) {
+                            return false;
+                        }
+                    } else {
+                        dynamic_pats.push((pk, pv));
+                    }
+                }
+                for (pk, pv) in dynamic_pats {
+                    let mut matched = false;
+                    for (idx, &(ik, iv)) in i_entries.iter().enumerate() {
+                        if used[idx] {
+                            continue;
+                        }
+                        let mut sub = bindings.clone();
+                        if self.match_pattern(pk, ik, tr, &mut sub)
+                            && self.match_pattern(pv, iv, tr, &mut sub)
+                        {
+                            *bindings = sub;
+                            used[idx] = true;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return false;
+                    }
+                }
+                true
+            }
             _ => self.arena.equal(pat, input),
         }
     }
@@ -2253,6 +3093,15 @@ impl<'a> Expander<'a> {
                     ValuePayload::Vector { .. } => {
                         if let Some(elems) = self.arena.as_vector(cur) {
                             stack.extend_from_slice(elems);
+                        }
+                        break;
+                    }
+                    ValuePayload::Dict { .. } => {
+                        if let Some(entries) = self.arena.as_dict(cur) {
+                            for &(k, v) in entries {
+                                stack.push(k);
+                                stack.push(v);
+                            }
                         }
                         break;
                     }
@@ -2530,39 +3379,76 @@ impl<'a> Expander<'a> {
                 }
                 Ok(id)
             }
+            ValuePayload::Dict { .. } => {
+                let orig = self.arena.as_dict(tmpl).unwrap_or(&[]).to_vec();
+                let mut out_entries = Vec::with_capacity(orig.len());
+                for (k, v) in orig {
+                    let nk = self.transcribe(
+                        k,
+                        bindings,
+                        indices,
+                        tr,
+                        rename_map,
+                        use_span,
+                        ellipsis_active,
+                    )?;
+                    let nv = self.transcribe(
+                        v,
+                        bindings,
+                        indices,
+                        tr,
+                        rename_map,
+                        use_span,
+                        ellipsis_active,
+                    )?;
+                    out_entries.push((nk, nv));
+                }
+                let id = self
+                    .arena
+                    .alloc_dict(&out_entries, self.arena.flags(tmpl) | ValueFlags::MACRO_MINTED);
+                if let Some(sp) = use_span {
+                    self.arena.set_span(id, sp);
+                }
+                Ok(id)
+            }
             _ => Ok(tmpl),
         }
     }
 
-    fn restore_data_gensyms(
-        &mut self,
-        node: ValueId,
-        rename_map: &HashMap<SymbolId, SymbolId>,
-        in_quote: bool,
-    ) -> ValueId {
-        if rename_map.is_empty() {
-            return node;
+    fn restore_quoted_hygiene(&mut self, quote_form: ValueId) -> ValueId {
+        let Some((head, cdr)) = self.arena.as_pair(quote_form) else {
+            return quote_form;
+        };
+        let Some((datum, tail)) = self.arena.as_pair(cdr) else {
+            return quote_form;
+        };
+        if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
+            return quote_form;
         }
-        let mut reverse = HashMap::with_capacity(rename_map.len());
-        for (&orig, &hyg) in rename_map {
-            reverse.insert(hyg, orig);
+        if self.hygiene_bindings.is_empty() {
+            return quote_form;
         }
-        self.restore_inner(node, &reverse, in_quote)
+        let restored = self.restore_all_hyg_in_datum(datum);
+        if restored == datum {
+            quote_form
+        } else {
+            let id = self.arena.alloc_list(&[head, restored]);
+            if let Some(sp) = self.arena.span(quote_form) {
+                self.arena.set_span(id, sp);
+            }
+            id
+        }
     }
 
-    fn restore_inner(
-        &mut self,
-        node: ValueId,
-        reverse: &HashMap<SymbolId, SymbolId>,
-        in_quote: bool,
-    ) -> ValueId {
+    fn restore_all_hyg_in_datum(&mut self, node: ValueId) -> ValueId {
         let mut spine: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
         let mut cur = node;
-        let mut cur_quote = in_quote;
         let tail_res = loop {
             match self.arena.slot(cur).payload {
-                ValuePayload::Symbol(s) if cur_quote => {
-                    if let Some(&orig) = reverse.get(&s) {
+                ValuePayload::Symbol(s)
+                    if (self.arena.flags(cur) & ValueFlags::HYGIENE_GENSYM) != 0 =>
+                {
+                    if let Some(&orig) = self.hygiene_bindings.get(&s) {
                         let id = self.arena.alloc_symbol_id(orig);
                         if let Some(sp) = self.arena.span(cur) {
                             self.arena.set_span(id, sp);
@@ -2571,14 +3457,51 @@ impl<'a> Expander<'a> {
                     }
                     break cur;
                 }
-                ValuePayload::Pair { car, cdr }
-                    if (self.arena.flags(cur) & ValueFlags::MACRO_MINTED) != 0 =>
-                {
-                    let child_quote = cur_quote || self.arena.as_symbol(car) == Some(self.s_quote);
-                    let nc = self.restore_inner(car, reverse, cur_quote);
+                ValuePayload::Pair { car, cdr } => {
+                    let nc = self.restore_all_hyg_in_datum(car);
                     spine.push((cur, car, nc));
                     cur = cdr;
-                    cur_quote = child_quote;
+                }
+                ValuePayload::Vector { .. } => {
+                    let orig = self.arena.as_vector(cur).unwrap_or(&[]).to_vec();
+                    let mut next = Vec::with_capacity(orig.len());
+                    let mut changed = false;
+                    for el in orig {
+                        let e = self.restore_all_hyg_in_datum(el);
+                        if e != el {
+                            changed = true;
+                        }
+                        next.push(e);
+                    }
+                    if !changed {
+                        break cur;
+                    }
+                    let id = self.arena.alloc_vector(&next, self.arena.flags(cur));
+                    if let Some(sp) = self.arena.span(cur) {
+                        self.arena.set_span(id, sp);
+                    }
+                    break id;
+                }
+                ValuePayload::Dict { .. } => {
+                    let entries = self.arena.as_dict(cur).unwrap_or(&[]).to_vec();
+                    let mut next = Vec::with_capacity(entries.len());
+                    let mut changed = false;
+                    for (k, v) in entries {
+                        let nk = self.restore_all_hyg_in_datum(k);
+                        let nv = self.restore_all_hyg_in_datum(v);
+                        if nk != k || nv != v {
+                            changed = true;
+                        }
+                        next.push((nk, nv));
+                    }
+                    if !changed {
+                        break cur;
+                    }
+                    let id = self.arena.alloc_dict(&next, self.arena.flags(cur));
+                    if let Some(sp) = self.arena.span(cur) {
+                        self.arena.set_span(id, sp);
+                    }
+                    break id;
                 }
                 _ => break cur,
             }
@@ -2599,6 +3522,207 @@ impl<'a> Expander<'a> {
             }
         }
         acc
+    }
+
+    fn restore_data_gensyms(
+        &mut self,
+        node: ValueId,
+        rename_map: &HashMap<SymbolId, SymbolId>,
+        in_quote: bool,
+    ) -> ValueId {
+        if rename_map.is_empty() && self.hygiene_bindings.is_empty() {
+            return node;
+        }
+        let mut reverse = HashMap::with_capacity(rename_map.len());
+        for (&orig, &hyg) in rename_map {
+            reverse.insert(hyg, orig);
+        }
+        let mode = if in_quote {
+            RestoreMode::Quote
+        } else {
+            RestoreMode::Normal
+        };
+        self.restore_inner(node, &reverse, mode)
+    }
+
+    fn restore_inner(
+        &mut self,
+        node: ValueId,
+        reverse: &HashMap<SymbolId, SymbolId>,
+        mode: RestoreMode,
+    ) -> ValueId {
+        match self.arena.slot(node).payload {
+            ValuePayload::Symbol(s) => {
+                if mode == RestoreMode::Normal {
+                    return node;
+                }
+                if let Some(&orig) = reverse.get(&s) {
+                    let id = self.arena.alloc_symbol_id(orig);
+                    if let Some(sp) = self.arena.span(node) {
+                        self.arena.set_span(id, sp);
+                    }
+                    return id;
+                }
+                if (self.arena.flags(node) & ValueFlags::HYGIENE_GENSYM) != 0
+                    && let Some(&orig) = self.hygiene_bindings.get(&s)
+                {
+                    let id = self.arena.alloc_symbol_id(orig);
+                    if let Some(sp) = self.arena.span(node) {
+                        self.arena.set_span(id, sp);
+                    }
+                    return id;
+                }
+                node
+            }
+            ValuePayload::Pair { car, cdr } => {
+                if (self.arena.flags(node) & ValueFlags::MACRO_MINTED) == 0 {
+                    return node;
+                }
+                if mode == RestoreMode::Normal
+                    && let Some(hsym) = self.arena.as_symbol(car)
+                    && let Some((arg, tail)) = self.arena.as_pair(cdr)
+                    && matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
+                {
+                    if hsym == self.s_quote {
+                        let na = self.restore_inner(arg, reverse, RestoreMode::Quote);
+                        if na == arg {
+                            return node;
+                        }
+                        let id = self.arena.alloc_list(&[car, na]);
+                        self.arena.set_flags(id, self.arena.flags(node));
+                        if let Some(sp) = self.arena.span(node) {
+                            self.arena.set_span(id, sp);
+                        }
+                        return id;
+                    }
+                    if hsym == self.s_quasiquote {
+                        let na = self.restore_inner(arg, reverse, RestoreMode::Quasiquote(1));
+                        if na == arg {
+                            return node;
+                        }
+                        let id = self.arena.alloc_list(&[car, na]);
+                        self.arena.set_flags(id, self.arena.flags(node));
+                        if let Some(sp) = self.arena.span(node) {
+                            self.arena.set_span(id, sp);
+                        }
+                        return id;
+                    }
+                }
+                if let RestoreMode::Quasiquote(d) = mode
+                    && let Some(hsym) = self.arena.as_symbol(car)
+                    && let Some((arg, tail)) = self.arena.as_pair(cdr)
+                    && matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
+                {
+                    if hsym == self.s_quasiquote {
+                        let na = self.restore_inner(arg, reverse, RestoreMode::Quasiquote(d + 1));
+                        if na == arg {
+                            return node;
+                        }
+                        let id = self.arena.alloc_list(&[car, na]);
+                        self.arena.set_flags(id, self.arena.flags(node));
+                        if let Some(sp) = self.arena.span(node) {
+                            self.arena.set_span(id, sp);
+                        }
+                        return id;
+                    }
+                    if hsym == self.s_unquote || hsym == self.s_unquote_splicing {
+                        let next_mode = if d == 1 {
+                            RestoreMode::Normal
+                        } else {
+                            RestoreMode::Quasiquote(d - 1)
+                        };
+                        let na = self.restore_inner(arg, reverse, next_mode);
+                        if na == arg {
+                            return node;
+                        }
+                        let id = self.arena.alloc_list(&[car, na]);
+                        self.arena.set_flags(id, self.arena.flags(node));
+                        if let Some(sp) = self.arena.span(node) {
+                            self.arena.set_span(id, sp);
+                        }
+                        return id;
+                    }
+                }
+
+                // Walk pair spine iteratively so deep call-site lists do not overflow the stack.
+                let mut spine: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+                let mut cur = node;
+                let tail_res = loop {
+                    match self.arena.slot(cur).payload {
+                        ValuePayload::Pair { car: c, cdr: d }
+                            if (self.arena.flags(cur) & ValueFlags::MACRO_MINTED) != 0 =>
+                        {
+                            let nc = self.restore_inner(c, reverse, mode);
+                            spine.push((cur, c, nc));
+                            cur = d;
+                        }
+                        _ => break self.restore_inner(cur, reverse, mode),
+                    }
+                };
+                let mut acc = tail_res;
+                let mut changed = tail_res != cur;
+                for (pair_node, orig_car, new_car) in spine.into_iter().rev() {
+                    if !changed && new_car == orig_car {
+                        acc = pair_node;
+                    } else {
+                        let id = self.arena.cons(new_car, acc);
+                        self.arena.set_flags(id, self.arena.flags(pair_node));
+                        if let Some(sp) = self.arena.span(pair_node) {
+                            self.arena.set_span(id, sp);
+                        }
+                        acc = id;
+                        changed = true;
+                    }
+                }
+                acc
+            }
+            ValuePayload::Vector { .. }
+                if (self.arena.flags(node) & ValueFlags::MACRO_MINTED) != 0 =>
+            {
+                let orig = self.arena.as_vector(node).unwrap_or(&[]).to_vec();
+                let mut next = Vec::with_capacity(orig.len());
+                let mut changed = false;
+                for el in orig {
+                    let e = self.restore_inner(el, reverse, mode);
+                    if e != el {
+                        changed = true;
+                    }
+                    next.push(e);
+                }
+                if !changed {
+                    return node;
+                }
+                let id = self.arena.alloc_vector(&next, self.arena.flags(node));
+                if let Some(sp) = self.arena.span(node) {
+                    self.arena.set_span(id, sp);
+                }
+                id
+            }
+            ValuePayload::Dict { .. }
+                if (self.arena.flags(node) & ValueFlags::MACRO_MINTED) != 0 =>
+            {
+                let orig = self.arena.as_dict(node).unwrap_or(&[]).to_vec();
+                let mut next = Vec::with_capacity(orig.len());
+                let mut changed = false;
+                for (k, v) in orig {
+                    let nk = self.restore_inner(k, reverse, mode);
+                    let nv = self.restore_inner(v, reverse, mode);
+                    if nk != k || nv != v {
+                        changed = true;
+                    }
+                    next.push((nk, nv));
+                }
+                if !changed {
+                    return node;
+                }
+                let id = self.arena.alloc_dict(&next, self.arena.flags(node));
+                if let Some(sp) = self.arena.span(node) {
+                    self.arena.set_span(id, sp);
+                }
+                id
+            }
+            _ => node,
+        }
     }
 
     fn stamp_site_ids(&mut self, node: ValueId, seen: &mut HashSet<ValueId>) {
@@ -2797,5 +3921,115 @@ mod tests {
             "got: {}",
             err2.message()
         );
+    }
+
+    #[test]
+    fn normalizes_polyglot_bracket_bindings_clauses_and_formals() {
+        let mut arena = ValueArena::new();
+        let cases = [
+            ("(let [a 1 b 2] (+ a b))", "(let ((a 1) (b 2)) (+ a b))"),
+            ("(let* ([a 1] [b 2]) (+ a b))", "(let* ((a 1) (b 2)) (+ a b))"),
+            ("(let loop [i 0] i)", "(let loop ((i 0)) i)"),
+            ("(letrec ([f 1]) f)", "(letrec ((f 1)) f)"),
+            ("(letrec* [a 1 b 2] b)", "(letrec* ((a 1) (b 2)) b)"),
+            ("(do ([i 0 (+ i 1)]) [(= i 3) i])", "(do ((i 0 (+ i 1))) ((= i 3) i))"),
+            ("(cond [(> 2 1) \"a\"] [else \"b\"])", "(cond ((> 2 1) \"a\") (else \"b\"))"),
+            ("(case 1 [(1 2) \"low\"] [else \"hi\"])", "(case 1 ((1 2) \"low\") (else \"hi\"))"),
+            ("((lambda [x y] (+ x y)) 10 20)", "((lambda (x y) (+ x y)) 10 20)"),
+        ];
+        for (src, expected) in cases {
+            let forms = read_program(src, &mut arena).unwrap();
+            let expanded = expand_program(&forms, &mut arena).unwrap();
+            assert_eq!(arena.format_datum(expanded.forms[0]), expected, "src: {src}");
+        }
+    }
+
+    #[test]
+    fn emits_polyglot_expander_doors() {
+        let mut arena = ValueArena::new();
+        let door_cases = [
+            ("(let [a 1 b] a)", "E-LET-BRACKET-BINDINGS-LIST", "odd number of elements"),
+            ("(letrec* [a 1 b] a)", "E-LET-BRACKET-BINDINGS-LIST", "letrec*"),
+            ("(do [i 0 (+ i 1)] (= i 3) i)", "E-LET-BRACKET-BINDINGS-LIST", "do bindings must be a parenthesized list of pairs"),
+            ("(let ([a 1 2]) a)", "E-LET-BRACKET-BINDING", "has 3 elements"),
+            ("(do ([i 0 1 2]) (= i 3) i)", "E-LET-BRACKET-BINDING", "has 4 elements"),
+            ("(let ([[a b] 1]) a)", "E-LET-BRACKET-BINDING", "destructuring is not supported"),
+            ("(let [[a b] 1] a)", "E-LET-BRACKET-BINDING", "destructuring is not supported"),
+            ("(let [{:keys [a]} {:a 1}] a)", "E-LET-BRACKET-BINDING", "dict destructuring is not supported"),
+            ("(let ([1 2]) 1)", "E-LET-BRACKET-BINDING", "binding name must be a symbol"),
+            ("(cond [])", "E-COND-BRACKET-CLAUSE", "cond clause [] is empty"),
+            ("(case 1 [])", "E-COND-BRACKET-CLAUSE", "case clause [] is empty"),
+            ("(do ((i 0)) [])", "E-COND-BRACKET-CLAUSE", "do clause [] is empty"),
+            ("(case 1 [[1 2] \"low\"])", "E-CASE-BRACKET-DATUM-LIST", "datum list [1 2] is a vector"),
+            ("(define (f [x 1]) x)", "E-DEFINE-DEFAULT-PARAM", "(define (f . args)"),
+            ("(lambda ([a b]) a)", "E-DESTRUCTURING-UNSUPPORTED", "Vector destructuring"),
+            ("(lambda ({:keys [a]}) a)", "E-DESTRUCTURING-UNSUPPORTED", "Dict destructuring"),
+            ("(define-syntax (m stx) stx)", "E-DEFINE-SYNTAX-PROCEDURAL", "syntax-rules"),
+            ("(define-syntax-rule bad 42)", "E-DEFINE-SYNTAX-RULE-SHAPE", "define-syntax-rule"),
+            ("(let ((x 5)) (cond (> x 0) \"pos\" (< x 0) \"neg\" :else \"zero\"))", "E-COND-FLAT-CLAUSES", "cond clauses must each be wrapped"),
+        ];
+        for (src, code, needle) in door_cases {
+            let forms = read_program(src, &mut arena).unwrap();
+            let err = expand_program(&forms, &mut arena).unwrap_err();
+            assert_eq!(err.code(), code, "src: {src}, msg: {}", err.message());
+            assert!(
+                err.message().contains(needle),
+                "src: {src}, expected '{needle}' in '{}'",
+                err.message()
+            );
+        }
+        // Passthrough generic invariants.
+        for (src, needle) in [
+            ("(let ((a 1) b) a)", "let: invalid binding"),
+            ("(do (define x 1) (test-ok) x)", "do: invalid binding"),
+            ("(cond (#f 1) else)", "cond: invalid clause"),
+            ("(case 1 else)", "case: invalid clause"),
+            ("(case 1 (#(1 2) \"low\"))", "case: expected list of datums"),
+        ] {
+            let forms = read_program(src, &mut arena).unwrap();
+            let err = expand_program(&forms, &mut arena).unwrap_err();
+            assert!(err.message().contains(needle), "src: {src}, got: {}", err.message());
+        }
+    }
+
+    #[test]
+    fn syntax_rules_supports_dicts_racket_brackets_and_vector_kind_strictness() {
+        let mut arena = ValueArena::new();
+        let src = r#"
+            (define-syntax pick-ab
+              (syntax-rules ()
+                ((pick-ab {}) 'empty)
+                ((pick-ab {:a x :b y}) {:sum (+ x y) :items [x y]})
+                ((pick-ab {:k k} ...) (list {:k k} ...))))
+            (pick-ab {})
+            (pick-ab {:b 20 :a 10})
+            (pick-ab {"a" 1 :b 2})
+            (pick-ab {a: 3 b: 4})
+            (define-syntax r-pipe
+              (syntax-rules [=>]
+                [(r-pipe x => f) (f x)]))
+            (r-pipe 21 => add1)
+            (define-syntax-rule (swap-vec a b) [b a])
+            (swap-vec 1 2)
+        "#;
+        let forms = read_program(src, &mut arena).unwrap();
+        let expanded = expand_program(&forms, &mut arena).unwrap();
+        assert_eq!(arena.format_datum(expanded.forms[0]), "(quote empty)");
+        assert_eq!(arena.format_datum(expanded.forms[1]), "{:sum (+ 10 20) :items [10 20]}");
+        assert_eq!(arena.format_datum(expanded.forms[2]), "{:sum (+ 1 2) :items [1 2]}");
+        assert_eq!(arena.format_datum(expanded.forms[3]), "{:sum (+ 3 4) :items [3 4]}");
+        assert_eq!(arena.format_datum(expanded.forms[4]), "(add1 21)");
+        assert_eq!(arena.format_datum(expanded.forms[5]), "[2 1]");
+
+        // Bracket vs hash vector strictness in syntax-rules patterns.
+        let strict_src = "(define-syntax only-vec (syntax-rules () ((only-vec [a b]) 'bracket))) (only-vec #(1 2))";
+        let f_strict = read_program(strict_src, &mut arena).unwrap();
+        assert!(expand_program(&f_strict, &mut arena).is_err());
+
+        // Outer-to-inner quote hygiene restoration.
+        let q_src = "(define-syntax inner-q (syntax-rules () ((_ y) 'y))) (define-syntax outer-q (syntax-rules () ((_) (let ((x 1)) (inner-q x))))) (outer-q)";
+        let f_q = read_program(q_src, &mut arena).unwrap();
+        let e_q = expand_program(&f_q, &mut arena).unwrap();
+        assert!(arena.format_datum(e_q.forms[0]).contains("(quote x)"), "got: {}", arena.format_datum(e_q.forms[0]));
     }
 }

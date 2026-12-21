@@ -53,12 +53,53 @@ pub(crate) fn circular_list_error(op: &str) -> ArrivalError {
     )
 }
 
-pub(crate) fn prohibited_door(reason: &str) -> DoorMeta {
+pub(crate) fn owned_door(owner: &str, reason: &str) -> DoorMeta {
     DoorMeta {
         category: DoorCategory::ProhibitedDynamics,
         reason: reason.to_string(),
-        owner: Some("arrival-stdlib".to_string()),
+        owner: Some(owner.to_string()),
         needs_config: None,
+    }
+}
+
+pub(crate) fn as_slice_index(
+    arena: &ValueArena,
+    id: ValueId,
+    op: &str,
+) -> Result<usize, ArrivalError> {
+    match arena.slot(id).payload {
+        ValuePayload::Exact(e) if e.is_integer() => {
+            let n = e.num();
+            if n < 0 {
+                return Err(ArrivalError::type_error(
+                    "non-negative exact integer",
+                    n.to_string(),
+                    format!("{op}: index out of range: {n}"),
+                ));
+            }
+            usize::try_from(n).map_err(|_| {
+                ArrivalError::type_error(
+                    "usize index",
+                    n.to_string(),
+                    format!("{op}: index out of range: {n}"),
+                )
+            })
+        }
+        ValuePayload::Exact(e) => Err(ArrivalError::type_error(
+            "non-negative exact integer",
+            e.to_string(),
+            format!("{op}: index {e} out of range (expected non-negative exact integer)"),
+        )),
+        ValuePayload::Inexact(i) => Err(ArrivalError::type_error(
+            "non-negative exact integer",
+            i.to_string(),
+            format!("{op}: index {i} out of range (expected non-negative exact integer)"),
+        )),
+        other => Err(ArrivalError::type_error(
+            "non-negative exact integer",
+            other.kind().as_str(),
+            format!("{op}: expected exact integer, got {}", other.kind().as_str()),
+        )),
     }
 }
 
@@ -248,7 +289,10 @@ pub(crate) fn require_proper_list(
         return Err(ArrivalError::type_error(
             "proper list",
             arena.kind(tail).as_str(),
-            format!("{op}: expected proper list, got tail {}", arena.kind(tail).as_str()),
+            format!(
+                "{op}: expected proper list, got improper list (tail {})",
+                arena.kind(tail).as_str()
+            ),
         ));
     }
     Ok(items)
@@ -262,12 +306,12 @@ pub(crate) fn optional_slice_bounds(
     op: &str,
 ) -> Result<(usize, usize), ArrivalError> {
     let start = if args.len() > start_idx {
-        as_exact_index(arena, args[start_idx], op)?
+        as_slice_index(arena, args[start_idx], op)?
     } else {
         0
     };
     let end = if args.len() > start_idx + 1 {
-        as_exact_index(arena, args[start_idx + 1], op)?
+        as_slice_index(arena, args[start_idx + 1], op)?
     } else {
         len
     };
@@ -467,7 +511,7 @@ pub(crate) fn apply_cxr(
                 return Err(ArrivalError::type_error(
                     "pair",
                     other.kind().as_str(),
-                    format!("{name}: expected pair, got {}", other.kind().as_str()),
+                    format!("{name}: not a pair (expected pair, got {})", other.kind().as_str()),
                 ));
             }
         }

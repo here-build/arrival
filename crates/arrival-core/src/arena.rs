@@ -687,6 +687,8 @@ impl ValueArena {
             | (ValuePayload::Void, ValuePayload::Void)
             | (ValuePayload::Eof, ValuePayload::Eof) => true,
             (ValuePayload::Bool(x), ValuePayload::Bool(y)) => x == y,
+            (ValuePayload::Char(x), ValuePayload::Char(y)) => x == y,
+            (ValuePayload::Exact(x), ValuePayload::Exact(y)) => x == y,
             (ValuePayload::Symbol(x), ValuePayload::Symbol(y)) => x == y,
             (ValuePayload::Keyword(x), ValuePayload::Keyword(y)) => x == y,
             (ValuePayload::KernelKeyword(x), ValuePayload::KernelKeyword(y)) => x == y,

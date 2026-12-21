@@ -16,8 +16,8 @@
 use arrival_core::{
     AExact, AInexact, AlgebraicHooks, ArrivalError, BaseType, EncodedExtension, ExtEntry,
     ExtPayload, ExtTag, ExtensionRegistry, HostHandle, MAX_SAFE_INT, MIN_SAFE_INT, OriginId,
-    SessionSlab, SigmaCodec, ValueArena, ValueExtension, ValueFlags, ValueId, ValuePayload,
-    expand_program, read_program,
+    ReadOptions, SessionSlab, SigmaCodec, ValueArena, ValueExtension, ValueFlags, ValueId,
+    ValuePayload, expand_program, read_program, read_program_with_options,
 };
 use arrival_eval::{
     CapabilityNode, CompiledResolutionChain, EnvStore, Evaluator, HostCapabilitySpec, HostFnSpec,
@@ -149,6 +149,8 @@ struct ExecOptionsJson {
     #[serde(default)]
     strict: bool,
     #[serde(default)]
+    per_form_results: bool,
+    #[serde(default)]
     region_id: Option<String>,
     #[serde(default)]
     record_sigma: Option<bool>,
@@ -168,10 +170,16 @@ struct WasmErrorJson {
     span: Option<[u32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stack: Vec<String>,
 }
 
 impl WasmErrorJson {
     fn from_arrival(err: &ArrivalError) -> Self {
+        Self::from_arrival_with_stack(err, Vec::new())
+    }
+
+    fn from_arrival_with_stack(err: &ArrivalError, stack: Vec<String>) -> Self {
         let kind = match err {
             ArrivalError::Syntax { .. } => "syntax",
             ArrivalError::NumericOverflow { .. } => "numericOverflow",
@@ -194,6 +202,7 @@ impl WasmErrorJson {
             kind: kind.to_string(),
             span: err.span(),
             hint: err.hint().map(str::to_string),
+            stack,
         }
     }
 }
@@ -297,8 +306,17 @@ fn host_handle_to_json(handle: HostHandle, kind: &str) -> JsonValue {
 }
 
 fn value_to_wire_json(arena: &ValueArena, exts: &ExtensionRegistry, id: ValueId) -> JsonValue {
+    value_to_wire_json_opts(arena, exts, id, false)
+}
+
+fn value_to_wire_json_opts(
+    arena: &ValueArena,
+    exts: &ExtensionRegistry,
+    id: ValueId,
+    void_sentinel: bool,
+) -> JsonValue {
     let mut active = HashSet::new();
-    value_to_wire_json_with_ext(arena, exts, id, &mut active)
+    value_to_wire_json_with_ext(arena, exts, id, &mut active, void_sentinel)
 }
 
 fn value_to_wire_json_with_ext(
@@ -306,8 +324,9 @@ fn value_to_wire_json_with_ext(
     exts: &ExtensionRegistry,
     id: ValueId,
     active: &mut HashSet<OriginId>,
+    void_sentinel: bool,
 ) -> JsonValue {
-    let base = value_to_wire_json_inner(arena, exts, id, active);
+    let base = value_to_wire_json_inner(arena, exts, id, active, void_sentinel);
     if let Some(entry) = arena.extension_of(id) {
         let type_name = exts
             .get(entry.tag)
@@ -335,11 +354,19 @@ fn value_to_wire_json_inner(
     exts: &ExtensionRegistry,
     id: ValueId,
     active: &mut HashSet<OriginId>,
+    void_sentinel: bool,
 ) -> JsonValue {
     let slot = arena.slot(id);
     match slot.payload {
         ValuePayload::Nil => JsonValue::Array(Vec::new()),
-        ValuePayload::Void | ValuePayload::Eof => JsonValue::Null,
+        ValuePayload::Void => {
+            if void_sentinel {
+                serde_json::json!({ "__void": true })
+            } else {
+                JsonValue::Null
+            }
+        }
+        ValuePayload::Eof => JsonValue::Null,
         ValuePayload::Bool(b) => JsonValue::Bool(b),
         ValuePayload::Exact(e) => {
             if e.denom() == 1 {
@@ -351,9 +378,17 @@ fn value_to_wire_json_inner(
                     .unwrap_or(JsonValue::Null)
             }
         }
-        ValuePayload::Inexact(i) => serde_json::Number::from_f64(i.0)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null),
+        ValuePayload::Inexact(i) => {
+            if i.0.is_nan() {
+                serde_json::json!({ "__float": "NaN" })
+            } else if i.0.is_infinite() {
+                serde_json::json!({ "__float": if i.0.is_sign_negative() { "-Infinity" } else { "Infinity" } })
+            } else {
+                serde_json::Number::from_f64(i.0)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null)
+            }
+        }
         ValuePayload::Char(c) => JsonValue::String(c.to_string()),
         ValuePayload::Symbol(s) | ValuePayload::Keyword(s) => {
             JsonValue::String(arena.symbol_name(s).to_owned())
@@ -370,10 +405,10 @@ fn value_to_wire_json_inner(
             let (items, tail) = arena.split_list(id);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(value_to_wire_json_with_ext(arena, exts, item, active));
+                out.push(value_to_wire_json_with_ext(arena, exts, item, active, void_sentinel));
             }
             if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
-                out.push(value_to_wire_json_with_ext(arena, exts, tail, active));
+                out.push(value_to_wire_json_with_ext(arena, exts, tail, active, void_sentinel));
             }
             active.remove(&slot.origin);
             JsonValue::Array(out)
@@ -385,7 +420,7 @@ fn value_to_wire_json_inner(
             let elems = arena.as_vector(id).unwrap_or(&[]);
             let mut out = Vec::with_capacity(elems.len());
             for &el in elems {
-                out.push(value_to_wire_json_with_ext(arena, exts, el, active));
+                out.push(value_to_wire_json_with_ext(arena, exts, el, active, void_sentinel));
             }
             active.remove(&slot.origin);
             JsonValue::Array(out)
@@ -395,7 +430,8 @@ fn value_to_wire_json_inner(
                 return serde_json::json!({ "__cycle": true });
             }
             let entries = arena.as_dict(id).unwrap_or(&[]);
-            let mut map = JsonMap::with_capacity(entries.len());
+            let mut has_proto_key = false;
+            let mut pairs: Vec<(String, JsonValue)> = Vec::with_capacity(entries.len());
             for &(k, v) in entries {
                 let key = match arena.slot(k).payload {
                     ValuePayload::Keyword(s) | ValuePayload::Symbol(s) => {
@@ -404,10 +440,31 @@ fn value_to_wire_json_inner(
                     ValuePayload::String(_) => arena.as_string(k).unwrap_or_default().to_owned(),
                     _ => arena.format_datum(k),
                 };
-                map.insert(key, value_to_wire_json_with_ext(arena, exts, v, active));
+                if key == "__proto__" {
+                    has_proto_key = true;
+                }
+                pairs.push((
+                    key,
+                    value_to_wire_json_with_ext(arena, exts, v, active, void_sentinel),
+                ));
             }
             active.remove(&slot.origin);
-            JsonValue::Object(map)
+            // `serde_wasm_bindgen` routes object key `"__proto__"` through the JS prototype
+            // setter and silently drops it; encode dicts containing `"__proto__"` as entry
+            // pairs so `session.ts` restores it via `Object.defineProperty`.
+            if has_proto_key {
+                let encoded: Vec<JsonValue> = pairs
+                    .into_iter()
+                    .map(|(k, v)| JsonValue::Array(vec![JsonValue::String(k), v]))
+                    .collect();
+                serde_json::json!({ "__protoEntries": encoded })
+            } else {
+                let mut map = JsonMap::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    map.insert(k, v);
+                }
+                JsonValue::Object(map)
+            }
         }
         ValuePayload::HostObject(h) => host_handle_to_json(h, "object"),
         ValuePayload::HostArray(h) => host_handle_to_json(h, "array"),
@@ -848,6 +905,7 @@ struct EngineSessionCore {
     sigma: SigmaStore,
     has_overridable: bool,
     current_max_steps: Option<u64>,
+    current_per_form: bool,
     recording: Option<RecordingCursor>,
     disposed: bool,
 }
@@ -873,6 +931,7 @@ impl EngineSessionCore {
             sigma: SigmaStore::new(),
             has_overridable,
             current_max_steps: None,
+            current_per_form: false,
             recording: None,
             disposed: false,
         })
@@ -911,20 +970,35 @@ impl EngineSessionCore {
             Arc::clone(&self.extensions),
             opts.prov_armed,
         )
-        .with_strict(opts.strict);
+        .with_strict(opts.strict)
+        .with_per_form_results(opts.per_form_results);
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
         }
 
         let full_source = build_source_with_prelude(source, self.has_overridable);
-        let raw_forms = match read_program(&full_source, eval.arena_mut()) {
+        let prelude_len = full_source.len().saturating_sub(source.len()) as u32;
+        let rebase_err = |err: &ArrivalError| -> WasmErrorJson {
+            let mut j = WasmErrorJson::from_arrival(err);
+            if let Some([s, e]) = j.span
+                && s >= prelude_len
+            {
+                j.span = Some([s - prelude_len, e.saturating_sub(prelude_len)]);
+            }
+            j
+        };
+        let read_opts = ReadOptions {
+            strict: opts.strict,
+            ..Default::default()
+        };
+        let raw_forms = match read_program_with_options(&full_source, eval.arena_mut(), &read_opts) {
             Ok(f) => f,
             Err(err) => {
                 let (a, e) = eval.into_arena_and_envs();
                 *self.slab.arena_mut() = a;
                 self.envs = e;
                 return Ok(StepOutcomeJson::Error {
-                    error: WasmErrorJson::from_arrival(&err),
+                    error: rebase_err(&err),
                 });
             }
         };
@@ -935,7 +1009,7 @@ impl EngineSessionCore {
                 *self.slab.arena_mut() = a;
                 self.envs = e;
                 return Ok(StepOutcomeJson::Error {
-                    error: WasmErrorJson::from_arrival(&err),
+                    error: rebase_err(&err),
                 });
             }
         };
@@ -950,6 +1024,7 @@ impl EngineSessionCore {
             None
         };
         self.current_max_steps = opts.max_steps;
+        self.current_per_form = opts.per_form_results;
 
         eval.start_turn(&self.scope, &expanded.forms);
         self.evaluator = Some(eval);
@@ -1090,22 +1165,32 @@ impl EngineSessionCore {
             StepOutcome::Done(values) => {
                 let js_values: Vec<JsonValue> = values
                     .iter()
-                    .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+                    .map(|&v| {
+                        value_to_wire_json_opts(
+                            eval.arena(),
+                            &self.extensions,
+                            v,
+                            self.current_per_form,
+                        )
+                    })
                     .collect();
                 eval.finish_turn(&mut self.scope);
                 let (a, e) = eval.into_arena_and_envs();
                 *self.slab.arena_mut() = a;
                 self.envs = e;
                 self.recording = None;
+                self.current_per_form = false;
                 Ok(StepOutcomeJson::Done { values: js_values })
             }
             StepOutcome::Err(err) => {
+                let stack = eval.last_error_stack().to_vec();
                 let (a, e) = eval.into_arena_and_envs();
                 *self.slab.arena_mut() = a;
                 self.envs = e;
                 self.recording = None;
+                self.current_per_form = false;
                 Ok(StepOutcomeJson::Error {
-                    error: WasmErrorJson::from_arrival(&err),
+                    error: WasmErrorJson::from_arrival_with_stack(&err, stack),
                 })
             }
             StepOutcome::YieldHostCall {
@@ -1943,5 +2028,53 @@ mod tests {
         assert!(matches!(e2, StepOutcomeJson::YieldHostProcCall { realm_id: 1, handle_id: 0, .. }));
         let e3 = session.resume_with_error("E-CB-FAIL", "callback boom").expect("resume err");
         assert!(matches!(e3, StepOutcomeJson::Done { values } if values == vec![json!("E-CB-FAIL")]));
+    }
+
+    #[test]
+    fn session_per_form_results_matches_ts_exec_contract() {
+        let mut session = EngineSessionCore::new(vec![], vec![], None).expect("init");
+        let per_form = ExecOptionsJson {
+            per_form_results: true,
+            ..Default::default()
+        };
+
+        let out = session
+            .start_exec("(define x 10) (+ x 5)", per_form.clone())
+            .expect("per-form");
+        match out {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!({ "__void": true }), json!(15)]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        let begin_out = session
+            .start_exec("(begin (define y 2) (+ y 3)) (+ y 10)", per_form.clone())
+            .expect("begin per-form");
+        match begin_out {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!(5), json!(12)]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        let empty_out = session.start_exec("", per_form).expect("empty per-form");
+        match empty_out {
+            StepOutcomeJson::Done { values } => {
+                assert!(values.is_empty());
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Default mode stays backwards-compatible (returns only the final value).
+        let compat_out = session
+            .start_exec("(define z 4) (+ z 6)", ExecOptionsJson::default())
+            .expect("compat");
+        match compat_out {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values, vec![json!(10)]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
     }
 }

@@ -12,6 +12,7 @@ import {
   type SerializedEngineError,
   type SharedWorkerScopeLike,
 } from "./rpc-protocol.js";
+import { ArrivalError } from "../errors.js";
 import { RustEngineError, RustExecSession, type ExecOptions } from "./session.js";
 import { ValueExtension, type DefinedValueExtension, type WasmValueExtensionSpec } from "./value-extension.js";
 
@@ -41,6 +42,24 @@ function serializeError(err: unknown): SerializedEngineError {
       ...(err.span === undefined ? {} : { span: err.span }),
       ...(err.hint === undefined ? {} : { hint: err.hint }),
     };
+  }
+  if (err instanceof ArrivalError) {
+    const meta = err as unknown as {
+      code?: unknown;
+      kind?: unknown;
+      span?: readonly [number, number];
+      hint?: string;
+    };
+    if (typeof meta.code === "string" && typeof meta.kind === "string") {
+      return {
+        kind: "RustEngineError",
+        code: meta.code,
+        errorKind: meta.kind,
+        message: err.message,
+        ...(meta.span === undefined ? {} : { span: meta.span }),
+        ...(meta.hint === undefined ? {} : { hint: meta.hint }),
+      };
+    }
   }
   const code =
     typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code : undefined;

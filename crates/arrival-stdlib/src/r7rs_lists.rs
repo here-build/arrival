@@ -2,7 +2,7 @@
 
 use crate::helpers::{
     apply_cxr, as_exact_index, assert_allocatable, circular_list_error, is_circular_list,
-    prohibited_door, require_len_i64, require_proper_list,
+    owned_door, require_len_i64, require_proper_list,
 };
 use arrival_core::{ArrivalError, ValueFlags, ValuePayload};
 use arrival_eval::{NativeOutcome, RustCapability, StampedValue};
@@ -64,10 +64,10 @@ pub fn lists_capability() -> RustCapability {
         ),
         (
             "list-set!",
-            "list-set!: every value is frozen by design — mutating a list in place would falsify the provenance lineage its spine carries; build the updated list instead (e.g. (append (take lst k) (list obj) (drop lst (+ k 1))))",
+            "list-set!: every value is frozen by design — mutating a list in place would falsify the provenance lineage its spine carries; build the updated list instead (e.g. (append (list-head lst k) (list obj) (list-tail lst (+ k 1))))",
         ),
     ] {
-        b = b.door(name, prohibited_door(reason));
+        b = b.door(name, owned_door("scheme/lists", reason));
     }
 
     b = b.native(

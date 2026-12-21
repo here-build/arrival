@@ -16,11 +16,12 @@ pub use polyglot::{
     CLOJURE_MACRO_PRELUDE, OVERRIDABLE_MACRO_PRELUDE, RACKET_MACRO_PRELUDE,
     overridable_capability, overridable_capability_with_params, polyglot_clojure_capability,
     polyglot_core_capability, polyglot_lisp_capability, polyglot_racket_capability,
-    schema_capability, sugarcoat_capability,
+    polyglot_stubs_capability, schema_capability, sugarcoat_capability,
 };
 pub use r7rs_data::{
     binding_capability, booleans_capability, bytevectors_capability, characters_capability,
-    equality_capability, exceptions_capability, strings_capability, vectors_capability,
+    equality_capability, exceptions_capability, host_capability, strings_capability,
+    vectors_capability,
 };
 pub use r7rs_lists::lists_capability;
 pub use r7rs_numeric::numeric_capability;
@@ -68,6 +69,8 @@ pub fn base_roster() -> Vec<Arc<RustCapability>> {
     let characters = Arc::new(characters_capability());
     let booleans = Arc::new(booleans_capability());
     let binding = Arc::new(binding_capability());
+    let host = Arc::new(host_capability());
+    let polyglot_stubs = Arc::new(polyglot_stubs_capability());
 
     let n = |c: &Arc<RustCapability>| CapabilityNode::Rust(Arc::clone(c));
 
@@ -172,6 +175,8 @@ pub fn base_roster() -> Vec<Arc<RustCapability>> {
         bytevectors,
         characters,
         booleans,
+        host,
+        polyglot_stubs,
         polyglot_racket,
         polyglot_clojure,
         polyglot_lisp,

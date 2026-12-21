@@ -3,11 +3,10 @@
 
 use crate::helpers::{
     alloc_number, as_exact_index, as_number, format_datum_display, format_datum_write,
-    prohibited_door, require_char, require_string,
+    owned_door, require_char, require_string,
 };
 use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability, StampedValue};
-use arrival_semantic_model::{DoorCategory, DoorMeta};
 use std::sync::Arc;
 
 /// Hygienic `syntax-rules` prelude for SRFI-2 (`and-let*`).
@@ -36,6 +35,8 @@ pub const SRFI_26_MACRO_PRELUDE: &str = r#"
      (lambda (slot ...) (arg ...)))
     ((%srfi26-cut-build (slot ...) (arg ...) <...>)
      (lambda (slot ... . %srfi26-rest) (apply arg ... %srfi26-rest)))
+    ((%srfi26-cut-build (slot ...) (arg ...) <...> more ...)
+     (__srfi26-syntax-error$ "cut: <...> must be in the final slot"))
     ((%srfi26-cut-build () (arg ...) <> rest ...)
      (%srfi26-cut-build (%s0) (arg ... %s0) rest ...))
     ((%srfi26-cut-build (a) (arg ...) <> rest ...)
@@ -61,8 +62,8 @@ pub const SRFI_26_MACRO_PRELUDE: &str = r#"
 
 (define-syntax cut
   (syntax-rules ()
-    ((cut expr ...)
-     (%srfi26-cut-build () () expr ...))))
+    ((cut expr1 expr ...)
+     (%srfi26-cut-build () () expr1 expr ...))))
 
 (define-syntax %srfi26-cute-build
   (syntax-rules (<> <...>)
@@ -70,6 +71,8 @@ pub const SRFI_26_MACRO_PRELUDE: &str = r#"
      (lambda (slot ...) (arg ...)))
     ((%srfi26-cute-build (slot ...) (arg ...) <...>)
      (lambda (slot ... . %srfi26-rest) (apply arg ... %srfi26-rest)))
+    ((%srfi26-cute-build (slot ...) (arg ...) <...> more ...)
+     (__srfi26-syntax-error$ "cute: <...> must be in the final slot"))
     ((%srfi26-cute-build () (arg ...) <> rest ...)
      (%srfi26-cute-build (%s0) (arg ... %s0) rest ...))
     ((%srfi26-cute-build (a) (arg ...) <> rest ...)
@@ -96,8 +99,8 @@ pub const SRFI_26_MACRO_PRELUDE: &str = r#"
 
 (define-syntax cute
   (syntax-rules ()
-    ((cute expr ...)
-     (%srfi26-cute-build () () expr ...))))
+    ((cute expr1 expr ...)
+     (%srfi26-cute-build () () expr1 expr ...))))
 "#;
 
 const SRFI_1_PRELUDE: &str = r#"
@@ -258,6 +261,16 @@ const SRFI_1_PRELUDE: &str = r#"
 (define (break pred xs)
   (span (lambda (x) (not (pred x))) xs))
 
+(define (reduce f ridentity xs)
+  (let loop ((items (cond ((null? xs) '())
+                          ((pair? xs) xs)
+                          ((vector? xs) (vector->list xs))
+                          (else (error "reduce: value does not support reduce" xs))))
+             (acc ridentity))
+    (if (null? items)
+        acc
+        (loop (cdr items) (f (car items) acc)))))
+
 (define (reduce-right f ridentity xs)
   (if (null? xs)
       ridentity
@@ -348,10 +361,10 @@ const SRFI_1_PRELUDE: &str = r#"
 (define (every? pred . lists)
   (if (apply every (cons pred lists)) #t #f))
 
-(define (%srfi1-contains? eq-fn x xs)
+(define (%srfi1-contains-earlier? eq-fn x xs)
   (let loop ((rest xs))
     (cond ((null? rest) #f)
-          ((eq-fn x (car rest)) #t)
+          ((eq-fn (car rest) x) #t)
           (else (loop (cdr rest))))))
 
 (define (delete-duplicates xs . maybe-eq)
@@ -363,7 +376,7 @@ const SRFI_1_PRELUDE: &str = r#"
       (if (null? rest)
           (reverse seen)
           (let ((h (car rest)))
-            (if (%srfi1-contains? eq-fn h seen)
+            (if (%srfi1-contains-earlier? eq-fn h seen)
                 (loop (cdr rest) seen)
                 (loop (cdr rest) (cons h seen))))))))
 
@@ -823,13 +836,16 @@ const SRFI_128_PRELUDE: &str = r#"
 (define (make-default-comparator)
   (make-comparator (lambda (x) #t) %srfi128-default-equal %srfi128-default-less))
 
-(define (default-comparator)
+(define default-comparator
   (make-default-comparator))
+
+(define %type-rank %srfi128-type-rank)
 "#;
 
 /// Static symbol names defined by SRFI preludes (for `base_roster_manifest()`).
 pub(crate) const SRFI_PRELUDE_SYMBOLS: &[&str] = &[
     // SRFI-1
+    "reduce",
     "fold",
     "fold-right",
     "unfold",
@@ -879,6 +895,7 @@ pub(crate) const SRFI_PRELUDE_SYMBOLS: &[&str] = &[
     // SRFI-95
     "sort",
     // SRFI-128
+    "%type-rank",
     "make-comparator",
     "comparator?",
     "comparator-ordered?",
@@ -962,17 +979,69 @@ fn apply_nth(
 pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
     let mut b = RustCapability::define("scheme/srfi-1").deps(deps);
 
-    const LINEAR_UPDATE_REASON: &str = "every value is frozen by design — linear-update / mutating list ops would falsify the provenance lineage the spine carries; use the pure twin (drop the !) or rebuild with cons / append / filter / reverse / …";
+    const PURITY: &str = "every value is frozen by design — linear-update / mutating list ops would falsify the provenance lineage the spine carries; use the pure twin (drop the !) or rebuild with cons / append / filter / reverse / …";
+    const LSET: &str = "list-as-set algebra is outside the shipped SRFI-1 subset; compose member / delete / delete-duplicates / filter instead";
+    const LSET_BANG: &str = "every value is frozen by design — linear-update / mutating list ops would falsify the provenance lineage the spine carries; use the pure twin (drop the !) or rebuild with cons / append / filter / reverse / …; pure lset* algebra is also outside the shipped subset";
     for (name, reason) in [
-        ("take!", format!("take!: {LINEAR_UPDATE_REASON}")),
-        ("filter!", format!("filter!: {LINEAR_UPDATE_REASON}")),
-        ("reverse!", format!("reverse!: {LINEAR_UPDATE_REASON}")),
-        ("xcons", "xcons: not shipped in arrival's SRFI-1 subset — use (cons d a) directly".to_string()),
-        ("lset-union", "lset-union: list-as-set algebra is not shipped in arrival's SRFI-1 subset — use delete-duplicates and append".to_string()),
-        ("car+cdr", "car+cdr: multi-return values are omitted from arrival by design — call car and cdr directly".to_string()),
-        ("split-at", "split-at: multi-return values are omitted from arrival by design — use (list (take xs k) (drop xs k))".to_string()),
+        // purity — linear-update / mutators
+        ("take!", format!("take!: {PURITY}; use take")),
+        ("drop-right!", format!("drop-right!: {PURITY}; use drop-right once live, or rebuild")),
+        ("split-at!", format!("split-at!: {PURITY}; use pure split-at product once live, or (list (take xs n) (drop xs n))")),
+        ("concatenate!", format!("concatenate!: {PURITY}; use concatenate")),
+        ("reverse!", format!("reverse!: {PURITY}; use reverse")),
+        ("append-reverse!", format!("append-reverse!: {PURITY}; use append-reverse")),
+        ("append-map!", format!("append-map!: {PURITY}; use append-map")),
+        ("map!", format!("map!: {PURITY}; use map")),
+        ("filter!", format!("filter!: {PURITY}; use filter")),
+        ("partition!", format!("partition!: {PURITY}; use partition → (list yes no)")),
+        ("remove!", format!("remove!: {PURITY}; use remove")),
+        ("take-while!", format!("take-while!: {PURITY}; use take-while")),
+        ("span!", format!("span!: {PURITY}; use span")),
+        ("break!", format!("break!: {PURITY}; use break")),
+        ("delete!", format!("delete!: {PURITY}; use delete")),
+        ("delete-duplicates!", format!("delete-duplicates!: {PURITY}; use delete-duplicates")),
+        ("alist-delete!", format!("alist-delete!: {PURITY}; filter by key with remove / filter")),
+        ("lset-union!", format!("lset-union!: {LSET_BANG}")),
+        ("lset-intersection!", format!("lset-intersection!: {LSET_BANG}")),
+        ("lset-difference!", format!("lset-difference!: {LSET_BANG}")),
+        ("lset-xor!", format!("lset-xor!: {LSET_BANG}")),
+        ("lset-diff+intersection!", format!("lset-diff+intersection!: {LSET_BANG}")),
+        // not-in-subset — pure but unshipped (`fold` and `unzip2` remain live for stdlib_conformance.rs)
+        ("xcons", "xcons: tiny HOF sugar (lambda (d a) (cons a d)) — write cons flipped or a lambda".to_string()),
+        ("cons*", "cons*: rest-as-tail constructor not shipped; nest cons / list with last cdr".to_string()),
+        ("circular-list", "circular-list: cycle construction is outside the immutable subset; circular *detection* is length+ → #f".to_string()),
+        ("proper-list?", "proper-list?: not in shipped subset; use list? / pair-walk + null?".to_string()),
+        ("circular-list?", "circular-list?: not shipped; length+ → #f is the cycle answer we expose".to_string()),
+        ("dotted-list?", "dotted-list?: not shipped; dotted tails only where SRFI blesses (take/drop/length+)".to_string()),
+        ("not-pair?", "not-pair?: sugar for (not (pair? x)) — write that or compose not + pair?".to_string()),
+        ("null-list?", "null-list?: termination helper for proper/circular lists not shipped; use null? carefully".to_string()),
+        ("list=", "list=: element-wise n-ary list equality with custom elt= not shipped; use equal? or a fold".to_string()),
+        ("car+cdr", "car+cdr: multi-return deconstructor — multi-return is doored; use (list (car p) (cdr p))".to_string()),
+        ("take-right", "take-right: pure but unshipped; rebuild with length + drop / reverse-take pattern".to_string()),
+        ("drop-right", "drop-right: pure but unshipped; rebuild with length + take pattern".to_string()),
+        ("split-at", "split-at: pure multi-product not shipped; use (list (take xs n) (drop xs n))".to_string()),
+        ("unzip1", "unzip1: transpose inverse of zip not shipped; (map car lists) for the first column".to_string()),
+        ("unzip3", "unzip3: n-way unzip multi-return not shipped; compose map over positions".to_string()),
+        ("unzip4", "unzip4: n-way unzip multi-return not shipped; compose map over positions".to_string()),
+        ("unzip5", "unzip5: n-way unzip multi-return not shipped; compose map over positions".to_string()),
+        ("pair-fold", "pair-fold: fold over pairs (sublists) often paired with set-cdr!; not in agent grain".to_string()),
+        ("pair-fold-right", "pair-fold-right: fold over pairs (sublists); not in agent grain — use fold-right on cars".to_string()),
+        ("unfold-right", "unfold-right: iterative dual of SRFI unfold; not in grain (and our unfold is historical)".to_string()),
+        ("map-in-order", "map-in-order: ordered map for effectful procs; pure map already walks L→R — use map".to_string()),
+        ("pair-for-each", "pair-for-each: side-effect walk of pairs; use for-each on cars or recurse on cdr".to_string()),
+        ("alist-cons", "alist-cons: trivial (cons (cons key val) alist) — write that".to_string()),
+        ("alist-copy", "alist-copy: spine copy of alist pairs not shipped; map list-copy / pair rebuild".to_string()),
+        ("alist-delete", "alist-delete: filter by key not shipped; use remove / filter with equal? on cars".to_string()),
+        ("lset<=", format!("lset<=: {LSET}")),
+        ("lset=", format!("lset=: {LSET}")),
+        ("lset-adjoin", format!("lset-adjoin: {LSET}")),
+        ("lset-union", format!("lset-union: {LSET}")),
+        ("lset-intersection", format!("lset-intersection: {LSET}")),
+        ("lset-difference", format!("lset-difference: {LSET}")),
+        ("lset-xor", format!("lset-xor: {LSET}")),
+        ("lset-diff+intersection", format!("lset-diff+intersection: {LSET}; multi-return product would be (list diff intersection) if ever shipped")),
     ] {
-        b = b.door(name, prohibited_door(&reason));
+        b = b.door(name, owned_door("scheme/srfi-1", &reason));
     }
 
     for (i, name) in [
@@ -1264,12 +1333,82 @@ fn parse_fixed_point_directive(chars: &[char], pos: usize) -> Option<(usize, Opt
 pub fn srfi_13_capability(deps: Vec<CapabilityNode>) -> RustCapability {
     let mut b = RustCapability::define("scheme/srfi-13").deps(deps);
 
-    b = b.door(
-        "string-filter",
-        prohibited_door(
-            "string-filter is not available in Arrival's SRFI-13 subset — use (list->string (filter pred (string->list s))) instead",
-        ),
-    );
+    const PURITY: &str = "every value is frozen by design — mutating a string after construction would falsify the provenance lineage it carries; construct a new string instead";
+    const SHARED: &str = "shared-text substrings are not part of this sandbox — strings are independent values; use string-copy / substring / string-append / string-concatenate pure twins";
+    const START_END: &str = "optional start/end parse helpers are omitted — arrival's SRFI-13 ops take whole strings; slice first with substring / string-copy";
+    const KMP: &str = "low-level KMP search machinery is not shipped; use string-contains / string-index";
+    const CMP: &str = "SRFI-13 comparison names without ? are not bound — use R7RS string=? / string<? / string-ci=? family (scheme/strings + equality)";
+    const SUBSET: &str = "not in the shipped SRFI-13 pure subset (no char-sets, no start/end, agent grain); compose from string->list / filter / list->string / substring / string-append or the live SRFI-13 verbs";
+    // `string-replace` stays live for stdlib_conformance.rs.
+    for (name, reason) in [
+        // purity — SRFI-13-only mutators
+        ("string-reverse!", format!("{PURITY}; use string-reverse")),
+        ("string-titlecase!", format!("{PURITY}; use string-titlecase once live, or pure case maps")),
+        ("string-upcase!", format!("{PURITY}; use string-upcase")),
+        ("string-downcase!", format!("{PURITY}; use string-downcase")),
+        ("string-map!", format!("{PURITY}; use string-map")),
+        ("string-xcopy!", format!("{PURITY}; use xsubstring / substring + string-append")),
+        // shared storage
+        ("substring/shared", SHARED.to_string()),
+        ("string-concatenate/shared", SHARED.to_string()),
+        ("string-append/shared", SHARED.to_string()),
+        ("string-concatenate-reverse/shared", SHARED.to_string()),
+        // start/end parse internals
+        ("string-parse-start+end", START_END.to_string()),
+        ("string-parse-final-start+end", START_END.to_string()),
+        ("let-string-start+end", START_END.to_string()),
+        ("check-substring-spec", START_END.to_string()),
+        ("substring-spec-ok?", START_END.to_string()),
+        // KMP internals
+        ("make-kmp-restart-vector", KMP.to_string()),
+        ("kmp-step", KMP.to_string()),
+        ("string-kmp-partial-search", KMP.to_string()),
+        // SRFI comparison names
+        ("string-compare", "multi-return / continuation-style compare is doored; use string=? / string<? / string-ci=?".to_string()),
+        ("string-compare-ci", "multi-return / continuation-style ci-compare is doored; use string-ci=? / string-ci<?".to_string()),
+        ("string<>", CMP.to_string()),
+        ("string=", CMP.to_string()),
+        ("string<", CMP.to_string()),
+        ("string>", CMP.to_string()),
+        ("string<=", CMP.to_string()),
+        ("string>=", CMP.to_string()),
+        ("string-ci<>", CMP.to_string()),
+        ("string-ci=", CMP.to_string()),
+        ("string-ci<", CMP.to_string()),
+        ("string-ci>", CMP.to_string()),
+        ("string-ci<=", CMP.to_string()),
+        ("string-ci>=", CMP.to_string()),
+        ("string-hash", "string hash keys not shipped; use an explicit key / dict path, not a hash of the text".to_string()),
+        ("string-hash-ci", "string hash keys not shipped; use an explicit key / dict path".to_string()),
+        // pure not-yet-in-subset
+        ("string-every", SUBSET.to_string()),
+        ("string-any", SUBSET.to_string()),
+        ("string-tabulate", SUBSET.to_string()),
+        ("reverse-list->string", format!("{SUBSET}; or (list->string (reverse chars))")),
+        ("string-index-right", SUBSET.to_string()),
+        ("string-skip", SUBSET.to_string()),
+        ("string-skip-right", SUBSET.to_string()),
+        ("string-contains-ci", format!("{SUBSET}; or lowercase both sides then string-contains")),
+        ("string-prefix-length", SUBSET.to_string()),
+        ("string-suffix-length", SUBSET.to_string()),
+        ("string-prefix-length-ci", SUBSET.to_string()),
+        ("string-suffix-length-ci", SUBSET.to_string()),
+        ("string-prefix-ci?", format!("{SUBSET}; or string-prefix? after foldcase")),
+        ("string-suffix-ci?", format!("{SUBSET}; or string-suffix? after foldcase")),
+        ("string-titlecase", SUBSET.to_string()),
+        ("string-concatenate", format!("{SUBSET}; or (apply string-append list-of-strings)")),
+        ("string-concatenate-reverse", format!("{SUBSET}; or concatenate of reverse")),
+        ("string-fold", SUBSET.to_string()),
+        ("string-fold-right", SUBSET.to_string()),
+        ("string-unfold", SUBSET.to_string()),
+        ("string-unfold-right", SUBSET.to_string()),
+        ("string-for-each-index", SUBSET.to_string()),
+        ("xsubstring", SUBSET.to_string()),
+        ("string-filter", "build compositionally: (list->string (filter pred (string->list s))) using filter (SRFI-1), string->list and list->string (R7RS)".to_string()),
+        ("string-delete", "build compositionally: (list->string (remove pred (string->list s))) using remove (SRFI-1), string->list and list->string (R7RS)".to_string()),
+    ] {
+        b = b.door(name, owned_door("scheme/srfi-13", &format!("{name}: {reason}")));
+    }
 
     b = b.native_pure(
         "string-null?",
@@ -1438,7 +1577,7 @@ pub fn srfi_stubs_capability() -> RustCapability {
         ("set-contains?", SET_REASON),
         ("call-with-input-string", STRING_PORT_REASON),
     ] {
-        b = b.door(name, prohibited_door(&format!("{name}: {reason}")));
+        b = b.door(name, owned_door("scheme/srfi-stubs", &format!("{name}: {reason}")));
     }
     b.build()
 }
@@ -1531,6 +1670,24 @@ pub fn srfi_28_capability() -> RustCapability {
                         ));
                     }
                     if let Some((consumed, width, decimals)) = parse_fixed_point_directive(&chars, i + 1) {
+                        if let Some(d) = decimals
+                            && d > 100
+                        {
+                            return Err(ArrivalError::type_error(
+                                "precision <= 100",
+                                format!("{d}"),
+                                format!("format: decimal precision {d} exceeds limit (100)"),
+                            ));
+                        }
+                        if let Some(w) = width
+                            && w > 10_000
+                        {
+                            return Err(ArrivalError::type_error(
+                                "width <= 10000",
+                                format!("{w}"),
+                                format!("format: field width {w} exceeds limit (10000)"),
+                            ));
+                        }
                         let dir_text: String = std::iter::once('~')
                             .chain(chars[i + 1..i + 1 + consumed].iter().copied())
                             .collect();
@@ -1619,35 +1776,18 @@ pub fn srfi_95_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         .build()
 }
 
-/// `scheme/srfi-151` — SRFI-151 bitwise operations (doored to match TS one-number representation).
+/// `scheme/srfi-151` — SRFI-151 bitwise operations (`bit-count` door; the core five live
+/// in `scheme/numeric` and the five JS/sugar aliases live in `scheme/sugarcoat`).
 pub fn srfi_151_capability() -> RustCapability {
-    const BITWISE_DOOR: &str = "is not available — doored under the one-number representation (safe-integer exacts, no bigints): JS bitwise operators truncate to 32 bits — silent corruption above 2^31; here lieth the dragons. See env/srfi/srfi-151.ts and env/r7rs/numeric.ts";
-
-    let mut b = RustCapability::define("scheme/srfi-151");
-    for name in [
-        "bitwise-and",
-        "bitwise-ior",
-        "bitwise-xor",
-        "bitwise-not",
-        "arithmetic-shift",
-        "bit-count",
-        "&",
-        "|",
-        "~",
-        ">>",
-        "<<",
-    ] {
-        b = b.door(
-            name,
-            DoorMeta {
-                category: DoorCategory::NotImplemented,
-                reason: format!("{name}: {BITWISE_DOOR} (truncates to 32 bits)"),
-                owner: Some("scheme/srfi-151".to_string()),
-                needs_config: None,
-            },
-        );
-    }
-    b.build()
+    RustCapability::define("scheme/srfi-151")
+        .door(
+            "bit-count",
+            owned_door(
+                "scheme/srfi-151",
+                "bit-count: doored under the one-number representation (safe-integer exacts, no bigints) — JS bitwise truncates to 32 bits, silent corruption above 2^31; here lieth the dragons",
+            ),
+        )
+        .build()
 }
 
 fn tagged_match(arena: &arrival_core::ValueArena, val: ValueId, tag: &str, arity: usize) -> bool {

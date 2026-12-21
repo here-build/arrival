@@ -2,7 +2,7 @@
 
 use crate::helpers::{
     alloc_number, apply_numeric_cmp, as_exact_index, as_number, format_float_radix,
-    format_int_radix,
+    format_int_radix, owned_door,
 };
 use arrival_core::{
     AExact, AInexact, ArrivalError, SchemeNumber, ValuePayload, parse_scheme_number_with_radix,
@@ -942,6 +942,20 @@ pub fn numeric_capability() -> RustCapability {
         None,
         Arc::new(|ctx, args| apply_numeric_cmp(ctx, args, ">=", |o| o != Ordering::Less)),
     );
+
+    const BITWISE_DOOR: &str = "doored under the one-number representation (safe-integer exacts, no bigints): JS bitwise operators truncate to 32 bits — silent corruption above 2^31; here lieth the dragons. See the Bitwise section note in env/r7rs/numeric.ts";
+    for name in [
+        "bitwise-and",
+        "bitwise-ior",
+        "bitwise-xor",
+        "bitwise-not",
+        "arithmetic-shift",
+    ] {
+        b = b.door(
+            name,
+            owned_door("scheme/numeric", &format!("{name}: {BITWISE_DOOR}")),
+        );
+    }
 
     b.build()
 }

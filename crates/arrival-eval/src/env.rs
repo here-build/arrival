@@ -673,6 +673,20 @@ impl EnvStore {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
+
+    /// Collect all bound `SymbolId`s visible from `start` along the lexical parent chain.
+    pub fn collect_bound_symbols(&self, start: FrameId, out: &mut Vec<SymbolId>) {
+        let mut cursor = Some(start);
+        while let Some(fid) = cursor {
+            let frame = self.frame(fid);
+            for (sym, cell) in frame.bindings_iter() {
+                if matches!(cell, BindingCell::Bound(_)) {
+                    out.push(sym);
+                }
+            }
+            cursor = frame.lookup_parent;
+        }
+    }
 }
 
 #[inline]

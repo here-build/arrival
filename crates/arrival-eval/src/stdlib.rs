@@ -1573,7 +1573,7 @@ pub fn core_capability() -> RustCapability {
     b = b.native_pure("force", 1, Some(1), stub_trampoline_builtin("force"));
     b = b.native("map", 2, Some(2), SymbolContractManifest::fan_fn("map", true), stub_trampoline_builtin("map"));
     b = b.native("filter", 2, Some(2), SymbolContractManifest::fan_fn("filter", true), stub_trampoline_builtin("filter"));
-    b = b.native("for-each", 2, Some(2), SymbolContractManifest::fan_fn("for-each", true), stub_trampoline_builtin("for-each"));
+    b = b.native("for-each", 2, None, SymbolContractManifest::fan_fn("for-each", true), stub_trampoline_builtin("for-each"));
     b = b.native_pure("fold", 3, Some(3), stub_trampoline_builtin("fold"));
     b = b.native_pure("foldl", 3, Some(3), stub_trampoline_builtin("foldl"));
 

@@ -3,7 +3,7 @@
 
 use crate::helpers::{
     as_exact_index, as_u8, assert_allocatable, cmp_char_chain, cmp_str_chain, dict_assoc_entries,
-    dict_key_matches, dict_key_name, optional_slice_bounds, prohibited_door, require_bytevector,
+    dict_key_matches, dict_key_name, optional_slice_bounds, owned_door, require_bytevector,
     require_char, require_dict, require_dict_guarded, require_len_i64, require_proper_list,
     require_string, require_vector, unicode_fold_char, unicode_fold_string,
 };
@@ -108,7 +108,7 @@ pub fn strings_capability() -> RustCapability {
             "string-copy!: every value is frozen by design — mutating its destination would falsify the provenance lineage it carries; construct a new value instead (string-copy returns a fresh string)",
         ),
     ] {
-        b = b.door(name, prohibited_door(reason));
+        b = b.door(name, owned_door("scheme/strings", reason));
     }
 
     b = b.native_pure(
@@ -714,7 +714,9 @@ pub fn characters_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let c = require_char(ctx.arena, args[0], "char-upcase")?;
-            let up = c.to_uppercase().next().unwrap_or(c);
+            let mut it = c.to_uppercase();
+            let first = it.next().unwrap_or(c);
+            let up = if it.next().is_some() { c } else { first };
             let res = ctx.arena.alloc_char(up);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -725,7 +727,9 @@ pub fn characters_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let c = require_char(ctx.arena, args[0], "char-downcase")?;
-            let low = c.to_lowercase().next().unwrap_or(c);
+            let mut it = c.to_lowercase();
+            let first = it.next().unwrap_or(c);
+            let low = if it.next().is_some() { c } else { first };
             let res = ctx.arena.alloc_char(low);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -803,7 +807,7 @@ pub fn vectors_capability() -> RustCapability {
             "vector-copy!: every value is frozen by design — mutating its destination would falsify the provenance lineage it carries; construct a new value instead (vector-copy returns a fresh vector)",
         ),
     ] {
-        b = b.door(name, prohibited_door(reason));
+        b = b.door(name, owned_door("scheme/vectors", reason));
     }
 
     b = b.native_pure(
@@ -995,7 +999,7 @@ pub fn bytevectors_capability() -> RustCapability {
             "bytevector-fill!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (make-bytevector with the fill / bytevector-copy)",
         ),
     ] {
-        b = b.door(name, prohibited_door(reason));
+        b = b.door(name, owned_door("scheme/bytevectors", reason));
     }
 
     b = b.native_pure(
@@ -1047,7 +1051,7 @@ pub fn bytevectors_capability() -> RustCapability {
                 return Err(ArrivalError::type_error(
                     format!("index < {}", bv.len()),
                     idx.to_string(),
-                    format!("bytevector-u8-ref: index {idx} out of bounds"),
+                    format!("bytevector-u8-ref: index {idx} out of range"),
                 ));
             };
             let res = ctx.alloc_exact_i64(i64::from(byte))?;
@@ -1298,7 +1302,7 @@ pub fn equality_capability() -> RustCapability {
                 return Err(ArrivalError::type_error(
                     "even number of key/value arguments",
                     format!("{} arguments", args.len()),
-                    "dict: expected an even number of arguments",
+                    "dict: unpaired trailing key has no value (expected an even number of arguments)",
                 ));
             }
             let mut pairs = Vec::with_capacity(args.len() / 2);
@@ -1429,13 +1433,15 @@ pub fn equality_capability() -> RustCapability {
 
     b = b.door(
         "dict-set",
-        prohibited_door(
+        owned_door(
+            "scheme/polyglot-racket",
             "dict-set is not provided — dicts are immutable here, and a 'set' verb implies in-place mutation, which never happens. Build a NEW dict and bind it: (define d2 (assoc-in d (list :key) value)) — the original d is unchanged.",
         ),
     );
     b = b.door(
         "dict-update",
-        prohibited_door(
+        owned_door(
+            "scheme/polyglot-racket",
             "dict-update is not provided — dicts are immutable here, and an 'update' verb implies in-place mutation, which never happens. Build a NEW dict and bind it: (define d2 (update-in d (list :key) updater)) — the original d is unchanged.",
         ),
     );
@@ -1634,6 +1640,29 @@ pub fn exceptions_capability() -> RustCapability {
     let mut b = RustCapability::define("scheme/r7rs/exceptions");
 
     b = b.native_pure(
+        "make-error-object",
+        1,
+        None,
+        Arc::new(|ctx, args| {
+            let msg = require_string(ctx.arena, args[0], "make-error-object")?.to_owned();
+            let err_kw = ctx.arena.alloc_keyword("error");
+            let msg_kw = ctx.arena.alloc_keyword("message");
+            let msg_val = ctx.arena.alloc_string(msg);
+            let irritants_kw = ctx.arena.alloc_keyword("irritants");
+            let irritants = ctx.arena.alloc_list(&args[1..]);
+            let obj = ctx.arena.alloc_dict(
+                &[
+                    (err_kw, ctx.arena.bool_val(true)),
+                    (msg_kw, msg_val),
+                    (irritants_kw, irritants),
+                ],
+                ValueFlags::NONE,
+            );
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, obj)))
+        }),
+    );
+
+    b = b.native_pure(
         "error",
         1,
         None,
@@ -1731,7 +1760,7 @@ pub fn exceptions_capability() -> RustCapability {
 }
 
 /// `scheme/r7rs/binding` — prohibited mutation, continuation, multi-return, dynamic,
-/// eval, syntax, and host doors.
+/// eval, and syntax doors (each tagged with its exact owning capability pack name).
 pub fn binding_capability() -> RustCapability {
     const CONTINUATION: &str = "first-class continuations are omitted from arrival by design — non-local re-entry severs value provenance, leaving no single construction site to root lineage at; for early exit use guard / raise (R7RS §6.11, supported)";
     const DYNAMIC_BINDING: &str = "dynamic binding is omitted from arrival by design — it ties a value's identity to call-time extent, not to where it was constructed; pass the value explicitly / thread it through your dataflow";
@@ -1743,90 +1772,173 @@ pub fn binding_capability() -> RustCapability {
     const LIBRARY_REASON: &str = "library forms are omitted from arrival by design — define-library / import reify a module plane as ambient state outside the closed capability surface; assemble EnvCapability packs instead";
     const COND_EXPAND_REASON: &str = "cond-expand is not yet implemented — feature-based conditional expansion needs a declared features set arrival does not reify (features itself is a host door); pick one branch at authoring time instead";
     const SYNTAX_ERROR_REASON: &str = "syntax-error is not yet implemented — raise a static/teaching failure via error / raise at expansion or run time, or fail the capability bake, instead of a dedicated expand-time form";
-    const FILE_REASON: &str = "no file ports in this sandbox — files arrive through tools, not streams; call the filesystem tool bound in this environment (e.g. (filesystem/read_file :path \"...\")) and use the returned value directly";
-    const IO_REASON: &str = "ports & IO are omitted from arrival by design — it is a pure inference plane with no IO surface; an ambient read/write has no value-construction site for provenance. Return the value from your dataflow instead of streaming it out";
 
     let mut b = RustCapability::define("scheme/r7rs/binding");
 
-    for (name, reason) in [
+    for (owner, name, reason) in [
         (
+            "scheme/r7rs/binding",
             "set!",
             "set!: set! mutates — violates value provenance (R7RS §4.1.6 omitted) — arrival is pure dataflow; rebinding a variable severs the lineage a value carries from its binding site. Bind a fresh name (let / letrec / define in a new scope) or thread the value through your dataflow instead".to_string(),
         ),
         (
+            "scheme/vectors",
             "vector-set!",
             "vector-set!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (vector-map / vector-copy / a fresh vector)".to_string(),
         ),
         (
+            "scheme/strings",
             "string-set!",
             "string-set!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (string-append / substring / a fresh string)".to_string(),
         ),
         (
+            "scheme/bytevectors",
             "bytevector-u8-set!",
             "bytevector-u8-set!: every value is frozen by design — mutating it after construction would falsify the provenance lineage it carries; construct a new value instead (bytevector-copy / a fresh bytevector)".to_string(),
         ),
-        ("call/cc", format!("call/cc: {CONTINUATION}")),
+        ("scheme/r7rs/control", "call/cc", format!("call/cc: {CONTINUATION}")),
         (
+            "scheme/r7rs/control",
             "call-with-current-continuation",
             format!("call-with-current-continuation: {CONTINUATION}"),
         ),
         (
+            "scheme/r7rs/control",
             "dynamic-wind",
             "dynamic-wind: omitted from arrival by design — degenerate without call/cc, and its before/after extent is dynamic state the dataflow engine cannot linearize; for teardown use (guard (e (#t (cleanup) (raise e))) ...)".to_string(),
         ),
-        ("make-parameter", format!("make-parameter: {DYNAMIC_BINDING}")),
-        ("parameterize", format!("parameterize: {DYNAMIC_BINDING}")),
-        ("delay", format!("delay: {DELAYED_EVALUATION}")),
-        ("force", format!("force: {DELAYED_EVALUATION}")),
-        ("make-promise", format!("make-promise: {DELAYED_EVALUATION}")),
-        ("delay-force", format!("delay-force: {DELAYED_EVALUATION}")),
+        ("scheme/r7rs/control", "make-parameter", format!("make-parameter: {DYNAMIC_BINDING}")),
+        ("scheme/r7rs/control", "parameterize", format!("parameterize: {DYNAMIC_BINDING}")),
+        ("scheme/r7rs/control", "delay", format!("delay: {DELAYED_EVALUATION}")),
+        ("scheme/r7rs/control", "force", format!("force: {DELAYED_EVALUATION}")),
+        ("scheme/r7rs/control", "make-promise", format!("make-promise: {DELAYED_EVALUATION}")),
+        ("scheme/r7rs/control", "delay-force", format!("delay-force: {DELAYED_EVALUATION}")),
         (
+            "scheme/r7rs/control",
             "promise?",
             "promise?: delayed evaluation is omitted from arrival by design — with delay/force/make-promise/delay-force all doored (§4.2.5), no promise value can exist to test; there is nothing for this predicate to recognize".to_string(),
         ),
         (
+            "scheme/r7rs/control",
             "case-lambda",
             "case-lambda: multi-arity lambda clauses are not yet implemented — express arity dispatch with lambda + guards (cond/case on argument shape, or one procedure per arity) instead".to_string(),
         ),
-        ("values", format!("values: {MULTI_RETURN}")),
-        ("call-with-values", format!("call-with-values: {MULTI_RETURN}")),
-        ("let-values", format!("let-values: {MULTI_RETURN}")),
-        ("let*-values", format!("let*-values: {MULTI_RETURN}")),
-        ("define-values", format!("define-values: {MULTI_RETURN}")),
-        ("receive", format!("receive: {MULTI_RETURN}")),
-        // R7RS §6.12 Eval doors
-        ("eval", format!("eval: {EVAL_REASON}")),
-        ("environment", format!("environment: {REIFY_REASON}")),
-        ("null-environment", format!("null-environment: {REIFY_REASON}")),
-        ("scheme-report-environment", format!("scheme-report-environment: {REIFY_REASON}")),
-        ("interaction-environment", format!("interaction-environment: {REIFY_REASON}")),
-        // R7RS syntax M4 doors
-        ("include", format!("include: {INCLUDE_REASON}")),
-        ("include-ci", format!("include-ci: {INCLUDE_REASON}")),
-        ("cond-expand", format!("cond-expand: {COND_EXPAND_REASON}")),
-        ("define-library", format!("define-library: {LIBRARY_REASON}")),
-        ("import", format!("import: {LIBRARY_REASON}")),
-        ("syntax-error", format!("syntax-error: {SYNTAX_ERROR_REASON}")),
+        ("scheme/r7rs/binding", "values", format!("values: {MULTI_RETURN}")),
+        ("scheme/r7rs/binding", "call-with-values", format!("call-with-values: {MULTI_RETURN}")),
+        ("scheme/r7rs/binding", "let-values", format!("let-values: {MULTI_RETURN}")),
+        ("scheme/r7rs/binding", "let*-values", format!("let*-values: {MULTI_RETURN}")),
+        ("scheme/r7rs/binding", "define-values", format!("define-values: {MULTI_RETURN}")),
         (
+            "scheme/srfi-8",
+            "receive",
+            "receive: multiple-value returns are omitted from arrival by design — free multi-return packaging and its binders are the weak form of continuation arity (R7RS §6.10 / SRFI-8, same family as call/cc); a value's identity is a single construction site, not a multi-return package. Return a list / vector / dict and destructure with let / car+cdr instead".to_string(),
+        ),
+        // R7RS §6.12 Eval doors
+        ("scheme/r7rs/eval", "eval", format!("eval: {EVAL_REASON}")),
+        ("scheme/r7rs/eval", "environment", format!("environment: {REIFY_REASON}")),
+        ("scheme/r7rs/eval", "null-environment", format!("null-environment: {REIFY_REASON}")),
+        ("scheme/r7rs/eval", "scheme-report-environment", format!("scheme-report-environment: {REIFY_REASON}")),
+        ("scheme/r7rs/eval", "interaction-environment", format!("interaction-environment: {REIFY_REASON}")),
+        // R7RS syntax M4 doors
+        ("scheme/r7rs/syntax", "include", format!("include: {INCLUDE_REASON}")),
+        ("scheme/r7rs/syntax", "include-ci", format!("include-ci: {INCLUDE_REASON}")),
+        ("scheme/r7rs/syntax", "cond-expand", format!("cond-expand: {COND_EXPAND_REASON}")),
+        ("scheme/r7rs/syntax", "define-library", format!("define-library: {LIBRARY_REASON}")),
+        ("scheme/r7rs/syntax", "import", format!("import: {LIBRARY_REASON}")),
+        ("scheme/r7rs/syntax", "syntax-error", format!("syntax-error: {SYNTAX_ERROR_REASON}")),
+        (
+            "scheme/r7rs/syntax",
             "define-record-type",
             "define-record-type: record-type definitions are not implemented in arrival (R7RS §5.5) — use immutable association lists, tagged pairs, or dict literals ({:field value}) with explicit constructor/accessor functions instead".to_string(),
         ),
         (
+            "scheme/r7rs/syntax",
             "define-macro",
             "define-macro: unhygienic procedural macros are omitted from the Scheme sandbox by design — unhygienic transformers can only be defined outside Scheme on the host; inside Scheme, define hygienic pattern macros with (define-syntax name (syntax-rules () ((name arg ...) template))) or (define-syntax-rule (name arg ...) template)".to_string(),
         ),
-        // R7RS §6.13 host file/port doors
-        ("with-input-from-file", format!("with-input-from-file: {FILE_REASON}")),
-        ("with-output-to-file", format!("with-output-to-file: {FILE_REASON}")),
-        ("call-with-input-file", format!("call-with-input-file: {FILE_REASON}")),
-        ("call-with-output-file", format!("call-with-output-file: {FILE_REASON}")),
-        ("open-input-file", format!("open-input-file: {FILE_REASON}")),
-        ("open-output-file", format!("open-output-file: {FILE_REASON}")),
-        ("open-input-string", format!("open-input-string: {IO_REASON}")),
-        ("open-output-string", format!("open-output-string: {IO_REASON}")),
     ] {
-        b = b.door(name, prohibited_door(&reason));
+        b = b.door(name, owned_door(owner, &reason));
     }
 
+    b.build()
+}
+
+/// `scheme/r7rs/host` — R7RS §6.13 / §6.14 ports, files, and ambient system doors (totalized).
+pub fn host_capability() -> RustCapability {
+    const IO: &str = "ports & IO are omitted from arrival by design — it is a pure inference plane with no IO surface; an ambient read/write has no value-construction site for provenance. Return the value from your dataflow instead of streaming it out";
+    const SYSTEM: &str = "the system interface is omitted from arrival by design — clock, environment, command line, features and exit are ambient and non-deterministic, with no construction-site to root a value's lineage at; pass any context you need in explicitly";
+    const FILE: &str = "no file ports in this sandbox — files arrive through tools, not streams; call the filesystem tool bound in this environment (e.g. (filesystem/read_file :path \"...\")) and use the returned value directly";
+
+    let mut b = RustCapability::define("scheme/r7rs/host");
+    for (name, reason) in [
+        ("port?", IO),
+        ("input-port?", IO),
+        ("output-port?", IO),
+        ("textual-port?", IO),
+        ("binary-port?", IO),
+        ("input-port-open?", IO),
+        ("output-port-open?", IO),
+        ("close-port", IO),
+        ("close-input-port", IO),
+        ("close-output-port", IO),
+        ("call-with-port", IO),
+        ("current-input-port", IO),
+        ("current-output-port", IO),
+        ("current-error-port", IO),
+        ("open-input-string", IO),
+        ("open-output-string", IO),
+        ("get-output-string", IO),
+        ("open-input-bytevector", IO),
+        ("open-output-bytevector", IO),
+        ("get-output-bytevector", IO),
+        ("call-with-input-file", FILE),
+        ("call-with-output-file", FILE),
+        ("with-input-from-file", FILE),
+        ("with-output-to-file", FILE),
+        ("open-input-file", FILE),
+        ("open-output-file", FILE),
+        ("open-binary-input-file", FILE),
+        ("open-binary-output-file", FILE),
+        ("eof-object", IO),
+        ("eof-object?", IO),
+        ("read", IO),
+        ("read-char", IO),
+        ("peek-char", IO),
+        ("read-line", IO),
+        ("read-string", IO),
+        ("read-u8", IO),
+        ("peek-u8", IO),
+        ("read-bytevector", IO),
+        ("read-bytevector!", IO),
+        ("char-ready?", IO),
+        ("u8-ready?", IO),
+        ("write", IO),
+        ("write-shared", IO),
+        ("write-simple", IO),
+        ("display", IO),
+        ("newline", IO),
+        ("write-char", IO),
+        ("write-string", IO),
+        ("write-u8", IO),
+        ("write-bytevector", IO),
+        ("flush-output-port", IO),
+        ("file-exists?", FILE),
+        ("delete-file", FILE),
+        ("load", FILE),
+        ("command-line", SYSTEM),
+        ("exit", SYSTEM),
+        ("emergency-exit", SYSTEM),
+        ("get-environment-variable", SYSTEM),
+        ("get-environment-variables", SYSTEM),
+        ("current-second", SYSTEM),
+        ("current-jiffy", SYSTEM),
+        ("jiffies-per-second", SYSTEM),
+        ("features", SYSTEM),
+    ] {
+        b = b.door(
+            name,
+            owned_door("scheme/r7rs/host", &format!("{name}: {reason}")),
+        );
+    }
     b.build()
 }
