@@ -6,7 +6,7 @@
 // `./toml`, `./handlebars`, and `./handlebars/runtime`; they are not
 // re-exported here.
 
-export { arrivalLoaderCapability } from "./loader-capability.js";
+export { arrivalLoaderCapability, type RustExecFrameHost } from "./loader-capability.js";
 export { parseJsonc } from "./parse-jsonc.js";
 export type { MaybePromise } from "./loader.js";
 export {

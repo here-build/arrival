@@ -44,9 +44,11 @@ import {
   type ExtensionResolverRegistry,
 } from "./loader-extensions.js";
 import {
+  contentsToText,
   dataToScheme,
   dirOf,
   type FsReadLike,
+  isBuiltinScmHandler,
   type Loader,
   makeFsLoader,
   pickHandler,
@@ -55,6 +57,47 @@ import {
   runResolverOf,
   type SchemeVal,
 } from "./loader.js";
+
+/** Structural surface of `RustExecSession` needed to execute `.scm` / eval modules natively
+ *  inside the Rust Wasm VM without importing `wasm-host` at runtime. */
+export interface RustExecFrameHost {
+  execInFrame(code: string): Promise<unknown[]>;
+}
+
+const isRustExecFrameHost = (v: unknown): v is RustExecFrameHost =>
+  v !== null && typeof v === "object" && typeof (v as RustExecFrameHost).execInFrame === "function";
+
+type ExecInFrameFn = (source: string) => Promise<unknown[]>;
+
+interface LoaderConfigSlice {
+  fs?: FsReadLike;
+  loader?: Loader;
+  tap?: EvalTap;
+  dirname?: string;
+  execInFrame?: ExecInFrameFn;
+  rustSession?: RustExecFrameHost;
+}
+
+function readModuleError(path: string, error: unknown): Error {
+  const code =
+    error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
+      ? error.code
+      : undefined;
+  if (code === "ENOENT" || code === "EISDIR" || code === "EACCES" || code === "ENOTDIR") {
+    return new Error(`require: cannot read "${path}" (${code})`);
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+function annotateRequireChain(error: unknown, chain: readonly string[]): void {
+  if (error !== null && typeof error === "object" && !("requireChain" in error)) {
+    try {
+      (error as { requireChain?: string[] }).requireChain = [...chain];
+    } catch {
+      /* frozen/sealed error — annotation is best-effort */
+    }
+  }
+}
 
 /** Resolve a `(require/extension :name)` argument to the bare extension name. A keyword
  *  (`:sql`) is a self-evaluating symbol (arrival's keyword-tagless-apply.md) that stringifies
@@ -89,9 +132,12 @@ interface RequireBranchFrame {
 interface RequireSession {
   /** Each resolved path loads EXACTLY ONCE; sequential repeats and concurrent siblings
    *  await that one promise. */
-  readonly inflight: Map<string, Promise<SchemeValue>>;
+  readonly inflight: Map<string, Promise<unknown>>;
   /** Initial directory from capability configuration (`dirname ?? ""`). */
   readonly rootDir: string;
+  /** LIFO branch frame stack for re-entrant `RustExecSession.execInFrame` module loads
+   *  (where `this.resolver` is absent and nested requires suspend sequentially on the VM stack). */
+  readonly frameStack: RequireBranchFrame[];
 }
 
 /** Per-RunContext resources bag for every loader verb. Built once per run;
@@ -151,17 +197,31 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
     extensionRegistry: z
       .custom<ReadonlyMap<string, EnvPack<RunEnv>>>((v) => v instanceof Map, "extensionRegistry must be a Map")
       .optional(),
+    /** Optional callback (`(source) => session.execInFrame(source)`) to execute `.scm` / eval
+     *  modules natively inside `RustExecSession` without TS `AmbientRuntime`/`expandProgram`/`execExpr`. */
+    execInFrame: z
+      .custom<ExecInFrameFn>(
+        (v: unknown): v is ExecInFrameFn => typeof v === "function",
+        "execInFrame must be a function",
+      )
+      .optional(),
+    /** Optional `RustExecSession` host object exposing `execInFrame(code)` (alternative to
+     *  passing the `execInFrame` callback directly). */
+    rustSession: z
+      .custom<RustExecFrameHost>(isRustExecFrameHost, "rustSession must expose execInFrame(code)")
+      .optional(),
   },
   /** One bag per RunContext (docs/execution.md §HERMETIC): session, config-derived loader,
    *  lazy per-env assembler — dispose tears runtime-applied extensions out. */
   resources: (config): LoaderRunResources => {
-    const { fs, loader } = config as { fs?: FsReadLike; loader?: Loader; dirname?: string };
+    const { fs, loader } = config as LoaderConfigSlice;
     let assembler: RuntimeAssembler<RunEnv> | undefined;
     let boundEnv: RunEnv | undefined;
     return {
       session: {
         inflight: new Map(),
-        rootDir: (config as { dirname?: string }).dirname ?? "",
+        rootDir: (config as LoaderConfigSlice).dirname ?? "",
+        frameStack: [],
       },
       loader: loader ?? (fs ? makeFsLoader(fs) : undefined),
       extensionResolvers: new Map(),
@@ -218,7 +278,76 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               loader !== undefined,
               "require: no loader derivable — the fs/loader door should have bound instead.",
             );
-            const { tap } = this.configuration as { tap?: EvalTap };
+            const { tap, execInFrame: cfgExecInFrame, rustSession } = this.configuration as LoaderConfigSlice;
+            const execInFrameFn =
+              cfgExecInFrame ??
+              (rustSession !== undefined ? (source: string) => rustSession.execInFrame(source) : undefined);
+
+            if (execInFrameFn !== undefined && this.resolver === undefined) {
+              const { inflight, rootDir, frameStack } = session;
+              const frame: RequireBranchFrame = frameStack.at(-1) ?? { dir: rootDir, chain: [] };
+              const path = await loader.resolve(String(args[0]), frame.dir);
+
+              // Real cycle iff `path` is already an active ancestor on this branch's require chain.
+              RequireCycleError.invariant(!frame.chain.includes(path), [...frame.chain, path]);
+              const pending = inflight.get(path);
+              if (pending) {
+                return (await pending) as SchemeVal;
+              }
+
+              const load = (async (): Promise<unknown> => {
+                let contents: string | Uint8Array;
+                try {
+                  contents = await loader.read(path);
+                } catch (error) {
+                  throw readModuleError(path, error);
+                }
+                const handler = pickHandler(path, loader.resolvers);
+                RequireResolverError.invariant(handler !== undefined, "no-resolver", path);
+
+                if (isBuiltinScmHandler(handler)) {
+                  const source = contentsToText(contents);
+                  frameStack.push({ dir: dirOf(path), chain: [...frame.chain, path] });
+                  try {
+                    await execInFrameFn(source);
+                  } finally {
+                    frameStack.pop();
+                  }
+                  return undefined;
+                }
+
+                const result = await handler.resolve(contents, { path });
+                if (result.kind === "value") {
+                  return result.value;
+                }
+                if (result.source === undefined) {
+                  throw new Error(
+                    `require: custom ${result.kind} handler for "${path}" must include \`source\` when running inside RustExecSession.`,
+                  );
+                }
+                const isLoad = result.kind === "load";
+                frameStack.push({
+                  dir: dirOf(path),
+                  chain: isLoad ? [...frame.chain, path] : frame.chain,
+                });
+                try {
+                  const values = await execInFrameFn(result.source);
+                  return isLoad ? undefined : values.at(-1);
+                } finally {
+                  frameStack.pop();
+                }
+              })();
+
+              inflight.set(path, load);
+              try {
+                return (await load) as SchemeVal;
+              } catch (error) {
+                inflight.delete(path);
+                annotateRequireChain(error, [...frame.chain, path]);
+                throw error;
+              }
+            }
+
             const resolver = runResolverOf(this, "require");
             const { inflight, rootDir } = session;
             const frame = (resolver.meta?.get(REQUIRE_FRAME_KEY) as RequireBranchFrame | undefined) ?? {
@@ -232,7 +361,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
             RequireCycleError.invariant(!frame.chain.includes(path), [...frame.chain, path]);
             const pending = inflight.get(path);
             if (pending) {
-              return await pending;
+              return (await pending) as SchemeVal;
             }
 
             const load = (async (): Promise<SchemeValue> => {
@@ -240,14 +369,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               try {
                 contents = await loader.read(path);
               } catch (error) {
-                const code =
-                  error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
-                    ? error.code
-                    : undefined;
-                if (code === "ENOENT" || code === "EISDIR" || code === "EACCES" || code === "ENOTDIR") {
-                  throw new Error(`require: cannot read "${path}" (${code})`);
-                }
-                throw error;
+                throw readModuleError(path, error);
               }
               // Capability-registered suffix wins over builtin table. Registry stores NAME —
               // late-bound against THIS env (resource-armed resolver sees THIS env's resource).
@@ -296,18 +418,12 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
 
             inflight.set(path, load);
             try {
-              return await load;
+              return (await load) as SchemeVal;
             } catch (error) {
               // Don't poison cache — drop so path can retry. Annotate requireChain (deepest
               // wins). Best-effort if frozen.
               inflight.delete(path);
-              if (error !== null && typeof error === "object" && !("requireChain" in error)) {
-                try {
-                  (error as { requireChain?: string[] }).requireChain = [...frame.chain, path];
-                } catch {
-                  /* frozen/sealed error — annotation is best-effort */
-                }
-              }
+              annotateRequireChain(error, [...frame.chain, path]);
               throw error;
             }
           },

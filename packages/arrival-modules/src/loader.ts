@@ -8,9 +8,23 @@
  * per-RunContext resources bag. `runResolverOf`/`runEnvOf` read the composed
  * resolver off `this: CallCtx` (evaluator dispatch puts it there).
  */
-import { execExpr, parse, jsToScheme, type CallCtx, type SchemeValue } from "@here.build/arrival";
-import { CONSTANT_CTX, type SchemeEnv } from "@here.build/arrival/host-internals";
-import { ABytevector, ADict, APair, AString, ASymbol, nil } from "@here.build/arrival/reflect-internals";
+import { execExpr, parse, type CallCtx, type SchemeValue } from "@here.build/arrival";
+import { NoLensError } from "@here.build/arrival/errors";
+import type { SchemeEnv } from "@here.build/arrival/host-internals";
+import {
+  ABytevector,
+  ADict,
+  AExact,
+  AInexact,
+  APair,
+  AString,
+  ASymbol,
+  AValue,
+  nil,
+  schemeFalse,
+  schemeTrue,
+  theVoid,
+} from "@here.build/arrival/reflect-internals";
 import { RunResolverUnreachableError, RequirePathError } from "./errors.js";
 import { parseJsonc } from "./parse-jsonc.js";
 
@@ -81,8 +95,8 @@ export type SchemeForm = Awaited<ReturnType<typeof parse>>[number];
  *  work — `template/handlebars` — is directly bound). `value` is for data files
  *  (`.json`/`.yaml`/…); callables are ALWAYS `eval` + scheme lambdas. */
 export type ResolverResult =
-  | { kind: "load"; forms: SchemeForm[] }
-  | { kind: "eval"; forms: SchemeForm[] }
+  | { kind: "load"; forms: SchemeForm[]; source?: string }
+  | { kind: "eval"; forms: SchemeForm[]; source?: string }
   | { kind: "value"; value: unknown };
 
 export type ContentResolver = (contents: string | Uint8Array, ctx: { path: string }) => MaybePromise<ResolverResult>;
@@ -206,7 +220,7 @@ export function contentsToText(contents: string | Uint8Array | AString | AByteve
 
 /** Shape a required DATA value into the program's world: arrays → scheme LISTS (Pair
  *  chains) at EVERY depth, plain objects → {@link ADict} (scheme values stored as-is),
- *  scalars boxed by `jsToScheme`.
+ *  scalars boxed directly with reflect-internals constructors (no `/host-internals` runtime dep).
  *
  *  The loader's OWN data contract, done explicitly — NOT delegated to `jsToScheme`, whose
  *  rosetta boundary makes a borrowed JS array a VECTOR (so `(append (require "x.json") …)`
@@ -236,7 +250,22 @@ export function dataToScheme(v: unknown): SchemeVal {
     }
     return new ADict(pairs);
   }
-  return jsToScheme(CONSTANT_CTX, v);
+  if (v instanceof AValue) return v as SchemeVal;
+  if (v instanceof Uint8Array) return new ABytevector(v);
+  if (v === null) return nil;
+  if (v === undefined) return theVoid;
+  switch (typeof v) {
+    case "string":
+      return new AString(v);
+    case "number":
+      return Number.isSafeInteger(v) ? new AExact(v, 1) : new AInexact(v);
+    case "boolean":
+      return v ? schemeTrue : schemeFalse;
+    case "bigint":
+      throw new NoLensError("bigint");
+    default:
+      throw new Error(`dataToScheme: unsupported scalar value of type "${typeof v}"`);
+  }
 }
 
 // ── value → lens TS type ──────────────────────────────────────────────────────
@@ -293,6 +322,15 @@ export function valueToTsType(value: unknown, depth = 0): string {
   return "unknown";
 }
 
+const builtinScmHandlers = new WeakSet<ExtensionHandler>();
+
+/** True when `handler` is the default `.scm` handler created by {@link defaultResolvers}.
+ *  Used by `arrivalLoaderCapability` to execute raw `.scm` source directly via
+ *  `RustExecSession.execInFrame` without parsing through the legacy TS reader. */
+export function isBuiltinScmHandler(handler: ExtensionHandler): boolean {
+  return builtinScmHandlers.has(handler);
+}
+
 /** The default extension registry: the `.scm` BUILTIN + the DEP-FREE data formats.
  *
  *  `.scm` is the one true builtin (the evaluator + recursive `require` — an intrinsic, never a
@@ -329,13 +367,17 @@ export function defaultResolvers(): Map<string, ExtensionHandler> {
       },
     },
   ]);
+  const scmHandler: ExtensionHandler = {
+    resolve: async (contents, { path }) => {
+      const source = contentsToText(contents);
+      return { kind: "load", forms: await parse(source, path), source };
+    },
+  };
+  builtinScmHandlers.add(scmHandler);
   return new Map<string, ExtensionHandler>([
     // Pass the module path as `source` so a throw inside this file reads as
     // `path:line` in the scheme stack (L3).
-    [
-      ".scm",
-      { resolve: async (contents, { path }) => ({ kind: "load", forms: await parse(contentsToText(contents), path) }) },
-    ],
+    [".scm", scmHandler],
     ...dataHandlers,
     [".txt", { resolve: (contents) => ({ kind: "value", value: contentsToText(contents) }), type: () => "string" }],
     // No entry for the dep-bearing formats (`.hbs`/`.yaml`/`.toml`/`.prompt`): a bare loader
