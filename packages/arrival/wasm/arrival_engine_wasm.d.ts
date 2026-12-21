@@ -45,6 +45,12 @@ export class WasmEngineSession {
      */
     startCallCallable(handle_id: number, args_json: any, opts_json: any): any;
     /**
+     * Parse and expand `source` using the session's active `macros` / `arena`, then evaluate
+     * directly inside the session's active turn frame (standalone or re-entrant inside a
+     * suspended `yieldHostCall`) so top-level `define`s and macros spill into the caller.
+     */
+    startExecInFrame(source: string, opts_json: any): any;
+    /**
      * Parse, expand with `base_macro_prelude()`, start the stackless trampoline, and
      * step until the first `StepOutcome` (`done` | `yieldHostCall` | `yieldHostProcCall` | `yieldReadField` | `error`).
      */
@@ -99,6 +105,16 @@ export class WasmSemanticModel {
 export function baseRosterManifest(): any;
 
 /**
+ * Build a minimal closed runnable Scheme slice for `output_expr` (or the last non-define form).
+ */
+export function buildSlice(source: string, output_expr?: string | null): any;
+
+/**
+ * Compute optimal top-down SLP/MDL collapse decisions over a laminar candidate box forest.
+ */
+export function collapseMdl(forest_json: any, lambda: number): any;
+
+/**
  * Losslessly decode an encoded JS/TS identifier back into its Scheme identifier.
  */
 export function decodeSchemeIdent(ident: string): string;
@@ -107,6 +123,11 @@ export function decodeSchemeIdent(ident: string): string;
  * Losslessly encode any Scheme identifier into a valid JS/TS identifier.
  */
 export function encodeSchemeIdent(name: string): string;
+
+/**
+ * Check every leaf of `value_json` against recorded mints in `sigma_json` for `region_id`.
+ */
+export function groundingVerdictFromSigma(sigma_json: string, region_id: string, value_json: any, prov_ids: Uint32Array | number[]): any;
 
 /**
  * Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
@@ -118,6 +139,16 @@ export function revolvePlan(steps: number, checkpoints: number): any;
  */
 export function scanOraclePrefix(prefix: string, manifest_json: any): any;
 
+/**
+ * Strip `[fork_ord, PARALLEL_BRANCH_MARKER, branch_idx]` segments from a canonical JSON ordinal path.
+ */
+export function stripBranchTrackSegments(path: string): string;
+
+/**
+ * Fuse a static prospective `WireframeProgram` with a retrospective `SigmaStore` snapshot.
+ */
+export function wireframeToFlowGraph(source: string, manifest_json: any, sigma_json: string): any;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -125,10 +156,14 @@ export interface InitOutput {
     readonly __wbg_wasmenginesession_free: (a: number, b: number) => void;
     readonly __wbg_wasmsemanticmodel_free: (a: number, b: number) => void;
     readonly baseRosterManifest: () => [number, number, number];
+    readonly buildSlice: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly collapseMdl: (a: any, b: number) => [number, number, number];
     readonly decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
     readonly encodeSchemeIdent: (a: number, b: number) => [number, number];
+    readonly groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
+    readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
     readonly wasmenginesession_dispose: (a: number) => void;
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
     readonly wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];
@@ -137,6 +172,7 @@ export interface InitOutput {
     readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
     readonly wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
+    readonly wasmenginesession_startExecInFrame: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_emit_virtual_ts: (a: number) => [number, number, number];
@@ -146,6 +182,7 @@ export interface InitOutput {
     readonly wasmsemanticmodel_validate_program: (a: number) => [number, number, number];
     readonly wasmsemanticmodel_view_stats: (a: number) => [number, number, number];
     readonly wasmsemanticmodel_wireframe_program: (a: number) => [number, number, number];
+    readonly wireframeToFlowGraph: (a: number, b: number, c: any, d: number, e: number) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

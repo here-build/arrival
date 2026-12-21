@@ -36,6 +36,7 @@ export {
   RustExecSession,
   decodeValueFromWasm,
   encodeValueForWasm,
+  type CrossingLifecycleEventLite,
   type DegradedExtensionInfo,
   type DoorCategoryWire,
   type DoorSpecWire,
@@ -47,6 +48,26 @@ export {
   type ReplayOutcome,
   type RustExecSessionOptions,
 } from "./session.js";
+
+export {
+  buildSliceWasm,
+  collapseMdlWasm,
+  groundingVerdictFromSigmaWasm,
+  stripBranchTrackSegmentsWasm,
+  wireframeToFlowGraphWasm,
+  type WasmCandidateBox,
+  type WasmCollapseDecision,
+  type WasmCollapseResult,
+  type WasmFlowBoxType,
+  type WasmFlowEdgeKind,
+  type WasmFlowGraph,
+  type WasmFlowGraphEdge,
+  type WasmFlowGraphNode,
+  type WasmFlowNodeKind,
+  type WasmFlowNodeStatus,
+  type WasmGroundingVerdict,
+  type WasmSlice,
+} from "./provenance-bridge.js";
 
 export {
   isEngineRpcRequest,

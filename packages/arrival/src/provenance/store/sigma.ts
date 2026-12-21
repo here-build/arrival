@@ -15,7 +15,7 @@ import {
   registerEmissionHandledCallback,
   type ClosureSite,
   type RecordCoordinate,
-} from "../../eval/provenance-hooks.js";
+} from "./coordinates.js";
 import { MemoryEffectLog, type EffectLog } from "../../run/effect-log.js";
 import type { RunCache, RunCacheEntry } from "../../run/run-cache.js";
 import type { RunEmission } from "../../run/RunContext.js";

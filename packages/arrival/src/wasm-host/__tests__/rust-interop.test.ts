@@ -6,7 +6,15 @@ import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
 import { connectArrivalWorker } from "../client.js";
 import { HostSlab } from "../host-slab.js";
 import type { MessagePortLike, SharedWorkerScopeLike } from "../rpc-protocol.js";
-import { RustExecSession } from "../session.js";
+import {
+  RustExecSession,
+  buildSliceWasm,
+  collapseMdlWasm,
+  getArrivalWasmSync,
+  stripBranchTrackSegmentsWasm,
+  wireframeToFlowGraphWasm,
+  type CrossingLifecycleEventLite,
+} from "../index.js";
 import { attachArrivalSharedWorker, attachArrivalWorker } from "../worker.js";
 
 /**
@@ -1250,6 +1258,153 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         3,
         10,
       );
+    });
+  });
+
+  describe("Phase A — execInFrame, onCrossing, and provenance Wasm analysis APIs", () => {
+    it("supports execInFrame standalone and re-entrantly inside a suspended host call", async () => {
+      let sessionRef: RustExecSession | undefined;
+      const loaderCap = EnvCapability.define("interop/mod-loader", {
+        symbols: (symbol, z) => ({
+          "require-mod": symbol.rosetta`require-mod`(
+            { input: [z.string], output: [z.boolean] },
+            async (modName: string) => {
+              if (modName === "lib.scm") {
+                await sessionRef!.execInFrame("(define helper (lambda (x) (+ x 10)))");
+                return true;
+              }
+              throw new Error(`unknown module: ${modName}`);
+            },
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [loaderCap] });
+      sessionRef = session;
+      try {
+        // Standalone spill of macro + define.
+        await session.execInFrame("(define-syntax-rule (bump x) (+ x 1)) (define (base x) (* x 2))");
+        expect(await session.exec("(bump (base 5))")).toEqual([11]);
+
+        // Re-entrant spill during suspended require-mod yield.
+        expect(await session.exec('(begin (require-mod "lib.scm") (helper 5))')).toEqual([15]);
+        // Spilled binding persists into subsequent turns.
+        expect(await session.exec("(helper 20)")).toEqual([30]);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("emits onCrossing start -> resolve and start -> reject lifecycle events", async () => {
+      const events: CrossingLifecycleEventLite[] = [];
+      const cap = EnvCapability.define("interop/crossing-obs", {
+        symbols: (symbol, z) => ({
+          "ok-op": symbol.rosetta`ok-op`({ input: [z.number], output: [z.number] }, async (n: number) => {
+            await Promise.resolve();
+            return n + 1;
+          }),
+          "fail-op": symbol.rosetta`fail-op`({ input: [], output: [z.number] }, async () => {
+            await Promise.resolve();
+            throw new Error("crossing failed");
+          }),
+        }),
+      });
+
+      const session = await RustExecSession.create({
+        capabilities: [cap],
+        onCrossing: (ev) => events.push(ev),
+      });
+      try {
+        expect(await session.exec("(ok-op 41)")).toEqual([42]);
+        expect(await session.exec("(guard (e (else 'caught)) (fail-op))")).toEqual(["caught"]);
+
+        expect(events).toHaveLength(4);
+        expect(events[0]).toMatchObject({ kind: "start", op: "ok-op", capName: "interop/crossing-obs" });
+        expect(events[1]).toMatchObject({ kind: "resolve", op: "ok-op", capName: "interop/crossing-obs" });
+        expect(typeof events[1]!.durationMs).toBe("number");
+        expect(events[2]).toMatchObject({ kind: "start", op: "fail-op", capName: "interop/crossing-obs" });
+        expect(events[3]).toMatchObject({ kind: "reject", op: "fail-op", capName: "interop/crossing-obs" });
+        expect(typeof events[3]!.durationMs).toBe("number");
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("exposes buildSliceWasm, stripBranchTrackSegmentsWasm, collapseMdlWasm, and wireframeToFlowGraphWasm", async () => {
+      const cap = EnvCapability.define("interop/wf-cap", {
+        symbols: (symbol, z) => ({
+          "fetch-item": symbol.rosetta`fetch-item`({ input: [z.string], output: [z.number] }, () => 7),
+        }),
+      });
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const slice = buildSliceWasm(`
+          (define unused 999)
+          (define (inc x) (+ x 1))
+          (define (double x) (* (inc x) 2))
+          (double 4)
+        `);
+        expect(slice.keptDefines).toContain("inc");
+        expect(slice.keptDefines).toContain("double");
+        expect(slice.keptDefines).not.toContain("unused");
+        expect(slice.source).toContain("(double 4)");
+
+        expect(stripBranchTrackSegmentsWasm("[0,2,-1,1,3]")).toBe("[0,3]");
+        expect(stripBranchTrackSegmentsWasm([0, 2, -1, 1, 3])).toEqual([0, 3]);
+
+        const collapsed = collapseMdlWasm(
+          [
+            {
+              id: "loop-1",
+              boxType: "loop",
+              n: 10,
+              localBits: 16,
+              boundaryPorts: 1,
+              distinctShapes: 1,
+            },
+          ],
+          1.0,
+        );
+        expect(collapsed.totalBits).toBeLessThanOrEqual(collapsed.rawBits);
+        expect(collapsed.decisions["loop-1"]).toBe("collapsed");
+
+        expect(await session.exec('(fetch-item "k")', { regionId: "reg-wf" })).toEqual([7]);
+        const sigmaJson = session.exportSigmaJson();
+        const baseManifest = getArrivalWasmSync()!.baseRosterManifest() as {
+          id: string;
+          symbols: Record<string, unknown>;
+          keywords: string[];
+          hasImpureResolver: boolean;
+        };
+        const manifest = {
+          ...baseManifest,
+          symbols: {
+            ...baseManifest.symbols,
+            "fetch-item": {
+              name: "fetch-item",
+              callable: true,
+              isAsync: true,
+              hasEmitRule: false,
+              narrows: false,
+              cacheClass: "request",
+              refPolicy: "shim",
+              provenance: {
+                effectful: false,
+                outputOrigin: "all-source",
+                sink: false,
+              },
+            },
+          },
+        };
+        const fg = wireframeToFlowGraphWasm('(fetch-item "k")', manifest, sigmaJson);
+        expect(fg.nodes.length).toBeGreaterThan(0);
+        const fetchNode = fg.nodes.find((n) => n.op === "fetch-item");
+        expect(fetchNode).toBeDefined();
+        expect(fetchNode!.mintCount).toBe(1);
+        expect(fetchNode!.status).toBe("executed");
+      } finally {
+        session.dispose();
+      }
     });
   });
 });

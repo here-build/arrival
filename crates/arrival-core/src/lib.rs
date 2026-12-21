@@ -18,7 +18,7 @@ pub use arena::{
     SessionSlab, SymbolInterner, ValueArena, WireScratchArena,
 };
 pub use error::ArrivalError;
-pub use expander::{ExpandedProgram, expand_program};
+pub use expander::{ExpandedProgram, MacroEnv, expand_program, expand_program_with_env};
 pub use extension::{
     AlgebraicHooks, BASE_EXT_TAG, BaseType, BinaryPropagationHook, EncodedExtension, ExtEntry,
     ExtPayload, ExtTag, ExtensionRegistry, HostHandle, PropagationPolicy, SigmaCodec,

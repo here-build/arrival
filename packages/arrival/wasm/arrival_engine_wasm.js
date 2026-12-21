@@ -151,6 +151,23 @@ export class WasmEngineSession {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Parse and expand `source` using the session's active `macros` / `arena`, then evaluate
+     * directly inside the session's active turn frame (standalone or re-entrant inside a
+     * suspended `yieldHostCall`) so top-level `define`s and macros spill into the caller.
+     * @param {string} source
+     * @param {any} opts_json
+     * @returns {any}
+     */
+    startExecInFrame(source, opts_json) {
+        const ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmenginesession_startExecInFrame(this.__wbg_ptr, ptr0, len0, opts_json);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Parse, expand with `base_macro_prelude()`, start the stackless trampoline, and
      * step until the first `StepOutcome` (`done` | `yieldHostCall` | `yieldHostProcCall` | `yieldReadField` | `error`).
      * @param {string} source
@@ -299,6 +316,45 @@ export function baseRosterManifest() {
 }
 
 /**
+ * Build a minimal closed runnable Scheme slice for `output_expr` (or the last non-define form).
+ * @param {string} source
+ * @param {string | null} [output_expr]
+ * @returns {any}
+ */
+export function buildSlice(source, output_expr) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = isLikeNone(output_expr) ? 0 : passStringToWasm0(output_expr, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.buildSlice(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Compute optimal top-down SLP/MDL collapse decisions over a laminar candidate box forest.
+ * @param {any} forest_json
+ * @param {number} lambda
+ * @returns {any}
+ */
+export function collapseMdl(forest_json, lambda) {
+    const ret = wasm.collapseMdl(forest_json, lambda);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Losslessly decode an encoded JS/TS identifier back into its Scheme identifier.
  * @param {string} ident
  * @returns {string}
@@ -345,6 +401,36 @@ export function encodeSchemeIdent(name) {
 }
 
 /**
+ * Check every leaf of `value_json` against recorded mints in `sigma_json` for `region_id`.
+ * @param {string} sigma_json
+ * @param {string} region_id
+ * @param {any} value_json
+ * @param {Uint32Array | number[]} prov_ids
+ * @returns {any}
+ */
+export function groundingVerdictFromSigma(sigma_json, region_id, value_json, prov_ids) {
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passStringToWasm0(sigma_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(region_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passArray32ToWasm0(prov_ids, wasm.__wbindgen_malloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 4, 4); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.groundingVerdictFromSigma(ptr0, len0, ptr1, len1, value_json, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
  * @param {number} steps
  * @param {number} checkpoints
@@ -368,6 +454,52 @@ export function scanOraclePrefix(prefix, manifest_json) {
     const ptr0 = passStringToWasm0(prefix, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.scanOraclePrefix(ptr0, len0, manifest_json);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Strip `[fork_ord, PARALLEL_BRANCH_MARKER, branch_idx]` segments from a canonical JSON ordinal path.
+ * @param {string} path
+ * @returns {string}
+ */
+export function stripBranchTrackSegments(path) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.stripBranchTrackSegments(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Fuse a static prospective `WireframeProgram` with a retrospective `SigmaStore` snapshot.
+ * @param {string} source
+ * @param {any} manifest_json
+ * @param {string} sigma_json
+ * @returns {any}
+ */
+export function wireframeToFlowGraph(source, manifest_json, sigma_json) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(sigma_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.wireframeToFlowGraph(ptr0, len0, manifest_json, ptr1, len1);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -706,6 +838,14 @@ function getStringFromWasm0(ptr, len) {
     return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 
+let cachedUint32ArrayMemory0 = null;
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
+}
+
 let cachedUint8ArrayMemory0 = null;
 function getUint8ArrayMemory0() {
     if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
@@ -725,6 +865,13 @@ function handleError(f, args) {
 
 function isLikeNone(x) {
     return x === undefined || x === null;
+}
+
+function passArray32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getUint32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 function passStringToWasm0(arg, malloc, realloc) {
@@ -805,6 +952,7 @@ function __wbg_finalize_init(instance, module) {
     wasm = instance.exports;
     wasmModule = module;
     cachedDataViewMemory0 = null;
+    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
     return wasm;

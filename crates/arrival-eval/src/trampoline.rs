@@ -1014,6 +1014,20 @@ impl Evaluator {
         !self.turn_defines.is_empty()
     }
 
+    /// Take the set of top-level symbols defined during the current turn/in-frame evaluation.
+    pub fn take_turn_defines(&mut self) -> HashSet<SymbolId> {
+        std::mem::take(&mut self.turn_defines)
+    }
+
+    /// Adopt the active turn frame and spilled top-level defines from a completed nested
+    /// `exec_in_frame` evaluation so subsequent forms and `finish_turn` observe them.
+    pub fn adopt_spilled_turn_frame(&mut self, frame: FrameId, defines: HashSet<SymbolId>) {
+        if !defines.is_empty() {
+            self.turn_frame = frame;
+            self.turn_defines.extend(defines);
+        }
+    }
+
     pub fn into_arena(self) -> ValueArena {
         self.arena
     }

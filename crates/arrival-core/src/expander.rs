@@ -56,15 +56,16 @@ enum MatchVal {
 
 type Bindings = HashMap<SymbolId, MatchVal>;
 
-#[derive(Debug, Clone)]
-struct MacroEnv {
+/// Persistent macro definition environment threaded across incremental expansion calls.
+#[derive(Debug, Clone, Default)]
+pub struct MacroEnv {
     macros: HashMap<SymbolId, SyntaxRulesTransformer>,
     shadows: HashSet<SymbolId>,
     renames: HashMap<SymbolId, SymbolId>,
 }
 
 impl MacroEnv {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             macros: HashMap::new(),
             shadows: HashSet::new(),
@@ -166,6 +167,17 @@ pub fn expand_program(
     forms: &[ValueId],
     arena: &mut ValueArena,
 ) -> Result<ExpandedProgram, ArrivalError> {
+    let mut env = MacroEnv::new();
+    expand_program_with_env(forms, arena, &mut env)
+}
+
+/// Expand top-level forms against an existing [`MacroEnv`], recording any new
+/// top-level `define-syntax` / `define-syntax-rule` definitions into `env`.
+pub fn expand_program_with_env(
+    forms: &[ValueId],
+    arena: &mut ValueArena,
+    env: &mut MacroEnv,
+) -> Result<ExpandedProgram, ArrivalError> {
     let mut exp = Expander {
         s_define_syntax: arena.intern_symbol("define-syntax"),
         s_define_syntax_rule: arena.intern_symbol("define-syntax-rule"),
@@ -200,10 +212,9 @@ pub fn expand_program(
         site_ids: HashMap::new(),
     };
 
-    let mut env = MacroEnv::new();
     let mut out = Vec::with_capacity(forms.len());
     for &form in forms {
-        let expanded = exp.expand_top_form(form, &mut env, 0)?;
+        let expanded = exp.expand_top_form(form, env, 0)?;
         if let Some(id) = expanded {
             out.push(id);
         }

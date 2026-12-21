@@ -123,6 +123,14 @@ export interface RemoteCapabilitySpec {
   readonly hostFns: readonly RemoteHostFnDescriptor[];
 }
 
+export interface CrossingLifecycleEventLite {
+  readonly kind: "start" | "resolve" | "reject";
+  readonly op: string;
+  readonly capName: string;
+  readonly hostFnId: number;
+  readonly durationMs?: number;
+}
+
 export interface ExecOptions {
   readonly stepBudget?: number;
   readonly maxSteps?: number;
@@ -134,6 +142,7 @@ export interface ExecOptions {
   readonly recordSigma?: boolean;
   readonly templateHash?: string;
   readonly regionEpoch?: string;
+  readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
 }
 
 export interface DegradedExtensionInfo {
@@ -165,6 +174,7 @@ export interface RustExecSessionOptions {
   readonly invokeRemoteHostFn?: (capName: string, fnName: string, args: unknown[]) => Promise<unknown>;
   readonly invokeRemoteHostProc?: (realmId: number, handleId: number, args: unknown[]) => Promise<unknown>;
   readonly readRemoteField?: (realmId: number, handleId: number, key: string) => Promise<unknown>;
+  readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
 }
 
 interface CompiledHostFn {
@@ -1586,6 +1596,7 @@ export class RustExecSession {
   private readonly extensionsByName = new Map<string, DefinedValueExtension<any, any, any>>();
   private readonly invokeRemoteHostProc?: RustExecSessionOptions["invokeRemoteHostProc"];
   private readonly readRemoteField?: RustExecSessionOptions["readRemoteField"];
+  private readonly onCrossing?: RustExecSessionOptions["onCrossing"];
   private readonly runCtx: RunContext;
   private readonly ownRunCtx: boolean;
   private readonly capabilityResources = new Map<EnvCapability, unknown>();
@@ -1608,6 +1619,7 @@ export class RustExecSession {
     };
     this.invokeRemoteHostProc = options.invokeRemoteHostProc;
     this.readRemoteField = options.readRemoteField;
+    this.onCrossing = options.onCrossing;
     this.ownRunCtx = options.runCtx === undefined;
     this.runCtx = options.runCtx ?? new RunContext({ strict: false });
 
@@ -1677,9 +1689,15 @@ export class RustExecSession {
     }
   }
 
-  private async driveOutcome(initialOutcome: StepOutcome, sourceCode?: string): Promise<unknown[]> {
+  private async driveOutcome(
+    initialOutcome: StepOutcome,
+    sourceCode?: string,
+    onCrossingOpt?: (event: CrossingLifecycleEventLite) => void,
+  ): Promise<unknown[]> {
     let outcome = initialOutcome;
     let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
+    const onCrossing = onCrossingOpt ?? this.onCrossing;
+    const hasObserver = onCrossing !== undefined;
 
     while (
       outcome.kind === "yieldHostCall" ||
@@ -1695,6 +1713,16 @@ export class RustExecSession {
           ) as StepOutcome;
           continue;
         }
+        const t0 = hasObserver ? performance.now() : 0;
+        if (hasObserver) {
+          onCrossing({
+            kind: "start",
+            op: fnEntry.name,
+            capName: fnEntry.capName,
+            hostFnId: fnEntry.hostFnId,
+          });
+        }
+        let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
         try {
           const decodedArgs = fnEntry.isRemote
             ? outcome.args
@@ -1702,15 +1730,34 @@ export class RustExecSession {
                 decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
               );
           const rawResult = await fnEntry.invoke(decodedArgs);
-          const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
-          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
+          encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
         } catch (error) {
+          if (hasObserver) {
+            onCrossing({
+              kind: "reject",
+              op: fnEntry.name,
+              capName: fnEntry.capName,
+              hostFnId: fnEntry.hostFnId,
+              durationMs: performance.now() - t0,
+            });
+          }
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
           if (errCode === "E-HOST-ERROR") {
             lastHostError = { error, message };
           }
           outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
+          continue;
         }
+        if (hasObserver) {
+          onCrossing({
+            kind: "resolve",
+            op: fnEntry.name,
+            capName: fnEntry.capName,
+            hostFnId: fnEntry.hostFnId,
+            durationMs: performance.now() - t0,
+          });
+        }
+        outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
       } else if (outcome.kind === "yieldHostProcCall") {
         const { realmId, handleId, args } = outcome;
         try {
@@ -1782,12 +1829,28 @@ export class RustExecSession {
 
   private async runTrampoline(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
     this.assertAlive();
+    const { onCrossing, ...rest } = opts;
     const wireOpts: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(opts)) {
+    for (const [k, v] of Object.entries(rest)) {
       if (v !== undefined) wireOpts[k] = v;
     }
     const outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
-    return this.driveOutcome(outcome, code);
+    return this.driveOutcome(outcome, code, onCrossing);
+  }
+
+  /** Evaluate Scheme source directly inside the session's active turn frame (standalone or re-entrant inside a suspended host call) so top-level defines and macros spill into the caller. */
+  async execInFrame(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
+    this.assertAlive();
+    const { onCrossing, ...rest } = opts;
+    const wireOpts: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rest)) {
+      if (v !== undefined) wireOpts[k] = v;
+    }
+    const outcome = this.wasmSession.startExecInFrame(code, wireOpts) as StepOutcome;
+    const rawValues = await this.driveOutcome(outcome, code, onCrossing);
+    return rawValues.map((v) =>
+      decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
+    );
   }
 
   /** Invoke an exported Scheme callable returning raw wire output (for Worker RPC). */

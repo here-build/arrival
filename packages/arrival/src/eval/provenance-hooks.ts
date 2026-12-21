@@ -32,12 +32,16 @@ import {
   trackEmission,
 } from "../provenance/store/emit.js";
 import {
+  getEmissionHandledCallback,
+  registerEmissionHandledCallback,
+  type ClosureSite,
+  type RecordCoordinate,
+} from "../provenance/store/coordinates.js";
+import {
   appendOrdinal,
   PARALLEL_BRANCH_MARKER,
   type OrdinalPath,
   type RecordId,
-  type RegionEpoch,
-  type TemplateHash,
 } from "../provenance/store/ids.js";
 import { AValue } from "../values/primitives/AValue.js";
 import { _linkRosettaExitHook } from "../values/primitives/ARosettaProcedure.js";
@@ -47,22 +51,7 @@ import { isCrossingRaise, raiseMessage } from "../membrane/crossing-raise.js";
 import type { RunContext, RunEmission } from "../run/RunContext.js";
 import type { SchemeValue } from "../values/types.js";
 
-/** One port's static address — everything an emission needs BESIDES which
- *  store/region to write to (the rest of `RunEmission`). */
-export interface RecordCoordinate {
-  readonly templateHash: TemplateHash;
-  readonly ordinalPath: OrdinalPath;
-  readonly regionEpoch: RegionEpoch;
-}
-
-/** A closure node's static address, derived by the recording host from the wireframe over the SAME
- *  parsed forms the run evaluates (`WireframeProgram.closureSites`, keyed by the lambda's BODY
- *  list — the pair a `lambda` literal and a `(define (f …) …)` shorthand share with their wireframe form): `templateHash` = content hash of the closure's private template (shared by every
- *  site of an identical lambda), `rootOrdinal` = the closure node's index in its enclosing graph. */
-export interface ClosureSite {
-  readonly templateHash: TemplateHash;
-  readonly rootOrdinal: number;
-}
+export { registerEmissionHandledCallback, type ClosureSite, type RecordCoordinate };
 
 /**
  * One closure CALL's emission window — a TRACK (docs/PROVENANCE.md §3): ports inside the call emit
@@ -318,7 +307,6 @@ export interface RosettaExitMeta {
 }
 
 const crossingRaiseRecords = new WeakMap<object, { readonly recordId: RecordId }>();
-const emissionHandledCallbacks = new WeakMap<RunEmission, (id: RecordId) => void>();
 
 /** Associate a thrown crossing-raise error object (and its unwrapped cause, if any) with its emitted `RecordId`. */
 export function bindCrossingRaiseRecord(error: unknown, recordId: RecordId): void {
@@ -330,16 +318,11 @@ export function bindCrossingRaiseRecord(error: unknown, recordId: RecordId): voi
   }
 }
 
-/** Register a per-emission callback invoked when a raised crossing is caught and handled cleanly. */
-export function registerEmissionHandledCallback(emission: RunEmission, fn: (id: RecordId) => void): void {
-  emissionHandledCallbacks.set(emission, fn);
-}
-
 /** Notify the active emission that `error` (from a raised crossing) was caught and recovered from. */
 export function markCrossingRaiseHandled(runCtx: RunContext, error: unknown): void {
   const emission = runCtx.emission;
   if (emission === undefined || runCtx.silent) return;
-  const cb = emissionHandledCallbacks.get(emission);
+  const cb = getEmissionHandledCallback(emission);
   if (cb === undefined || error === null || typeof error !== "object") return;
   let bound = crossingRaiseRecords.get(error);
   if (bound === undefined && error instanceof ArrivalError) {

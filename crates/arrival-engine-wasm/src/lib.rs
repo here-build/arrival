@@ -15,9 +15,10 @@
 
 use arrival_core::{
     AExact, AInexact, AlgebraicHooks, ArrivalError, BaseType, EncodedExtension, ExtEntry,
-    ExtPayload, ExtTag, ExtensionRegistry, HostHandle, MAX_SAFE_INT, MIN_SAFE_INT, OriginId,
-    ReadOptions, SessionSlab, SigmaCodec, ValueArena, ValueExtension, ValueFlags, ValueId,
-    ValuePayload, expand_program, read_program, read_program_with_options,
+    ExtPayload, ExtTag, ExtensionRegistry, HostHandle, MAX_SAFE_INT, MIN_SAFE_INT, MacroEnv,
+    OriginId, ProvTable, ReadOptions, SessionSlab, SigmaCodec, ValueArena, ValueExtension,
+    ValueFlags, ValueId, ValuePayload, expand_program, expand_program_with_env, read_program,
+    read_program_with_options,
 };
 use arrival_eval::{
     CapabilityNode, CompiledResolutionChain, EnvStore, Evaluator, HostCapabilitySpec, HostFnSpec,
@@ -28,9 +29,10 @@ use arrival_mercury::{
     encode_scheme_ident,
 };
 use arrival_provenance::{
-    EvidenceTier, MintRecord, OrdinalPath, PlaybackSession, ProvenanceRecord, RecordId,
-    RegionEpoch, RegionId, SigmaStore, TemplateHash, hash_host_args, replay_with_playback,
-    revolve_plan,
+    CandidateBox, EvidenceTier, MintRecord, OrdinalPath, PlaybackSession, ProvenanceRecord,
+    RecordId, RegionEpoch, RegionId, SigmaStore, TemplateHash, build_slice, collapse_mdl,
+    grounding_verdict_from_sigma, hash_host_args, replay_with_playback, revolve_plan,
+    strip_branch_track_segments, wireframe_to_flow_graph,
 };
 use arrival_semantic_model::{
     CapabilityManifest, DoorCategory, DoorMeta, NodeId, SchemeSemanticModel,
@@ -1260,15 +1262,24 @@ fn build_extension_registry(
     Ok(reg)
 }
 
-fn build_source_with_prelude(source: &str, has_overridable: bool) -> String {
-    let mut full = base_macro_prelude();
-    if has_overridable {
-        full.push('\n');
-        full.push_str(OVERRIDABLE_MACRO_PRELUDE);
+fn ensure_macros_seeded(
+    macros: &mut MacroEnv,
+    macros_seeded: &mut bool,
+    has_overridable: bool,
+    arena: &mut ValueArena,
+) -> Result<(), ArrivalError> {
+    if *macros_seeded {
+        return Ok(());
     }
-    full.push('\n');
-    full.push_str(source);
-    full
+    let mut prelude = base_macro_prelude();
+    if has_overridable {
+        prelude.push('\n');
+        prelude.push_str(OVERRIDABLE_MACRO_PRELUDE);
+    }
+    let prelude_forms = read_program(&prelude, arena)?;
+    expand_program_with_env(&prelude_forms, arena, macros)?;
+    *macros_seeded = true;
+    Ok(())
 }
 
 /// Pre-initialized `BASE_ROSTER` snapshot cached per thread so fresh sessions clone in
@@ -1404,6 +1415,7 @@ struct ActiveEval {
     boxed_results: bool,
     recording: Option<RecordingCursor>,
     is_turn: bool,
+    spill_into_parent: bool,
 }
 
 struct EngineSessionCore {
@@ -1412,6 +1424,8 @@ struct EngineSessionCore {
     extensions: Arc<ExtensionRegistry>,
     chain: Arc<CompiledResolutionChain>,
     scope: SessionScope,
+    macros: MacroEnv,
+    macros_seeded: bool,
     eval_stack: Vec<ActiveEval>,
     sigma: SigmaStore,
     has_overridable: bool,
@@ -1435,6 +1449,8 @@ impl EngineSessionCore {
             extensions,
             chain,
             scope,
+            macros: MacroEnv::new(),
+            macros_seeded: false,
             eval_stack: Vec::new(),
             sigma: SigmaStore::new(),
             has_overridable,
@@ -1478,7 +1494,34 @@ impl EngineSessionCore {
         source: &str,
         opts: ExecOptionsJson,
     ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.start_exec_impl(source, opts, false)
+    }
+
+    fn start_exec_in_frame(
+        &mut self,
+        source: &str,
+        opts: ExecOptionsJson,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.start_exec_impl(source, opts, true)
+    }
+
+    fn start_exec_impl(
+        &mut self,
+        source: &str,
+        opts: ExecOptionsJson,
+        in_frame: bool,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
+
+        let parent_turn_idx = if in_frame {
+            self.eval_stack
+                .iter()
+                .rposition(|a| a.is_turn || a.spill_into_parent)
+        } else {
+            None
+        };
+        let parent_turn_frame =
+            parent_turn_idx.map(|idx| self.eval_stack[idx].evaluator.current_turn_frame());
 
         let (arena, envs) = self.take_live_state();
         let mut eval = Evaluator::with_state(
@@ -1494,45 +1537,49 @@ impl EngineSessionCore {
             eval.set_step_budget(Some(budget));
         }
 
-        let full_source = build_source_with_prelude(source, self.has_overridable);
-        let prelude_len = full_source.len().saturating_sub(source.len()) as u32;
-        let rebase_err = |err: &ArrivalError| -> WasmErrorJson {
-            let mut j = WasmErrorJson::from_arrival(err);
-            if let Some([s, e]) = j.span
-                && s >= prelude_len
-            {
-                j.span = Some([s - prelude_len, e.saturating_sub(prelude_len)]);
-            }
-            j
-        };
+        if let Err(err) = ensure_macros_seeded(
+            &mut self.macros,
+            &mut self.macros_seeded,
+            self.has_overridable,
+            eval.arena_mut(),
+        ) {
+            let (a, e) = eval.into_arena_and_envs();
+            self.restore_live_state(a, e);
+            return Err(err);
+        }
+
         let read_opts = ReadOptions {
             strict: opts.strict,
             ..Default::default()
         };
-        let raw_forms = match read_program_with_options(&full_source, eval.arena_mut(), &read_opts) {
+        let raw_forms = match read_program_with_options(source, eval.arena_mut(), &read_opts) {
             Ok(f) => f,
             Err(err) => {
                 let (a, e) = eval.into_arena_and_envs();
                 self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
-                    error: rebase_err(&err),
+                    error: WasmErrorJson::from_arrival(&err),
                 });
             }
         };
-        let expanded = match expand_program(&raw_forms, eval.arena_mut()) {
+        let mut turn_macros = self.macros.clone();
+        let expanded = match expand_program_with_env(&raw_forms, eval.arena_mut(), &mut turn_macros)
+        {
             Ok(ex) => ex,
             Err(err) => {
                 let (a, e) = eval.into_arena_and_envs();
                 self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
-                    error: rebase_err(&err),
+                    error: WasmErrorJson::from_arrival(&err),
                 });
             }
         };
 
-        let should_record = opts
-            .record_sigma
-            .unwrap_or(opts.region_id.is_some());
+        if in_frame {
+            self.macros = turn_macros;
+        }
+
+        let should_record = opts.record_sigma.unwrap_or(opts.region_id.is_some());
         let recording = if should_record {
             opts.region_id
                 .map(|rid| RecordingCursor::new(rid, opts.template_hash, opts.region_epoch))
@@ -1540,14 +1587,21 @@ impl EngineSessionCore {
             None
         };
 
-        eval.start_turn(&self.scope, &expanded.forms);
+        let (is_turn, spill_into_parent) = if let Some(target_frame) = parent_turn_frame {
+            eval.eval_forms_in_frame(&expanded.forms, target_frame);
+            (false, true)
+        } else {
+            eval.start_turn(&self.scope, &expanded.forms);
+            (true, false)
+        };
         self.eval_stack.push(ActiveEval {
             evaluator: eval,
             max_steps: opts.max_steps,
             per_form: opts.per_form_results,
             boxed_results: opts.boxed_results,
             recording,
-            is_turn: true,
+            is_turn,
+            spill_into_parent,
         });
         self.drive_active()
     }
@@ -1613,6 +1667,7 @@ impl EngineSessionCore {
             boxed_results: opts.boxed_results,
             recording: None,
             is_turn: false,
+            spill_into_parent: false,
         });
         self.drive_active()
     }
@@ -1767,7 +1822,20 @@ impl EngineSessionCore {
                         }
                     })
                     .collect();
-                if active.is_turn {
+                if active.spill_into_parent {
+                    let spilled_frame = active.evaluator.current_turn_frame();
+                    let spilled_defines = active.evaluator.take_turn_defines();
+                    if let Some(parent_turn) = self
+                        .eval_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|a| a.is_turn || a.spill_into_parent)
+                    {
+                        parent_turn
+                            .evaluator
+                            .adopt_spilled_turn_frame(spilled_frame, spilled_defines);
+                    }
+                } else if active.is_turn {
                     active.evaluator.finish_turn(&mut self.scope);
                 }
                 let (a, e) = active.evaluator.into_arena_and_envs();
@@ -1880,8 +1948,14 @@ impl EngineSessionCore {
             false,
         );
 
-        let full_source = build_source_with_prelude(source, self.has_overridable);
-        let raw_forms = read_program(&full_source, eval.arena_mut())?;
+        let mut prelude = base_macro_prelude();
+        if self.has_overridable {
+            prelude.push('\n');
+            prelude.push_str(OVERRIDABLE_MACRO_PRELUDE);
+        }
+        prelude.push('\n');
+        prelude.push_str(source);
+        let raw_forms = read_program(&prelude, eval.arena_mut())?;
         let expanded = expand_program(&raw_forms, eval.arena_mut())?;
         eval.start_turn(&replay_scope, &expanded.forms);
 
@@ -1967,6 +2041,23 @@ impl WasmEngineSession {
         let outcome = self
             .inner
             .start_exec(source, opts)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Parse and expand `source` using the session's active `macros` / `arena`, then evaluate
+    /// directly inside the session's active turn frame (standalone or re-entrant inside a
+    /// suspended `yieldHostCall`) so top-level `define`s and macros spill into the caller.
+    #[wasm_bindgen(js_name = "startExecInFrame")]
+    pub fn start_exec_in_frame(
+        &mut self,
+        source: &str,
+        opts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let opts: ExecOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
+        let outcome = self
+            .inner
+            .start_exec_in_frame(source, opts)
             .map_err(|e| arrival_err_to_js(&e))?;
         to_js(&outcome)
     }
@@ -2166,6 +2257,71 @@ pub fn wasm_encode_scheme_ident(name: &str) -> String {
 #[wasm_bindgen(js_name = "decodeSchemeIdent")]
 pub fn wasm_decode_scheme_ident(ident: &str) -> Result<String, JsValue> {
     decode_scheme_ident(ident).map_err(|e| err_js("E-IDENT-DECODE", e.to_string()))
+}
+
+/// Build a minimal closed runnable Scheme slice for `output_expr` (or the last non-define form).
+#[wasm_bindgen(js_name = "buildSlice")]
+pub fn wasm_build_slice(source: &str, output_expr: Option<String>) -> Result<JsValue, JsValue> {
+    let slice =
+        build_slice(source, output_expr.as_deref()).map_err(|e| err_js(&e.code, e.message))?;
+    to_js(&slice)
+}
+
+/// Fuse a static prospective `WireframeProgram` with a retrospective `SigmaStore` snapshot.
+#[wasm_bindgen(js_name = "wireframeToFlowGraph")]
+pub fn wasm_wireframe_to_flow_graph(
+    source: &str,
+    manifest_json: JsValue,
+    sigma_json: &str,
+) -> Result<JsValue, JsValue> {
+    let manifest: CapabilityManifest = match from_js_opt(manifest_json)? {
+        Some(m) => m,
+        None => base_roster_manifest(),
+    };
+    let sm = SchemeSemanticModel::new(source, manifest);
+    let wf = sm.wireframe_program();
+    let sigma = SigmaStore::from_json(sigma_json)
+        .map_err(|e| err_js("E-SIGMA-DESERIALIZE", e.to_string()))?;
+    to_js(&wireframe_to_flow_graph(&wf, &sigma))
+}
+
+/// Compute optimal top-down SLP/MDL collapse decisions over a laminar candidate box forest.
+#[wasm_bindgen(js_name = "collapseMdl")]
+pub fn wasm_collapse_mdl(forest_json: JsValue, lambda: f64) -> Result<JsValue, JsValue> {
+    let forest: Vec<CandidateBox> = from_js_opt(forest_json)?.unwrap_or_default();
+    to_js(&collapse_mdl(&forest, lambda))
+}
+
+/// Strip `[fork_ord, PARALLEL_BRANCH_MARKER, branch_idx]` segments from a canonical JSON ordinal path.
+#[wasm_bindgen(js_name = "stripBranchTrackSegments")]
+pub fn wasm_strip_branch_track_segments(path: &str) -> String {
+    let Ok(segments) = serde_json::from_str::<Vec<i32>>(path) else {
+        return path.to_string();
+    };
+    strip_branch_track_segments(&OrdinalPath(segments)).canonical_key()
+}
+
+/// Check every leaf of `value_json` against recorded mints in `sigma_json` for `region_id`.
+#[wasm_bindgen(js_name = "groundingVerdictFromSigma")]
+pub fn wasm_grounding_verdict_from_sigma(
+    sigma_json: &str,
+    region_id: &str,
+    value_json: JsValue,
+    prov_ids: Vec<u32>,
+) -> Result<JsValue, JsValue> {
+    let sigma = SigmaStore::from_json(sigma_json)
+        .map_err(|e| err_js("E-SIGMA-DESERIALIZE", e.to_string()))?;
+    let value: JsonValue = from_js_opt(value_json)?.unwrap_or(JsonValue::Null);
+    let mut table = ProvTable::new();
+    let prov_id = table.from_members(prov_ids);
+    let verdict = grounding_verdict_from_sigma(
+        &value,
+        prov_id,
+        &table,
+        &sigma,
+        &RegionId::new(region_id),
+    );
+    to_js(&verdict)
 }
 
 // ---------------------------------------------------------------------------
@@ -2967,5 +3123,146 @@ mod tests {
             )
             .expect("readmit call");
         assert!(matches!(applied, StepOutcomeJson::Done { values } if values == vec![json!(100)]));
+    }
+
+    #[test]
+    fn provenance_analysis_helpers_work() {
+        // build_slice
+        let src = r#"
+            (define unused 999)
+            (define (inc x) (+ x 1))
+            (define (double x) (* (inc x) 2))
+            (double 4)
+        "#;
+        let slice = build_slice(src, None).expect("build_slice");
+        assert!(slice.kept_defines.contains("inc"));
+        assert!(slice.kept_defines.contains("double"));
+        assert!(!slice.kept_defines.contains("unused"));
+        assert!(slice.source.contains("(double 4)"));
+
+        // collapse_mdl
+        let forest = vec![CandidateBox {
+            id: "loop-1".to_string(),
+            box_type: arrival_provenance::FlowBoxType::Loop,
+            n: 10.0,
+            local_bits: 16.0,
+            boundary_ports: 1,
+            distinct_shapes: 1,
+            force: None,
+            children: vec![],
+        }];
+        let collapsed = collapse_mdl(&forest, 1.0);
+        assert!(collapsed.total_bits <= collapsed.raw_bits);
+        assert_eq!(
+            collapsed.decisions.get("loop-1"),
+            Some(&arrival_provenance::CollapseDecision::Collapsed)
+        );
+
+        // strip_branch_track_segments
+        assert_eq!(
+            wasm_strip_branch_track_segments("[0,2,-1,1,3]"),
+            "[0,3]"
+        );
+        assert_eq!(wasm_strip_branch_track_segments("[0,1,2]"), "[0,1,2]");
+
+        // wireframe_to_flow_graph
+        let mut manifest = base_roster_manifest();
+        manifest.insert(SymbolContractManifest::source_fn("fetch-item", true));
+        let sm = SchemeSemanticModel::new("(fetch-item \"a\")", manifest);
+        let wf = sm.wireframe_program();
+        let mut sigma = SigmaStore::new();
+        sigma.append(
+            &RegionId::new("r1"),
+            ProvenanceRecord::Mint(MintRecord {
+                id: RecordId::new(
+                    TemplateHash::new("tpl"),
+                    OrdinalPath::from([0]),
+                    RegionEpoch::new("ep-1"),
+                ),
+                coordinate: OrdinalPath::from([0]),
+                op: "fetch-item".to_string(),
+                site_id: None,
+                args_hash: "h".to_string(),
+                payload: json!({ "ok": true }),
+                ext: None,
+                raised: false,
+                tier: EvidenceTier::Full,
+            }),
+        );
+        let fg = wireframe_to_flow_graph(&wf, &sigma);
+        assert!(!fg.nodes.is_empty());
+        assert!(
+            fg.nodes
+                .iter()
+                .any(|n| n.op.as_deref() == Some("fetch-item") && n.mint_count == 1)
+        );
+    }
+
+    #[test]
+    fn start_exec_in_frame_spills_defines_and_macros_standalone_and_reentrantly() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/loader".to_string(),
+            preludes: vec![],
+            host_fns: vec![HostFnSpecJson {
+                host_fn_id: 1,
+                name: "require-mod".to_string(),
+                min_arity: 1,
+                max_arity: Some(1),
+                is_rosetta: false,
+                out_of_time: false,
+                manifest: None,
+            }],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init");
+
+        // 1. Standalone spill: define helper + macro, visible in subsequent turn.
+        let standalone = session
+            .start_exec_in_frame(
+                "(define-syntax-rule (add-one x) (+ x 1)) (define (base-fn x) (+ x 10))",
+                ExecOptionsJson::default(),
+            )
+            .expect("standalone spill");
+        assert!(matches!(standalone, StepOutcomeJson::Done { .. }));
+
+        let check1 = session
+            .start_exec("(add-one (base-fn 5))", ExecOptionsJson::default())
+            .expect("check standalone");
+        assert!(matches!(check1, StepOutcomeJson::Done { values } if values == vec![json!(16)]));
+
+        // 2. Re-entrant spill during suspended YieldHostCall.
+        let outer = session
+            .start_exec(
+                "(begin (require-mod \"lib.scm\") (helper 5))",
+                ExecOptionsJson::default(),
+            )
+            .expect("outer start");
+        assert!(matches!(
+            outer,
+            StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }
+        ));
+        assert_eq!(session.eval_stack.len(), 1);
+
+        let spilled = session
+            .start_exec_in_frame(
+                "(define helper (lambda (x) (+ x 10)))",
+                ExecOptionsJson::default(),
+            )
+            .expect("reentrant spill");
+        assert!(matches!(spilled, StepOutcomeJson::Done { .. }));
+        assert_eq!(session.eval_stack.len(), 1);
+
+        let resumed = session
+            .resume_with_value(&json!(true), None, None)
+            .expect("resume outer");
+        assert_eq!(session.eval_stack.len(), 0);
+        assert!(matches!(resumed, StepOutcomeJson::Done { values } if values == vec![json!(15)]));
+
+        // Subsequent turn also sees `helper` because spilled define was adopted into outer's turn.
+        let after = session
+            .start_exec("(helper 20)", ExecOptionsJson::default())
+            .expect("after turn");
+        assert!(matches!(after, StepOutcomeJson::Done { values } if values == vec![json!(30)]));
     }
 }
