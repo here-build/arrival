@@ -1,7 +1,9 @@
 /**
  * γ = `hermeticApply(wire, ingress)`: apply the wire lambda to recorded ingress
  * in a hermetic env on a SILENT run (doors/discipline on, stream emission
- * off). Named composition, not new machinery:
+ * off). Routes through `RustExecSession.hermeticApplyWire` by default when
+ * Wasm is ready, `ARRIVAL_ENGINE !== "ts"`, and inputs are Wasm-compatible;
+ * otherwise runs through the TS `hermeticEnv` composition:
  *
  *   1. `hermeticEnv` — base packs + program prelude on fresh `RunContext`/`LexicalScope`;
  *   2. ingress bound in a per-wire child scope (ONLY `wire.params`, never polluting prelude);
@@ -19,6 +21,16 @@ import type { ParsedProgram } from "../eval/exec-phases.js";
 import type { EnvCapability } from "../common/capability.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import type { SchemeValue } from "../values/types.js";
+import { ABool } from "../values/primitives/ABool.js";
+import { AExact } from "../values/primitives/AExact.js";
+import { AInexact } from "../values/primitives/AInexact.js";
+import { nil } from "../values/primitives/ANil.js";
+import { AString } from "../values/primitives/AString.js";
+import { AValue, mergeProvenance } from "../values/primitives/AValue.js";
+import { AVector } from "../values/primitives/AVector.js";
+import { toJS } from "../membrane/rosetta.js";
+import { isArrivalWasmReady } from "../wasm-host/engine-loader.js";
+import type { RustExecSession } from "../wasm-host/session.js";
 import { hermeticEnv, type HermeticEnv, type IngressBindings } from "./hermetic-env.js";
 import type { LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 import { IngressBindingError } from "../errors.js";
@@ -36,6 +48,74 @@ export interface HermeticApplyOptions {
   readonly config?: object;
 }
 
+const WASM_INCOMPATIBLE = Symbol("wasm-incompatible");
+const LAMBDA_SOURCE_RE = /^\s*\(\s*lambda\b/;
+
+const hermeticSessionCache: { promise: Promise<RustExecSession> | null } = { promise: null };
+
+async function getHermeticRustSession(): Promise<RustExecSession> {
+  if (hermeticSessionCache.promise === null) {
+    hermeticSessionCache.promise = (async () => {
+      const { RustExecSession: Session } = await import("../wasm-host/session.js");
+      return Session.create();
+    })().catch((err) => {
+      hermeticSessionCache.promise = null;
+      throw err;
+    });
+  }
+  return hermeticSessionCache.promise;
+}
+
+function encodeHermeticIngressValue(value: unknown, provAcc: Set<number>): unknown {
+  if (value instanceof AValue && value.provenance.size > 0) {
+    for (const id of value.provenance) provAcc.add(id);
+  }
+  if (value === nil || value === null) return null;
+  if (value instanceof AExact) {
+    return value.denom === 1 && Number.isSafeInteger(value.num) ? value.num : WASM_INCOMPATIBLE;
+  }
+  if (value instanceof AInexact) {
+    return Number.isFinite(value.real) && !Number.isInteger(value.real) ? value.real : WASM_INCOMPATIBLE;
+  }
+  if (value instanceof ABool) return value.valueOf();
+  if (value instanceof AString) return value.valueOf();
+  if (value instanceof AVector) {
+    if (value.evalElements) return WASM_INCOMPATIBLE;
+    const out: unknown[] = [];
+    for (const item of value.__vector__) {
+      const enc = encodeHermeticIngressValue(item, provAcc);
+      if (enc === WASM_INCOMPATIBLE) return WASM_INCOMPATIBLE;
+      out.push(enc);
+    }
+    return out;
+  }
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return WASM_INCOMPATIBLE;
+    return Number.isInteger(value) ? (Number.isSafeInteger(value) ? value : WASM_INCOMPATIBLE) : value;
+  }
+  return WASM_INCOMPATIBLE;
+}
+
+function tryPrepareWasmApply(
+  opts: HermeticApplyOptions,
+): { readonly ingress: Record<string, unknown>; readonly prov: Set<number> } | null {
+  if (typeof process !== "undefined" && process.env?.ARRIVAL_ENGINE === "ts") return null;
+  if (!isArrivalWasmReady()) return null;
+  const { wire, ingress, basePacks, config } = opts;
+  if (basePacks.length > 0 || config !== undefined) return null;
+  if (wire.params.length >= 2 && !LAMBDA_SOURCE_RE.test(wire.source)) return null;
+
+  const encoded: Record<string, unknown> = {};
+  const prov = new Set<number>();
+  for (const name of wire.params) {
+    const val = encodeHermeticIngressValue(ingress[name], prov);
+    if (val === WASM_INCOMPATIBLE) return null;
+    encoded[name] = val;
+  }
+  return { ingress: encoded, prov };
+}
+
 /**
  * γ on a silent hermetic run. Returns peeled egress (`exec` → plain JS) for comparison
  * with recorded mint payloads (`apply(wire, recorded ingress) === recorded egress`).
@@ -46,6 +126,19 @@ export interface HermeticApplyOptions {
 export async function hermeticApply(opts: HermeticApplyOptions): Promise<unknown> {
   const { wire, ingress, basePacks, prelude, config } = opts;
   assertIngressCovers(wire, ingress);
+
+  const wasmPlan = tryPrepareWasmApply(opts);
+  if (wasmPlan !== null) {
+    const session = await getHermeticRustSession();
+    const wireOpts = prelude.length > 0 ? { boxedResults: true, prelude } : { boxedResults: true };
+    const boxed = (await session.hermeticApplyWire(wire.source, wasmPlan.ingress, wireOpts)) as SchemeValue;
+    const stamped =
+      wasmPlan.prov.size > 0 && boxed instanceof AValue
+        ? boxed.withProvenance(mergeProvenance(boxed.provenance, wasmPlan.prov))
+        : boxed;
+    return toJS(stamped);
+  }
+
   // Standard-base fold is THIS call site's job — `hermeticEnv` never hardcodes
   // `BASE_ROSTER` (see that module). Live ambient always inherited full base.
   const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], prelude, {}, config);

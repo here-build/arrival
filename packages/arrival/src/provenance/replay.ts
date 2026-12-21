@@ -556,7 +556,6 @@ export function muxCarriesSelector(node: MuxNode): boolean {
 
 export type ClosureNode = Extract<WireframeNode, { kind: "closure" }>;
 export type FanNode = Extract<WireframeNode, { kind: "fan" }>;
-export type GuardNode = Extract<WireframeNode, { kind: "guard" }>;
 
 /** What a closure/fan/guard instantiation needs from the replay it lives in: the hermetic base,
  *  the program (templates), and the ONE FrozenMints ledger (shared by every instantiation). */

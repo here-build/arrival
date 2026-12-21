@@ -107,9 +107,6 @@ export type LineageNode =
       readonly children: readonly LineageNode[];
     };
 
-/** Operator provenance metadata from declaration/schema (`SymbolProvenanceMeta`). */
-export type DeclaredMeta = SymbolProvenanceMeta;
-
 /**
  * Operator metadata from DECLARATION only — never guessed from name or duck-read
  * off bound functions. Production: env callable's `.provenanceMeta`
