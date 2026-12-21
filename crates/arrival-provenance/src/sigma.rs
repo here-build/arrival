@@ -29,6 +29,8 @@ pub struct MintRecord {
     pub raised: bool,
     #[serde(default)]
     pub tier: EvidenceTier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stamp_ids: Vec<u32>,
 }
 
 /// One record in a region's retrospective provenance stream.

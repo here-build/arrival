@@ -505,6 +505,7 @@ fn region_events_track_open_close_distinct_ids_and_host_schedule_fold() {
         }),
         raised: false,
         tier: EvidenceTier::Full,
+        stamp_ids: Vec::new(),
     });
     let mint_b = ProvenanceRecord::Mint(MintRecord {
         id: RecordId::new("th-m", [1, 1], ep.clone()),
@@ -516,6 +517,7 @@ fn region_events_track_open_close_distinct_ids_and_host_schedule_fold() {
         ext: None,
         raised: false,
         tier: EvidenceTier::Full,
+        stamp_ids: Vec::new(),
     });
     store.append(&region, mint_a.clone());
     store.append(&region, mint_b);

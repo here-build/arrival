@@ -46,6 +46,7 @@ fn make_mint(
         ext,
         raised: false,
         tier,
+        stamp_ids: Vec::new(),
     })
 }
 

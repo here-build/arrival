@@ -221,6 +221,14 @@ impl PlaybackSession {
             Some(entry) => Some(exts.encode_sigma(entry)?),
             None => None,
         };
+        let stamp_ids = {
+            let prov_id = eval.arena().prov(value);
+            if eval.arena().prov.is_empty(prov_id) {
+                Vec::new()
+            } else {
+                eval.arena().prov.members(prov_id)
+            }
+        };
         let record = MintRecord {
             id: RecordId::new(
                 self.template_hash.clone(),
@@ -235,6 +243,7 @@ impl PlaybackSession {
             ext,
             raised: false,
             tier,
+            stamp_ids,
         };
         sigma.append(&self.region_id, ProvenanceRecord::Mint(record.clone()));
         self.live_count += 1;
@@ -269,6 +278,7 @@ impl PlaybackSession {
             ext: None,
             raised: true,
             tier: EvidenceTier::Full,
+            stamp_ids: Vec::new(),
         };
         sigma.append(&self.region_id, ProvenanceRecord::Mint(record.clone()));
         self.live_count += 1;
@@ -677,8 +687,9 @@ fn decode_mint_value(
     record: &MintRecord,
     degraded_out: &mut Vec<DegradedExtension>,
 ) -> Result<ValueId, ArrivalError> {
-    let needs_fresh_slot = record.ext.is_some() || record.site_id.is_some();
-    let val_id = json_to_value(arena, &record.payload, needs_fresh_slot)?;
+    let needs_fresh_slot =
+        record.ext.is_some() || record.site_id.is_some() || !record.stamp_ids.is_empty();
+    let mut val_id = json_to_value(arena, &record.payload, needs_fresh_slot)?;
 
     if let Some(sid) = record.site_id
         && !is_singleton(arena, val_id)
@@ -714,6 +725,11 @@ fn decode_mint_value(
             }
             Err(err) => return Err(err),
         }
+    }
+
+    if !record.stamp_ids.is_empty() {
+        let prov_id = arena.prov.from_members(record.stamp_ids.iter().copied());
+        val_id = arena.merge_provenance(val_id, prov_id);
     }
 
     Ok(val_id)

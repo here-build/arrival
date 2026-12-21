@@ -15,6 +15,47 @@ export class WasmEngineSession {
         wasm.__wbg_wasmenginesession_free(ptr, 0);
     }
     /**
+     * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
+     * and continue the active `resumeExec` session.
+     * @param {any} value_json
+     * @param {Uint32Array | number[] | null} [stamp_ids]
+     * @returns {any}
+     */
+    commitResumeLiveCall(value_json, stamp_ids) {
+        var ptr0 = isLikeNone(stamp_ids) ? 0 : passArray32ToWasm0(stamp_ids, wasm.__wbindgen_malloc);
+        var len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmenginesession_commitResumeLiveCall(this.__wbg_ptr, value_json, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Commit a live host call failure (`raised = true`) to `SigmaStore` and continue
+     * the active `resumeExec` session.
+     * @param {string} code
+     * @param {string} message
+     * @returns {any}
+     */
+    commitResumeLiveError(code, message) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmenginesession_commitResumeLiveError(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Release `SessionSlab`, mark active regions disposed, and close the session.
      */
     dispose() {
@@ -41,6 +82,23 @@ export class WasmEngineSession {
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
+    }
+    /**
+     * Evaluate a closed pure wire lambda hermetically in a disposable `WireScratchArena`
+     * with zero `SigmaStore` emission, promoting only the egress value into `SessionSlab`.
+     * @param {string} wire_expr
+     * @param {any} ingress_json
+     * @param {any} opts_json
+     * @returns {any}
+     */
+    hermeticApplyWire(wire_expr, ingress_json, opts_json) {
+        const ptr0 = passStringToWasm0(wire_expr, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmenginesession_hermeticApplyWire(this.__wbg_ptr, ptr0, len0, ingress_json, opts_json);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * Restore the durable `SigmaStore` snapshot from JSON.
@@ -75,9 +133,10 @@ export class WasmEngineSession {
      * returning `{ values, extDegraded, degradedExtensions, replayedCount, liveCount }`.
      * @param {string} source
      * @param {string} region_id
+     * @param {any} opts_json
      * @returns {any}
      */
-    replay_from_sigma(source, region_id) {
+    replay_from_sigma(source, region_id, opts_json) {
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -89,7 +148,7 @@ export class WasmEngineSession {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.wasmenginesession_replay_from_sigma(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        const ret = wasm.wasmenginesession_replay_from_sigma(this.__wbg_ptr, ptr0, len0, ptr1, len1, opts_json);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -162,6 +221,31 @@ export class WasmEngineSession {
         const ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmenginesession_startExecInFrame(this.__wbg_ptr, ptr0, len0, opts_json);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Start a `playback -> live` resume execution against `SigmaStore` for `region_id`.
+     * @param {string} source
+     * @param {string} region_id
+     * @param {any} opts_json
+     * @returns {any}
+     */
+    startResumeExec(source, region_id, opts_json) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(region_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmenginesession_startResumeExec(this.__wbg_ptr, ptr0, len0, ptr1, len1, opts_json);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

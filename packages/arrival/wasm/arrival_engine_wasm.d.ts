@@ -8,6 +8,16 @@ export class WasmEngineSession {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
+     * and continue the active `resumeExec` session.
+     */
+    commitResumeLiveCall(value_json: any, stamp_ids?: Uint32Array | number[] | null): any;
+    /**
+     * Commit a live host call failure (`raised = true`) to `SigmaStore` and continue
+     * the active `resumeExec` session.
+     */
+    commitResumeLiveError(code: string, message: string): any;
+    /**
      * Release `SessionSlab`, mark active regions disposed, and close the session.
      */
     dispose(): void;
@@ -15,6 +25,11 @@ export class WasmEngineSession {
      * Export the durable `SigmaStore` snapshot as JSON for Durable Object hibernation.
      */
     export_sigma_json(): string;
+    /**
+     * Evaluate a closed pure wire lambda hermetically in a disposable `WireScratchArena`
+     * with zero `SigmaStore` emission, promoting only the egress value into `SessionSlab`.
+     */
+    hermeticApplyWire(wire_expr: string, ingress_json: any, opts_json: any): any;
     /**
      * Restore the durable `SigmaStore` snapshot from JSON.
      */
@@ -28,7 +43,7 @@ export class WasmEngineSession {
      * Replay `source` strictly against the recorded `SigmaStore` stream for `region_id`,
      * returning `{ values, extDegraded, degradedExtensions, replayedCount, liveCount }`.
      */
-    replay_from_sigma(source: string, region_id: string): any;
+    replay_from_sigma(source: string, region_id: string, opts_json: any): any;
     /**
      * Resume a suspended trampoline with a host error (catchable by Scheme `guard`/`try`).
      */
@@ -50,6 +65,10 @@ export class WasmEngineSession {
      * suspended `yieldHostCall`) so top-level `define`s and macros spill into the caller.
      */
     startExecInFrame(source: string, opts_json: any): any;
+    /**
+     * Start a `playback -> live` resume execution against `SigmaStore` for `region_id`.
+     */
+    startResumeExec(source: string, region_id: string, opts_json: any): any;
     /**
      * Parse, expand with `base_macro_prelude()`, start the stackless trampoline, and
      * step until the first `StepOutcome` (`done` | `yieldHostCall` | `yieldHostProcCall` | `yieldReadField` | `error`).
@@ -170,15 +189,19 @@ export interface InitOutput {
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
+    readonly wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
+    readonly wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_dispose: (a: number) => void;
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
+    readonly wasmenginesession_hermeticApplyWire: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];
     readonly wasmenginesession_new: (a: any, b: any, c: any) => [number, number, number];
-    readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
     readonly wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly wasmenginesession_startExecInFrame: (a: number, b: number, c: number, d: any) => [number, number, number];
+    readonly wasmenginesession_startResumeExec: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_emit_virtual_ts: (a: number) => [number, number, number];

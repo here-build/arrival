@@ -17,8 +17,8 @@ use arrival_core::{
     AExact, AInexact, AlgebraicHooks, ArrivalError, BaseType, EncodedExtension, ExtEntry,
     ExtPayload, ExtTag, ExtensionRegistry, HostHandle, MAX_SAFE_INT, MIN_SAFE_INT, MacroEnv,
     OriginId, ProvTable, ReadOptions, SessionSlab, SigmaCodec, ValueArena, ValueExtension,
-    ValueFlags, ValueId, ValuePayload, expand_program, expand_program_with_env, read_program,
-    read_program_with_options,
+    ValueFlags, ValueId, ValuePayload, WireScratchArena, expand_program, expand_program_with_env,
+    read_program, read_program_with_options,
 };
 use arrival_eval::{
     CapabilityNode, CompiledResolutionChain, EnvStore, Evaluator, HostCapabilitySpec, HostFnSpec,
@@ -29,13 +29,14 @@ use arrival_mercury::{
     encode_scheme_ident,
 };
 use arrival_provenance::{
-    CandidateBox, EvidenceTier, MintRecord, OrdinalPath, PlaybackSession, ProvenanceRecord,
-    RecordId, RegionEpoch, RegionId, SigmaStore, TemplateHash, build_slice, collapse_mdl,
-    grounding_verdict_from_sigma, hash_host_args, replay_with_playback, revolve_plan,
+    CandidateBox, EvidenceTier, MintRecord, OrdinalPath, PendingLiveCall, PlaybackSession,
+    ProvenanceRecord, RecordId, RegionEpoch, RegionId, ResumeOutcome, SigmaStore, TemplateHash,
+    build_slice, collapse_mdl, grounding_verdict_from_sigma, hash_host_args,
+    hermetic_apply_wire_json, replay_with_playback, resume_exec, revolve_plan,
     strip_branch_track_segments, wireframe_to_flow_graph,
 };
 use arrival_semantic_model::{
-    CapabilityManifest, DoorCategory, DoorMeta, NodeId, SchemeSemanticModel,
+    CapabilityManifest, DoorCategory, DoorMeta, EmittedWire, NodeId, SchemeSemanticModel,
     SymbolContractManifest, TypeFacts, scan_oracle_prefix,
 };
 use arrival_stdlib::{
@@ -162,6 +163,28 @@ struct ExecOptionsJson {
     region_epoch: Option<String>,
     #[serde(default)]
     boxed_results: bool,
+    #[serde(default)]
+    include_prov: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayOptionsJson {
+    #[serde(default)]
+    boxed_results: bool,
+    #[serde(default)]
+    include_prov: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HermeticApplyOptionsJson {
+    #[serde(default)]
+    boxed_results: bool,
+    #[serde(default)]
+    include_prov: bool,
+    #[serde(default)]
+    prelude: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -256,6 +279,28 @@ struct ReplayOutcomeJson {
     degraded_extensions: Vec<arrival_provenance::DegradedExtension>,
     replayed_count: usize,
     live_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ResumeOutcomeJson {
+    #[serde(rename_all = "camelCase")]
+    Done {
+        values: Vec<JsonValue>,
+        replayed_count: usize,
+        live_count: usize,
+        ext_degraded: bool,
+        degraded_extensions: Vec<arrival_provenance::DegradedExtension>,
+    },
+    #[serde(rename_all = "camelCase")]
+    YieldLiveHostCall {
+        host_fn_id: u32,
+        op: String,
+        args: Vec<JsonValue>,
+    },
+    Error {
+        error: WasmErrorJson,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -590,6 +635,7 @@ enum BoxedFrame {
         cycle_id: u32,
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
+        prov: Option<Vec<u32>>,
     },
     FinishVector {
         origin: OriginId,
@@ -599,6 +645,7 @@ enum BoxedFrame {
         eval_elements: bool,
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
+        prov: Option<Vec<u32>>,
     },
     FinishDict {
         origin: OriginId,
@@ -607,6 +654,7 @@ enum BoxedFrame {
         dict_literal: bool,
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
+        prov: Option<Vec<u32>>,
     },
     FinishError {
         origin: OriginId,
@@ -614,22 +662,41 @@ enum BoxedFrame {
         message: String,
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
+        prov: Option<Vec<u32>>,
     },
 }
 
-fn attach_boxed_span(mut val: JsonValue, span: Option<[u32; 2]>) -> JsonValue {
-    if let (Some(sp), Some(map)) = (span, val.as_object_mut()) {
-        map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
+fn extract_boxed_prov(arena: &ValueArena, id: ValueId, include_prov: bool) -> Option<Vec<u32>> {
+    if !include_prov {
+        return None;
+    }
+    let prov_id = arena.prov(id);
+    if arena.prov.is_empty(prov_id) {
+        None
+    } else {
+        Some(arena.prov.members(prov_id))
+    }
+}
+
+fn attach_boxed_meta(mut val: JsonValue, span: Option<[u32; 2]>, prov: Option<Vec<u32>>) -> JsonValue {
+    if let Some(map) = val.as_object_mut() {
+        if let Some(sp) = span {
+            map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
+        }
+        if let Some(p) = prov {
+            map.insert("prov".to_string(), serde_json::json!(p));
+        }
     }
     val
 }
 
+#[cfg(test)]
 fn value_to_boxed_wire_json(
     arena: &ValueArena,
     exts: &ExtensionRegistry,
     root: ValueId,
 ) -> JsonValue {
-    value_to_boxed_wire_json_opts(arena, exts, root, false)
+    value_to_boxed_wire_json_opts(arena, exts, root, false, false)
 }
 
 fn value_to_boxed_wire_json_opts(
@@ -637,6 +704,7 @@ fn value_to_boxed_wire_json_opts(
     exts: &ExtensionRegistry,
     root: ValueId,
     include_spans: bool,
+    include_prov: bool,
 ) -> JsonValue {
     let mut active: HashMap<OriginId, u32> = HashMap::new();
     let mut used_refs: HashSet<u32> = HashSet::new();
@@ -650,28 +718,46 @@ fn value_to_boxed_wire_json_opts(
                 let slot = arena.slot(id);
                 let ext = arena.extension_of(id).cloned();
                 let span = if include_spans { arena.span(id) } else { None };
+                let prov = extract_boxed_prov(arena, id, include_prov);
                 match slot.payload {
                     ValuePayload::Nil => {
-                        out.push(wrap_boxed_ext(serde_json::json!({ "__sv": "nil" }), ext, exts));
+                        out.push(wrap_boxed_ext(
+                            attach_boxed_meta(serde_json::json!({ "__sv": "nil" }), None, prov),
+                            ext,
+                            exts,
+                        ));
                     }
                     ValuePayload::Void => {
-                        out.push(wrap_boxed_ext(serde_json::json!({ "__sv": "void" }), ext, exts));
+                        out.push(wrap_boxed_ext(
+                            attach_boxed_meta(serde_json::json!({ "__sv": "void" }), None, prov),
+                            ext,
+                            exts,
+                        ));
                     }
                     ValuePayload::Eof => {
-                        out.push(wrap_boxed_ext(serde_json::json!({ "__sv": "eof" }), ext, exts));
+                        out.push(wrap_boxed_ext(
+                            attach_boxed_meta(serde_json::json!({ "__sv": "eof" }), None, prov),
+                            ext,
+                            exts,
+                        ));
                     }
                     ValuePayload::Bool(b) => {
                         out.push(wrap_boxed_ext(
-                            serde_json::json!({ "__sv": "bool", "v": b }),
+                            attach_boxed_meta(
+                                serde_json::json!({ "__sv": "bool", "v": b }),
+                                None,
+                                prov,
+                            ),
                             ext,
                             exts,
                         ));
                     }
                     ValuePayload::Exact(e) => {
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(
+                            attach_boxed_meta(
                                 serde_json::json!({ "__sv": "exact", "n": e.num(), "d": e.denom() }),
                                 span,
+                                prov,
                             ),
                             ext,
                             exts,
@@ -697,16 +783,21 @@ fn value_to_boxed_wire_json_opts(
                                 .unwrap_or(JsonValue::Null)
                         };
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(serde_json::json!({ "__sv": "inexact", "v": v }), span),
+                            attach_boxed_meta(
+                                serde_json::json!({ "__sv": "inexact", "v": v }),
+                                span,
+                                prov,
+                            ),
                             ext,
                             exts,
                         ));
                     }
                     ValuePayload::Char(c) => {
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(
+                            attach_boxed_meta(
                                 serde_json::json!({ "__sv": "char", "v": u32::from(c) }),
                                 span,
+                                prov,
                             ),
                             ext,
                             exts,
@@ -715,7 +806,11 @@ fn value_to_boxed_wire_json_opts(
                     ValuePayload::String(_) => {
                         let s = arena.as_string(id).unwrap_or_default().to_owned();
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(serde_json::json!({ "__sv": "string", "v": s }), span),
+                            attach_boxed_meta(
+                                serde_json::json!({ "__sv": "string", "v": s }),
+                                span,
+                                prov,
+                            ),
                             ext,
                             exts,
                         ));
@@ -723,9 +818,10 @@ fn value_to_boxed_wire_json_opts(
                     ValuePayload::Symbol(s) => {
                         let name = arena.symbol_name(s).to_owned();
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(
+                            attach_boxed_meta(
                                 serde_json::json!({ "__sv": "symbol", "v": name }),
                                 span,
+                                prov,
                             ),
                             ext,
                             exts,
@@ -734,9 +830,10 @@ fn value_to_boxed_wire_json_opts(
                     ValuePayload::Keyword(s) => {
                         let name = arena.symbol_name(s).to_owned();
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(
+                            attach_boxed_meta(
                                 serde_json::json!({ "__sv": "keyword", "v": name }),
                                 span,
+                                prov,
                             ),
                             ext,
                             exts,
@@ -747,9 +844,10 @@ fn value_to_boxed_wire_json_opts(
                         let vals: Vec<JsonValue> =
                             bytes.iter().map(|&b| JsonValue::from(u64::from(b))).collect();
                         out.push(wrap_boxed_ext(
-                            attach_boxed_span(
+                            attach_boxed_meta(
                                 serde_json::json!({ "__sv": "bytevector", "v": vals }),
                                 span,
+                                prov,
                             ),
                             ext,
                             exts,
@@ -772,6 +870,7 @@ fn value_to_boxed_wire_json_opts(
                                 cycle_id,
                                 ext,
                                 span,
+                                prov,
                             });
                             stack.push(BoxedFrame::Enter(cdr));
                             stack.push(BoxedFrame::Enter(car));
@@ -800,6 +899,7 @@ fn value_to_boxed_wire_json_opts(
                                 eval_elements,
                                 ext,
                                 span,
+                                prov,
                             });
                             for &el in elems.iter().rev() {
                                 stack.push(BoxedFrame::Enter(el));
@@ -827,6 +927,7 @@ fn value_to_boxed_wire_json_opts(
                                     message,
                                     ext,
                                     span,
+                                    prov,
                                 });
                                 stack.push(BoxedFrame::Enter(irritants));
                             } else {
@@ -838,6 +939,7 @@ fn value_to_boxed_wire_json_opts(
                                     dict_literal,
                                     ext,
                                     span,
+                                    prov,
                                 });
                                 for &(k, v) in entries.iter().rev() {
                                     stack.push(BoxedFrame::Enter(v));
@@ -896,11 +998,15 @@ fn value_to_boxed_wire_json_opts(
                     ValuePayload::KernelKeyword(s) => {
                         let label = arena.symbol_name(s).to_owned();
                         out.push(wrap_boxed_ext(
-                            serde_json::json!({
-                                "__sv": "opaque",
-                                "kind": slot.kind().as_str(),
-                                "label": label,
-                            }),
+                            attach_boxed_meta(
+                                serde_json::json!({
+                                    "__sv": "opaque",
+                                    "kind": slot.kind().as_str(),
+                                    "label": label,
+                                }),
+                                None,
+                                prov,
+                            ),
                             ext,
                             exts,
                         ));
@@ -912,11 +1018,12 @@ fn value_to_boxed_wire_json_opts(
                 cycle_id,
                 ext,
                 span,
+                prov,
             } => {
                 active.remove(&origin);
                 let cdr = out.pop().unwrap_or(JsonValue::Null);
                 let car = out.pop().unwrap_or(JsonValue::Null);
-                let mut map = JsonMap::with_capacity(5);
+                let mut map = JsonMap::with_capacity(6);
                 map.insert("__sv".to_string(), JsonValue::String("pair".to_string()));
                 map.insert("car".to_string(), car);
                 map.insert("cdr".to_string(), cdr);
@@ -925,6 +1032,9 @@ fn value_to_boxed_wire_json_opts(
                 }
                 if let Some(sp) = span {
                     map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
+                }
+                if let Some(p) = prov {
+                    map.insert("prov".to_string(), serde_json::json!(p));
                 }
                 out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
             }
@@ -936,11 +1046,12 @@ fn value_to_boxed_wire_json_opts(
                 eval_elements,
                 ext,
                 span,
+                prov,
             } => {
                 active.remove(&origin);
                 let start = out.len().saturating_sub(len);
                 let elems: Vec<JsonValue> = out.drain(start..).collect();
-                let mut map = JsonMap::with_capacity(6);
+                let mut map = JsonMap::with_capacity(7);
                 map.insert("__sv".to_string(), JsonValue::String("vector".to_string()));
                 map.insert("v".to_string(), JsonValue::Array(elems));
                 if borrowed {
@@ -955,6 +1066,9 @@ fn value_to_boxed_wire_json_opts(
                 if let Some(sp) = span {
                     map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
                 }
+                if let Some(p) = prov {
+                    map.insert("prov".to_string(), serde_json::json!(p));
+                }
                 out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
             }
             BoxedFrame::FinishDict {
@@ -964,6 +1078,7 @@ fn value_to_boxed_wire_json_opts(
                 dict_literal,
                 ext,
                 span,
+                prov,
             } => {
                 active.remove(&origin);
                 let start = out.len().saturating_sub(len * 2);
@@ -973,7 +1088,7 @@ fn value_to_boxed_wire_json_opts(
                 while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
                     entries.push(JsonValue::Array(vec![k, v]));
                 }
-                let mut map = JsonMap::with_capacity(5);
+                let mut map = JsonMap::with_capacity(6);
                 map.insert("__sv".to_string(), JsonValue::String("dict".to_string()));
                 map.insert("entries".to_string(), JsonValue::Array(entries));
                 if dict_literal {
@@ -985,6 +1100,9 @@ fn value_to_boxed_wire_json_opts(
                 if let Some(sp) = span {
                     map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
                 }
+                if let Some(p) = prov {
+                    map.insert("prov".to_string(), serde_json::json!(p));
+                }
                 out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
             }
             BoxedFrame::FinishError {
@@ -993,12 +1111,13 @@ fn value_to_boxed_wire_json_opts(
                 message,
                 ext,
                 span,
+                prov,
             } => {
                 active.remove(&origin);
                 let irritants = out
                     .pop()
                     .unwrap_or_else(|| serde_json::json!({ "__sv": "nil" }));
-                let mut map = JsonMap::with_capacity(5);
+                let mut map = JsonMap::with_capacity(6);
                 map.insert("__sv".to_string(), JsonValue::String("error".to_string()));
                 map.insert("message".to_string(), JsonValue::String(message));
                 map.insert("irritants".to_string(), irritants);
@@ -1007,6 +1126,9 @@ fn value_to_boxed_wire_json_opts(
                 }
                 if let Some(sp) = span {
                     map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
+                }
+                if let Some(p) = prov {
+                    map.insert("prov".to_string(), serde_json::json!(p));
                 }
                 out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
             }
@@ -1471,14 +1593,52 @@ fn assemble_session_state(
 // Core session implementation (testable on both native and wasm32)
 // ---------------------------------------------------------------------------
 
+fn extract_wire_params(wire_expr: &str, ingress: &BTreeMap<String, JsonValue>) -> Vec<String> {
+    let mut temp = ValueArena::new();
+    if let Ok(forms) = read_program(wire_expr, &mut temp)
+        && forms.len() == 1
+        && let ValuePayload::Pair { car, cdr } = temp.slot(forms[0]).payload
+        && let ValuePayload::Symbol(head) = temp.slot(car).payload
+        && temp.symbol_name(head) == "lambda"
+        && let ValuePayload::Pair { car: params_id, .. } = temp.slot(cdr).payload
+    {
+        let (items, tail) = temp.split_list(params_id);
+        if matches!(temp.slot(tail).payload, ValuePayload::Nil) {
+            let mut names = Vec::with_capacity(items.len());
+            let mut all_syms = true;
+            for item in items {
+                if let ValuePayload::Symbol(sym) = temp.slot(item).payload {
+                    names.push(temp.symbol_name(sym).to_owned());
+                } else {
+                    all_syms = false;
+                    break;
+                }
+            }
+            if all_syms {
+                return names;
+            }
+        }
+    }
+    ingress.keys().cloned().collect()
+}
+
 struct ActiveEval {
     evaluator: Evaluator,
     max_steps: Option<u64>,
     per_form: bool,
     boxed_results: bool,
+    include_prov: bool,
     recording: Option<RecordingCursor>,
     is_turn: bool,
     spill_into_parent: bool,
+}
+
+struct ActiveResume {
+    eval: Evaluator,
+    playback: PlaybackSession,
+    pending_call: Option<PendingLiveCall>,
+    boxed_results: bool,
+    include_prov: bool,
 }
 
 struct EngineSessionCore {
@@ -1490,6 +1650,7 @@ struct EngineSessionCore {
     macros: MacroEnv,
     macros_seeded: bool,
     eval_stack: Vec<ActiveEval>,
+    active_resume: Option<ActiveResume>,
     sigma: SigmaStore,
     has_overridable: bool,
     disposed: bool,
@@ -1515,6 +1676,7 @@ impl EngineSessionCore {
             macros: MacroEnv::new(),
             macros_seeded: false,
             eval_stack: Vec::new(),
+            active_resume: None,
             sigma: SigmaStore::new(),
             has_overridable,
             disposed: false,
@@ -1662,6 +1824,7 @@ impl EngineSessionCore {
             max_steps: opts.max_steps,
             per_form: opts.per_form_results,
             boxed_results: opts.boxed_results,
+            include_prov: opts.include_prov,
             recording,
             is_turn,
             spill_into_parent,
@@ -1728,6 +1891,7 @@ impl EngineSessionCore {
             max_steps: opts.max_steps,
             per_form: false,
             boxed_results: opts.boxed_results,
+            include_prov: opts.include_prov,
             recording: None,
             is_turn: false,
             spill_into_parent: false,
@@ -1782,6 +1946,14 @@ impl EngineSessionCore {
                 },
                 None => None,
             };
+            let stamp_ids = {
+                let prov_id = active.evaluator.arena().prov(val_id);
+                if active.evaluator.arena().prov.is_empty(prov_id) {
+                    Vec::new()
+                } else {
+                    active.evaluator.arena().prov.members(prov_id)
+                }
+            };
             let record = MintRecord {
                 id: RecordId::new(
                     rec.template_hash.clone(),
@@ -1796,6 +1968,7 @@ impl EngineSessionCore {
                 ext: encoded_ext,
                 raised: false,
                 tier: EvidenceTier::Full,
+                stamp_ids,
             };
             self.sigma
                 .append(&rec.region_id, ProvenanceRecord::Mint(record));
@@ -1843,6 +2016,7 @@ impl EngineSessionCore {
                 ext: None,
                 raised: true,
                 tier: EvidenceTier::Full,
+                stamp_ids: Vec::new(),
             };
             self.sigma
                 .append(&rec.region_id, ProvenanceRecord::Mint(record));
@@ -1874,7 +2048,13 @@ impl EngineSessionCore {
                     .iter()
                     .map(|&v| {
                         if active.boxed_results {
-                            value_to_boxed_wire_json(active.evaluator.arena(), &self.extensions, v)
+                            value_to_boxed_wire_json_opts(
+                                active.evaluator.arena(),
+                                &self.extensions,
+                                v,
+                                false,
+                                active.include_prov,
+                            )
                         } else {
                             value_to_wire_json_opts(
                                 active.evaluator.arena(),
@@ -1989,10 +2169,293 @@ impl EngineSessionCore {
         Ok(())
     }
 
+    fn hermetic_apply_wire(
+        &mut self,
+        wire_expr: &str,
+        ingress: &BTreeMap<String, JsonValue>,
+        opts: HermeticApplyOptionsJson,
+    ) -> Result<JsonValue, ArrivalError> {
+        self.ensure_alive()?;
+        let params = extract_wire_params(wire_expr, ingress);
+        let wire = EmittedWire {
+            source: wire_expr.to_string(),
+            params,
+            param_refs: Vec::new(),
+            span: [0, wire_expr.encode_utf16().count() as u32],
+            fact: None,
+        };
+        let mut scratch = WireScratchArena::new();
+        let val_id = hermetic_apply_wire_json(
+            &wire,
+            ingress,
+            &opts.prelude,
+            &self.chain,
+            &self.extensions,
+            &mut self.slab,
+            &mut scratch,
+        )?;
+        Ok(if opts.boxed_results {
+            value_to_boxed_wire_json_opts(
+                self.slab.arena(),
+                &self.extensions,
+                val_id,
+                false,
+                opts.include_prov,
+            )
+        } else {
+            value_to_wire_json(self.slab.arena(), &self.extensions, val_id)
+        })
+    }
+
+    fn start_resume_exec(
+        &mut self,
+        source: &str,
+        region_id: &str,
+        opts: ExecOptionsJson,
+    ) -> Result<ResumeOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let base_arena = match self.eval_stack.last() {
+            Some(active) => active.evaluator.arena().clone(),
+            None => self.slab.arena().clone(),
+        };
+        let mut resume_envs = EnvStore::new();
+        let top_frame = seed_env_frames(&mut resume_envs, &self.chain, &base_arena);
+        let resume_scope = SessionScope::from_frame(Arc::clone(&self.chain), top_frame);
+
+        let mut eval = Evaluator::with_state(
+            base_arena,
+            resume_envs,
+            Arc::clone(&self.chain),
+            Arc::clone(&self.extensions),
+            opts.prov_armed || opts.include_prov,
+        )
+        .with_strict(opts.strict)
+        .with_per_form_results(opts.per_form_results);
+        if let Some(budget) = opts.step_budget {
+            eval.set_step_budget(Some(budget));
+        }
+
+        let mut prelude = base_macro_prelude();
+        if self.has_overridable {
+            prelude.push('\n');
+            prelude.push_str(OVERRIDABLE_MACRO_PRELUDE);
+        }
+        prelude.push('\n');
+        prelude.push_str(source);
+
+        let read_opts = ReadOptions {
+            strict: opts.strict,
+            ..Default::default()
+        };
+        let raw_forms = match read_program_with_options(&prelude, eval.arena_mut(), &read_opts) {
+            Ok(f) => f,
+            Err(err) => {
+                return Ok(ResumeOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                });
+            }
+        };
+        let expanded = match expand_program(&raw_forms, eval.arena_mut()) {
+            Ok(ex) => ex,
+            Err(err) => {
+                return Ok(ResumeOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                });
+            }
+        };
+        eval.start_turn(&resume_scope, &expanded.forms);
+
+        let mut playback = PlaybackSession::new(RegionId::new(region_id));
+        if let Some(th) = opts.template_hash {
+            playback = playback.with_template_hash(TemplateHash::new(th));
+        }
+        if let Some(ep) = opts.region_epoch {
+            playback = playback.with_region_epoch(RegionEpoch::new(ep));
+        }
+
+        self.active_resume = Some(ActiveResume {
+            eval,
+            playback,
+            pending_call: None,
+            boxed_results: opts.boxed_results,
+            include_prov: opts.include_prov,
+        });
+        self.drive_active_resume()
+    }
+
+    fn drive_active_resume(&mut self) -> Result<ResumeOutcomeJson, ArrivalError> {
+        let Some(mut active) = self.active_resume.take() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "no active resume session to drive",
+            ));
+        };
+
+        match resume_exec(
+            &mut active.eval,
+            &self.chain,
+            &self.sigma,
+            &self.extensions,
+            &mut active.playback,
+        ) {
+            Ok(ResumeOutcome::Done(result)) => {
+                let values: Vec<JsonValue> = result
+                    .values
+                    .iter()
+                    .map(|&v| {
+                        if active.boxed_results {
+                            value_to_boxed_wire_json_opts(
+                                active.eval.arena(),
+                                &self.extensions,
+                                v,
+                                false,
+                                active.include_prov,
+                            )
+                        } else {
+                            value_to_wire_json(active.eval.arena(), &self.extensions, v)
+                        }
+                    })
+                    .collect();
+                Ok(ResumeOutcomeJson::Done {
+                    values,
+                    replayed_count: result.replayed_count,
+                    live_count: result.live_count,
+                    ext_degraded: result.ext_degraded,
+                    degraded_extensions: result.degraded_extensions,
+                })
+            }
+            Ok(ResumeOutcome::LiveHostCall(call)) => {
+                let args: Vec<JsonValue> = call
+                    .args
+                    .iter()
+                    .map(|&v| value_to_wire_json(active.eval.arena(), &self.extensions, v))
+                    .collect();
+                let host_fn_id = call.host_fn_id;
+                let op = call.op.clone();
+                active.pending_call = Some(call);
+                self.active_resume = Some(active);
+                Ok(ResumeOutcomeJson::YieldLiveHostCall {
+                    host_fn_id,
+                    op,
+                    args,
+                })
+            }
+            Ok(ResumeOutcome::YieldReadField { key, .. }) => Ok(ResumeOutcomeJson::Error {
+                error: WasmErrorJson::from_arrival(&ArrivalError::door_with_code(
+                    "E-UNSUPPORTED-READ-FIELD",
+                    format!("resumeExec encountered unsupported YieldReadField('{key}')"),
+                )),
+            }),
+            Err(err) => {
+                let mapped = match err {
+                    arrival_provenance::GammaError::ReplayDivergence(d) => {
+                        ArrivalError::door_with_code("E-REPLAY-DIVERGENCE", d.to_string())
+                    }
+                    arrival_provenance::GammaError::UnrecordedCrossing(u) => {
+                        ArrivalError::door_with_code("E-UNRECORDED-CROSSING", u.to_string())
+                    }
+                    arrival_provenance::GammaError::Arrival(a) => a,
+                };
+                Ok(ResumeOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&mapped),
+                })
+            }
+        }
+    }
+
+    fn commit_resume_live_call(
+        &mut self,
+        value_json: &JsonValue,
+        stamp_ids: Option<Vec<u32>>,
+    ) -> Result<ResumeOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let Some(mut active) = self.active_resume.take() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "commit_resume_live_call called with no active resume session",
+            ));
+        };
+        let Some(call) = active.pending_call.take() else {
+            self.active_resume = Some(active);
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "commit_resume_live_call called when resume session is not suspended on a host call",
+            ));
+        };
+
+        let (mut val_id, _, _) = match decode_resumed_value(
+            active.eval.arena_mut(),
+            &self.extensions,
+            value_json,
+            None,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                active.pending_call = Some(call);
+                self.active_resume = Some(active);
+                return Err(err);
+            }
+        };
+
+        if let Some(stamps) = stamp_ids
+            && !stamps.is_empty()
+        {
+            active.eval.set_prov_armed(true);
+            let prov_id = active.eval.arena_mut().prov.from_members(stamps);
+            val_id = active.eval.arena_mut().merge_provenance(val_id, prov_id);
+        }
+
+        if let Err(err) = active.playback.commit_live_call(
+            &mut active.eval,
+            &mut self.sigma,
+            &self.extensions,
+            call,
+            val_id,
+            EvidenceTier::Full,
+        ) {
+            return Err(err);
+        }
+
+        self.active_resume = Some(active);
+        self.drive_active_resume()
+    }
+
+    fn commit_resume_live_error(
+        &mut self,
+        code: &str,
+        message: &str,
+    ) -> Result<ResumeOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let Some(mut active) = self.active_resume.take() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "commit_resume_live_error called with no active resume session",
+            ));
+        };
+        let Some(call) = active.pending_call.take() else {
+            self.active_resume = Some(active);
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "commit_resume_live_error called when resume session is not suspended on a host call",
+            ));
+        };
+
+        active.playback.commit_live_error(
+            &mut active.eval,
+            &mut self.sigma,
+            call,
+            ArrivalError::door_with_code(code, message),
+        )?;
+
+        self.active_resume = Some(active);
+        self.drive_active_resume()
+    }
+
     fn replay_from_sigma(
         &self,
         source: &str,
         region_id: &str,
+        opts: ReplayOptionsJson,
     ) -> Result<ReplayOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
         let base_arena = match self.eval_stack.last() {
@@ -2008,7 +2471,7 @@ impl EngineSessionCore {
             replay_envs,
             Arc::clone(&self.chain),
             Arc::clone(&self.extensions),
-            false,
+            opts.include_prov,
         );
 
         let mut prelude = base_macro_prelude();
@@ -2043,7 +2506,19 @@ impl EngineSessionCore {
         let values = replay_res
             .values
             .iter()
-            .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+            .map(|&v| {
+                if opts.boxed_results {
+                    value_to_boxed_wire_json_opts(
+                        eval.arena(),
+                        &self.extensions,
+                        v,
+                        false,
+                        opts.include_prov,
+                    )
+                } else {
+                    value_to_wire_json(eval.arena(), &self.extensions, v)
+                }
+            })
             .collect();
 
         Ok(ReplayOutcomeJson {
@@ -2059,6 +2534,7 @@ impl EngineSessionCore {
         for mut active in self.eval_stack.drain(..) {
             active.evaluator.regions_mut().dispose_all();
         }
+        self.active_resume = None;
         self.slab = SessionSlab::new();
         self.envs = EnvStore::new();
         self.sigma = SigmaStore::new();
@@ -2189,12 +2665,83 @@ impl WasmEngineSession {
             .map_err(|e| arrival_err_to_js(&e))
     }
 
+    /// Evaluate a closed pure wire lambda hermetically in a disposable `WireScratchArena`
+    /// with zero `SigmaStore` emission, promoting only the egress value into `SessionSlab`.
+    #[wasm_bindgen(js_name = "hermeticApplyWire")]
+    pub fn hermetic_apply_wire(
+        &mut self,
+        wire_expr: &str,
+        ingress_json: JsValue,
+        opts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let ingress: BTreeMap<String, JsonValue> = from_js_opt(ingress_json)?.unwrap_or_default();
+        let opts: HermeticApplyOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
+        let val = self
+            .inner
+            .hermetic_apply_wire(wire_expr, &ingress, opts)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&val)
+    }
+
+    /// Start a `playback -> live` resume execution against `SigmaStore` for `region_id`.
+    #[wasm_bindgen(js_name = "startResumeExec")]
+    pub fn start_resume_exec(
+        &mut self,
+        source: &str,
+        region_id: &str,
+        opts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let opts: ExecOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
+        let outcome = self
+            .inner
+            .start_resume_exec(source, region_id, opts)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
+    /// and continue the active `resumeExec` session.
+    #[wasm_bindgen(js_name = "commitResumeLiveCall")]
+    pub fn commit_resume_live_call(
+        &mut self,
+        value_json: JsValue,
+        stamp_ids: Option<Vec<u32>>,
+    ) -> Result<JsValue, JsValue> {
+        let value: JsonValue = from_js_opt(value_json)?.unwrap_or(JsonValue::Null);
+        let outcome = self
+            .inner
+            .commit_resume_live_call(&value, stamp_ids)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Commit a live host call failure (`raised = true`) to `SigmaStore` and continue
+    /// the active `resumeExec` session.
+    #[wasm_bindgen(js_name = "commitResumeLiveError")]
+    pub fn commit_resume_live_error(
+        &mut self,
+        code: &str,
+        message: &str,
+    ) -> Result<JsValue, JsValue> {
+        let outcome = self
+            .inner
+            .commit_resume_live_error(code, message)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
     /// Replay `source` strictly against the recorded `SigmaStore` stream for `region_id`,
     /// returning `{ values, extDegraded, degradedExtensions, replayedCount, liveCount }`.
-    pub fn replay_from_sigma(&self, source: &str, region_id: &str) -> Result<JsValue, JsValue> {
+    pub fn replay_from_sigma(
+        &self,
+        source: &str,
+        region_id: &str,
+        opts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let opts: ReplayOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
         let res = self
             .inner
-            .replay_from_sigma(source, region_id)
+            .replay_from_sigma(source, region_id, opts)
             .map_err(|e| arrival_err_to_js(&e))?;
         to_js(&res)
     }
@@ -2303,7 +2850,7 @@ fn parse_program_boxed_json(source: &str, strict: bool) -> Result<Vec<JsonValue>
         .map_err(|e| WasmErrorJson::from_arrival(&e))?;
     Ok(forms
         .into_iter()
-        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true))
+        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false))
         .collect())
 }
 
@@ -2662,7 +3209,7 @@ mod tests {
         let mut replay_ok = EngineSessionCore::new(caps.clone(), exts, None).expect("replay ok");
         replay_ok.import_sigma_json(&sigma_json).expect("import");
         let rep1 = replay_ok
-            .replay_from_sigma(program, "reg-1")
+            .replay_from_sigma(program, "reg-1", ReplayOptionsJson::default())
             .expect("replay");
         assert!(!rep1.ext_degraded);
         assert!(rep1.degraded_extensions.is_empty());
@@ -2677,7 +3224,7 @@ mod tests {
         let mut replay_deg = EngineSessionCore::new(caps, vec![], None).expect("replay deg");
         replay_deg.import_sigma_json(&sigma_json).expect("import");
         let rep2 = replay_deg
-            .replay_from_sigma(program, "reg-1")
+            .replay_from_sigma(program, "reg-1", ReplayOptionsJson::default())
             .expect("replay degraded");
         assert!(rep2.ext_degraded);
         assert_eq!(rep2.degraded_extensions.len(), 2);
@@ -3275,6 +3822,7 @@ mod tests {
                 ext: None,
                 raised: false,
                 tier: EvidenceTier::Full,
+                stamp_ids: Vec::new(),
             }),
         );
         let fg = wireframe_to_flow_graph(&wf, &sigma);
@@ -3413,5 +3961,238 @@ mod tests {
         assert!(parse_program_boxed_json("#null", true).is_err());
         assert!(parse_program_boxed_json("#void", false).is_ok());
         assert!(parse_program_boxed_json("#null", false).is_ok());
+    }
+
+    #[test]
+    fn hermetic_apply_wire_evaluates_pure_and_rejects_yield() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/hermetic".to_string(),
+            preludes: vec![],
+            host_fns: vec![HostFnSpecJson {
+                host_fn_id: 1,
+                name: "fetch-secret".to_string(),
+                min_arity: 0,
+                max_arity: Some(0),
+                is_rosetta: false,
+                out_of_time: false,
+                manifest: None,
+            }],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init");
+
+        let mut ingress = BTreeMap::new();
+        ingress.insert("x".to_string(), json!(10));
+        ingress.insert("y".to_string(), json!(5));
+        let out = session
+            .hermetic_apply_wire(
+                "(lambda (x y) (+ (* x 2) y))",
+                &ingress,
+                HermeticApplyOptionsJson::default(),
+            )
+            .expect("hermetic apply pure");
+        assert_eq!(out, json!(25));
+
+        // Non-alphabetical formal parameter order is preserved from the lambda head.
+        let mut rev_ingress = BTreeMap::new();
+        rev_ingress.insert("b".to_string(), json!(3));
+        rev_ingress.insert("a".to_string(), json!(10));
+        let rev_out = session
+            .hermetic_apply_wire(
+                "(lambda (b a) (- a b))",
+                &rev_ingress,
+                HermeticApplyOptionsJson {
+                    boxed_results: true,
+                    ..Default::default()
+                },
+            )
+            .expect("hermetic apply reversed params");
+        assert_eq!(rev_out, json!({ "__sv": "exact", "n": 7, "d": 1 }));
+
+        // Host calls inside a hermetic wire are rejected with E-HERMETIC-YIELD.
+        let mut yield_ingress = BTreeMap::new();
+        yield_ingress.insert("x".to_string(), json!(1));
+        let err = session
+            .hermetic_apply_wire(
+                "(lambda (x) (+ x (fetch-secret)))",
+                &yield_ingress,
+                HermeticApplyOptionsJson::default(),
+            )
+            .expect_err("expected E-HERMETIC-YIELD");
+        assert_eq!(err.code(), "E-HERMETIC-YIELD");
+    }
+
+    #[test]
+    fn resume_exec_replays_hits_commits_misses_and_preserves_stamps() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/resume".to_string(),
+            preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "first-op".to_string(),
+                    min_arity: 1,
+                    max_arity: Some(1),
+                    is_rosetta: false,
+                    out_of_time: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 2,
+                    name: "second-op".to_string(),
+                    min_arity: 1,
+                    max_arity: Some(1),
+                    is_rosetta: false,
+                    out_of_time: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init");
+
+        // Turn 1: record first-op with provenance stamp 101 into SigmaStore.
+        let t1 = session
+            .start_exec(
+                "(first-op \"a\")",
+                ExecOptionsJson {
+                    region_id: Some("reg-resume".to_string()),
+                    prov_armed: true,
+                    ..Default::default()
+                },
+            )
+            .expect("turn 1 start");
+        assert!(matches!(t1, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let t1_done = session
+            .resume_with_value(&json!(10), None, Some(101))
+            .expect("turn 1 resume");
+        assert!(matches!(t1_done, StepOutcomeJson::Done { values } if values == vec![json!(10)]));
+
+        // Turn 2: extended program hits first-op from Sigma and yields live miss on second-op.
+        let prog2 = "(list (first-op \"a\") (second-op \"b\"))";
+        let r1 = session
+            .start_resume_exec(
+                prog2,
+                "reg-resume",
+                ExecOptionsJson {
+                    include_prov: true,
+                    boxed_results: true,
+                    ..Default::default()
+                },
+            )
+            .expect("start resume");
+        match r1 {
+            ResumeOutcomeJson::YieldLiveHostCall {
+                host_fn_id,
+                op,
+                args,
+            } => {
+                assert_eq!(host_fn_id, 2);
+                assert_eq!(op, "second-op");
+                assert_eq!(args, vec![json!("b")]);
+            }
+            other => panic!("expected YieldLiveHostCall, got {other:?}"),
+        }
+
+        let r2 = session
+            .commit_resume_live_call(&json!(20), Some(vec![202]))
+            .expect("commit second-op");
+        match r2 {
+            ResumeOutcomeJson::Done {
+                values,
+                replayed_count,
+                live_count,
+                ext_degraded,
+                ..
+            } => {
+                assert_eq!(replayed_count, 1);
+                assert_eq!(live_count, 1);
+                assert!(!ext_degraded);
+                assert_eq!(values[0]["__sv"], json!("pair"));
+                assert_eq!(values[0]["car"]["prov"], json!([101]));
+                assert_eq!(values[0]["cdr"]["car"]["prov"], json!([202]));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Turn 3: strict replay_from_sigma hits both crossings with liveCount == 0 and exact stamps.
+        let rep = session
+            .replay_from_sigma(
+                prog2,
+                "reg-resume",
+                ReplayOptionsJson {
+                    boxed_results: true,
+                    include_prov: true,
+                },
+            )
+            .expect("strict replay");
+        assert_eq!(rep.replayed_count, 2);
+        assert_eq!(rep.live_count, 0);
+        assert_eq!(
+            rep.values,
+            vec![json!({
+                "__sv": "pair",
+                "prov": [101, 202],
+                "car": { "__sv": "exact", "n": 10, "d": 1, "prov": [101] },
+                "cdr": {
+                    "__sv": "pair",
+                    "car": { "__sv": "exact", "n": 20, "d": 1, "prov": [202] },
+                    "cdr": { "__sv": "nil" },
+                },
+            })]
+        );
+
+        // Derived arithmetic under include_prov propagates the union of stamps across Sigma round-trip.
+        let sigma_json = session.export_sigma_json().expect("export sigma");
+        let mut restored = EngineSessionCore::new(
+            vec![HostCapabilitySpecJson {
+                name: "test/resume".to_string(),
+                preludes: vec![],
+                host_fns: vec![
+                    HostFnSpecJson {
+                        host_fn_id: 1,
+                        name: "first-op".to_string(),
+                        min_arity: 1,
+                        max_arity: Some(1),
+                        is_rosetta: false,
+                        out_of_time: false,
+                        manifest: None,
+                    },
+                    HostFnSpecJson {
+                        host_fn_id: 2,
+                        name: "second-op".to_string(),
+                        min_arity: 1,
+                        max_arity: Some(1),
+                        is_rosetta: false,
+                        out_of_time: false,
+                        manifest: None,
+                    },
+                ],
+                doors: vec![],
+                keywords: vec![],
+            }],
+            vec![],
+            None,
+        )
+        .expect("restored");
+        restored.import_sigma_json(&sigma_json).expect("import");
+        let sum_rep = restored
+            .replay_from_sigma(
+                "(+ (first-op \"a\") (second-op \"b\"))",
+                "reg-resume",
+                ReplayOptionsJson {
+                    boxed_results: true,
+                    include_prov: true,
+                },
+            )
+            .expect("replay derived sum");
+        assert_eq!(sum_rep.replayed_count, 2);
+        assert_eq!(sum_rep.live_count, 0);
+        assert_eq!(
+            sum_rep.values,
+            vec![json!({ "__sv": "exact", "n": 30, "d": 1, "prov": [101, 202] })]
+        );
     }
 }

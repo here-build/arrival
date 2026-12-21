@@ -3,6 +3,10 @@ import { RunDisposedError } from "../../errors.js";
 import { EnvCapability } from "../../common/capability.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
+import { AExact } from "../../values/primitives/AExact.js";
+import { ANil } from "../../values/primitives/ANil.js";
+import { APair } from "../../values/primitives/APair.js";
+import { deepProvenance } from "../../provenance/deep-provenance.js";
 import { connectArrivalWorker } from "../client.js";
 import { HostSlab } from "../host-slab.js";
 import type { MessagePortLike, SharedWorkerScopeLike } from "../rpc-protocol.js";
@@ -1402,6 +1406,143 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         expect(fetchNode).toBeDefined();
         expect(fetchNode!.mintCount).toBe(1);
         expect(fetchNode!.status).toBe("executed");
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  describe("Provenance Replay Wasm APIs — hermeticApplyWire, resumeExec, stamped replayFromSigma", () => {
+    it("evaluates pure wires hermetically and rejects host calls with E-HERMETIC-YIELD", async () => {
+      let calls = 0;
+      const cap = EnvCapability.define("interop/hermetic-cap", {
+        symbols: (symbol, z) => ({
+          "secret-fetch": symbol.rosetta`secret-fetch`({ input: [], output: [z.number] }, () => {
+            calls += 1;
+            return 999;
+          }),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const res = await session.hermeticApplyWire("(lambda (x y) (+ (* x 2) y))", { x: 10, y: 5 });
+        expect(res).toBe(25);
+
+        const boxed = await session.hermeticApplyWire("(lambda (b a) (- a b))", { a: 10, b: 3 }, { boxedResults: true });
+        expect(boxed).toBeInstanceOf(AExact);
+        expect((boxed as AExact).num).toBe(7);
+
+        await expect(
+          session.hermeticApplyWire("(lambda (x) (+ x (secret-fetch)))", { x: 1 }),
+        ).rejects.toThrow(/E-HERMETIC-YIELD/);
+        expect(calls).toBe(0);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("drives resumeExec from playback hit -> live miss -> full zero-invocation replayFromSigma", async () => {
+      let firstCalls = 0;
+      let secondCalls = 0;
+      const cap = EnvCapability.define("interop/resume-cap", {
+        symbols: (symbol, z) => ({
+          "fetch-first": symbol.rosetta`fetch-first`({ input: [z.string], output: [z.number] }, (k: string) => {
+            firstCalls += 1;
+            return k === "a" ? 10 : -1;
+          }),
+          "fetch-second": symbol.rosetta`fetch-second`({ input: [z.string], output: [z.number] }, (k: string) => {
+            secondCalls += 1;
+            return k === "b" ? 20 : -1;
+          }),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        // Turn 1: record first crossing into SigmaStore.
+        const t1 = await session.exec('(fetch-first "a")', { regionId: "reg-p1" });
+        expect(t1).toEqual([10]);
+        expect(firstCalls).toBe(1);
+        expect(secondCalls).toBe(0);
+
+        // Turn 2: extended program hits fetch-first from Sigma and calls fetch-second live once.
+        const extended = '(list (fetch-first "a") (fetch-second "b"))';
+        const t2 = await session.resumeExec(extended, "reg-p1");
+        expect(t2.values).toEqual([[10, 20]]);
+        expect(t2.replayedCount).toBe(1);
+        expect(t2.liveCount).toBe(1);
+        expect(firstCalls).toBe(1);
+        expect(secondCalls).toBe(1);
+
+        // Turn 3: strict replayFromSigma replays both crossings with 0 JS invocations.
+        const t3 = session.replayFromSigma(extended, "reg-p1");
+        expect(t3.values).toEqual([[10, 20]]);
+        expect(t3.replayedCount).toBe(2);
+        expect(t3.liveCount).toBe(0);
+        expect(firstCalls).toBe(1);
+        expect(secondCalls).toBe(1);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("preserves provenance stamps through SigmaStore on replayFromSigma with boxedResults + includeProv", async () => {
+      const cap = EnvCapability.define("interop/stamped-replay", {
+        symbols: (symbol, z) => ({
+          "mint-val": symbol.native`mint-val`({ input: [z.schemeValue], output: [z.schemeValue] }, (arg) => {
+            const n = arg instanceof AExact ? arg.num : Number(arg);
+            return new AExact(n, 1, new Set([n === 10 ? 101 : 202]));
+          }),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const pairProgram = "(list (mint-val 10) (mint-val 20))";
+        const resumed = await session.resumeExec(pairProgram, "reg-stamps", {
+          boxedResults: true,
+          includeProv: true,
+        });
+        expect(resumed.replayedCount).toBe(0);
+        expect(resumed.liveCount).toBe(2);
+        expect(resumed.values[0]).toBeInstanceOf(APair);
+        expect([...deepProvenance(resumed.values[0])].sort((a, b) => a - b)).toEqual([101, 202]);
+
+        // Round-trip through JSON hibernation snapshot and replay strictly with boxedResults + includeProv.
+        const sigmaJson = session.exportSigmaJson();
+        const fresh = await RustExecSession.create({ capabilities: [cap] });
+        try {
+          fresh.importSigmaJson(sigmaJson);
+          const replayed = fresh.replayFromSigma(pairProgram, "reg-stamps", {
+            boxedResults: true,
+            includeProv: true,
+          });
+          expect(replayed.replayedCount).toBe(2);
+          expect(replayed.liveCount).toBe(0);
+          expect(replayed.values[0]).toBeInstanceOf(APair);
+          const pair = replayed.values[0] as APair<AExact, APair<AExact, ANil>>;
+          expect(pair.car).toBeInstanceOf(AExact);
+          expect(pair.car.num).toBe(10);
+          expect([...pair.car.provenance]).toEqual([101]);
+          expect(pair.cdr.car).toBeInstanceOf(AExact);
+          expect(pair.cdr.car.num).toBe(20);
+          expect([...pair.cdr.car.provenance]).toEqual([202]);
+          expect([...deepProvenance(replayed.values[0])].sort((a, b) => a - b)).toEqual([101, 202]);
+
+          // Derived arithmetic propagates merged stamp cone across replay.
+          const sumReplayed = fresh.replayFromSigma("(+ (mint-val 10) (mint-val 20))", "reg-stamps", {
+            boxedResults: true,
+            includeProv: true,
+          });
+          expect(sumReplayed.replayedCount).toBe(2);
+          expect(sumReplayed.liveCount).toBe(0);
+          expect(sumReplayed.values[0]).toBeInstanceOf(AExact);
+          expect((sumReplayed.values[0] as AExact).num).toBe(30);
+          expect([...deepProvenance(sumReplayed.values[0])].sort((a, b) => a - b)).toEqual([101, 202]);
+        } finally {
+          fresh.dispose();
+        }
       } finally {
         session.dispose();
       }

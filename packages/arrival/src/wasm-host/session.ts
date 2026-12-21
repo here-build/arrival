@@ -139,6 +139,7 @@ export interface ExecOptions {
   readonly strict?: boolean;
   readonly perFormResults?: boolean;
   readonly boxedResults?: boolean;
+  readonly includeProv?: boolean;
   readonly regionId?: string;
   readonly recordSigma?: boolean;
   readonly templateHash?: string;
@@ -231,6 +232,24 @@ type StepOutcome =
   | StepOutcomeYieldHostProcCall
   | StepOutcomeYieldReadField
   | StepOutcomeError;
+
+interface ResumeStepOutcomeDone {
+  readonly kind: "done";
+  readonly values: unknown[];
+  readonly replayedCount: number;
+  readonly liveCount: number;
+  readonly extDegraded: boolean;
+  readonly degradedExtensions: DegradedExtensionInfo[];
+}
+
+interface ResumeStepOutcomeYieldLiveHostCall {
+  readonly kind: "yieldLiveHostCall";
+  readonly hostFnId: number;
+  readonly op: string;
+  readonly args: unknown[];
+}
+
+type ResumeStepOutcome = ResumeStepOutcomeDone | ResumeStepOutcomeYieldLiveHostCall | StepOutcomeError;
 
 function classifyRustErrorCategory(err: StepOutcomeError["error"]): ErrorClass {
   switch (err.kind) {
@@ -1449,6 +1468,15 @@ const READER_NEG_INF = new AInexact(Number.NEGATIVE_INFINITY);
 const EMPTY_EXTENSIONS: ReadonlyMap<string, DefinedValueExtension<any, any, any>> = new Map();
 const READER_STATE: { slab?: HostSlab; runCtx?: RunContext } = {};
 
+function parseBoxedProv(rawProv: unknown): ReadonlySet<number> {
+  if (!Array.isArray(rawProv) || rawProv.length === 0) return EMPTY_PROVENANCE;
+  const out = new Set<number>();
+  for (const id of rawProv) {
+    if (typeof id === "number") out.add(id);
+  }
+  return out.size === 0 ? EMPTY_PROVENANCE : out;
+}
+
 function readerErrorToArrivalError(err: StepOutcomeError["error"], location?: SourceLocation): Error {
   switch (err.code) {
     case "E-UNTERMINATED":
@@ -1571,41 +1599,56 @@ export function decodeBoxedWireValue(
   const tag = obj.__sv;
   if (typeof tag === "string") {
     const loc = lineIndex?.locationAt(obj.span);
+    const prov = parseBoxedProv(obj.prov);
     switch (tag) {
       case "nil":
-        return nil;
+        return prov.size > 0 ? nil.withProvenance(prov) : nil;
       case "void":
-        return theVoid;
+        return prov.size > 0 ? theVoid.withProvenance(prov) : theVoid;
       case "eof":
         return eof as unknown as SchemeValue;
-      case "bool":
-        return obj.v ? schemeTrue : schemeFalse;
+      case "bool": {
+        const b = obj.v ? schemeTrue : schemeFalse;
+        return prov.size > 0 ? b.withProvenance(prov) : b;
+      }
       case "exact":
-        return new AExact(Number(obj.n), Number(obj.d ?? 1), EMPTY_PROVENANCE, loc);
+        return new AExact(Number(obj.n), Number(obj.d ?? 1), prov, loc);
       case "inexact": {
         const v = obj.v;
-        if (v === "NaN") return lineIndex ? READER_NAN : new AInexact(Number.NaN);
-        if (v === "Infinity") return lineIndex ? READER_POS_INF : new AInexact(Number.POSITIVE_INFINITY);
-        if (v === "-Infinity") return lineIndex ? READER_NEG_INF : new AInexact(Number.NEGATIVE_INFINITY);
-        if (v === "-0") return new AInexact(-0, EMPTY_PROVENANCE, loc);
-        return new AInexact(Number(v), EMPTY_PROVENANCE, loc);
+        if (v === "NaN") {
+          const base = lineIndex ? READER_NAN : new AInexact(Number.NaN);
+          return prov.size > 0 ? base.withProvenance(prov) : base;
+        }
+        if (v === "Infinity") {
+          const base = lineIndex ? READER_POS_INF : new AInexact(Number.POSITIVE_INFINITY);
+          return prov.size > 0 ? base.withProvenance(prov) : base;
+        }
+        if (v === "-Infinity") {
+          const base = lineIndex ? READER_NEG_INF : new AInexact(Number.NEGATIVE_INFINITY);
+          return prov.size > 0 ? base.withProvenance(prov) : base;
+        }
+        if (v === "-0") return new AInexact(-0, prov, loc);
+        return new AInexact(Number(v), prov, loc);
       }
       case "char":
-        return new ACharacter(String.fromCodePoint(Number(obj.v)), EMPTY_PROVENANCE, loc);
+        return new ACharacter(String.fromCodePoint(Number(obj.v)), prov, loc);
       case "string": {
-        const str = new AString(String(obj.v), EMPTY_PROVENANCE, loc);
+        const str = new AString(String(obj.v), prov, loc);
         if (lineIndex) str.freeze();
         return str;
       }
-      case "symbol":
-        return new ASymbol(String(obj.v), undefined, true, true);
+      case "symbol": {
+        const sym = new ASymbol(String(obj.v), undefined, true, true);
+        return prov.size > 0 ? sym.withProvenance(prov) : sym;
+      }
       case "keyword": {
         const name = String(obj.v);
-        return new ASymbol(name.startsWith(":") ? name : `:${name}`);
+        const kw = new ASymbol(name.startsWith(":") ? name : `:${name}`);
+        return prov.size > 0 ? kw.withProvenance(prov) : kw;
       }
       case "bytevector": {
         const arr = Array.isArray(obj.v) ? (obj.v as number[]) : [];
-        return new ABytevector(Uint8Array.from(arr), EMPTY_PROVENANCE, loc);
+        return new ABytevector(Uint8Array.from(arr), prov, loc);
       }
       case "cycleRef": {
         const id = Number(obj.id);
@@ -1614,7 +1657,7 @@ export function decodeBoxedWireValue(
       case "pair": {
         const refId = typeof obj.refId === "number" ? obj.refId : undefined;
         if (refId !== undefined) {
-          const pair = new APair<SchemeValue, SchemeValue>(nil, nil, EMPTY_PROVENANCE, loc);
+          const pair = new APair<SchemeValue, SchemeValue>(nil, nil, prov, loc);
           refs.set(refId, pair);
           const car = decodeBoxedWireValue(
             obj.car,
@@ -1656,14 +1699,14 @@ export function decodeBoxedWireValue(
           schemeCallableInvoker,
           lineIndex,
         );
-        return new APair(car, cdr, EMPTY_PROVENANCE, loc);
+        return new APair(car, cdr, prov, loc);
       }
       case "vector": {
         const rawElems = Array.isArray(obj.v) ? obj.v : [];
         const refId = typeof obj.refId === "number" ? obj.refId : undefined;
         if (refId !== undefined) {
           const elems: SchemeValue[] = [];
-          const vec = new AVector(elems, EMPTY_PROVENANCE, loc);
+          const vec = new AVector(elems, prov, loc);
           if (obj.evalElements === true) vec.evalElements = true;
           refs.set(refId, vec);
           for (const el of rawElems) {
@@ -1695,10 +1738,11 @@ export function decodeBoxedWireValue(
         if (obj.borrowed === true) {
           const unboxed = elems.map((el) => el["arrival/toJS"]());
           if (isPlainJsWorldValue(unboxed)) {
-            return new AJSArray(unboxed) as unknown as SchemeValue;
+            const arr = new AJSArray(unboxed);
+            return (prov.size > 0 ? arr.withProvenance(prov) : arr) as unknown as SchemeValue;
           }
         }
-        const vec = new AVector(elems, EMPTY_PROVENANCE, loc);
+        const vec = new AVector(elems, prov, loc);
         if (obj.evalElements === true) vec.evalElements = true;
         return vec;
       }
@@ -1731,7 +1775,8 @@ export function decodeBoxedWireValue(
               ),
             );
           }
-          return ADict.fromLiteralForms(flatForms, loc);
+          const dict = ADict.fromLiteralForms(flatForms, loc);
+          return prov.size > 0 ? dict.withProvenance(prov) : dict;
         }
         const deduped = new Map<string, [DictKey, SchemeValue]>();
         for (const entry of rawEntries) {
@@ -1760,7 +1805,7 @@ export function decodeBoxedWireValue(
           );
           deduped.set(foldKeyName(key), [key, val]);
         }
-        return new ADict([...deduped.values()], EMPTY_PROVENANCE, loc);
+        return new ADict([...deduped.values()], prov, loc);
       }
       case "error": {
         const message = typeof obj.message === "string" ? obj.message : String(obj.message ?? "");
@@ -2133,21 +2178,155 @@ export class RustExecSession {
     this.wasmSession.import_sigma_json(json);
   }
 
-  replayFromSigma(code: string, regionId: string): ReplayOutcome {
+  /** Evaluate a closed pure wire lambda hermetically in a disposable `WireScratchArena` with zero `SigmaStore` emission. */
+  async hermeticApplyWire(
+    wireExpr: string,
+    ingress: Record<string, unknown>,
+    opts?: { boxedResults?: boolean },
+  ): Promise<unknown> {
     this.assertAlive();
-    const raw = this.wasmSession.replay_from_sigma(code, regionId) as ReplayOutcome;
+    const encodedIngress: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ingress)) {
+      const enc = encodeValueForWasm(v, this.slab, this.extensionsByName, false, this);
+      encodedIngress[k] = enc.ext ? { value: enc.value, ext: enc.ext } : enc.value;
+    }
+    const raw = this.wasmSession.hermeticApplyWire(wireExpr, encodedIngress, opts ?? {});
+    if (opts?.boxedResults) {
+      return decodeBoxedWireValue(raw, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker);
+    }
+    return decodeValueFromWasm(raw, this.slab, this.extensionsByName, true, this.callableInvoker);
+  }
+
+  /** Execute `source` in `playback -> live` resume mode against `SigmaStore` for `regionId`, invoking TS capabilities only on playback misses and committing new mints back into `SigmaStore`. */
+  async resumeExec(source: string, regionId: string, opts: ExecOptions = {}): Promise<ReplayOutcome> {
+    this.assertAlive();
+    const { onCrossing: onCrossingOpt, ...rest } = opts;
+    const wireOpts: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rest)) {
+      if (v !== undefined) wireOpts[k] = v;
+    }
+    const onCrossing = onCrossingOpt ?? this.onCrossing;
+    const hasObserver = onCrossing !== undefined;
+    let outcome = this.wasmSession.startResumeExec(source, regionId, wireOpts) as ResumeStepOutcome;
+    let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
+
+    while (outcome.kind === "yieldLiveHostCall") {
+      const fnEntry = this.hostFns.get(outcome.hostFnId);
+      if (!fnEntry) {
+        outcome = this.wasmSession.commitResumeLiveError(
+          "E-UNKNOWN-HOST-FN",
+          `Unknown hostFnId ${outcome.hostFnId}`,
+        ) as ResumeStepOutcome;
+        continue;
+      }
+      const t0 = hasObserver ? performance.now() : 0;
+      if (hasObserver) {
+        onCrossing({
+          kind: "start",
+          op: fnEntry.name,
+          capName: fnEntry.capName,
+          hostFnId: fnEntry.hostFnId,
+        });
+      }
+      let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
+      let stampIds: Uint32Array | undefined;
+      try {
+        const decodedArgs = fnEntry.isRemote
+          ? outcome.args
+          : outcome.args.map((arg) =>
+              decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
+            );
+        const rawResult = await fnEntry.invoke(decodedArgs);
+        if (rawResult instanceof AValue && rawResult.provenance.size > 0) {
+          stampIds = Uint32Array.from(rawResult.provenance);
+        }
+        encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
+      } catch (error) {
+        if (hasObserver) {
+          onCrossing({
+            kind: "reject",
+            op: fnEntry.name,
+            capName: fnEntry.capName,
+            hostFnId: fnEntry.hostFnId,
+            durationMs: performance.now() - t0,
+          });
+        }
+        const { code: errCode, message } = parseErrorCodeAndMessage(error);
+        if (errCode === "E-HOST-ERROR") {
+          lastHostError = { error, message };
+        }
+        outcome = this.wasmSession.commitResumeLiveError(errCode, message) as ResumeStepOutcome;
+        continue;
+      }
+      if (hasObserver) {
+        onCrossing({
+          kind: "resolve",
+          op: fnEntry.name,
+          capName: fnEntry.capName,
+          hostFnId: fnEntry.hostFnId,
+          durationMs: performance.now() - t0,
+        });
+      }
+      const commitPayload = encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
+      outcome = this.wasmSession.commitResumeLiveCall(commitPayload, stampIds) as ResumeStepOutcome;
+    }
+
+    if (outcome.kind === "error") {
+      if (
+        lastHostError !== undefined &&
+        outcome.error.code === "E-HOST-ERROR" &&
+        outcome.error.message === lastHostError.message
+      ) {
+        throw lastHostError.error;
+      }
+      throw rustErrorToArrivalError(outcome.error, source);
+    }
+
+    const decodedValues = opts.boxedResults
+      ? outcome.values.map((v) =>
+          decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+        )
+      : outcome.values.map((v) =>
+          decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
+        );
+
+    return {
+      values: decodedValues,
+      extDegraded: outcome.extDegraded,
+      degradedExtensions: outcome.degradedExtensions,
+      replayedCount: outcome.replayedCount,
+      liveCount: outcome.liveCount,
+    };
+  }
+
+  replayFromSigma(
+    code: string,
+    regionId: string,
+    opts?: { boxedResults?: boolean; includeProv?: boolean },
+  ): ReplayOutcome {
+    this.assertAlive();
+    const raw = this.wasmSession.replay_from_sigma(code, regionId, opts ?? {}) as ReplayOutcome;
+    const values = opts?.boxedResults
+      ? raw.values.map((v) =>
+          decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+        )
+      : raw.values.map((v) =>
+          decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
+        );
     return {
       ...raw,
-      values: raw.values.map((v) =>
-        decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
-      ),
+      values,
     };
   }
 
   /** Raw wire replay for Worker/SharedWorker RPC (preserves `{ value, ext }` envelopes). */
-  replayFromSigmaWire(code: string, regionId: string): ReplayOutcome {
+  replayFromSigmaWire(
+    code: string,
+    regionId: string,
+    opts?: { boxedResults?: boolean; includeProv?: boolean },
+  ): ReplayOutcome {
     this.assertAlive();
-    return this.wasmSession.replay_from_sigma(code, regionId) as ReplayOutcome;
+    return this.wasmSession.replay_from_sigma(code, regionId, opts ?? {}) as ReplayOutcome;
   }
 
   dispose(): void {
