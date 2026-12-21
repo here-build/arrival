@@ -4,8 +4,8 @@ use arrival_core::{
 };
 use arrival_eval::{
     CapabilityNode, Evaluator, HostCapabilitySpec, HostFnSpec, LexicalScope, NativeOutcome,
-    RegionTable, RustCapability, StepOutcome, Vocabulary, c3_linearize, c3_linearize_capabilities,
-    core_capability,
+    RegionTable, RustCapability, StampedValue, StepOutcome, Vocabulary, c3_linearize,
+    c3_linearize_capabilities, core_capability,
 };
 use arrival_semantic_model::{DoorCategory, DoorMeta, SymbolContractManifest};
 use serde_json::json;
@@ -461,7 +461,11 @@ fn c3_diamond_linearization_and_mixed_rust_host_vocabulary() {
                 "greet",
                 0,
                 Some(0),
-                Arc::new(|ctx, _| Ok(NativeOutcome::Value(ctx.arena.alloc_string("from-base")))),
+                Arc::new(|ctx, _| {
+                    Ok(NativeOutcome::Value(StampedValue::unstamped(
+                        ctx.arena.alloc_string("from-base"),
+                    )))
+                }),
             )
             .prelude("(define base-const 40)")
             .build(),
@@ -488,7 +492,11 @@ fn c3_diamond_linearization_and_mixed_rust_host_vocabulary() {
                 "greet",
                 0,
                 Some(0),
-                Arc::new(|ctx, _| Ok(NativeOutcome::Value(ctx.arena.alloc_string("from-right")))),
+                Arc::new(|ctx, _| {
+                    Ok(NativeOutcome::Value(StampedValue::unstamped(
+                        ctx.arena.alloc_string("from-right"),
+                    )))
+                }),
             )
             .door(
                 "blocked-op",
@@ -751,4 +759,40 @@ fn r7rs_special_forms_quasiquote_do_cond_case_letrec_delay_force() {
         StepOutcome::Err(err) => assert!(matches!(err, ArrivalError::BudgetExceeded { .. })),
         other => panic!("expected BudgetExceeded, got {other:?}"),
     }
+}
+
+#[test]
+fn provenance_preserved_on_empty_list_map_filter_fold() {
+    let mut arena = ValueArena::new();
+    let core = CapabilityNode::rust(core_capability());
+    let tagged_empty_cap = CapabilityNode::rust(
+        RustCapability::define("test/tagged-empty")
+            .native_pure(
+                "tagged-empty",
+                0,
+                Some(0),
+                Arc::new(|ctx, _| {
+                    let p = ctx.arena.prov.mint(9);
+                    let tagged = ctx.arena.with_provenance(ValueArena::NIL_ID, p);
+                    Ok(NativeOutcome::Value(StampedValue::unstamped(tagged)))
+                }),
+            )
+            .build(),
+    );
+    let vocab = Vocabulary::assemble(
+        &[core, tagged_empty_cap],
+        &mut arena,
+        Arc::new(ExtensionRegistry::new()),
+    )
+    .expect("assemble");
+    let (mut eval, mut scope) = Evaluator::from_vocabulary(&vocab, arena, true);
+
+    let mapped = eval_turn(&mut eval, &mut scope, "(map (lambda (x) x) (tagged-empty))").unwrap();
+    assert_eq!(eval.arena().prov.members(eval.arena().prov(mapped)), vec![9]);
+
+    let filtered = eval_turn(&mut eval, &mut scope, "(filter (lambda (x) #t) (tagged-empty))").unwrap();
+    assert_eq!(eval.arena().prov.members(eval.arena().prov(filtered)), vec![9]);
+
+    let folded = eval_turn(&mut eval, &mut scope, "(fold + 0 (tagged-empty))").unwrap();
+    assert_eq!(eval.arena().prov.members(eval.arena().prov(folded)), vec![9]);
 }

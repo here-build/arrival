@@ -2,6 +2,7 @@
 //! zero `unsafe`).
 
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 pub mod arena;
 pub mod error;

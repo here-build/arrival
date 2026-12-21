@@ -94,9 +94,10 @@ mod helper {
             Some(0),
             Arc::new(move |ctx, _args| {
                 let next = c.fetch_add(1, Ordering::SeqCst) + 1;
-                Ok(NativeOutcome::Value(
-                    ctx.arena.alloc_exact(AExact::from_int(next as i64).expect("exact int")),
-                ))
+                Ok(NativeOutcome::Value(arrival_eval::StampedValue::unstamped(
+                    ctx.arena
+                        .alloc_exact(AExact::from_int(next as i64).expect("exact int")),
+                )))
             }),
         )
         .build();

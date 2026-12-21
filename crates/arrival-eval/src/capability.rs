@@ -15,10 +15,35 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+/// A [`ValueId`] whose provenance has been explicitly accounted for before returning from a
+/// [`NativeFn`].
+///
+/// The inner `ValueId` is private so a native function cannot accidentally return a freshly
+/// allocated value without either propagating operand provenance via [`EvalContext::merge_prov`]
+/// or explicitly opting out via [`StampedValue::unstamped`] (for zero-argument constructors or
+/// values that already carry their full provenance).
+#[must_use = "StampedValue must be returned in NativeOutcome::Value"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StampedValue(ValueId);
+
+impl StampedValue {
+    /// Explicitly mark a value as not requiring additional operand provenance merging
+    /// (e.g. zero-argument constructors like `(void)` or `(nothing)`).
+    #[inline]
+    pub const fn unstamped(id: ValueId) -> Self {
+        Self(id)
+    }
+
+    #[inline]
+    pub const fn value(self) -> ValueId {
+        self.0
+    }
+}
+
 /// Return value produced by a synchronous [`NativeFn`].
 #[derive(Debug, Clone)]
 pub enum NativeOutcome {
-    Value(ValueId),
+    Value(StampedValue),
     TailCall {
         callee: ValueId,
         args: Vec<ValueId>,
@@ -80,9 +105,10 @@ impl<'a> EvalContext<'a> {
     }
 
     /// Union operand provenance sets onto `result` when provenance tracking is armed (P10/P11).
-    pub fn merge_prov(&mut self, operands: &[ValueId], result: ValueId) -> ValueId {
+    #[must_use = "merge_prov may mint a new ValueId; ignoring the return value drops provenance"]
+    pub fn merge_prov(&mut self, operands: &[ValueId], result: ValueId) -> StampedValue {
         if !self.prov_armed {
-            return result;
+            return StampedValue(result);
         }
         let mut combined = self.arena.prov(result);
         for &op in operands {
@@ -90,12 +116,13 @@ impl<'a> EvalContext<'a> {
             combined = self.arena.prov.union(combined, p);
         }
         if combined == self.arena.prov(result) {
-            result
+            StampedValue(result)
         } else {
-            self.arena.with_provenance(result, combined)
+            StampedValue(self.arena.with_provenance(result, combined))
         }
     }
 
+    #[must_use = "union_prov_ids returns a ProvSetId that must be applied to a value"]
     pub fn union_prov_ids(&mut self, operands: &[ValueId]) -> ProvSetId {
         if !self.prov_armed {
             return arrival_core::EMPTY_PROVENANCE;

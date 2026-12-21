@@ -2564,7 +2564,7 @@ impl Evaluator {
                     current_env: self.turn_frame,
                 };
                 match (func)(&mut ctx, arg_slice) {
-                    Ok(NativeOutcome::Value(v)) => Control::Return(v),
+                    Ok(NativeOutcome::Value(v)) => Control::Return(v.value()),
                     Ok(NativeOutcome::TailCall { callee, args }) => Control::Apply {
                         callee,
                         args: ArgBuf::from_vec(args),
@@ -2966,14 +2966,19 @@ impl Evaluator {
                         "map: expected proper list",
                     ))));
                 }
-                if items.is_empty() {
-                    return Some(Control::Return(self.arena.nil()));
-                }
                 let input_prov = if self.prov_armed {
                     self.arena.prov(args[1])
                 } else {
                     arrival_core::EMPTY_PROVENANCE
                 };
+                if items.is_empty() {
+                    let out = if self.prov_armed {
+                        self.arena.merge_provenance(ValueArena::NIL_ID, input_prov)
+                    } else {
+                        ValueArena::NIL_ID
+                    };
+                    return Some(Control::Return(out));
+                }
                 let first = items[0];
                 let proc = args[0];
                 let cap = items.len();
@@ -2999,14 +3004,19 @@ impl Evaluator {
                         "filter: expected proper list",
                     ))));
                 }
-                if items.is_empty() {
-                    return Some(Control::Return(self.arena.nil()));
-                }
                 let input_prov = if self.prov_armed {
                     self.arena.prov(args[1])
                 } else {
                     arrival_core::EMPTY_PROVENANCE
                 };
+                if items.is_empty() {
+                    let out = if self.prov_armed {
+                        self.arena.merge_provenance(ValueArena::NIL_ID, input_prov)
+                    } else {
+                        ValueArena::NIL_ID
+                    };
+                    return Some(Control::Return(out));
+                }
                 let first = items[0];
                 let proc = args[0];
                 let cap = items.len() / 2 + 1;
@@ -3033,14 +3043,19 @@ impl Evaluator {
                         "fold: expected proper list",
                     ))));
                 }
-                if items.is_empty() {
-                    return Some(Control::Return(args[1]));
-                }
                 let input_prov = if self.prov_armed {
                     self.arena.prov(args[2])
                 } else {
                     arrival_core::EMPTY_PROVENANCE
                 };
+                if items.is_empty() {
+                    let out = if self.prov_armed {
+                        self.arena.merge_provenance(args[1], input_prov)
+                    } else {
+                        args[1]
+                    };
+                    return Some(Control::Return(out));
+                }
                 let first = items[0];
                 let proc = args[0];
                 let init = args[1];

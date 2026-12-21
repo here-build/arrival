@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Interned handle to a provenance set inside a [`ProvTable`].
+#[must_use = "provenance set must be stamped onto a value or combined"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub struct ProvSetId(pub u32);
 

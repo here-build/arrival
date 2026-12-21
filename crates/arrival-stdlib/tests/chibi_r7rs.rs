@@ -500,7 +500,7 @@ fn build_harness_cap(shared: Arc<Mutex<SharedResults>>) -> RustCapability {
                 );
                 st.failures.push(msg);
             }
-            Ok(NativeOutcome::Value(ctx.arena.bool_val(ok)))
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );
 
@@ -525,7 +525,7 @@ fn build_harness_cap(shared: Arc<Mutex<SharedResults>>) -> RustCapability {
                 );
                 st.failures.push(msg);
             }
-            Ok(NativeOutcome::Value(ctx.arena.bool_val(ok)))
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );
 
@@ -533,13 +533,21 @@ fn build_harness_cap(shared: Arc<Mutex<SharedResults>>) -> RustCapability {
         "test-begin",
         0,
         Some(1),
-        Arc::new(|ctx, _| Ok(NativeOutcome::Value(ctx.arena.void()))),
+        Arc::new(|ctx, _| {
+            Ok(NativeOutcome::Value(arrival_eval::StampedValue::unstamped(
+                ctx.arena.void(),
+            )))
+        }),
     );
     b = b.native_pure(
         "test-end",
         0,
         Some(1),
-        Arc::new(|ctx, _| Ok(NativeOutcome::Value(ctx.arena.void()))),
+        Arc::new(|ctx, _| {
+            Ok(NativeOutcome::Value(arrival_eval::StampedValue::unstamped(
+                ctx.arena.void(),
+            )))
+        }),
     );
     b.build()
 }

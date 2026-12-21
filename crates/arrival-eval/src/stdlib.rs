@@ -4,7 +4,7 @@
 //! provenance unioning (P10/P11), and prohibited-dynamics doors (`set!`, `set-car!`,
 //! `set-cdr!`, `vector-set!`, `string-set!`, `call/cc`, `dynamic-wind`).
 
-use crate::capability::{EvalContext, NativeOutcome, RustCapability};
+use crate::capability::{EvalContext, NativeOutcome, RustCapability, StampedValue};
 use arrival_core::{
     AExact, AInexact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
     parse_scheme_number_with_radix,
@@ -858,7 +858,9 @@ pub fn core_capability() -> RustCapability {
         None,
         Arc::new(|ctx, args| {
             if args.is_empty() {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(
+                    ctx.arena.nil(),
+                )));
             }
             let mut prefix = Vec::new();
             for &list_id in &args[..args.len() - 1] {
@@ -1487,13 +1489,17 @@ pub fn core_capability() -> RustCapability {
         "void",
         0,
         Some(0),
-        Arc::new(|ctx, _| Ok(NativeOutcome::Value(ctx.arena.void()))),
+        Arc::new(|ctx, _| {
+            Ok(NativeOutcome::Value(StampedValue::unstamped(
+                ctx.arena.void(),
+            )))
+        }),
     );
     b = b.native_pure(
         "identity",
         1,
         Some(1),
-        Arc::new(|_, args| Ok(NativeOutcome::Value(args[0]))),
+        Arc::new(|_, args| Ok(NativeOutcome::Value(StampedValue::unstamped(args[0])))),
     );
     b = b.native_pure(
         "error",
@@ -1546,16 +1552,14 @@ pub fn core_capability() -> RustCapability {
             let Some(entries) = ctx.arena.as_dict(args[0]) else {
                 return Err(ArrivalError::type_error("error object", ctx.arena.kind(args[0]).as_str(), "error-object-message: expected error object"));
             };
-            for (k, v) in entries {
-                if ctx
-                    .arena
-                    .as_keyword(*k)
+            let found = entries.iter().find_map(|&(k, v)| {
+                ctx.arena
+                    .as_keyword(k)
                     .is_some_and(|s| ctx.arena.symbol_name(s) == "message")
-                {
-                    return Ok(NativeOutcome::Value(*v));
-                }
-            }
-            Ok(NativeOutcome::Value(ctx.arena.alloc_string("")))
+                    .then_some(v)
+            });
+            let res = found.unwrap_or_else(|| ctx.arena.alloc_string(""));
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
 

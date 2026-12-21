@@ -5,7 +5,7 @@ use crate::helpers::{
     prohibited_door, require_len_i64, require_proper_list,
 };
 use arrival_core::{ArrivalError, ValueFlags, ValuePayload};
-use arrival_eval::{NativeOutcome, RustCapability};
+use arrival_eval::{NativeOutcome, RustCapability, StampedValue};
 use arrival_semantic_model::{RefPolicy, SymbolContractManifest};
 use std::sync::Arc;
 
@@ -213,7 +213,9 @@ pub fn lists_capability() -> RustCapability {
         None,
         Arc::new(|ctx, args| {
             if args.is_empty() {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(
+                    ctx.arena.nil(),
+                )));
             }
             let mut prefix = Vec::new();
             for &list_id in &args[..args.len() - 1] {

@@ -8,7 +8,7 @@ use crate::helpers::{
 use arrival_core::{
     AExact, AInexact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
 };
-use arrival_eval::{CapabilityNode, NativeOutcome, RustCapability};
+use arrival_eval::{CapabilityNode, NativeOutcome, RustCapability, StampedValue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -543,7 +543,7 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         Some(1),
         Arc::new(|ctx, args| {
             if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.nil())));
             }
             let entries = require_dict(ctx.arena, args[0], "keys")?;
             let ks: Vec<ValueId> = entries.into_iter().map(|(k, _)| k).collect();
@@ -558,7 +558,7 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         Some(1),
         Arc::new(|ctx, args| {
             if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.nil())));
             }
             let entries = require_dict(ctx.arena, args[0], "vals")?;
             let vs: Vec<ValueId> = entries.into_iter().map(|(_, v)| v).collect();
@@ -663,7 +663,9 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         None,
         Arc::new(|ctx, args| {
             if args.is_empty() {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(
+                    ctx.arena.nil(),
+                )));
             }
             let mut cols = Vec::with_capacity(args.len());
             for &arg in args {
@@ -722,7 +724,7 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         Some(1),
         Arc::new(|ctx, args| {
             if matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.nil())));
             }
             let items = collection_to_vec(ctx.arena, args[0], "rest")?;
             let res = if items.len() <= 1 {

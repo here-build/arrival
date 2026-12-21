@@ -453,6 +453,7 @@ impl ValueArena {
     /// unchanged:
     /// - `ExtensionTable` lookup preserves `ExtTag` + `ExtPayload` automatically.
     /// - `eq?` returns `true` between the original and its `with_provenance` clone.
+    #[must_use = "with_provenance mints a new ValueId; ignoring the return value drops provenance"]
     pub fn with_provenance(&mut self, id: ValueId, new_prov: ProvSetId) -> ValueId {
         let mut slot = self.slots[id.0 as usize];
         slot.prov = new_prov;
@@ -463,6 +464,7 @@ impl ValueArena {
 
     /// Merge `added_prov` additively into `id`'s provenance set (P11) and return a new slot
     /// (or `id` unchanged when already subsumed).
+    #[must_use = "merge_provenance may mint a new ValueId; ignoring the return value drops provenance"]
     pub fn merge_provenance(&mut self, id: ValueId, added_prov: ProvSetId) -> ValueId {
         let own = self.slots[id.0 as usize].prov;
         let merged = self.prov.union(own, added_prov);
@@ -959,16 +961,34 @@ impl ValueArena {
             target.prov.from_members(members)
         };
 
+        /// Non-`Copy` obligation token: every arm of `promote_inner` must consume `prov`
+        /// via `finish` or `assert_canonical_empty`, or `#[deny(unused_must_use)]` fails the build.
+        #[must_use = "provenance obligation must be transferred to target or asserted empty on a canonical singleton"]
+        struct ProvObligation(ProvSetId);
+
+        impl ProvObligation {
+            fn into_prov(self) -> ProvSetId {
+                self.0
+            }
+
+            fn assert_canonical_empty(self) {
+                debug_assert_eq!(self.0, EMPTY_PROVENANCE);
+            }
+        }
+
+        let prov = ProvObligation(dst_prov);
+
         let finish = |target: &mut ValueArena,
                       dst_id: ValueId,
-                      origin_map: &mut FastIntMap<OriginId, OriginId>| {
+                      origin_map: &mut FastIntMap<OriginId, OriginId>,
+                      prov: ProvObligation| {
             let dst_origin = *origin_map
                 .entry(src_slot.origin)
                 .or_insert_with(|| target.slots[dst_id.0 as usize].origin);
             let slot = &mut target.slots[dst_id.0 as usize];
             *slot = ValueSlot {
                 origin: dst_origin,
-                prov: dst_prov,
+                prov: prov.into_prov(),
                 payload: slot.payload,
                 ..src_slot
             };
@@ -989,6 +1009,7 @@ impl ValueArena {
                     _ => unreachable!(),
                 };
                 let dst = if src_id == canonical {
+                    prov.assert_canonical_empty();
                     canonical
                 } else {
                     let d = target.push_slot(
@@ -997,7 +1018,7 @@ impl ValueArena {
                         None,
                         ValueFlags::NONE,
                     );
-                    finish(target, d, origin_map);
+                    finish(target, d, origin_map, prov);
                     d
                 };
                 id_map.insert(src_id, dst);
@@ -1005,53 +1026,53 @@ impl ValueArena {
             }
             ValuePayload::Exact(e) => {
                 let dst = target.alloc_exact(e);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::Inexact(i) => {
                 let dst = target.alloc_inexact(i);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::Char(c) => {
                 let dst = target.alloc_char(c);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::Symbol(s) => {
                 let name = self.symbol_name(s);
                 let dst = target.alloc_symbol(name);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::Keyword(s) => {
                 let name = self.symbol_name(s);
                 let dst = target.alloc_keyword(name);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::KernelKeyword(s) => {
                 let name = self.symbol_name(s);
                 let dst = target.alloc_kernel_keyword(name);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::String(idx) => {
                 let dst = target.alloc_string(self.strings[idx as usize].clone());
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::Bytevector { start, len } => {
                 let bytes = &self.byte_pool[start as usize..(start + len) as usize];
                 let dst = target.alloc_bytevector(bytes);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
@@ -1061,7 +1082,7 @@ impl ValueArena {
                 let dst_car = self.promote_inner(car, target, id_map, origin_map);
                 let dst_cdr = self.promote_inner(cdr, target, id_map, origin_map);
                 let tmp = target.cons(dst_car, dst_cdr);
-                finish(target, tmp, origin_map);
+                finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
                 placeholder
             }
@@ -1074,7 +1095,7 @@ impl ValueArena {
                     dst_elems.push(self.promote_inner(e, target, id_map, origin_map));
                 }
                 let tmp = target.alloc_vector(&dst_elems, src_slot.flags);
-                finish(target, tmp, origin_map);
+                finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
                 placeholder
             }
@@ -1089,7 +1110,7 @@ impl ValueArena {
                     dst_entries.push((dk, dv));
                 }
                 let tmp = target.alloc_dict(&dst_entries, src_slot.flags);
-                finish(target, tmp, origin_map);
+                finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
                 placeholder
             }
@@ -1118,7 +1139,7 @@ impl ValueArena {
                     body,
                     env_id: lam.env_id,
                 });
-                finish(target, tmp, origin_map);
+                finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
                 placeholder
             }
@@ -1131,31 +1152,31 @@ impl ValueArena {
                     min_arity: np.min_arity,
                     max_arity: np.max_arity,
                 });
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::HostProc(h) => {
                 let dst = target.alloc_host_proc(h);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::HostObject(h) => {
                 let dst = target.alloc_host_object(h);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::HostArray(h) => {
                 let dst = target.alloc_host_array(h);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }
             ValuePayload::OpaqueHandle(h) => {
                 let dst = target.alloc_opaque_handle(h);
-                finish(target, dst, origin_map);
+                finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 dst
             }

@@ -6,7 +6,7 @@ use crate::helpers::{
     prohibited_door, require_char, require_string,
 };
 use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueFlags, ValueId, ValuePayload};
-use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability};
+use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability, StampedValue};
 use arrival_semantic_model::{DoorCategory, DoorMeta};
 use std::sync::Arc;
 
@@ -1136,7 +1136,9 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         None,
         Arc::new(|ctx, args| {
             if args.is_empty() {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(
+                    ctx.arena.nil(),
+                )));
             }
             let mut cursors: Vec<ValueId> = args.to_vec();
             let mut rows = Vec::new();
@@ -1678,7 +1680,9 @@ pub fn srfi_189_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         Some(0),
         Arc::new(|ctx, _| {
             let tag = ctx.arena.alloc_symbol("nothing");
-            Ok(NativeOutcome::Value(ctx.arena.alloc_list(&[tag])))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(
+                ctx.arena.alloc_list(&[tag]),
+            )))
         }),
     );
     b = b.native_pure(

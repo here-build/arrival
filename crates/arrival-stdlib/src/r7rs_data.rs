@@ -8,7 +8,7 @@ use crate::helpers::{
     require_string, require_vector, unicode_fold_char, unicode_fold_string,
 };
 use arrival_core::{ArrivalError, ValueFlags, ValueId, ValuePayload};
-use arrival_eval::{NativeOutcome, RustCapability};
+use arrival_eval::{NativeOutcome, RustCapability, StampedValue};
 use arrival_semantic_model::{RefPolicy, SymbolContractManifest};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -1619,7 +1619,11 @@ pub fn equality_capability() -> RustCapability {
         "void",
         0,
         Some(0),
-        Arc::new(|ctx, _| Ok(NativeOutcome::Value(ctx.arena.void()))),
+        Arc::new(|ctx, _| {
+            Ok(NativeOutcome::Value(StampedValue::unstamped(
+                ctx.arena.void(),
+            )))
+        }),
     );
 
     b.build()
@@ -1684,16 +1688,14 @@ pub fn exceptions_capability() -> RustCapability {
                     "error-object-message: expected error object",
                 )
             })?;
-            for &(k, v) in entries {
-                if ctx
-                    .arena
+            let found = entries.iter().find_map(|&(k, v)| {
+                ctx.arena
                     .as_keyword(k)
                     .is_some_and(|s| ctx.arena.symbol_name(s) == "message")
-                {
-                    return Ok(NativeOutcome::Value(v));
-                }
-            }
-            Ok(NativeOutcome::Value(ctx.arena.alloc_string("")))
+                    .then_some(v)
+            });
+            let res = found.unwrap_or_else(|| ctx.arena.alloc_string(""));
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
 
@@ -1703,7 +1705,7 @@ pub fn exceptions_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let Some(entries) = ctx.arena.as_dict(args[0]) else {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.nil())));
             };
             let is_err = entries.iter().any(|(k, v)| {
                 ctx.arena
@@ -1712,18 +1714,16 @@ pub fn exceptions_capability() -> RustCapability {
                     && ctx.arena.as_bool(*v) == Some(true)
             });
             if !is_err {
-                return Ok(NativeOutcome::Value(ctx.arena.nil()));
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.nil())));
             }
-            for &(k, v) in entries {
-                if ctx
-                    .arena
+            let found = entries.iter().find_map(|&(k, v)| {
+                ctx.arena
                     .as_keyword(k)
                     .is_some_and(|s| ctx.arena.symbol_name(s) == "irritants")
-                {
-                    return Ok(NativeOutcome::Value(v));
-                }
-            }
-            Ok(NativeOutcome::Value(ctx.arena.nil()))
+                    .then_some(v)
+            });
+            let res = found.unwrap_or_else(|| ctx.arena.nil());
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
 

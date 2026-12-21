@@ -4,6 +4,7 @@
 //! zero `unsafe`).
 
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 pub mod capability;
 pub mod env;
@@ -14,7 +15,7 @@ pub mod trampoline;
 pub use capability::{
     CapabilityNode, EvalContext, HostCapabilityBuilder, HostCapabilitySpec, HostFnSpec,
     LinearizedDag, NativeDef, NativeFn, NativeOutcome, RustCapability, RustCapabilityBuilder,
-    Vocabulary, c3_linearize, c3_linearize_capabilities,
+    StampedValue, Vocabulary, c3_linearize, c3_linearize_capabilities,
 };
 pub use env::{
     BindError, BindingCell, CompiledResolutionChain, EnvFrame, EnvStore, FastOp, FrameId,
