@@ -471,9 +471,34 @@ fn value_to_wire_json_inner(
         ValuePayload::HostArray(h) => host_handle_to_json(h, "array"),
         ValuePayload::OpaqueHandle(h) => host_handle_to_json(h, "opaque"),
         ValuePayload::HostProc(h) => host_handle_to_json(h, "proc"),
-        ValuePayload::Lambda(_)
-        | ValuePayload::NativeProc(_)
-        | ValuePayload::KernelKeyword(_) => {
+        ValuePayload::Lambda(_) => {
+            let name = arena
+                .as_lambda(id)
+                .and_then(|l| l.name)
+                .map(|s| arena.symbol_name(s).to_owned());
+            let mut inner = serde_json::json!({
+                "handleId": id.0,
+                "kind": "lambda",
+            });
+            if let Some(n) = name {
+                inner["name"] = JsonValue::String(n);
+            }
+            serde_json::json!({ "__schemeCallable": inner })
+        }
+        ValuePayload::NativeProc(_) => {
+            let name = arena
+                .as_native_proc(id)
+                .map(|p| arena.symbol_name(p.name).to_owned());
+            let mut inner = serde_json::json!({
+                "handleId": id.0,
+                "kind": "native",
+            });
+            if let Some(n) = name {
+                inner["name"] = JsonValue::String(n);
+            }
+            serde_json::json!({ "__schemeCallable": inner })
+        }
+        ValuePayload::KernelKeyword(_) => {
             serde_json::json!({
                 "__opaque": slot.kind().as_str(),
                 "repr": arena.format_datum(id),
@@ -788,18 +813,43 @@ fn value_to_boxed_wire_json(
                     ValuePayload::HostProc(h) => {
                         out.push(wrap_boxed_ext(host_handle_to_json(h, "proc"), ext, exts));
                     }
-                    ValuePayload::Lambda(_)
-                    | ValuePayload::NativeProc(_)
-                    | ValuePayload::KernelKeyword(_) => {
-                        let label = match slot.payload {
-                            ValuePayload::Lambda(_) => arena
-                                .as_lambda(id)
-                                .and_then(|l| l.name)
-                                .map(|s| format!("#<procedure {}>", arena.symbol_name(s)))
-                                .unwrap_or_else(|| "#<lambda>".to_string()),
-                            ValuePayload::KernelKeyword(s) => arena.symbol_name(s).to_owned(),
-                            _ => arena.format_datum(id),
-                        };
+                    ValuePayload::Lambda(_) => {
+                        let name = arena
+                            .as_lambda(id)
+                            .and_then(|l| l.name)
+                            .map(|s| arena.symbol_name(s).to_owned());
+                        let mut inner = serde_json::json!({
+                            "handleId": id.0,
+                            "kind": "lambda",
+                        });
+                        if let Some(n) = name {
+                            inner["name"] = JsonValue::String(n);
+                        }
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__schemeCallable": inner }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::NativeProc(_) => {
+                        let name = arena
+                            .as_native_proc(id)
+                            .map(|p| arena.symbol_name(p.name).to_owned());
+                        let mut inner = serde_json::json!({
+                            "handleId": id.0,
+                            "kind": "native",
+                        });
+                        if let Some(n) = name {
+                            inner["name"] = JsonValue::String(n);
+                        }
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__schemeCallable": inner }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::KernelKeyword(s) => {
+                        let label = arena.symbol_name(s).to_owned();
                         out.push(wrap_boxed_ext(
                             serde_json::json!({
                                 "__sv": "opaque",
@@ -981,11 +1031,43 @@ fn is_singleton(arena: &ValueArena, id: ValueId) -> bool {
         || id == arena.eof()
 }
 
+fn try_parse_scheme_callable_ref(value: &JsonValue) -> Option<u32> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    u32::try_from(obj.get("__schemeCallableRef")?.as_u64()?).ok()
+}
+
+fn validate_callable_id(arena: &ValueArena, handle_id: u32) -> Result<ValueId, ArrivalError> {
+    if (handle_id as usize) >= arena.slot_count() {
+        return Err(ArrivalError::door_with_code(
+            "E-INVALID-CALLABLE",
+            format!("scheme callable ref {handle_id} is out of bounds"),
+        ));
+    }
+    let id = ValueId(handle_id);
+    match arena.slot(id).payload {
+        ValuePayload::Lambda(_) | ValuePayload::NativeProc(_) | ValuePayload::HostProc(_) => Ok(id),
+        _ => Err(ArrivalError::type_error(
+            "procedure",
+            arena.kind(id).as_str(),
+            format!(
+                "scheme callable ref {handle_id} is not callable (got {})",
+                arena.kind(id).as_str()
+            ),
+        )),
+    }
+}
+
 fn js_json_to_value(
     arena: &mut ValueArena,
     value: &JsonValue,
     fresh_bool: bool,
 ) -> Result<ValueId, ArrivalError> {
+    if let Some(handle_id) = try_parse_scheme_callable_ref(value) {
+        return validate_callable_id(arena, handle_id);
+    }
     if let Some((handle, kind)) = try_parse_host_handle(value) {
         return Ok(match kind {
             "array" => arena.alloc_host_array(handle),
@@ -1315,19 +1397,24 @@ fn assemble_session_state(
 // Core session implementation (testable on both native and wasm32)
 // ---------------------------------------------------------------------------
 
+struct ActiveEval {
+    evaluator: Evaluator,
+    max_steps: Option<u64>,
+    per_form: bool,
+    boxed_results: bool,
+    recording: Option<RecordingCursor>,
+    is_turn: bool,
+}
+
 struct EngineSessionCore {
     slab: SessionSlab,
     envs: EnvStore,
     extensions: Arc<ExtensionRegistry>,
     chain: Arc<CompiledResolutionChain>,
     scope: SessionScope,
-    evaluator: Option<Evaluator>,
+    eval_stack: Vec<ActiveEval>,
     sigma: SigmaStore,
     has_overridable: bool,
-    current_max_steps: Option<u64>,
-    current_per_form: bool,
-    current_boxed_results: bool,
-    recording: Option<RecordingCursor>,
     disposed: bool,
 }
 
@@ -1348,13 +1435,9 @@ impl EngineSessionCore {
             extensions,
             chain,
             scope,
-            evaluator: None,
+            eval_stack: Vec::new(),
             sigma: SigmaStore::new(),
             has_overridable,
-            current_max_steps: None,
-            current_per_form: false,
-            current_boxed_results: false,
-            recording: None,
             disposed: false,
         })
     }
@@ -1370,21 +1453,34 @@ impl EngineSessionCore {
         Ok(())
     }
 
+    fn take_live_state(&mut self) -> (ValueArena, EnvStore) {
+        if let Some(outer) = self.eval_stack.last_mut() {
+            outer.evaluator.take_arena_and_envs()
+        } else {
+            (
+                std::mem::take(self.slab.arena_mut()),
+                std::mem::take(&mut self.envs),
+            )
+        }
+    }
+
+    fn restore_live_state(&mut self, arena: ValueArena, envs: EnvStore) {
+        if let Some(outer) = self.eval_stack.last_mut() {
+            outer.evaluator.restore_arena_and_envs(arena, envs);
+        } else {
+            *self.slab.arena_mut() = arena;
+            self.envs = envs;
+        }
+    }
+
     fn start_exec(
         &mut self,
         source: &str,
         opts: ExecOptionsJson,
     ) -> Result<StepOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
-        if self.evaluator.is_some() {
-            return Err(ArrivalError::door_with_code(
-                "E-SESSION-BUSY",
-                "cannot start a new execution while a previous turn is suspended on a host yield",
-            ));
-        }
 
-        let arena = std::mem::take(self.slab.arena_mut());
-        let envs = std::mem::take(&mut self.envs);
+        let (arena, envs) = self.take_live_state();
         let mut eval = Evaluator::with_state(
             arena,
             envs,
@@ -1417,8 +1513,7 @@ impl EngineSessionCore {
             Ok(f) => f,
             Err(err) => {
                 let (a, e) = eval.into_arena_and_envs();
-                *self.slab.arena_mut() = a;
-                self.envs = e;
+                self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
                     error: rebase_err(&err),
                 });
@@ -1428,8 +1523,7 @@ impl EngineSessionCore {
             Ok(ex) => ex,
             Err(err) => {
                 let (a, e) = eval.into_arena_and_envs();
-                *self.slab.arena_mut() = a;
-                self.envs = e;
+                self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
                     error: rebase_err(&err),
                 });
@@ -1439,18 +1533,87 @@ impl EngineSessionCore {
         let should_record = opts
             .record_sigma
             .unwrap_or(opts.region_id.is_some());
-        self.recording = if should_record {
+        let recording = if should_record {
             opts.region_id
                 .map(|rid| RecordingCursor::new(rid, opts.template_hash, opts.region_epoch))
         } else {
             None
         };
-        self.current_max_steps = opts.max_steps;
-        self.current_per_form = opts.per_form_results;
-        self.current_boxed_results = opts.boxed_results;
 
         eval.start_turn(&self.scope, &expanded.forms);
-        self.evaluator = Some(eval);
+        self.eval_stack.push(ActiveEval {
+            evaluator: eval,
+            max_steps: opts.max_steps,
+            per_form: opts.per_form_results,
+            boxed_results: opts.boxed_results,
+            recording,
+            is_turn: true,
+        });
+        self.drive_active()
+    }
+
+    fn start_call_callable(
+        &mut self,
+        handle_id: u32,
+        args_json: &JsonValue,
+        opts: ExecOptionsJson,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+
+        let raw_args = match args_json {
+            JsonValue::Array(items) => items.as_slice(),
+            JsonValue::Null => &[],
+            _ => {
+                return Err(ArrivalError::type_error(
+                    "array",
+                    "non-array",
+                    "startCallCallable args must be a JSON array",
+                ));
+            }
+        };
+
+        let (mut arena, envs) = self.take_live_state();
+        let proc_id = match validate_callable_id(&arena, handle_id) {
+            Ok(id) => id,
+            Err(err) => {
+                self.restore_live_state(arena, envs);
+                return Err(err);
+            }
+        };
+
+        let mut arg_ids = Vec::with_capacity(raw_args.len());
+        for raw_arg in raw_args {
+            match decode_resumed_value(&mut arena, &self.extensions, raw_arg, None) {
+                Ok((id, _, _)) => arg_ids.push(id),
+                Err(err) => {
+                    self.restore_live_state(arena, envs);
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut eval = Evaluator::with_state(
+            arena,
+            envs,
+            Arc::clone(&self.chain),
+            Arc::clone(&self.extensions),
+            opts.prov_armed,
+        )
+        .with_strict(opts.strict)
+        .with_per_form_results(false);
+        if let Some(budget) = opts.step_budget {
+            eval.set_step_budget(Some(budget));
+        }
+
+        eval.start_apply(proc_id, arg_ids);
+        self.eval_stack.push(ActiveEval {
+            evaluator: eval,
+            max_steps: opts.max_steps,
+            per_form: false,
+            boxed_results: opts.boxed_results,
+            recording: None,
+            is_turn: false,
+        });
         self.drive_active()
     }
 
@@ -1461,7 +1624,7 @@ impl EngineSessionCore {
         provenance_point: Option<u32>,
     ) -> Result<StepOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
-        let Some(mut eval) = self.evaluator.take() else {
+        let Some(mut active) = self.eval_stack.pop() else {
             return Err(ArrivalError::door_with_code(
                 "E-INVALID-RESUME",
                 "resume_with_value called when evaluator is not suspended",
@@ -1469,7 +1632,7 @@ impl EngineSessionCore {
         };
 
         let decoded = decode_resumed_value(
-            eval.arena_mut(),
+            active.evaluator.arena_mut(),
             &self.extensions,
             value_json,
             ext_json,
@@ -1477,25 +1640,25 @@ impl EngineSessionCore {
         let (mut val_id, inner_json, parsed_ext) = match decoded {
             Ok(res) => res,
             Err(err) => {
-                self.evaluator = Some(eval);
+                self.eval_stack.push(active);
                 return Err(err);
             }
         };
 
         if let Some(pt) = provenance_point {
-            eval.set_prov_armed(true);
-            let prov_id = eval.arena_mut().prov.mint(pt);
-            val_id = eval.arena_mut().merge_provenance(val_id, prov_id);
+            active.evaluator.set_prov_armed(true);
+            let prov_id = active.evaluator.arena_mut().prov.mint(pt);
+            val_id = active.evaluator.arena_mut().merge_provenance(val_id, prov_id);
         }
 
-        if let Some(rec) = self.recording.as_mut()
+        if let Some(rec) = active.recording.as_mut()
             && let Some(pending) = rec.pending.take()
         {
             let encoded_ext: Option<EncodedExtension> = match &parsed_ext {
                 Some(entry) => match self.extensions.encode_sigma(entry) {
                     Ok(enc) => Some(enc),
                     Err(err) => {
-                        self.evaluator = Some(eval);
+                        self.eval_stack.push(active);
                         return Err(err);
                     }
                 },
@@ -1520,12 +1683,12 @@ impl EngineSessionCore {
                 .append(&rec.region_id, ProvenanceRecord::Mint(record));
         }
 
-        if let Err(err) = eval.resume_with_value(val_id) {
-            self.evaluator = Some(eval);
+        if let Err(err) = active.evaluator.resume_with_value(val_id) {
+            self.eval_stack.push(active);
             return Err(err);
         }
 
-        self.evaluator = Some(eval);
+        self.eval_stack.push(active);
         self.drive_active()
     }
 
@@ -1535,14 +1698,14 @@ impl EngineSessionCore {
         message: &str,
     ) -> Result<StepOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
-        let Some(mut eval) = self.evaluator.take() else {
+        let Some(mut active) = self.eval_stack.pop() else {
             return Err(ArrivalError::door_with_code(
                 "E-INVALID-RESUME",
                 "resume_with_error called when evaluator is not suspended",
             ));
         };
 
-        if let Some(rec) = self.recording.as_mut()
+        if let Some(rec) = active.recording.as_mut()
             && let Some(pending) = rec.pending.take()
         {
             let record = MintRecord {
@@ -1567,57 +1730,54 @@ impl EngineSessionCore {
                 .append(&rec.region_id, ProvenanceRecord::Mint(record));
         }
 
-        if let Err(err) = eval.resume_with_error(ArrivalError::door_with_code(code, message)) {
-            self.evaluator = Some(eval);
+        if let Err(err) = active
+            .evaluator
+            .resume_with_error(ArrivalError::door_with_code(code, message))
+        {
+            self.eval_stack.push(active);
             return Err(err);
         }
 
-        self.evaluator = Some(eval);
+        self.eval_stack.push(active);
         self.drive_active()
     }
 
     fn drive_active(&mut self) -> Result<StepOutcomeJson, ArrivalError> {
-        let Some(mut eval) = self.evaluator.take() else {
+        let Some(mut active) = self.eval_stack.pop() else {
             return Err(ArrivalError::door_with_code(
                 "E-INVALID-STATE",
                 "no active evaluator to step",
             ));
         };
 
-        match eval.step_until_yield(self.current_max_steps) {
+        match active.evaluator.step_until_yield(active.max_steps) {
             StepOutcome::Done(values) => {
                 let js_values: Vec<JsonValue> = values
                     .iter()
                     .map(|&v| {
-                        if self.current_boxed_results {
-                            value_to_boxed_wire_json(eval.arena(), &self.extensions, v)
+                        if active.boxed_results {
+                            value_to_boxed_wire_json(active.evaluator.arena(), &self.extensions, v)
                         } else {
                             value_to_wire_json_opts(
-                                eval.arena(),
+                                active.evaluator.arena(),
                                 &self.extensions,
                                 v,
-                                self.current_per_form,
+                                active.per_form,
                             )
                         }
                     })
                     .collect();
-                eval.finish_turn(&mut self.scope);
-                let (a, e) = eval.into_arena_and_envs();
-                *self.slab.arena_mut() = a;
-                self.envs = e;
-                self.recording = None;
-                self.current_per_form = false;
-                self.current_boxed_results = false;
+                if active.is_turn {
+                    active.evaluator.finish_turn(&mut self.scope);
+                }
+                let (a, e) = active.evaluator.into_arena_and_envs();
+                self.restore_live_state(a, e);
                 Ok(StepOutcomeJson::Done { values: js_values })
             }
             StepOutcome::Err(err) => {
-                let stack = eval.last_error_stack().to_vec();
-                let (a, e) = eval.into_arena_and_envs();
-                *self.slab.arena_mut() = a;
-                self.envs = e;
-                self.recording = None;
-                self.current_per_form = false;
-                self.current_boxed_results = false;
+                let stack = active.evaluator.last_error_stack().to_vec();
+                let (a, e) = active.evaluator.into_arena_and_envs();
+                self.restore_live_state(a, e);
                 Ok(StepOutcomeJson::Error {
                     error: WasmErrorJson::from_arrival_with_stack(&err, stack),
                 })
@@ -1630,10 +1790,10 @@ impl EngineSessionCore {
             } => {
                 let js_args: Vec<JsonValue> = args
                     .iter()
-                    .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+                    .map(|&v| value_to_wire_json(active.evaluator.arena(), &self.extensions, v))
                     .collect();
 
-                if let Some(rec) = self.recording.as_mut()
+                if let Some(rec) = active.recording.as_mut()
                     && let Some(op) = self.chain.host_fn(host_fn_id).map(|s| s.name.clone())
                 {
                     let coord = rec.next_coordinate()?;
@@ -1645,7 +1805,7 @@ impl EngineSessionCore {
                     });
                 }
 
-                self.evaluator = Some(eval);
+                self.eval_stack.push(active);
                 Ok(StepOutcomeJson::YieldHostCall {
                     host_fn_id,
                     args: js_args,
@@ -1660,9 +1820,9 @@ impl EngineSessionCore {
             } => {
                 let js_args: Vec<JsonValue> = args
                     .iter()
-                    .map(|&v| value_to_wire_json(eval.arena(), &self.extensions, v))
+                    .map(|&v| value_to_wire_json(active.evaluator.arena(), &self.extensions, v))
                     .collect();
-                self.evaluator = Some(eval);
+                self.eval_stack.push(active);
                 Ok(StepOutcomeJson::YieldHostProcCall {
                     realm_id,
                     handle_id,
@@ -1670,7 +1830,7 @@ impl EngineSessionCore {
                 })
             }
             StepOutcome::YieldReadField { handle, key } => {
-                self.evaluator = Some(eval);
+                self.eval_stack.push(active);
                 Ok(StepOutcomeJson::YieldReadField {
                     handle: ReadFieldHandleJson {
                         realm_id: handle.realm_id,
@@ -1704,8 +1864,8 @@ impl EngineSessionCore {
         region_id: &str,
     ) -> Result<ReplayOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
-        let base_arena = match &self.evaluator {
-            Some(eval) => eval.arena().clone(),
+        let base_arena = match self.eval_stack.last() {
+            Some(active) => active.evaluator.arena().clone(),
             None => self.slab.arena().clone(),
         };
         let mut replay_envs = EnvStore::new();
@@ -1759,13 +1919,12 @@ impl EngineSessionCore {
     }
 
     fn dispose(&mut self) {
-        if let Some(mut eval) = self.evaluator.take() {
-            eval.regions_mut().dispose_all();
+        for mut active in self.eval_stack.drain(..) {
+            active.evaluator.regions_mut().dispose_all();
         }
         self.slab = SessionSlab::new();
         self.envs = EnvStore::new();
         self.sigma = SigmaStore::new();
-        self.recording = None;
         self.disposed = true;
     }
 }
@@ -1808,6 +1967,24 @@ impl WasmEngineSession {
         let outcome = self
             .inner
             .start_exec(source, opts)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Invoke an exported Scheme callable (`__schemeCallable.handleId`) directly with a JSON
+    /// argument array (supporting re-entrant calls while an outer `HostCall` is suspended).
+    #[wasm_bindgen(js_name = "startCallCallable")]
+    pub fn start_call_callable(
+        &mut self,
+        handle_id: u32,
+        args_json: JsValue,
+        opts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let args: JsonValue = from_js_opt(args_json)?.unwrap_or(JsonValue::Array(Vec::new()));
+        let opts: ExecOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
+        let outcome = self
+            .inner
+            .start_call_callable(handle_id, &args, opts)
             .map_err(|e| arrival_err_to_js(&e))?;
         to_js(&outcome)
     }
@@ -2669,5 +2846,126 @@ mod tests {
                 "borrowed": true,
             })
         );
+    }
+
+    #[test]
+    fn exported_scheme_callable_direct_and_reentrant_eval_stack() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/reentrant".to_string(),
+            preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "outer-call".to_string(),
+                    min_arity: 1,
+                    max_arity: Some(1),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 2,
+                    name: "inner-hook".to_string(),
+                    min_arity: 1,
+                    max_arity: Some(1),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init");
+
+        // 1. Direct call of exported Scheme lambda `(lambda (x) (+ x 1))` -> 42.
+        let exported = session
+            .start_exec("(lambda (x) (+ x 1))", ExecOptionsJson::default())
+            .expect("export lambda");
+        let handle_id = match exported {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(values[0]["__schemeCallable"]["kind"], json!("lambda"));
+                values[0]["__schemeCallable"]["handleId"]
+                    .as_u64()
+                    .expect("handleId") as u32
+            }
+            other => panic!("expected Done, got {other:?}"),
+        };
+        let called = session
+            .start_call_callable(handle_id, &json!([41]), ExecOptionsJson::default())
+            .expect("call lambda");
+        assert!(matches!(called, StepOutcomeJson::Done { values } if values == vec![json!(42)]));
+
+        // 2. Re-entrant call: outer YieldHostCall -> inner start_call_callable (which itself
+        //    yields YieldHostCall!) -> inner completes and pops -> outer resumes and completes.
+        let s1 = session
+            .start_exec(
+                "(+ 100 (outer-call (lambda (x) (* 2 (inner-hook x)))))",
+                ExecOptionsJson::default(),
+            )
+            .expect("outer start");
+        let cb_handle_id = match s1 {
+            StepOutcomeJson::YieldHostCall {
+                host_fn_id: 1,
+                args,
+                ..
+            } => {
+                assert_eq!(args[0]["__schemeCallable"]["kind"], json!("lambda"));
+                args[0]["__schemeCallable"]["handleId"]
+                    .as_u64()
+                    .expect("cb handleId") as u32
+            }
+            other => panic!("expected outer YieldHostCall, got {other:?}"),
+        };
+        assert_eq!(session.eval_stack.len(), 1);
+
+        // Re-enter with inner lambda invocation passing 15.
+        let s2 = session
+            .start_call_callable(cb_handle_id, &json!([15]), ExecOptionsJson::default())
+            .expect("inner start");
+        assert_eq!(session.eval_stack.len(), 2);
+        match s2 {
+            StepOutcomeJson::YieldHostCall {
+                host_fn_id: 2,
+                args,
+                ..
+            } => {
+                assert_eq!(args, vec![json!(15)]);
+            }
+            other => panic!("expected inner YieldHostCall, got {other:?}"),
+        }
+
+        // Resume inner-hook with 21 -> inner lambda computes (* 2 21) = 42 and pops!
+        let s3 = session
+            .resume_with_value(&json!(21), None, None)
+            .expect("resume inner");
+        assert_eq!(session.eval_stack.len(), 1);
+        assert!(matches!(s3, StepOutcomeJson::Done { values } if values == vec![json!(42)]));
+
+        // Resume outer-call with 42 -> outer computes (+ 100 42) = 142 and pops!
+        let s4 = session
+            .resume_with_value(&json!(42), None, None)
+            .expect("resume outer");
+        assert_eq!(session.eval_stack.len(), 0);
+        assert!(matches!(s4, StepOutcomeJson::Done { values } if values == vec![json!(142)]));
+
+        // 3. Re-admission via `__schemeCallableRef` passes the exact ValueId back without double-wrapping.
+        let readmit = session
+            .start_exec("(lambda (f x) (f x))", ExecOptionsJson::default())
+            .expect("export applier");
+        let applier_id = match readmit {
+            StepOutcomeJson::Done { values } => values[0]["__schemeCallable"]["handleId"]
+                .as_u64()
+                .expect("applier handleId") as u32,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        let applied = session
+            .start_call_callable(
+                applier_id,
+                &json!([{ "__schemeCallableRef": handle_id }, 99]),
+                ExecOptionsJson::default(),
+            )
+            .expect("readmit call");
+        assert!(matches!(applied, StepOutcomeJson::Done { values } if values == vec![json!(100)]));
     }
 }

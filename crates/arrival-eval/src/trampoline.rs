@@ -1022,6 +1022,32 @@ impl Evaluator {
         (self.arena, self.envs)
     }
 
+    /// Extract `(arena, envs)` temporarily so a nested re-entrant [`Evaluator`] can share the
+    /// same heap while this frame remains suspended on a host yield.
+    pub fn take_arena_and_envs(&mut self) -> (ValueArena, EnvStore) {
+        (std::mem::take(&mut self.arena), std::mem::take(&mut self.envs))
+    }
+
+    /// Restore `(arena, envs)` returned by a completed nested re-entrant [`Evaluator`].
+    pub fn restore_arena_and_envs(&mut self, arena: ValueArena, envs: EnvStore) {
+        self.arena = arena;
+        self.envs = envs;
+    }
+
+    /// Schedule a direct procedure application `(callee args...)` without reading/expanding source.
+    pub fn start_apply(&mut self, callee: ValueId, args: Vec<ValueId>) {
+        self.frames.clear();
+        self.handlers = Arc::new(Vec::new());
+        self.turn_ran_expr = false;
+        self.turn_defines.clear();
+        self.last_error_stack.clear();
+        self.control = Control::Apply {
+            callee,
+            args: ArgBuf::from_vec(args),
+            tail: true,
+        };
+    }
+
     /// Prepare a fresh turn inside `scope` and schedule `forms` for top-level evaluation.
     pub fn start_turn(&mut self, scope: &LexicalScope, forms: &[ValueId]) {
         let turn_frame = scope.begin_turn(&mut self.envs);

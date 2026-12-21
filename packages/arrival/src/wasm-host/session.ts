@@ -172,6 +172,7 @@ interface CompiledHostFn {
   readonly capName: string;
   readonly name: string;
   readonly isRosetta: boolean;
+  readonly isRemote?: boolean;
   readonly invoke: (args: unknown[]) => unknown;
 }
 
@@ -552,9 +553,125 @@ function schemaAcceptsUndefined(schema: unknown): boolean {
   return false;
 }
 
+const SCHEME_CALLABLE_REF = Symbol("arrival/scheme-callable-ref");
+
+interface SchemeCallableRefMeta {
+  readonly owner: object;
+  readonly handleId: number;
+}
+
+export interface SchemeCallableWire {
+  readonly __schemeCallable: {
+    readonly handleId: number;
+    readonly kind: "lambda" | "native";
+    readonly name?: string | null;
+  };
+}
+
+export interface SchemeCallableRefWire {
+  readonly __schemeCallableRef: number;
+}
+
+export interface SchemeCallableInvoker {
+  readonly owner: object;
+  readonly invoke: (handleId: number, args: unknown[]) => Promise<unknown>;
+}
+
+export function isSchemeCallableWire(value: unknown): value is SchemeCallableWire {
+  if (typeof value !== "object" || value === null) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "__schemeCallable") return false;
+  const inner = (value as { readonly __schemeCallable?: unknown }).__schemeCallable;
+  if (typeof inner !== "object" || inner === null) return false;
+  const candidate = inner as { handleId?: unknown; kind?: unknown };
+  return (
+    typeof candidate.handleId === "number" &&
+    (candidate.kind === "lambda" || candidate.kind === "native")
+  );
+}
+
+export function isSchemeCallableRefWire(value: unknown): value is SchemeCallableRefWire {
+  if (typeof value !== "object" || value === null) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "__schemeCallableRef") return false;
+  return typeof (value as { readonly __schemeCallableRef?: unknown }).__schemeCallableRef === "number";
+}
+
+export function getSchemeCallableRef(value: unknown): SchemeCallableRefMeta | undefined {
+  if (typeof value !== "function") return undefined;
+  const rec = (value as unknown as Record<symbol, unknown>)[SCHEME_CALLABLE_REF];
+  if (typeof rec === "object" && rec !== null && "handleId" in rec && "owner" in rec) {
+    return rec as SchemeCallableRefMeta;
+  }
+  return undefined;
+}
+
+export function wrapSchemeCallable(
+  meta: SchemeCallableWire["__schemeCallable"],
+  owner: object,
+  invoke: (handleId: number, args: unknown[]) => Promise<unknown>,
+): (...args: unknown[]) => Promise<unknown> {
+  const fn = async (...args: unknown[]): Promise<unknown> => invoke(meta.handleId, args);
+  Object.defineProperty(fn, "name", { value: meta.name ?? "scheme-lambda" });
+  (fn as unknown as Record<symbol, SchemeCallableRefMeta>)[SCHEME_CALLABLE_REF] = {
+    owner,
+    handleId: meta.handleId,
+  };
+  return fn;
+}
+
+function containsSchemeCallableDeep(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (getSchemeCallableRef(value) !== undefined) return true;
+  if (value === null || typeof value !== "object" || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.some((el) => containsSchemeCallableDeep(el, seen));
+  if (isPlainObject(value)) return Object.values(value).some((el) => containsSchemeCallableDeep(el, seen));
+  return false;
+}
+
+function stripSchemeCallablesDeep(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (getSchemeCallableRef(value) !== undefined) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (const el of value) out.push(stripSchemeCallablesDeep(el, seen));
+    return out;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> =
+      Object.getPrototypeOf(value) === null ? (Object.create(null) as Record<string, unknown>) : {};
+    seen.set(value, out);
+    for (const [k, v] of Object.entries(value)) out[k] = stripSchemeCallablesDeep(v, seen);
+    return out;
+  }
+  return value;
+}
+
 function boxWireValue(runCtx: RunContext, value: unknown, schema: unknown, seen = new WeakSet<object>()): unknown {
   if (value instanceof AValue || value instanceof R7RSError) return value;
-  if (typeof value === "function") return value;
+  if (typeof value === "function") {
+    const schemaName = schemeZod.lookupName(schema);
+    if (getSchemeCallableRef(value) !== undefined && schemaName === "procedure") {
+      return new ANativeProcedure({
+        name: value.name || "scheme-lambda",
+        arity: { min: 0, max: null },
+        contract: undefined,
+        impl: async (schemeArgs, callCtx) => {
+          const jsArgs = schemeArgs.map((a) => {
+            if (a instanceof AOpaqueHandle) return a.instance;
+            if (a instanceof AJSObject) return a.source;
+            if (a instanceof AValue) return a["arrival/toJS"]();
+            return a;
+          });
+          const res = await (value as (...a: unknown[]) => unknown)(...jsArgs);
+          return jsToScheme(callCtx.runCtx, res) as SchemeValue;
+        },
+      });
+    }
+    return value;
+  }
   if (value === null) return nil;
   if (value === undefined) {
     return schemaAcceptsUndefined(schema) ? undefined : theVoid;
@@ -695,7 +812,12 @@ async function invokeRosettaThroughMembrane(
     if (membrane.unwrapOpaqueHandles) {
       decodedArgs = membrane.unwrapOpaqueHandles(decodedArgs);
     }
-    membrane.checkDynamicSlots?.(decodedArgs);
+    if (membrane.checkDynamicSlots) {
+      const checkArgs = containsSchemeCallableDeep(decodedArgs)
+        ? (stripSchemeCallablesDeep(decodedArgs) as readonly unknown[])
+        : decodedArgs;
+      membrane.checkDynamicSlots(checkArgs);
+    }
 
     if (membrane.queries !== undefined || membrane.effects !== undefined) {
       applyResourcePathCqs({
@@ -974,6 +1096,7 @@ function compileCapabilities(
         capName: remote.name,
         name: fn.name,
         isRosetta: fn.isRosetta ?? true,
+        isRemote: true,
         invoke: (args) => {
           if (!invokeRemoteHostFn) {
             throw new Error(`Remote capability '${remote.name}.${fn.name}' invoked without invokeRemoteHostFn handler`);
@@ -1000,6 +1123,7 @@ export function encodeValueForWasm(
   slab: HostSlab,
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   internObjects = true,
+  schemeCallableOwner?: object,
 ): { value: unknown; ext: { typeName: string; payload: unknown } | null } {
   if (isMintedValueExtension(value)) {
     const { tag, baseValue, meta } = value.__arrivalExt;
@@ -1008,7 +1132,7 @@ export function encodeValueForWasm(
       throw new Error(`Unknown ValueExtension tag '${tag}' (not registered on this RustExecSession)`);
     }
     const encodedPayload = extDef.sigmaCodec.encode(meta);
-    const encodedBase = encodePlainOrHandle(baseValue, slab, extensionsByName, false);
+    const encodedBase = encodePlainOrHandle(baseValue, slab, extensionsByName, false, schemeCallableOwner);
     return {
       value: encodedBase,
       ext: {
@@ -1021,7 +1145,7 @@ export function encodeValueForWasm(
   const facadeRec = getFacadeRecord(value);
   if (facadeRec) {
     const encodedPayload = facadeRec.ext.sigmaCodec.encode(facadeRec.meta);
-    const encodedBase = encodePlainOrHandle(facadeRec.baseValue, slab, extensionsByName, false);
+    const encodedBase = encodePlainOrHandle(facadeRec.baseValue, slab, extensionsByName, false, schemeCallableOwner);
     return {
       value: encodedBase,
       ext: {
@@ -1033,7 +1157,7 @@ export function encodeValueForWasm(
 
   if (isWireExtendedValue(value)) {
     return {
-      value: encodePlainOrHandle(value.value, slab, extensionsByName, false),
+      value: encodePlainOrHandle(value.value, slab, extensionsByName, false, schemeCallableOwner),
       ext: {
         typeName: value.ext.typeName,
         payload: value.ext.payload,
@@ -1042,7 +1166,7 @@ export function encodeValueForWasm(
   }
 
   return {
-    value: encodePlainOrHandle(value, slab, extensionsByName, internObjects),
+    value: encodePlainOrHandle(value, slab, extensionsByName, internObjects, schemeCallableOwner),
     ext: null,
   };
 }
@@ -1052,6 +1176,7 @@ function encodePlainOrHandle(
   slab: HostSlab,
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   internObjects: boolean,
+  schemeCallableOwner?: object,
 ): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
@@ -1061,18 +1186,22 @@ function encodePlainOrHandle(
     return Number(value);
   }
   if (typeof value === "function") {
+    const ref = getSchemeCallableRef(value);
+    if (ref && schemeCallableOwner !== undefined && ref.owner === schemeCallableOwner) {
+      return { __schemeCallableRef: ref.handleId };
+    }
     return slab.internWire(value, "proc");
   }
-  if (isHostHandleWire(value)) {
+  if (isHostHandleWire(value) || isSchemeCallableRefWire(value)) {
     return value;
   }
   if (isMintedValueExtension(value)) {
-    const encoded = encodeValueForWasm(value, slab, extensionsByName, false);
+    const encoded = encodeValueForWasm(value, slab, extensionsByName, false, schemeCallableOwner);
     return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
   }
   const facadeRec = getFacadeRecord(value);
   if (facadeRec) {
-    const encoded = encodeValueForWasm(value, slab, extensionsByName, false);
+    const encoded = encodeValueForWasm(value, slab, extensionsByName, false, schemeCallableOwner);
     return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
   }
   if (value instanceof AOpaqueHandle) {
@@ -1085,7 +1214,9 @@ function encodePlainOrHandle(
     return value["arrival/toJS"]();
   }
   if (Array.isArray(value)) {
-    return value.map((item) => encodePlainOrHandle(item, slab, extensionsByName, internObjects));
+    return value.map((item) =>
+      encodePlainOrHandle(item, slab, extensionsByName, internObjects, schemeCallableOwner),
+    );
   }
   if (typeof value === "object") {
     if (internObjects) {
@@ -1094,7 +1225,7 @@ function encodePlainOrHandle(
     if (isPlainObject(value)) {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        out[k] = encodePlainOrHandle(v, slab, extensionsByName, false);
+        out[k] = encodePlainOrHandle(v, slab, extensionsByName, false, schemeCallableOwner);
       }
       return out;
     }
@@ -1103,15 +1234,26 @@ function encodePlainOrHandle(
   return null;
 }
 
-/** Decode a wire value emitted by `WasmEngineSession`, resolving local `HostHandle`s and optional `ValueExtension` facades. */
+/** Decode a wire value emitted by `WasmEngineSession`, resolving local `HostHandle`s, exported Scheme callables, and optional `ValueExtension` facades. */
 export function decodeValueFromWasm(
   wire: unknown,
   slab: HostSlab,
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   materializeExtensions: boolean,
+  schemeCallableInvoker?: SchemeCallableInvoker,
 ): unknown {
   if (wire === null || wire === undefined) return wire === null ? null : undefined;
   if (typeof wire !== "object") return wire;
+  if (isSchemeCallableWire(wire)) {
+    if (schemeCallableInvoker) {
+      return wrapSchemeCallable(
+        wire.__schemeCallable,
+        schemeCallableInvoker.owner,
+        schemeCallableInvoker.invoke,
+      );
+    }
+    return wire;
+  }
   if (isHostHandleWire(wire)) {
     const handle = wire.__hostHandle;
     if (handle.realmId === slab.realmId) {
@@ -1121,7 +1263,13 @@ export function decodeValueFromWasm(
     return wire;
   }
   if (isWireExtendedValue(wire)) {
-    const baseVal = decodeValueFromWasm(wire.value, slab, extensionsByName, materializeExtensions);
+    const baseVal = decodeValueFromWasm(
+      wire.value,
+      slab,
+      extensionsByName,
+      materializeExtensions,
+      schemeCallableInvoker,
+    );
     if (!materializeExtensions) {
       return baseVal;
     }
@@ -1132,7 +1280,9 @@ export function decodeValueFromWasm(
     return extDef.materialize(baseVal, wire.ext.payload);
   }
   if (Array.isArray(wire)) {
-    return wire.map((el) => decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions));
+    return wire.map((el) =>
+      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker),
+    );
   }
   const obj = wire as Record<string, unknown>;
   if ("__void" in obj && Object.keys(obj).length === 1) {
@@ -1154,7 +1304,7 @@ export function decodeValueFromWasm(
     Object.keys(obj).length === 3
   ) {
     const irritants = obj.irritants.map((el) =>
-      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions),
+      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker),
     );
     return new R7RSError(obj.message, ...irritants);
   }
@@ -1163,7 +1313,13 @@ export function decodeValueFromWasm(
     for (const entry of obj.__protoEntries) {
       if (!Array.isArray(entry) || entry.length !== 2) continue;
       const [k, v] = entry as [string, unknown];
-      const decoded = decodeValueFromWasm(v, slab, extensionsByName, materializeExtensions);
+      const decoded = decodeValueFromWasm(
+        v,
+        slab,
+        extensionsByName,
+        materializeExtensions,
+        schemeCallableInvoker,
+      );
       if (k === "__proto__") {
         Object.defineProperty(out, k, {
           value: decoded,
@@ -1179,7 +1335,13 @@ export function decodeValueFromWasm(
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    const decoded = decodeValueFromWasm(v, slab, extensionsByName, materializeExtensions);
+    const decoded = decodeValueFromWasm(
+      v,
+      slab,
+      extensionsByName,
+      materializeExtensions,
+      schemeCallableInvoker,
+    );
     if (k === "__proto__") {
       Object.defineProperty(out, k, {
         value: decoded,
@@ -1236,9 +1398,14 @@ export function decodeBoxedWireValue(
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   runCtx: RunContext,
   refs: Map<number, SchemeValue> = new Map(),
+  schemeCallableInvoker?: SchemeCallableInvoker,
 ): SchemeValue {
   if (raw === null || raw === undefined) return raw === null ? nil : theVoid;
   if (typeof raw !== "object") return jsToScheme(runCtx, raw) as SchemeValue;
+
+  if (isSchemeCallableWire(raw)) {
+    return decodeValueFromWasm(raw, slab, extensionsByName, true, schemeCallableInvoker) as SchemeValue;
+  }
 
   if (isHostHandleWire(raw)) {
     const handle = raw.__hostHandle;
@@ -1424,6 +1591,7 @@ export class RustExecSession {
   private readonly capabilityResources = new Map<EnvCapability, unknown>();
   private readonly resourceDisposables = new Set<object>();
   private readonly disposedResources = new WeakSet<object>();
+  private readonly callableInvoker: SchemeCallableInvoker;
   private disposed = false;
 
   constructor(options: RustExecSessionOptions = {}) {
@@ -1434,6 +1602,10 @@ export class RustExecSession {
       );
     }
     this.slab = new HostSlab(options.realmId ?? 1);
+    this.callableInvoker = {
+      owner: this,
+      invoke: (handleId, args) => this.invokeSchemeCallable(handleId, args),
+    };
     this.invokeRemoteHostProc = options.invokeRemoteHostProc;
     this.readRemoteField = options.readRemoteField;
     this.ownRunCtx = options.runCtx === undefined;
@@ -1505,13 +1677,8 @@ export class RustExecSession {
     }
   }
 
-  private async runTrampoline(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
-    this.assertAlive();
-    const wireOpts: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(opts)) {
-      if (v !== undefined) wireOpts[k] = v;
-    }
-    let outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
+  private async driveOutcome(initialOutcome: StepOutcome, sourceCode?: string): Promise<unknown[]> {
+    let outcome = initialOutcome;
     let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
 
     while (
@@ -1529,11 +1696,13 @@ export class RustExecSession {
           continue;
         }
         try {
-          const decodedArgs = outcome.args.map((arg) =>
-            decodeValueFromWasm(arg, this.slab, this.extensionsByName, true),
-          );
+          const decodedArgs = fnEntry.isRemote
+            ? outcome.args
+            : outcome.args.map((arg) =>
+                decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
+              );
           const rawResult = await fnEntry.invoke(decodedArgs);
-          const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta);
+          const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
@@ -1554,7 +1723,7 @@ export class RustExecSession {
               );
             }
             const decodedArgs = args.map((arg) =>
-              decodeValueFromWasm(arg, this.slab, this.extensionsByName, true),
+              decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
             );
             rawResult = await (fn as (...a: unknown[]) => unknown)(...decodedArgs);
           } else if (this.invokeRemoteHostProc) {
@@ -1564,7 +1733,7 @@ export class RustExecSession {
               `Cross-realm HostProc call for realmId=${realmId}, handleId=${handleId} has no invokeRemoteHostProc handler`,
             );
           }
-          const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true);
+          const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true, this);
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
@@ -1586,7 +1755,7 @@ export class RustExecSession {
               `Cross-realm field read for realmId=${handle.realmId}, handleId=${handle.handleId}, key=${key} has no readRemoteField handler`,
             );
           }
-          const encoded = encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true);
+          const encoded = encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
         } catch (error) {
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
@@ -1606,15 +1775,49 @@ export class RustExecSession {
       ) {
         throw lastHostError.error;
       }
-      throw rustErrorToArrivalError(outcome.error, code);
+      throw rustErrorToArrivalError(outcome.error, sourceCode);
     }
     return outcome.values;
+  }
+
+  private async runTrampoline(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
+    this.assertAlive();
+    const wireOpts: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(opts)) {
+      if (v !== undefined) wireOpts[k] = v;
+    }
+    const outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
+    return this.driveOutcome(outcome, code);
+  }
+
+  /** Invoke an exported Scheme callable returning raw wire output (for Worker RPC). */
+  async invokeSchemeCallableWire(handleId: number, args: unknown[]): Promise<unknown> {
+    if (this.disposed) {
+      throw new RunDisposedError();
+    }
+    const encodedArgs = args.map((arg) => {
+      const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
+      return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
+    });
+    const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
+      perFormResults: false,
+    }) as StepOutcome;
+    const values = await this.driveOutcome(outcome);
+    return values.length > 0 ? values[0] : undefined;
+  }
+
+  /** Invoke an exported Scheme callable directly from JS, preserving `===` object identity. */
+  async invokeSchemeCallable(handleId: number, args: unknown[]): Promise<unknown> {
+    const raw = await this.invokeSchemeCallableWire(handleId, args);
+    return decodeValueFromWasm(raw, this.slab, this.extensionsByName, false, this.callableInvoker);
   }
 
   /** Execute Scheme source and return plain JS values (with local `HostHandle`s resolved to `===` objects). */
   async exec(code: string, opts?: ExecOptions): Promise<unknown[]> {
     const rawValues = await this.runTrampoline(code, opts);
-    return rawValues.map((v) => decodeValueFromWasm(v, this.slab, this.extensionsByName, false));
+    return rawValues.map((v) =>
+      decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
+    );
   }
 
   /** Execute Scheme source and return boxed values with registered `ValueExtension` facades materialized. */
@@ -1622,10 +1825,12 @@ export class RustExecSession {
     const rawValues = await this.runTrampoline(code, opts);
     if (opts?.boxedResults) {
       return rawValues.map((v) =>
-        decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx),
+        decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
       );
     }
-    return rawValues.map((v) => decodeValueFromWasm(v, this.slab, this.extensionsByName, true));
+    return rawValues.map((v) =>
+      decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
+    );
   }
 
   /** Raw wire execution for Worker/SharedWorker RPC (preserves foreign `HostHandle`s and `{ value, ext }` envelopes). */
@@ -1648,7 +1853,9 @@ export class RustExecSession {
     const raw = this.wasmSession.replay_from_sigma(code, regionId) as ReplayOutcome;
     return {
       ...raw,
-      values: raw.values.map((v) => decodeValueFromWasm(v, this.slab, this.extensionsByName, true)),
+      values: raw.values.map((v) =>
+        decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
+      ),
     };
   }
 

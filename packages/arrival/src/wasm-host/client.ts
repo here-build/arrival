@@ -5,6 +5,7 @@ import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
+import { RunDisposedError } from "../errors.js";
 import { HostSlab, isHostHandleWire } from "./host-slab.js";
 import {
   isEngineRpcResponse,
@@ -16,7 +17,17 @@ import {
   type HostReverseRpcResponse,
   type MessagePortLike,
 } from "./rpc-protocol.js";
-import type { ExecOptions, RemoteCapabilitySpec, RemoteHostFnDescriptor, ReplayOutcome } from "./session.js";
+import {
+  getSchemeCallableRef,
+  isSchemeCallableRefWire,
+  isSchemeCallableWire,
+  wrapSchemeCallable,
+  type ExecOptions,
+  type RemoteCapabilitySpec,
+  type RemoteHostFnDescriptor,
+  type ReplayOutcome,
+  type SchemeCallableInvoker,
+} from "./session.js";
 import {
   getFacadeRecord,
   isMintedValueExtension,
@@ -64,6 +75,8 @@ interface HostSessionBridge {
   readonly slab: HostSlab;
   readonly fns: Map<string, (args: unknown[]) => unknown>;
   readonly extensionsByName: Map<string, DefinedValueExtension<any, any, any>>;
+  readonly callableInvoker: SchemeCallableInvoker;
+  disposed: boolean;
 }
 
 function isPlainObject(value: object): boolean {
@@ -166,6 +179,7 @@ function encodeClientValue(
   value: unknown,
   slab: HostSlab,
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
+  schemeCallableOwner?: object,
 ): { value: unknown; ext: { typeName: string; payload: unknown } | null } {
   if (isMintedValueExtension(value)) {
     const { tag, baseValue, meta } = value.__arrivalExt;
@@ -174,25 +188,25 @@ function encodeClientValue(
       throw new Error(`Unknown ValueExtension '${tag}'`);
     }
     return {
-      value: encodeClientInner(baseValue, slab, extensionsByName, false),
+      value: encodeClientInner(baseValue, slab, extensionsByName, false, schemeCallableOwner),
       ext: { typeName: extDef.name, payload: extDef.sigmaCodec.encode(meta) },
     };
   }
   const facadeRec = getFacadeRecord(value);
   if (facadeRec) {
     return {
-      value: encodeClientInner(facadeRec.baseValue, slab, extensionsByName, false),
+      value: encodeClientInner(facadeRec.baseValue, slab, extensionsByName, false, schemeCallableOwner),
       ext: { typeName: facadeRec.ext.name, payload: facadeRec.ext.sigmaCodec.encode(facadeRec.meta) },
     };
   }
   if (isWireExtendedValue(value)) {
     return {
-      value: encodeClientInner(value.value, slab, extensionsByName, false),
+      value: encodeClientInner(value.value, slab, extensionsByName, false, schemeCallableOwner),
       ext: { typeName: value.ext.typeName, payload: value.ext.payload },
     };
   }
   return {
-    value: encodeClientInner(value, slab, extensionsByName, true),
+    value: encodeClientInner(value, slab, extensionsByName, true, schemeCallableOwner),
     ext: null,
   };
 }
@@ -202,14 +216,21 @@ function encodeClientInner(
   slab: HostSlab,
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   internObjects: boolean,
+  schemeCallableOwner?: object,
 ): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") return value;
   if (typeof value === "bigint") return Number(value);
-  if (typeof value === "function") return slab.internWire(value, "proc");
-  if (isHostHandleWire(value)) return value;
+  if (typeof value === "function") {
+    const ref = getSchemeCallableRef(value);
+    if (ref && schemeCallableOwner !== undefined && ref.owner === schemeCallableOwner) {
+      return { __schemeCallableRef: ref.handleId };
+    }
+    return slab.internWire(value, "proc");
+  }
+  if (isHostHandleWire(value) || isSchemeCallableRefWire(value)) return value;
   if (Array.isArray(value)) {
-    return value.map((item) => encodeClientInner(item, slab, extensionsByName, internObjects));
+    return value.map((item) => encodeClientInner(item, slab, extensionsByName, internObjects, schemeCallableOwner));
   }
   if (typeof value === "object") {
     if (internObjects) {
@@ -218,7 +239,7 @@ function encodeClientInner(
     if (isPlainObject(value)) {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        out[k] = encodeClientInner(v, slab, extensionsByName, false);
+        out[k] = encodeClientInner(v, slab, extensionsByName, false, schemeCallableOwner);
       }
       return out;
     }
@@ -232,26 +253,45 @@ function decodeClientValue(
   slab: HostSlab,
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   materializeExtensions: boolean,
+  schemeCallableInvoker?: SchemeCallableInvoker,
 ): unknown {
   if (wire === null || wire === undefined) return wire === null ? null : undefined;
   if (typeof wire !== "object") return wire;
+  if (isSchemeCallableWire(wire)) {
+    if (schemeCallableInvoker) {
+      return wrapSchemeCallable(
+        wire.__schemeCallable,
+        schemeCallableInvoker.owner,
+        schemeCallableInvoker.invoke,
+      );
+    }
+    return wire;
+  }
   if (isHostHandleWire(wire)) {
     return wire.__hostHandle.realmId === slab.realmId ? slab.resolve(wire.__hostHandle.handleId) : wire;
   }
   if (isWireExtendedValue(wire)) {
-    const baseVal = decodeClientValue(wire.value, slab, extensionsByName, materializeExtensions);
+    const baseVal = decodeClientValue(
+      wire.value,
+      slab,
+      extensionsByName,
+      materializeExtensions,
+      schemeCallableInvoker,
+    );
     if (!materializeExtensions) return baseVal;
     const extDef = extensionsByName.get(wire.ext.typeName);
     return extDef ? extDef.materialize(baseVal, wire.ext.payload) : baseVal;
   }
   if (Array.isArray(wire)) {
-    return wire.map((item) => decodeClientValue(item, slab, extensionsByName, materializeExtensions));
+    return wire.map((item) =>
+      decodeClientValue(item, slab, extensionsByName, materializeExtensions, schemeCallableInvoker),
+    );
   }
   const obj = wire as Record<string, unknown>;
   if ("__opaque" in obj || "__cycle" in obj) return obj;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    out[k] = decodeClientValue(v, slab, extensionsByName, materializeExtensions);
+    out[k] = decodeClientValue(v, slab, extensionsByName, materializeExtensions, schemeCallableInvoker);
   }
   return out;
 }
@@ -290,10 +330,10 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
             throw new Error(`Unknown main-thread capability function '${data.capName}.${data.fnName}'`);
           }
           const decodedArgs = data.args.map((arg) =>
-            decodeClientValue(arg, bridge.slab, bridge.extensionsByName, true),
+            decodeClientValue(arg, bridge.slab, bridge.extensionsByName, true, bridge.callableInvoker),
           );
           const result = await fn(decodedArgs);
-          return encodeClientValue(result, bridge.slab, bridge.extensionsByName);
+          return encodeClientValue(result, bridge.slab, bridge.extensionsByName, bridge);
         }
         if (data.op === "callHostProc") {
           const fn = bridge.slab.resolve(data.handleId);
@@ -303,13 +343,13 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
             );
           }
           const decodedArgs = data.args.map((arg) =>
-            decodeClientValue(arg, bridge.slab, bridge.extensionsByName, true),
+            decodeClientValue(arg, bridge.slab, bridge.extensionsByName, true, bridge.callableInvoker),
           );
           const result = await (fn as (...a: unknown[]) => unknown)(...decodedArgs);
-          return encodeClientValue(result, bridge.slab, bridge.extensionsByName);
+          return encodeClientValue(result, bridge.slab, bridge.extensionsByName, bridge);
         }
         const fieldValue = bridge.slab.readField(data.handleId, data.key);
-        return encodeClientValue(fieldValue, bridge.slab, bridge.extensionsByName);
+        return encodeClientValue(fieldValue, bridge.slab, bridge.extensionsByName, bridge);
       };
 
       void work().then(
@@ -393,17 +433,38 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
         overridableParams: opts.overridableParams ?? null,
       });
       const { sessionId } = created;
-      hostSessions.set(sessionId, { slab, fns, extensionsByName });
+      const bridge: HostSessionBridge = {
+        slab,
+        fns,
+        extensionsByName,
+        disposed: false,
+        callableInvoker: null as unknown as SchemeCallableInvoker,
+      };
+      (bridge as { callableInvoker: SchemeCallableInvoker }).callableInvoker = {
+        owner: bridge,
+        invoke: async (handleId, args) => {
+          if (bridge.disposed || disposed) {
+            throw new RunDisposedError();
+          }
+          const encodedArgs = args.map((arg) => {
+            const encoded = encodeClientValue(arg, slab, extensionsByName, bridge);
+            return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
+          });
+          const res = await call("callSchemeCallable", sessionId, handleId, encodedArgs);
+          return decodeClientValue(res.value, slab, extensionsByName, false, bridge.callableInvoker);
+        },
+      };
+      hostSessions.set(sessionId, bridge);
 
       return {
         slab,
         exec: async (code, execOpts) => {
           const res = await call("execWire", sessionId, code, execOpts);
-          return res.values.map((v) => decodeClientValue(v, slab, extensionsByName, false));
+          return res.values.map((v) => decodeClientValue(v, slab, extensionsByName, false, bridge.callableInvoker));
         },
         execState: async (code, execOpts) => {
           const res = await call("execWire", sessionId, code, execOpts);
-          return res.values.map((v) => decodeClientValue(v, slab, extensionsByName, true));
+          return res.values.map((v) => decodeClientValue(v, slab, extensionsByName, true, bridge.callableInvoker));
         },
         exportSigmaJson: () => call("exportSigmaJson", sessionId),
         importSigmaJson: async (json) => {
@@ -413,10 +474,11 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
           const raw = await call("replayFromSigmaWire", sessionId, code, regionId);
           return {
             ...raw,
-            values: raw.values.map((v) => decodeClientValue(v, slab, extensionsByName, true)),
+            values: raw.values.map((v) => decodeClientValue(v, slab, extensionsByName, true, bridge.callableInvoker)),
           };
         },
         dispose: async () => {
+          bridge.disposed = true;
           hostSessions.delete(sessionId);
           slab.dispose();
           await call("disposeSession", sessionId);
@@ -445,6 +507,7 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
       disposed = true;
       port.removeEventListener("message", listener);
       for (const bridge of hostSessions.values()) {
+        bridge.disposed = true;
         bridge.slab.dispose();
       }
       hostSessions.clear();

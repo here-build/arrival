@@ -15,6 +15,7 @@ export const wasmenginesession_new: (a: any, b: any, c: any) => [number, number,
 export const wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
+export const wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
 export const wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const wasmsemanticmodel_emit_virtual_ts: (a: number) => [number, number, number];

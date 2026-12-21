@@ -136,6 +136,21 @@ export class WasmEngineSession {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Invoke an exported Scheme callable (`__schemeCallable.handleId`) directly with a JSON
+     * argument array (supporting re-entrant calls while an outer `HostCall` is suspended).
+     * @param {number} handle_id
+     * @param {any} args_json
+     * @param {any} opts_json
+     * @returns {any}
+     */
+    startCallCallable(handle_id, args_json, opts_json) {
+        const ret = wasm.wasmenginesession_startCallCallable(this.__wbg_ptr, handle_id, args_json, opts_json);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Parse, expand with `base_macro_prelude()`, start the stackless trampoline, and
      * step until the first `StepOutcome` (`done` | `yieldHostCall` | `yieldHostProcCall` | `yieldReadField` | `error`).
      * @param {string} source

@@ -177,6 +177,13 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
         const values = await session.execWire(code, execOpts);
         return { values };
       }
+      case "callSchemeCallable": {
+        const [sessionId, handleId, args] = req.args as readonly [string, number, readonly unknown[]];
+        const session = sessions.get(sessionId);
+        if (!session) throw new Error(`Unknown Arrival worker session '${sessionId}'`);
+        const value = await session.invokeSchemeCallableWire(handleId, [...args]);
+        return { value };
+      }
       case "exportSigmaJson": {
         const [sessionId] = req.args as readonly [string];
         const session = sessions.get(sessionId);

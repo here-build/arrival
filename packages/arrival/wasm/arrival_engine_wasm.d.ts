@@ -40,6 +40,11 @@ export class WasmEngineSession {
      */
     resume_with_value(value_json: any, ext_json: any, provenance_point?: number | null): any;
     /**
+     * Invoke an exported Scheme callable (`__schemeCallable.handleId`) directly with a JSON
+     * argument array (supporting re-entrant calls while an outer `HostCall` is suspended).
+     */
+    startCallCallable(handle_id: number, args_json: any, opts_json: any): any;
+    /**
      * Parse, expand with `base_macro_prelude()`, start the stackless trampoline, and
      * step until the first `StepOutcome` (`done` | `yieldHostCall` | `yieldHostProcCall` | `yieldReadField` | `error`).
      */
@@ -131,6 +136,7 @@ export interface InitOutput {
     readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
+    readonly wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_emit_virtual_ts: (a: number) => [number, number, number];

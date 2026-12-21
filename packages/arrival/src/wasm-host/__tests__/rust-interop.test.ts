@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { RunDisposedError } from "../../errors.js";
 import { EnvCapability } from "../../common/capability.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
@@ -1011,6 +1012,244 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       } finally {
         session.dispose();
       }
+    });
+  });
+
+  describe("Exported Scheme callables — calling Scheme lambdas from JS", () => {
+    it("calls exported Scheme lambdas and lexical closures directly from JS", async () => {
+      const session = await RustExecSession.create();
+      try {
+        const [add] = (await session.exec("(lambda (x y) (+ x y))")) as [
+          (...args: unknown[]) => Promise<unknown>,
+        ];
+        const [add10] = (await session.exec("(let ((k 10)) (lambda (x) (+ x k)))")) as [
+          (...args: unknown[]) => Promise<unknown>,
+        ];
+        const [named] = (await session.exec("(define (inc x) (+ x 1)) inc")) as [
+          (...args: unknown[]) => Promise<unknown>,
+        ];
+
+        expect(typeof add).toBe("function");
+        expect(typeof add10).toBe("function");
+        expect(named.name).toBe("inc");
+        expect(await add(19, 23)).toBe(42);
+        expect(await add10(5)).toBe(15);
+        expect(await named(41)).toBe(42);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("passes live JS DomainEntity by reference into exported Scheme lambda preserving ===", async () => {
+      const entity = new DomainEntity("sc-1", 88, true, { tier: "gold", region: "eu" }, "sc-note");
+      const session = await RustExecSession.create();
+      try {
+        const [inspect] = (await session.exec("(lambda (e) (list (:score e) e))")) as [
+          (e: unknown) => Promise<[number, unknown]>,
+        ];
+        const [score, returned] = await inspect(entity);
+        expect(score).toBe(88);
+        expect(returned).toBe(entity);
+        expect(returned).toBeInstanceOf(DomainEntity);
+        expect(secretRegistry.get(returned as object)).toBe("secret:sc-1");
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("supports re-entrant JS <-> Scheme <-> JS calls including nested async TS capabilities", async () => {
+      const cap = EnvCapability.define("scheme-callable/reentrant", {
+        symbols: (symbol, z) => ({
+          "js-apply-twice": symbol.rosetta`js-apply-twice`(
+            { input: [z.dynamic, z.number], output: [z.dynamic] },
+            async (cb: unknown, init: number) => {
+              const fn = cb as (x: number) => Promise<number>;
+              const first = await fn(init);
+              return fn(first);
+            },
+          ),
+          "async-add-one": symbol.rosetta`async-add-one`(
+            { input: [z.number], output: [z.number] },
+            async (n: number) => {
+              await Promise.resolve();
+              return n + 1;
+            },
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [simple] = (await session.exec("(js-apply-twice (lambda (x) (* x 2)) 5)")) as [number];
+        expect(simple).toBe(20);
+
+        const [nested] = (await session.exec(
+          "(+ 100 (js-apply-twice (lambda (x) (* 2 (async-add-one x))) 3))",
+        )) as [number];
+        // step 1: 2 * (3 + 1) = 8; step 2: 2 * (8 + 1) = 18; outer: 100 + 18 = 118.
+        expect(nested).toBe(118);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("re-admits exported Scheme lambdas back into Scheme without double-wrapping", async () => {
+      const cap = EnvCapability.define("scheme-callable/readmit", {
+        symbols: (symbol, z) => ({
+          "echo-fn": symbol.rosetta`echo-fn`(
+            { input: [z.dynamic], output: [z.dynamic] },
+            (cb: unknown) => {
+              expect(typeof cb).toBe("function");
+              return cb;
+            },
+          ),
+          "call-proc": symbol.rosetta`call-proc`(
+            { input: [z.procedure(z.number, z.number), z.number], output: [z.number] },
+            async (fn, n) => Number(await fn(n)),
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        const [dbl] = (await session.exec("(lambda (x) (* x 2))")) as [
+          (...args: unknown[]) => Promise<unknown>,
+        ];
+        const [applyFn] = (await session.exec("(lambda (f x) (f x))")) as [
+          (...args: unknown[]) => Promise<unknown>,
+        ];
+        expect(await applyFn(dbl, 21)).toBe(42);
+
+        const [viaEcho] = (await session.exec(
+          "(let ((f (echo-fn (lambda (x) (+ x 7))))) (list (procedure? f) (f 35)))",
+        )) as [[boolean, number]];
+        expect(viaEcho).toEqual([true, 42]);
+
+        const [viaTypedProc] = (await session.exec("(call-proc (lambda (x) (* x 3)) 14)")) as [number];
+        expect(viaTypedProc).toBe(42);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("rejects calling an exported Scheme lambda with RunDisposedError after session disposal", async () => {
+      const session = await RustExecSession.create();
+      const [inc] = (await session.exec("(lambda (x) (+ x 1))")) as [
+        (x: number) => Promise<number>,
+      ];
+      expect(await inc(1)).toBe(2);
+      session.dispose();
+      await expect(inc(1)).rejects.toThrow(RunDisposedError);
+    });
+
+    it("calls exported Scheme callables over Dedicated Worker and SharedWorker RPC preserving ===", async () => {
+      const runWorkerScenario = async (
+        makeConnection: () => { client: ReturnType<typeof connectArrivalWorker>; cleanup: () => void },
+        workerRealmId: number,
+        clientRealmId: number,
+      ) => {
+        const entity = new DomainEntity("wc-sc", 91, true, { tier: "platinum", region: "eu" }, "wc-sc-note");
+        expect(() => structuredClone(entity)).toThrow();
+
+        const cap = EnvCapability.define(`worker/sc-${workerRealmId}-${clientRealmId}`, {
+          symbols: (symbol, z) => ({
+            "js-apply-twice": symbol.rosetta`js-apply-twice`(
+              { input: [z.dynamic, z.number], output: [z.dynamic] },
+              async (cb: unknown, init: number) => {
+                const fn = cb as (x: number) => Promise<number>;
+                return fn(await fn(init));
+              },
+            ),
+            "async-bump": symbol.rosetta`async-bump`(
+              { input: [z.number], output: [z.number] },
+              async (n: number) => {
+                await Promise.resolve();
+                return n + 1;
+              },
+            ),
+          }),
+        });
+
+        const { client, cleanup } = makeConnection();
+        try {
+          const session = await client.createSession({ realmId: clientRealmId, capabilities: [cap] });
+          try {
+            const [inspect] = (await session.exec("(lambda (e) (list (:score e) e))")) as [
+              (e: unknown) => Promise<[number, unknown]>,
+            ];
+            const [score, returned] = await inspect(entity);
+            expect(score).toBe(91);
+            expect(returned).toBe(entity);
+            expect(returned).toBeInstanceOf(DomainEntity);
+            expect(secretRegistry.get(returned as object)).toBe("secret:wc-sc");
+
+            // Re-admission over MessagePort without double-wrapping.
+            const [dbl] = (await session.exec("(lambda (x) (* x 2))")) as [
+              (...args: unknown[]) => Promise<unknown>,
+            ];
+            const [applyFn] = (await session.exec("(lambda (f x) (f x))")) as [
+              (...args: unknown[]) => Promise<unknown>,
+            ];
+            expect(await applyFn(dbl, 21)).toBe(42);
+
+            // Re-entrant JS <-> Scheme <-> JS across Worker MessagePort.
+            const [reentrant] = (await session.exec(
+              "(+ 100 (js-apply-twice (lambda (x) (* 2 (async-bump x))) 3))",
+            )) as [number];
+            expect(reentrant).toBe(118);
+
+            await session.dispose();
+            await expect(dbl(5)).rejects.toThrow(RunDisposedError);
+          } finally {
+            await session.dispose();
+          }
+        } finally {
+          cleanup();
+        }
+      };
+
+      // Dedicated Worker
+      await runWorkerScenario(
+        () => {
+          const { portA, portB } = createStructuredCloneMessagePair();
+          const detach = attachArrivalWorker(portB, { workerRealmId: 2 });
+          const client = connectArrivalWorker(portA);
+          return {
+            client,
+            cleanup: () => {
+              client.dispose();
+              detach();
+            },
+          };
+        },
+        2,
+        1,
+      );
+
+      // SharedWorker
+      const connectListeners: Array<(event: { readonly ports: readonly MessagePortLike[] }) => void> = [];
+      const scope: SharedWorkerScopeLike = {
+        addEventListener(_type, listener) {
+          connectListeners.push(listener);
+        },
+      };
+      attachArrivalSharedWorker(scope, { workerRealmId: 3 });
+
+      await runWorkerScenario(
+        () => {
+          const { portA, portB } = createStructuredCloneMessagePair();
+          for (const l of connectListeners) l({ ports: [portB] });
+          const client = connectArrivalWorker(portA);
+          return {
+            client,
+            cleanup: () => {
+              client.dispose();
+            },
+          };
+        },
+        3,
+        10,
+      );
     });
   });
 });

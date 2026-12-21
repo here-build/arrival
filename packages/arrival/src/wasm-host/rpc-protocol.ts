@@ -24,6 +24,7 @@ export type EngineRpcMethod =
   | "ping"
   | "createSession"
   | "execWire"
+  | "callSchemeCallable"
   | "exportSigmaJson"
   | "importSigmaJson"
   | "replayFromSigmaWire"
@@ -42,6 +43,7 @@ export interface EngineRpcRequestMap {
   readonly ping: readonly [];
   readonly createSession: readonly [payload: CreateSessionRpcPayload];
   readonly execWire: readonly [sessionId: string, code: string, opts?: ExecOptions];
+  readonly callSchemeCallable: readonly [sessionId: string, handleId: number, args: readonly unknown[]];
   readonly exportSigmaJson: readonly [sessionId: string];
   readonly importSigmaJson: readonly [sessionId: string, json: string];
   readonly replayFromSigmaWire: readonly [sessionId: string, code: string, regionId: string];
@@ -61,6 +63,7 @@ export interface EngineRpcResponseMap {
   readonly ping: { readonly ready: boolean };
   readonly createSession: { readonly sessionId: string; readonly workerRealmId: number };
   readonly execWire: { readonly values: unknown[] };
+  readonly callSchemeCallable: { readonly value: unknown };
   readonly exportSigmaJson: string;
   readonly importSigmaJson: true;
   readonly replayFromSigmaWire: ReplayOutcome;
