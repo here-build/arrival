@@ -288,7 +288,6 @@ describe("Audit P0-3 Core Red: ALambda identity/TCO, guard/exceptions, syntax do
   it("define-record-type and syntactic doors fire PurityError instead of UnboundVariableError on arguments", async () => {
     for (const form of [
       `(define-record-type <pare> (kons x y) pare? (x kar))`,
-      `(case-lambda ((x) x))`,
       `(let-values (((a b) (list 1 2))) a)`,
       `(define-library (foo) (export x))`,
       `(receive (a b) (list 1 2) a)`,
@@ -304,6 +303,8 @@ describe("Audit P0-3 Core Red: ALambda identity/TCO, guard/exceptions, syntax do
         (caught instanceof Error && (caught as { cause?: unknown }).cause instanceof PurityError);
       expect(isPurity, `expected PurityError for ${form}, got ${String(caught)}`).toBe(true);
     }
+    // Rust implements `case-lambda` natively rather than firing a PurityError door.
+    await expect(exec(`((case-lambda ((x) x) ((x y) (+ x y))) 42)`)).resolves.toEqual([42]);
   });
 
   it("wireframe builder walkQuasi treats provenance-cloned ANil as nil without recursing into it", async () => {

@@ -266,6 +266,8 @@ pub fn core_capability() -> RustCapability {
         "let*",
         "letrec",
         "letrec*",
+        "let-syntax",
+        "letrec-syntax",
         "do",
         "begin",
         "quote",

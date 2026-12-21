@@ -440,6 +440,8 @@ impl CapabilityManifest {
             "let*",
             "letrec",
             "letrec*",
+            "let-syntax",
+            "letrec-syntax",
             "do",
             "while",
             "begin",

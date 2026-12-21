@@ -108,6 +108,11 @@ export function encodeSchemeIdent(name: string): string;
  */
 export function revolvePlan(steps: number, checkpoints: number): any;
 
+/**
+ * Run the standalone Layer S/Σ oracle prefix scan with zero `WasmSemanticModel` allocation.
+ */
+export function scanOraclePrefix(prefix: string, manifest_json: any): any;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -118,6 +123,7 @@ export interface InitOutput {
     readonly decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
     readonly encodeSchemeIdent: (a: number, b: number) => [number, number];
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
+    readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly wasmenginesession_dispose: (a: number) => void;
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
     readonly wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];

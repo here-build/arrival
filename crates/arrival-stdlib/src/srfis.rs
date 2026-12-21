@@ -5,7 +5,7 @@ use crate::helpers::{
     alloc_number, as_exact_index, as_number, format_datum_display, format_datum_write,
     owned_door, require_char, require_string,
 };
-use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueFlags, ValueId, ValuePayload};
+use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability, StampedValue};
 use std::sync::Arc;
 
@@ -1064,6 +1064,7 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         2,
         Some(2),
         Arc::new(|ctx, args| {
+            check_take_drop_order(ctx.arena, "take", args[0], args[1])?;
             let n = as_exact_index(ctx.arena, args[1], "take")?;
             if let Some(elems) = ctx.arena.as_vector(args[0]) {
                 let end = n.min(elems.len());
@@ -1100,6 +1101,7 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         2,
         Some(2),
         Arc::new(|ctx, args| {
+            check_take_drop_order(ctx.arena, "drop", args[0], args[1])?;
             let n = as_exact_index(ctx.arena, args[1], "drop")?;
             if let Some(elems) = ctx.arena.as_vector(args[0]) {
                 let start = n.min(elems.len());
@@ -1967,4 +1969,37 @@ pub fn srfi_235_capability(deps: Vec<CapabilityNode>) -> RustCapability {
 
     b = b.prelude(SRFI_235_PRELUDE);
     b.build()
+}
+
+fn check_take_drop_order(
+    arena: &ValueArena,
+    op: &str,
+    xs: ValueId,
+    n: ValueId,
+) -> Result<(), ArrivalError> {
+    let xs_is_num = matches!(
+        arena.slot(xs).payload,
+        ValuePayload::Exact(_) | ValuePayload::Inexact(_)
+    );
+    let n_is_seq = matches!(
+        arena.slot(n).payload,
+        ValuePayload::Pair { .. } | ValuePayload::Nil | ValuePayload::Vector { .. }
+    );
+    if xs_is_num && n_is_seq {
+        let count_str = arena.format_datum(xs);
+        let code = if op == "take" {
+            "E-TAKE-ARG-ORDER"
+        } else {
+            "E-DROP-ARG-ORDER"
+        };
+        return Err(ArrivalError::Door {
+            door_code: code.to_string(),
+            message: format!(
+                "`{op}' expects the collection FIRST and count SECOND (SRFI-1 order, opposite of Clojure) — write ({op} xs {count_str}), not ({op} {count_str} xs)."
+            ),
+            span: None,
+            hint: Some(format!("({op} xs {count_str})")),
+        });
+    }
+    Ok(())
 }

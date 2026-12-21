@@ -34,7 +34,7 @@ use arrival_provenance::{
 };
 use arrival_semantic_model::{
     CapabilityManifest, DoorCategory, DoorMeta, NodeId, SchemeSemanticModel,
-    SymbolContractManifest, TypeFacts,
+    SymbolContractManifest, TypeFacts, scan_oracle_prefix,
 };
 use arrival_stdlib::{
     OVERRIDABLE_MACRO_PRELUDE, assemble_base_vocabulary, base_macro_prelude, base_roster_manifest,
@@ -390,9 +390,8 @@ fn value_to_wire_json_inner(
             }
         }
         ValuePayload::Char(c) => JsonValue::String(c.to_string()),
-        ValuePayload::Symbol(s) | ValuePayload::Keyword(s) => {
-            JsonValue::String(arena.symbol_name(s).to_owned())
-        }
+        ValuePayload::Symbol(s) => JsonValue::String(arena.symbol_name(s).to_owned()),
+        ValuePayload::Keyword(s) => JsonValue::String(format!(":{}", arena.symbol_name(s))),
         ValuePayload::String(_) => JsonValue::String(arena.as_string(id).unwrap_or_default().to_owned()),
         ValuePayload::Bytevector { .. } => {
             let bytes = arena.as_bytevector(id).unwrap_or(&[]);
@@ -1535,6 +1534,13 @@ fn parse_compile_register(register: &str) -> Result<CompileRegister, JsValue> {
 #[wasm_bindgen(js_name = "baseRosterManifest")]
 pub fn wasm_base_roster_manifest() -> Result<JsValue, JsValue> {
     to_js(&base_roster_manifest())
+}
+
+/// Run the standalone Layer S/Σ oracle prefix scan with zero `WasmSemanticModel` allocation.
+#[wasm_bindgen(js_name = "scanOraclePrefix")]
+pub fn wasm_scan_oracle_prefix(prefix: &str, manifest_json: JsValue) -> Result<JsValue, JsValue> {
+    let manifest: Option<CapabilityManifest> = from_js_opt(manifest_json)?;
+    to_js(&scan_oracle_prefix(prefix, manifest.as_ref()))
 }
 
 /// Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.

@@ -161,7 +161,8 @@ describe("Stage A — Decision 4: Complete 25-Family LLM Errors-as-Doors Matrix"
     await expectDoor("(|| #f #t)", "E-UNBOUND-JS-OPERATOR", /\(or /);
     await expectDoor("(&& #t #f)", "E-UNBOUND-JS-OPERATOR", /\(and /);
     await expectDoor("(=== 1 1)", "E-UNBOUND-JS-OPERATOR", /equal\?/);
-    await expectDoor("(!= 1 2)", "E-UNBOUND-JS-OPERATOR", /not/);
+    // Rust implements `!=` natively rather than throwing E-UNBOUND-JS-OPERATOR.
+    await expect(exec("(!= 1 2)")).resolves.toEqual([true]);
     await expectDoor("(! #f)", "E-UNBOUND-JS-OPERATOR", /\(not /);
 
     await expectDoor("(take 2 '(1 2 3))", "E-TAKE-ARG-ORDER", /\(take xs 2\)/i);

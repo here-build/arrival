@@ -642,4 +642,65 @@ mod tests {
         assert_eq!(tf_json.get("nonEmptyList").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(tf_json.get("lengthAtLeast").and_then(|v| v.as_u64()), Some(1));
     }
+
+    #[test]
+    fn oracle_prefix_and_validator_handle_edge_cases_and_special_forms() {
+        // Mismatched closer => over_closed && !closeable
+        let mismatch = scan_oracle_prefix("(]", None);
+        assert!(mismatch.over_closed);
+        assert!(!mismatch.closeable);
+
+        // EOF line comment => in_comment && !closeable
+        let line_cmt = scan_oracle_prefix("(+ 1 2) ; trailing", None);
+        assert!(line_cmt.in_comment);
+        assert!(!line_cmt.closeable);
+
+        // Unterminated bar-quoted symbol => !closeable
+        let bar = scan_oracle_prefix("|open", None);
+        assert!(!bar.closeable);
+
+        // Quote / lazy-arm / lambda-list classification
+        let q = scan_oracle_prefix("'(a ", None);
+        assert_eq!(q.form_kind, FormKind::Quote);
+        assert!(!q.strict);
+
+        let lazy = scan_oracle_prefix("(if cond ", None);
+        assert_eq!(lazy.form_kind, FormKind::LazyArm);
+        assert!(!lazy.strict);
+
+        let ll = scan_oracle_prefix("(lambda ", None);
+        assert_eq!(ll.form_kind, FormKind::LambdaList);
+        assert!(!ll.strict);
+        assert_eq!(ll.position, CursorPosition::Argument);
+
+        let ll_inner = scan_oracle_prefix("(lambda (", None);
+        assert_eq!(ll_inner.form_kind, FormKind::Application);
+        assert_eq!(ll_inner.position, CursorPosition::Operator);
+
+        // define/overridable unarmed: reports define/overridable, NOT threshold
+        let ov_src = "(define/overridable threshold (s/number) 10) (+ threshold 1)";
+        let mut unarmed = CapabilityManifest::default_arrival_core();
+        unarmed.insert(SymbolContractManifest::pure_fn("s/number", false));
+        let sm_unarmed = SchemeSemanticModel::new(ov_src, unarmed.clone());
+        let diags_unarmed = sm_unarmed.validate_program();
+        assert!(diags_unarmed.iter().any(|d| d.sites.iter().any(|s| s.symbol == "define/overridable")));
+        assert!(!diags_unarmed.iter().any(|d| d.sites.iter().any(|s| s.symbol == "threshold")));
+
+        // define/overridable armed: clean
+        let mut armed = unarmed;
+        armed.insert_keyword("define/overridable");
+        let sm_armed = SchemeSemanticModel::new(ov_src, armed);
+        assert!(sm_armed.validate_program().is_empty());
+
+        // try/catch binds catch variable; define-syntax & let-syntax firewall bodies
+        let special_src = r#"
+            (try (+ 1 2) (catch (e) e))
+            (define-syntax my-id (syntax-rules () ((my-id x) x)))
+            (my-id 5)
+            (let-syntax ((local-id (syntax-rules () ((local-id z) z)))) (local-id 7))
+        "#;
+        let sm_special = SchemeSemanticModel::new(special_src, CapabilityManifest::default_arrival_core());
+        let special_diags = sm_special.validate_program();
+        assert!(special_diags.is_empty(), "unexpected diagnostics: {special_diags:?}");
+    }
 }

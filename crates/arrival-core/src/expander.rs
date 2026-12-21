@@ -2290,7 +2290,12 @@ impl<'a> Expander<'a> {
             let mut next_c = vec![head]; // datum list or `else` preserved
             let mut c_changed = false;
             for (idx, &el) in c_items[1..].iter().enumerate() {
-                let next_el = if idx == 0 && self.arena.as_symbol(el) == Some(self.s_arrow) {
+                let is_aux = idx == 0
+                    && self.arena.as_symbol(el) == Some(self.s_arrow)
+                    && ((self.arena.flags(el) & ValueFlags::MACRO_MINTED) != 0
+                        || (!env.shadows.contains(&self.s_arrow)
+                            && !env.renames.contains_key(&self.s_arrow)));
+                let next_el = if is_aux {
                     el
                 } else {
                     self.expand_expr(el, env, depth)?

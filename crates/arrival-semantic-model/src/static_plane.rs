@@ -1,7 +1,7 @@
 use crate::coreform::{CoreForm, CoreFormKind, LetKind};
 use crate::manifest::{CapabilityManifest, DoorCategory, DoorMeta, is_cxr_name};
 use arrival_syntax::{
-    LexOptions, Span, TokenKind, UnterminatedKind, lex_scheme,
+    LexOptions, Span, TokenFlags, TokenKind, UnterminatedKind, lex_scheme,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +13,6 @@ pub enum CursorPosition {
     Top,
     Operator,
     Argument,
-    Quote,
-    Binder,
 }
 
 /// Structural kind of the innermost enclosing form (Layer S).
@@ -23,8 +21,9 @@ pub enum CursorPosition {
 pub enum FormKind {
     Top,
     Application,
-    Special,
+    LambdaList,
     Quote,
+    LazyArm,
 }
 
 /// Pure prefix scan result unifying Layer S (structure) and Layer Σ (legal bound symbols).
@@ -34,7 +33,7 @@ pub enum FormKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OraclePrefixResult {
-    pub depth: usize,
+    pub depth: isize,
     pub open_delims: Vec<String>,
     pub close_suffix: String,
     pub in_string: bool,
@@ -60,6 +59,7 @@ enum FrameRole {
     DefineSig,
     LetForm,
     LetBindings,
+    LetBracketBindings,
     LetPair,
 }
 
@@ -76,28 +76,8 @@ struct OracleFrame {
 }
 
 const LAZY_HEADS: &[&str] = &["if", "and", "or", "when", "unless", "cond", "case"];
-const SPECIAL_HEADS: &[&str] = &[
-    "define",
-    "lambda",
-    "named-lambda",
-    "if",
-    "cond",
-    "case",
-    "when",
-    "unless",
-    "and",
-    "or",
-    "let",
-    "let*",
-    "letrec",
-    "letrec*",
-    "begin",
-    "quote",
-    "quasiquote",
-    "do",
-    "while",
-    "require",
-];
+const LAMBDA_HEADS: &[&str] = &["lambda", "define", "named-lambda"];
+const QUOTE_HEADS: &[&str] = &["quote"];
 
 fn opener_pair(kind: TokenKind) -> Option<(&'static str, &'static str)> {
     match kind {
@@ -110,8 +90,29 @@ fn opener_pair(kind: TokenKind) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn is_closer(kind: TokenKind) -> bool {
-    matches!(kind, TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace)
+fn closer_str(kind: TokenKind) -> Option<&'static str> {
+    match kind {
+        TokenKind::RParen => Some(")"),
+        TokenKind::RBracket => Some("]"),
+        TokenKind::RBrace => Some("}"),
+        _ => None,
+    }
+}
+
+fn is_prefix_kind(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Quote
+            | TokenKind::Quasiquote
+            | TokenKind::Unquote
+            | TokenKind::UnquoteSplicing
+            | TokenKind::DatumComment
+            | TokenKind::DatumLabelDef
+    )
+}
+
+fn is_shadowed(stack: &[OracleFrame], name: &str) -> bool {
+    stack.iter().any(|f| f.locals.iter().any(|l| l == name))
 }
 
 /// Scans an accepted (possibly truncated) Scheme prefix in a single pass without throwing.
@@ -123,66 +124,120 @@ pub fn scan_oracle_prefix(
         prefix,
         &LexOptions {
             tolerant: true,
-            attach_trivia: false,
+            attach_trivia: true,
             flat_stream: true,
             ..Default::default()
         },
     );
 
-    let in_string = lexed.unterminated_kind == Some(UnterminatedKind::String);
-    let in_comment = lexed.unterminated_kind == Some(UnterminatedKind::BlockComment)
-        || lexed.unclosed_block_comment_depth > 0;
+    let prefix_utf16_len = prefix.encode_utf16().count();
 
     let mut stack: Vec<OracleFrame> = Vec::new();
-    let mut over_closed = false;
+    let mut depth: isize = 0;
+    let mut min_depth: isize = 0;
+    let mut mismatched = false;
+    let mut in_string_tok = false;
+    let mut in_comment_tok = false;
+    let mut in_bar_tok = false;
     let mut pending_quote = false;
+    let mut pending_prefix = false;
     let mut mid_token = false;
+    let mut cur_token: &str = "";
 
     for tok in &lexed.tokens {
+        let at_end = tok.span[1] as usize == prefix_utf16_len;
+
         match tok.kind {
-            TokenKind::Whitespace | TokenKind::LineComment | TokenKind::BlockComment => {
+            TokenKind::Whitespace => {
                 mid_token = false;
+                cur_token = "";
                 continue;
             }
-            TokenKind::Quote | TokenKind::Quasiquote => {
-                pending_quote = true;
+            TokenKind::LineComment => {
+                if at_end {
+                    in_comment_tok = true;
+                }
                 mid_token = false;
+                cur_token = "";
                 continue;
             }
-            TokenKind::Unquote | TokenKind::UnquoteSplicing => {
+            TokenKind::BlockComment => {
+                if (tok.flags & TokenFlags::UNTERMINATED) != 0 {
+                    in_comment_tok = true;
+                }
+                mid_token = false;
+                cur_token = "";
+                continue;
+            }
+            TokenKind::String => {
                 pending_quote = false;
+                pending_prefix = false;
+                if (tok.flags & TokenFlags::UNTERMINATED) == 0 {
+                    if let Some(top) = stack.last_mut() {
+                        top.elems += 1;
+                    }
+                } else {
+                    in_string_tok = true;
+                }
                 mid_token = false;
+                cur_token = "";
                 continue;
             }
             _ => {}
         }
 
         if let Some((open, close)) = opener_pair(tok.kind) {
-            let parent_quoted = pending_quote || stack.last().is_some_and(|f| f.quoted);
+            let quote_shadowed = is_shadowed(&stack, "quote");
+            let parent_quoted = pending_quote
+                || stack.last().is_some_and(|p| {
+                    p.quoted
+                        || (p
+                            .head
+                            .as_deref()
+                            .is_some_and(|h| QUOTE_HEADS.contains(&h))
+                            && !quote_shadowed)
+                });
             let role = if parent_quoted {
                 FrameRole::Plain
             } else {
                 match stack.last() {
-                    Some(parent) => match parent.role {
-                        FrameRole::LambdaForm if parent.elems == 1 => FrameRole::LambdaList,
-                        FrameRole::DefineForm if parent.elems == 1 => FrameRole::DefineSig,
-                        FrameRole::LetForm
-                            if (parent.elems == 1 && !parent.named_let)
-                                || (parent.elems == 2 && parent.named_let) =>
-                        {
-                            FrameRole::LetBindings
+                    Some(parent) => {
+                        let head_shadowed = parent
+                            .head
+                            .as_deref()
+                            .is_some_and(|h| is_shadowed(&stack, h));
+                        if head_shadowed {
+                            FrameRole::Plain
+                        } else {
+                            match parent.role {
+                                FrameRole::LambdaForm if parent.elems == 1 => FrameRole::LambdaList,
+                                FrameRole::DefineForm if parent.elems == 1 => FrameRole::DefineSig,
+                                FrameRole::LetForm
+                                    if (parent.elems == 1 && !parent.named_let)
+                                        || (parent.elems == 2 && parent.named_let) =>
+                                {
+                                    if open == "[" {
+                                        FrameRole::LetBracketBindings
+                                    } else if open == "(" {
+                                        FrameRole::LetBindings
+                                    } else {
+                                        FrameRole::Plain
+                                    }
+                                }
+                                FrameRole::LetBindings if open == "(" || open == "[" => {
+                                    FrameRole::LetPair
+                                }
+                                _ => FrameRole::Plain,
+                            }
                         }
-                        FrameRole::LetBindings => FrameRole::LetPair,
-                        _ => FrameRole::Plain,
-                    },
+                    }
                     None => FrameRole::Plain,
                 }
             };
 
-            if let Some(parent) = stack.last_mut() {
-                parent.elems += 1;
-            }
-
+            pending_quote = false;
+            pending_prefix = false;
+            depth += 1;
             stack.push(OracleFrame {
                 open,
                 close,
@@ -193,81 +248,156 @@ pub fn scan_oracle_prefix(
                 role,
                 locals: Vec::new(),
             });
-            pending_quote = false;
             mid_token = false;
+            cur_token = "";
             continue;
         }
 
-        if is_closer(tok.kind) {
+        if let Some(closer) = closer_str(tok.kind) {
+            pending_quote = false;
+            pending_prefix = false;
             if let Some(popped) = stack.pop() {
+                if popped.close != closer {
+                    mismatched = true;
+                }
                 // Propagate binders introduced in parameter lists / binding pairs into parent frame.
                 if let Some(parent) = stack.last_mut() {
                     match popped.role {
-                        FrameRole::LambdaList | FrameRole::DefineSig | FrameRole::LetPair => {
-                            parent.locals.extend(popped.locals);
-                        }
-                        FrameRole::LetBindings => {
+                        FrameRole::LambdaList
+                        | FrameRole::DefineSig
+                        | FrameRole::LetPair
+                        | FrameRole::LetBindings
+                        | FrameRole::LetBracketBindings => {
                             parent.locals.extend(popped.locals);
                         }
                         _ => {}
                     }
+                    parent.elems += 1;
                 }
-            } else {
-                over_closed = true;
             }
-            pending_quote = false;
+            depth -= 1;
+            if depth < min_depth {
+                min_depth = depth;
+            }
             mid_token = false;
+            cur_token = "";
             continue;
         }
 
-        // Ordinary atom / symbol / literal token.
-        let is_atom = matches!(tok.kind, TokenKind::Symbol | TokenKind::Keyword);
-        mid_token = matches!(
-            tok.kind,
-            TokenKind::Symbol | TokenKind::Keyword | TokenKind::Bool | TokenKind::SpecialLit
-        ) && tok.span[1] as usize == prefix.encode_utf16().count();
+        if is_prefix_kind(tok.kind) {
+            pending_prefix = true;
+            if matches!(tok.kind, TokenKind::Quote | TokenKind::Quasiquote) {
+                pending_quote = true;
+            }
+            let is_short_quote_abbrev = matches!(
+                tok.kind,
+                TokenKind::Quote
+                    | TokenKind::Quasiquote
+                    | TokenKind::Unquote
+                    | TokenKind::UnquoteSplicing
+            );
+            if at_end && is_short_quote_abbrev {
+                mid_token = true;
+                cur_token = tok.raw.as_str();
+            } else {
+                mid_token = false;
+                cur_token = "";
+            }
+            continue;
+        }
 
-        if let Some(frame) = stack.last_mut() {
-            let elem_idx = frame.elems;
-            frame.elems += 1;
+        if tok.kind == TokenKind::Directive {
+            mid_token = at_end;
+            cur_token = if at_end { tok.raw.as_str() } else { "" };
+            continue;
+        }
 
-            if !frame.quoted && is_atom {
-                let name = tok.raw.as_str();
-                if elem_idx == 0 && frame.role == FrameRole::Plain {
-                    frame.head = Some(name.to_string());
-                    match name {
-                        "lambda" | "named-lambda" => frame.role = FrameRole::LambdaForm,
-                        "define" => frame.role = FrameRole::DefineForm,
-                        "let" | "let*" | "letrec" | "letrec*" => frame.role = FrameRole::LetForm,
-                        "quote" | "quasiquote" => frame.quoted = true,
-                        _ => {}
-                    }
-                } else {
-                    match frame.role {
-                        FrameRole::LambdaList | FrameRole::DefineSig => {
-                            if name != "." {
-                                frame.locals.push(name.to_string());
+        if tok.kind == TokenKind::Invalid
+            && (tok.flags & TokenFlags::UNTERMINATED) != 0
+            && tok
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("bar-quoted"))
+        {
+            in_bar_tok = true;
+        }
+
+        pending_quote = false;
+        pending_prefix = false;
+        if at_end {
+            mid_token = true;
+            cur_token = tok.raw.as_str();
+        } else {
+            let let_shadowed = is_shadowed(&stack, "let");
+            if let Some(frame) = stack.last_mut() {
+                let elem_idx = frame.elems;
+                let is_symbol = tok.kind == TokenKind::Symbol;
+                if is_symbol {
+                    let name = tok.raw.as_str();
+                    if elem_idx == 0 {
+                        frame.head = Some(name.to_string());
+                        if !frame.quoted {
+                            match frame.role {
+                                FrameRole::Plain => match name {
+                                    "lambda" | "named-lambda" => {
+                                        frame.role = FrameRole::LambdaForm
+                                    }
+                                    "define" => frame.role = FrameRole::DefineForm,
+                                    "let" | "let*" | "letrec" | "letrec*" => {
+                                        frame.role = FrameRole::LetForm
+                                    }
+                                    _ => {}
+                                },
+                                FrameRole::LambdaList | FrameRole::DefineSig => {
+                                    if name != "." {
+                                        frame.locals.push(name.to_string());
+                                    }
+                                }
+                                FrameRole::LetPair | FrameRole::LetBracketBindings => {
+                                    frame.locals.push(name.to_string());
+                                }
+                                _ => {}
                             }
                         }
-                        FrameRole::LetPair if elem_idx == 0 => {
-                            frame.locals.push(name.to_string());
+                    } else if !frame.quoted {
+                        match frame.role {
+                            FrameRole::LambdaList | FrameRole::DefineSig => {
+                                if name != "." {
+                                    frame.locals.push(name.to_string());
+                                }
+                            }
+                            FrameRole::LetBracketBindings if elem_idx % 2 == 0 => {
+                                frame.locals.push(name.to_string());
+                            }
+                            FrameRole::LetForm
+                                if elem_idx == 1
+                                    && frame.head.as_deref() == Some("let")
+                                    && !let_shadowed =>
+                            {
+                                frame.named_let = true;
+                                frame.locals.push(name.to_string());
+                            }
+                            FrameRole::DefineForm if elem_idx == 1 => {
+                                frame.locals.push(name.to_string());
+                            }
+                            _ => {}
                         }
-                        FrameRole::LetForm
-                            if elem_idx == 1 && frame.head.as_deref() == Some("let") =>
-                        {
-                            frame.named_let = true;
-                            frame.locals.push(name.to_string());
-                        }
-                        FrameRole::DefineForm if elem_idx == 1 => {
-                            frame.locals.push(name.to_string());
-                        }
-                        _ => {}
                     }
                 }
+                frame.elems += 1;
             }
+            mid_token = false;
+            cur_token = "";
         }
-        pending_quote = false;
     }
+
+    let in_string = in_string_tok || lexed.unterminated_kind == Some(UnterminatedKind::String);
+    let in_comment = in_comment_tok
+        || lexed.unterminated_kind == Some(UnterminatedKind::BlockComment)
+        || lexed.unclosed_block_comment_depth > 0;
+    let in_bar_symbol = in_bar_tok || lexed.unterminated_kind == Some(UnterminatedKind::BarSymbol);
+    let in_text = in_string || in_comment || in_bar_symbol;
+    let over_closed = min_depth < 0 || mismatched;
 
     let mut scope_locals = BTreeSet::new();
     for frame in &stack {
@@ -277,72 +407,103 @@ pub fn scan_oracle_prefix(
     }
 
     let open_delims: Vec<String> = stack.iter().map(|f| f.open.to_string()).collect();
-    let close_suffix: String = stack.iter().rev().map(|f| f.close).collect();
-    let depth = stack.len();
+    let close_suffix: String = if depth > 0 {
+        stack.iter().rev().map(|f| f.close).collect()
+    } else {
+        String::new()
+    };
 
-    let (position, form_kind, strict) = match stack.last() {
+    let position = if depth == 0 {
+        CursorPosition::Top
+    } else if stack.last().is_some_and(|f| f.elems == 0) {
+        CursorPosition::Operator
+    } else {
+        CursorPosition::Argument
+    };
+
+    let is_quote_prefix = pending_quote || matches!(cur_token, "'" | "`");
+    let (form_kind, strict) = match stack.last() {
         None => {
-            if pending_quote {
-                (CursorPosition::Quote, FormKind::Quote, false)
+            if is_quote_prefix {
+                (FormKind::Quote, false)
             } else {
-                (CursorPosition::Top, FormKind::Top, true)
+                (FormKind::Top, true)
             }
         }
         Some(top) => {
-            if top.quoted || pending_quote {
-                (CursorPosition::Quote, FormKind::Quote, false)
-            } else if matches!(
-                top.role,
-                FrameRole::LambdaList | FrameRole::DefineSig | FrameRole::LetBindings
-            ) || (top.role == FrameRole::LetPair && top.elems == 0)
+            let head = top.head.as_deref();
+            let head_shadowed = head.is_some_and(|h| is_shadowed(&stack, h));
+            if top.quoted
+                || (head.is_some_and(|h| QUOTE_HEADS.contains(&h)) && !head_shadowed)
             {
-                (CursorPosition::Binder, FormKind::Special, false)
-            } else if top.elems == 0 {
-                (CursorPosition::Operator, FormKind::Application, true)
-            } else {
-                let head = top.head.as_deref().unwrap_or("");
-                let fk = if SPECIAL_HEADS.contains(&head) {
-                    FormKind::Special
+                (FormKind::Quote, false)
+            } else if head.is_some_and(|h| LAMBDA_HEADS.contains(&h))
+                && !head_shadowed
+                && top.elems >= 1
+            {
+                if top.elems == 1 && position == CursorPosition::Argument {
+                    (FormKind::LambdaList, false)
                 } else {
-                    FormKind::Application
-                };
-                let is_strict = !LAZY_HEADS.contains(&head);
-                (CursorPosition::Argument, fk, is_strict)
+                    (FormKind::LazyArm, false)
+                }
+            } else if head.is_some_and(|h| LAZY_HEADS.contains(&h))
+                && !head_shadowed
+                && position == CursorPosition::Argument
+            {
+                (FormKind::LazyArm, false)
+            } else if is_quote_prefix {
+                (FormKind::Quote, false)
+            } else {
+                (FormKind::Application, true)
             }
         }
     };
 
-    let closeable = !in_string && !in_comment && !over_closed && !pending_quote;
+    let closeable = depth == 0 && !in_text && !pending_prefix && !over_closed;
+
+    let in_binder_pos = stack.last().is_some_and(|top| {
+        matches!(
+            top.role,
+            FrameRole::LambdaList
+                | FrameRole::DefineSig
+                | FrameRole::LetBindings
+                | FrameRole::LetBracketBindings
+        ) || (top.role == FrameRole::LetPair && top.elems == 0)
+    });
 
     // Layer Σ: position-filtered legal bound symbol set, strictly conservative.
-    let valid_symbols = manifest.and_then(|m| match position {
-        CursorPosition::Top | CursorPosition::Quote | CursorPosition::Binder => None,
-        CursorPosition::Operator => {
-            let mut set = BTreeSet::new();
-            for (name, sym) in &m.symbols {
-                if sym.callable {
+    let valid_symbols = if form_kind == FormKind::Quote || in_binder_pos {
+        None
+    } else {
+        manifest.and_then(|m| match position {
+            CursorPosition::Top => None,
+            CursorPosition::Operator => {
+                let mut set = BTreeSet::new();
+                for (name, sym) in &m.symbols {
+                    if sym.callable {
+                        set.insert(name.clone());
+                    }
+                }
+                for kw in &m.keywords {
+                    set.insert(kw.clone());
+                }
+                for local in &scope_locals {
+                    set.insert(local.clone());
+                }
+                Some(set)
+            }
+            CursorPosition::Argument => {
+                let mut set = BTreeSet::new();
+                for name in m.symbols.keys() {
                     set.insert(name.clone());
                 }
+                for local in &scope_locals {
+                    set.insert(local.clone());
+                }
+                Some(set)
             }
-            for kw in &m.keywords {
-                set.insert(kw.clone());
-            }
-            for local in &scope_locals {
-                set.insert(local.clone());
-            }
-            Some(set)
-        }
-        CursorPosition::Argument => {
-            let mut set = BTreeSet::new();
-            for name in m.symbols.keys() {
-                set.insert(name.clone());
-            }
-            for local in &scope_locals {
-                set.insert(local.clone());
-            }
-            Some(set)
-        }
-    });
+        })
+    };
 
     OraclePrefixResult {
         depth,
@@ -413,7 +574,8 @@ pub fn validate_program(
     manifest: &CapabilityManifest,
 ) -> Vec<ValidationDiagnostic> {
     let mut top_level_defs = BTreeSet::new();
-    collect_top_level_defines(forms, &mut top_level_defs);
+    let mut opaque_macros = BTreeSet::new();
+    collect_top_level_defines(forms, &mut top_level_defs, &mut opaque_macros);
 
     let mut unbound_sites: BTreeMap<String, Vec<SiteRef>> = BTreeMap::new();
     let mut door_sites: BTreeMap<String, (DoorMeta, Vec<SiteRef>)> = BTreeMap::new();
@@ -424,6 +586,7 @@ pub fn validate_program(
         walk_references(
             form,
             &top_level_defs,
+            &opaque_macros,
             manifest,
             &mut unbound_sites,
             &mut door_sites,
@@ -527,21 +690,84 @@ pub fn validate_program(
     diagnostics
 }
 
-fn collect_top_level_defines(forms: &[CoreForm], out: &mut BTreeSet<String>) {
+fn collect_top_level_defines(
+    forms: &[CoreForm],
+    out: &mut BTreeSet<String>,
+    macros: &mut BTreeSet<String>,
+) {
     for form in forms {
         match &form.kind {
             CoreFormKind::Define { name, .. } | CoreFormKind::DefineFn { name, .. } => {
                 out.insert(name.clone());
             }
-            CoreFormKind::Begin { body } => collect_top_level_defines(body, out),
+            CoreFormKind::Begin { body } => collect_top_level_defines(body, out, macros),
+            CoreFormKind::App { callee, args } => {
+                if let CoreFormKind::Ref { name: head } = &callee.kind {
+                    match head.as_str() {
+                        "define/overridable" => {
+                            if let Some(first) = args.first()
+                                && let CoreFormKind::Ref { name } = &first.kind
+                            {
+                                out.insert(name.clone());
+                            }
+                        }
+                        "define-syntax" | "define-syntax-rule" | "define-macro" => {
+                            if let Some(first) = args.first() {
+                                let macro_name = match &first.kind {
+                                    CoreFormKind::Ref { name } => Some(name.as_str()),
+                                    CoreFormKind::App { callee: sig_head, .. } => {
+                                        if let CoreFormKind::Ref { name } = &sig_head.kind {
+                                            Some(name.as_str())
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(mname) = macro_name {
+                                    out.insert(mname.to_string());
+                                    macros.insert(mname.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
 }
 
+fn extract_let_syntax_names(node: &CoreForm, out: &mut BTreeSet<String>) {
+    let extract_binding = |b: &CoreForm, dst: &mut BTreeSet<String>| {
+        if let CoreFormKind::App { callee, .. } = &b.kind
+            && let CoreFormKind::Ref { name } = &callee.kind
+        {
+            dst.insert(name.clone());
+        }
+    };
+    if let CoreFormKind::App { callee, args } = &node.kind {
+        match &callee.kind {
+            CoreFormKind::App { .. } => {
+                extract_binding(callee, out);
+                for arg in args {
+                    extract_binding(arg, out);
+                }
+            }
+            CoreFormKind::Ref { name } if args.len() == 1 => {
+                out.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_references(
     form: &CoreForm,
     scope: &BTreeSet<String>,
+    opaque_macros: &BTreeSet<String>,
     manifest: &CapabilityManifest,
     unbound: &mut BTreeMap<String, Vec<SiteRef>>,
     doors: &mut BTreeMap<String, (DoorMeta, Vec<SiteRef>)>,
@@ -591,6 +817,7 @@ fn walk_references(
             walk_references(
                 value,
                 &inner,
+                opaque_macros,
                 manifest,
                 unbound,
                 doors,
@@ -600,15 +827,17 @@ fn walk_references(
         }
         CoreFormKind::DefineFn { name, params, body } => {
             let mut inner = scope.clone();
+            let mut inner_macros = opaque_macros.clone();
             inner.insert(name.clone());
             for p in params.iter_names() {
                 inner.insert(p.to_string());
             }
-            collect_top_level_defines(body, &mut inner);
+            collect_top_level_defines(body, &mut inner, &mut inner_macros);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
+                    &inner_macros,
                     manifest,
                     unbound,
                     doors,
@@ -619,14 +848,16 @@ fn walk_references(
         }
         CoreFormKind::Lambda { params, body } => {
             let mut inner = scope.clone();
+            let mut inner_macros = opaque_macros.clone();
             for p in params.iter_names() {
                 inner.insert(p.to_string());
             }
-            collect_top_level_defines(body, &mut inner);
+            collect_top_level_defines(body, &mut inner, &mut inner_macros);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
+                    &inner_macros,
                     manifest,
                     unbound,
                     doors,
@@ -641,12 +872,14 @@ fn walk_references(
             body,
         } => {
             let mut inner = scope.clone();
+            let mut inner_macros = opaque_macros.clone();
             match let_kind {
                 LetKind::Let => {
                     for b in bindings {
                         walk_references(
                             &b.value,
                             scope,
+                            opaque_macros,
                             manifest,
                             unbound,
                             doors,
@@ -663,6 +896,7 @@ fn walk_references(
                         walk_references(
                             &b.value,
                             &inner,
+                            opaque_macros,
                             manifest,
                             unbound,
                             doors,
@@ -680,6 +914,7 @@ fn walk_references(
                         walk_references(
                             &b.value,
                             &inner,
+                            opaque_macros,
                             manifest,
                             unbound,
                             doors,
@@ -689,11 +924,12 @@ fn walk_references(
                     }
                 }
             }
-            collect_top_level_defines(body, &mut inner);
+            collect_top_level_defines(body, &mut inner, &mut inner_macros);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
+                    &inner_macros,
                     manifest,
                     unbound,
                     doors,
@@ -711,6 +947,7 @@ fn walk_references(
                 walk_references(
                     &b.value,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,
@@ -719,15 +956,17 @@ fn walk_references(
                 );
             }
             let mut inner = scope.clone();
+            let mut inner_macros = opaque_macros.clone();
             inner.insert(name.clone());
             for b in bindings {
                 inner.insert(b.name.clone());
             }
-            collect_top_level_defines(body, &mut inner);
+            collect_top_level_defines(body, &mut inner, &mut inner_macros);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
+                    &inner_macros,
                     manifest,
                     unbound,
                     doors,
@@ -744,6 +983,7 @@ fn walk_references(
             walk_references(
                 cond,
                 scope,
+                opaque_macros,
                 manifest,
                 unbound,
                 doors,
@@ -753,6 +993,7 @@ fn walk_references(
             walk_references(
                 then_branch,
                 scope,
+                opaque_macros,
                 manifest,
                 unbound,
                 doors,
@@ -763,6 +1004,7 @@ fn walk_references(
                 walk_references(
                     el,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,
@@ -776,6 +1018,7 @@ fn walk_references(
                 walk_references(
                     arg,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,
@@ -786,11 +1029,13 @@ fn walk_references(
         }
         CoreFormKind::Begin { body } => {
             let mut inner = scope.clone();
-            collect_top_level_defines(body, &mut inner);
+            let mut inner_macros = opaque_macros.clone();
+            collect_top_level_defines(body, &mut inner, &mut inner_macros);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
+                    &inner_macros,
                     manifest,
                     unbound,
                     doors,
@@ -800,9 +1045,221 @@ fn walk_references(
             }
         }
         CoreFormKind::App { callee, args } => {
+            if let CoreFormKind::Ref { name: head } = &callee.kind {
+                match head.as_str() {
+                    "define/overridable" if !scope.contains("define/overridable") => {
+                        walk_references(
+                            callee,
+                            scope,
+                            opaque_macros,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        // Skip args[0] (binding target name); walk schema & default expressions.
+                        for arg in args.iter().skip(1) {
+                            walk_references(
+                                arg,
+                                scope,
+                                opaque_macros,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        return;
+                    }
+                    "define-syntax" | "define-syntax-rule" | "define-macro"
+                        if !scope.contains(head.as_str()) =>
+                    {
+                        walk_references(
+                            callee,
+                            scope,
+                            opaque_macros,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        // Firewall macro rule bodies so pattern variables don't false-positive.
+                        return;
+                    }
+                    "let-syntax" | "letrec-syntax" if !scope.contains(head.as_str()) => {
+                        walk_references(
+                            callee,
+                            scope,
+                            opaque_macros,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        let mut inner_macros = opaque_macros.clone();
+                        let mut inner_scope = scope.clone();
+                        if let Some(bind_list) = args.first() {
+                            let mut local_names = BTreeSet::new();
+                            extract_let_syntax_names(bind_list, &mut local_names);
+                            for mname in local_names {
+                                inner_scope.insert(mname.clone());
+                                inner_macros.insert(mname);
+                            }
+                        }
+                        let body = if args.len() > 1 { &args[1..] } else { &[] };
+                        collect_top_level_defines(body, &mut inner_scope, &mut inner_macros);
+                        for expr in body {
+                            walk_references(
+                                expr,
+                                &inner_scope,
+                                &inner_macros,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        return;
+                    }
+                    "try" if !scope.contains("try") => {
+                        walk_references(
+                            callee,
+                            scope,
+                            opaque_macros,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        if let Some(body_form) = args.first() {
+                            walk_references(
+                                body_form,
+                                scope,
+                                opaque_macros,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        for clause in args.iter().skip(1) {
+                            if let CoreFormKind::App {
+                                callee: c_callee,
+                                args: c_args,
+                            } = &clause.kind
+                                && let CoreFormKind::Ref { name: marker } = &c_callee.kind
+                                && !scope.contains(marker.as_str())
+                            {
+                                if marker == "catch" {
+                                    let mut inner = scope.clone();
+                                    let mut inner_macros = opaque_macros.clone();
+                                    if let Some(var_spec) = c_args.first() {
+                                        let var_name = match &var_spec.kind {
+                                            CoreFormKind::Ref { name } => Some(name.as_str()),
+                                            CoreFormKind::App {
+                                                callee: inner_callee,
+                                                args: inner_args,
+                                            } if inner_args.is_empty() => {
+                                                if let CoreFormKind::Ref { name } =
+                                                    &inner_callee.kind
+                                                {
+                                                    Some(name.as_str())
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(v) = var_name {
+                                            inner.insert(v.to_string());
+                                        }
+                                    }
+                                    let handlers = if c_args.len() > 1 {
+                                        &c_args[1..]
+                                    } else {
+                                        &[]
+                                    };
+                                    collect_top_level_defines(
+                                        handlers,
+                                        &mut inner,
+                                        &mut inner_macros,
+                                    );
+                                    for h in handlers {
+                                        walk_references(
+                                            h,
+                                            &inner,
+                                            &inner_macros,
+                                            manifest,
+                                            unbound,
+                                            doors,
+                                            missing_config,
+                                            prohibited,
+                                        );
+                                    }
+                                    continue;
+                                } else if marker == "finally" {
+                                    let mut inner = scope.clone();
+                                    let mut inner_macros = opaque_macros.clone();
+                                    collect_top_level_defines(
+                                        c_args,
+                                        &mut inner,
+                                        &mut inner_macros,
+                                    );
+                                    for f in c_args {
+                                        walk_references(
+                                            f,
+                                            &inner,
+                                            &inner_macros,
+                                            manifest,
+                                            unbound,
+                                            doors,
+                                            missing_config,
+                                            prohibited,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            walk_references(
+                                clause,
+                                scope,
+                                opaque_macros,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        return;
+                    }
+                    _ if opaque_macros.contains(head.as_str()) => {
+                        walk_references(
+                            callee,
+                            scope,
+                            opaque_macros,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             walk_references(
                 callee,
                 scope,
+                opaque_macros,
                 manifest,
                 unbound,
                 doors,
@@ -813,6 +1270,7 @@ fn walk_references(
                 walk_references(
                     arg,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,
@@ -826,6 +1284,7 @@ fn walk_references(
                 walk_references(
                     &e.key,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,
@@ -835,6 +1294,7 @@ fn walk_references(
                 walk_references(
                     &e.value,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,
@@ -848,6 +1308,7 @@ fn walk_references(
                 walk_references(
                     item,
                     scope,
+                    opaque_macros,
                     manifest,
                     unbound,
                     doors,

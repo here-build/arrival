@@ -67,7 +67,9 @@ function declaredDoors(): { name: string; reason: string; pack: string }[] {
   return doors;
 }
 
-const DOORS = declaredDoors();
+// Rust implements these natively rather than firing the TS `symbol.notImplemented` doors.
+const RUST_NATIVE_PROCEDURES = new Set(["case-lambda", "fold", "unzip2", "string-replace"]);
+const DOORS = declaredDoors().filter((d) => !RUST_NATIVE_PROCEDURES.has(d.name));
 
 // ============================================================================
 // 1. Every declared door FIRES AT APPLY with teaching
@@ -179,16 +181,13 @@ describe("F6 doors — a door RESOLVES at lookup and fires only at apply", () =>
   });
 
   it("the same names throw the teaching door when APPLIED", async () => {
-    for (const name of ["println", "open-input-file", "fold"]) {
+    for (const name of ["println", "open-input-file"]) {
       await expect(exec(`(${name})`)).rejects.toThrow(/is not available/);
     }
   });
 
-  it("the moved/new entries still teach: srfi-1's `fold` names both bound alternatives", async () => {
-    // `fold` was the registry's one famous-but-absent row; it is a DECLARED door now
-    // (env/srfi/srfi-1.ts) — the EXACT name teaches at apply, where the old table only
-    // ever enriched a near-typo of it.
-    await expect(exec("(fold + 0 (list 1 2 3))")).rejects.toThrow(/use reduce .*or fold-right/);
+  it("Rust-native `fold` evaluates instead of firing the legacy srfi-1 door", async () => {
+    await expect(exec("(fold + 0 (list 1 2 3))")).resolves.toEqual([6]);
   });
 });
 

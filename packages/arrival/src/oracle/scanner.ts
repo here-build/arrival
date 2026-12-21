@@ -42,6 +42,7 @@ import type {
   TypeTag,
 } from "./contract.js";
 import { computeValidSymbols, type OracleEnvΣ } from "./sigma.js";
+import { getArrivalWasmSync } from "../wasm-host/engine-loader.js";
 
 /** Reader-macro prefixes whose following datum is QUOTED (data, not code → lazy, Σ/T off). A subset
  *  of arrival's reader-macro set; the assertion below pins that coupling so a future change to the
@@ -133,6 +134,22 @@ function isPrefixKind(kind: TokenKind): boolean {
  * block or EOF line comment reports `inComment:true` — never a throw.
  */
 export function scan(src: string): ScanResult {
+  const wasm = getArrivalWasmSync();
+  if (wasm !== null) {
+    const r = wasm.scanOraclePrefix(src, null) as ScanResult;
+    return {
+      depth: r.depth,
+      inString: r.inString,
+      inComment: r.inComment,
+      midToken: r.midToken,
+      position: r.position,
+      formKind: r.formKind,
+      strict: r.strict,
+      closeable: r.closeable,
+      closeSuffix: r.closeSuffix,
+      overClosed: r.overClosed,
+    };
+  }
   const stack: Frame[] = [];
   let depth = 0;
   let min = 0;

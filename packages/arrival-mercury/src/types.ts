@@ -78,10 +78,10 @@ export interface ValidationDiagnostic {
 }
 
 /** Structural cursor position inside a scanned Scheme prefix (Layer S). */
-export type CursorPosition = "top" | "operator" | "argument" | "quote" | "binder";
+export type CursorPosition = "top" | "operator" | "argument";
 
 /** Structural kind of the innermost enclosing form (Layer S). */
-export type OracleFormKind = "top" | "application" | "special" | "quote";
+export type OracleFormKind = "top" | "application" | "lambda-list" | "quote" | "lazy-arm";
 
 /** Result of Layer S / Σ oracle prefix scanning. */
 export interface OraclePrefixResult {

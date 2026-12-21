@@ -48,7 +48,8 @@ import { AValue } from "../values/primitives/AValue.js";
 import { is_callable_value, is_promise } from "../values/value-guards.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
-import { isArrivalWasmReady } from "../wasm-host/engine-loader.js";
+import { getArrivalWasmSync, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
+import { validateSourceViaWasm } from "../wasm-host/static-validate.js";
 
 // ── CALL BOUND ARMING ───────────────────────────────────────────────────────
 // Bounds are per CALL (docs/execution.md §5). Each entry computes the absolute deadline ONCE,
@@ -462,8 +463,18 @@ export async function validateSource(
   options: ValidateSourceOptions = {},
 ): Promise<readonly Diagnostic[]> {
   const { capabilities, config, scope, program: passedProgram, strict } = options;
+  const normalizedCaps = normalizeCapabilitiesOption(capabilities, "validateSource");
+  const wasm =
+    typeof code === "string" &&
+    passedProgram === undefined &&
+    (typeof process === "undefined" || process.env?.ARRIVAL_ENGINE !== "ts")
+      ? getArrivalWasmSync()
+      : null;
+  if (wasm !== null) {
+    return validateSourceViaWasm(wasm, code as string, normalizedCaps, config, scope);
+  }
   const program = passedProgram ?? (await parseProgram(code, { strict }));
-  const effectiveCapabilities = [...normalizeCapabilitiesOption(capabilities, "validateSource"), ...BASE_ROSTER];
+  const effectiveCapabilities = [...normalizedCaps, ...BASE_ROSTER];
   const vocabulary = await buildVocabulary(effectiveCapabilities, config, capabilityEvalScheme);
   const { chain } = sealedVocabularyChain(vocabulary);
   return validateAgainstResolution(program, chain, vocabulary.degraded, scope ?? LexicalScope.fresh());

@@ -7,6 +7,7 @@ export const baseRosterManifest: () => [number, number, number];
 export const decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
 export const encodeSchemeIdent: (a: number, b: number) => [number, number];
 export const revolvePlan: (a: number, b: number) => [number, number, number];
+export const scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
 export const wasmenginesession_dispose: (a: number) => void;
 export const wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
 export const wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];

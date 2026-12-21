@@ -342,6 +342,22 @@ export function revolvePlan(steps, checkpoints) {
     }
     return takeFromExternrefTable0(ret[0]);
 }
+
+/**
+ * Run the standalone Layer S/Σ oracle prefix scan with zero `WasmSemanticModel` allocation.
+ * @param {string} prefix
+ * @param {any} manifest_json
+ * @returns {any}
+ */
+export function scanOraclePrefix(prefix, manifest_json) {
+    const ptr0 = passStringToWasm0(prefix, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.scanOraclePrefix(ptr0, len0, manifest_json);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
