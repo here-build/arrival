@@ -20,9 +20,10 @@ use arrival_eval::{EnvStore, Evaluator, StepOutcome};
 use arrival_stdlib::{assemble_base_vocabulary, base_macro_prelude};
 use std::sync::Arc;
 
-fn try_eval_with_steps(
+fn try_eval_with_opts(
     src: &str,
     max_steps: Option<u64>,
+    strict: bool,
 ) -> Result<(String, ValueArena, ValueId), ArrivalError> {
     let mut arena = ValueArena::new();
     let mut envs = EnvStore::new();
@@ -33,7 +34,8 @@ fn try_eval_with_steps(
     let raw = read_program(&full, &mut arena).map_err(ArrivalError::from)?;
     let expanded = expand_program(&raw, &mut arena).map_err(ArrivalError::from)?;
     let root = envs.alloc_frame(Some(arrival_eval::FrameId(0)));
-    let mut eval = Evaluator::with_state(arena, envs, Arc::new(chain), Arc::new(exts), false);
+    let mut eval = Evaluator::with_state(arena, envs, Arc::new(chain), Arc::new(exts), false)
+        .with_strict(strict);
     eval.eval_forms_in_frame(&expanded.forms, root);
     let values = match eval.step_until_yield(max_steps) {
         StepOutcome::Done(vs) => vs,
@@ -44,6 +46,20 @@ fn try_eval_with_steps(
     let arena = eval.into_arena();
     let text = arena.format_datum(last);
     Ok((text, arena, last))
+}
+
+fn try_eval_with_steps(
+    src: &str,
+    max_steps: Option<u64>,
+) -> Result<(String, ValueArena, ValueId), ArrivalError> {
+    try_eval_with_opts(src, max_steps, false)
+}
+
+fn eval_strict_err(src: &str) -> ArrivalError {
+    match try_eval_with_opts(src, None, true) {
+        Ok((val, _, _)) => panic!("expected strict error for `{src}`, got ok: {val}"),
+        Err(err) => err,
+    }
 }
 
 fn try_eval(src: &str) -> Result<(String, ValueArena, ValueId), ArrivalError> {
@@ -118,7 +134,6 @@ fn assert_purity_door(src: &str, needles: &[&str]) {
 // =============================================================================
 
 #[test]
-#[ignore = "BUG: ,59 unquote-outside-quasiquote in arrival-core/arrival-eval says \"unbound variable: unquote\" without mentioning quasiquote"]
 fn doors_idiom_routing_live() {
     assert_eq!(eval_str("(eq? #:query :query)"), "#t");
 
@@ -145,7 +160,6 @@ fn doors_idiom_routing_live() {
 // =============================================================================
 
 #[test]
-#[ignore = "BUG: (delay 1) is handled as a kernel special form in arrival-core/arrival-eval (returns #<opaque 65535:0>) instead of firing purity door"]
 fn doors_purity_all_29_dynamics_multireturn_mutators() {
     let cases: [(&str, &str, &[&str]); 29] = [
         ("call/cc", "(call/cc (lambda (k) (k 1)))", &["omitted from arrival by design"]),
@@ -445,7 +459,6 @@ fn boolean_landmine_regression_all() {
 // =============================================================================
 
 #[test]
-#[ignore = "BUG: (< \"apple\" \"banana\") errors with [E-TYPE-ERROR] <: expected number, got string (loose universal ordering missing)"]
 fn comparison_divergence_numeric_and_loose() {
     assert_eq!(eval_str("(< 2 10)"), "#t");
     assert_eq!(eval_str("(< 10 2)"), "#f");
@@ -479,9 +492,23 @@ fn comparison_divergence_numeric_and_loose() {
 }
 
 #[test]
-#[ignore = "BUG: Evaluator has no strict-mode flag to test strict R7RS comparison divergence"]
 fn comparison_divergence_strict_mode() {
-    panic!("strict mode not exposed on arrival_eval::Evaluator");
+    for expr in [
+        r#"(< "apple" "banana")"#,
+        r#"(>= "z" "a")"#,
+        r#"(< #\a #\b)"#,
+        "(< 'apple 'banana)",
+        "(< (quote ()) 5)",
+        "(= (quote ()) (quote ()))",
+        "(= (quote ()) 5)",
+    ] {
+        let err = eval_strict_err(expr);
+        assert_eq!(err.code(), "E-TYPE-ERROR", "for `{expr}` got: {}", err_full(&err));
+    }
+    let (res, _, _) = try_eval_with_opts("(< 2 10)", None, true).expect("strict numeric <");
+    assert_eq!(res, "#t");
+    let (eq_res, _, _) = try_eval_with_opts("(= 1 1.0)", None, true).expect("strict numeric =");
+    assert_eq!(eq_res, "#t");
 }
 
 // =============================================================================
@@ -516,7 +543,6 @@ fn not_callable_doors_string_literal_and_computed_heads() {
 // =============================================================================
 
 #[test]
-#[ignore = "BUG: (car '()) errors with [E-TYPE-ERROR] expected pair, got nil (loose nil-tolerance missing)"]
 fn projection_nil_tolerance_loose_and_type_errors() {
     assert_eq!(eval_str("(car '())"), "()");
     assert_eq!(eval_str("(cdr '())"), "()");
@@ -533,9 +559,20 @@ fn projection_nil_tolerance_loose_and_type_errors() {
 }
 
 #[test]
-#[ignore = "BUG: Evaluator has no strict-mode flag to test strict car/cdr nil and vector rejection"]
 fn projection_nil_tolerance_strict_mode() {
-    panic!("strict mode not exposed on arrival_eval::Evaluator");
+    for expr in [
+        "(car '())",
+        "(cdr '())",
+        "(car #(1 2 3))",
+        "(cdr #(1 2 3))",
+    ] {
+        let err = eval_strict_err(expr);
+        assert_eq!(err.code(), "E-TYPE-ERROR", "for `{expr}` got: {}", err_full(&err));
+    }
+    let (car_ok, _, _) = try_eval_with_opts("(car '(7 8 9))", None, true).expect("strict car pair");
+    assert_eq!(car_ok, "7");
+    let (cdr_ok, _, _) = try_eval_with_opts("(cdr '(7 8 9))", None, true).expect("strict cdr pair");
+    assert_eq!(cdr_ok, "(8 9)");
 }
 
 // =============================================================================

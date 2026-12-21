@@ -189,6 +189,7 @@ pub fn read_all_strict(src: &str) -> Result<(ValueArena, Vec<ValueId>), ArrivalE
         &ReadOptions {
             dialect: Some(Dialect::Scheme),
             strict: true,
+            ..ReadOptions::default()
         },
     )?;
     Ok((arena, forms))

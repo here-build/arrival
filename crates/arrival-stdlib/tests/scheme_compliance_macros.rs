@@ -404,7 +404,6 @@ fn sr_improper_trailing_proper_tail_control() {
 }
 
 #[test]
-#[ignore = "BUG: improper pattern vs proper input fails with 'cannot evaluate empty list ()' (unquoted nil bound to b)"]
 fn sr_improper_trailing_improper_pattern_vs_proper_input() {
     assert_eq!(
         eval_ok("(let-syntax ((m (syntax-rules () ((_ x ... a . b) (cons (list x ...) (cons a b)))))) (m 1 2 3 4 5))"),
@@ -461,7 +460,6 @@ fn sr_improper_trailing_escape_2_arg() {
 }
 
 #[test]
-#[ignore = "BUG: (x ... . b) on proper list fails with 'cannot evaluate empty list ()' (unquoted nil bound to b)"]
 fn sr_improper_trailing_ellipsis_dot_b_proper() {
     assert_eq!(
         eval_ok("(let-syntax ((m (syntax-rules () ((_ x ... . b) (cons (list x ...) b))))) (m 1 2 3 4 5))"),

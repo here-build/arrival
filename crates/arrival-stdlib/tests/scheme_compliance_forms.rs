@@ -21,7 +21,11 @@ use std::sync::Arc;
 mod helper {
     use super::*;
 
-    pub fn eval_str_with_budget(src: &str, budget: Option<u64>) -> Result<String, String> {
+    pub fn eval_str_with_opts(
+        src: &str,
+        budget: Option<u64>,
+        strict: bool,
+    ) -> Result<String, String> {
         let mut arena = ValueArena::new();
         let mut envs = EnvStore::new();
         let exts = ExtensionRegistry::new();
@@ -32,7 +36,8 @@ mod helper {
         let expanded = expand_program(&raw, &mut arena)
             .map_err(|e| format!("expand [{}]: {}", e.code(), e.message()))?;
         let root = envs.alloc_frame(Some(arrival_eval::FrameId(0)));
-        let mut eval = Evaluator::with_state(arena, envs, Arc::new(chain), Arc::new(exts), false);
+        let mut eval = Evaluator::with_state(arena, envs, Arc::new(chain), Arc::new(exts), false)
+            .with_strict(strict);
         eval.eval_forms_in_frame(&expanded.forms, root);
         let values = match eval.step_until_yield(budget) {
             StepOutcome::Done(vs) => vs,
@@ -42,6 +47,17 @@ mod helper {
         let last = *values.last().ok_or_else(|| "empty result".to_owned())?;
         let arena = eval.into_arena();
         Ok(arena.format_datum(last))
+    }
+
+    pub fn eval_str_with_budget(src: &str, budget: Option<u64>) -> Result<String, String> {
+        eval_str_with_opts(src, budget, false)
+    }
+
+    pub fn eval_strict_err(src: &str) -> String {
+        match eval_str_with_opts(src, None, true) {
+            Ok(v) => panic!("expected strict error for `{src}`, got ok: {v}"),
+            Err(e) => e,
+        }
     }
 
     pub fn eval_ok(src: &str) -> String {
@@ -120,13 +136,11 @@ fn case_eqv_list_datum_is_door() {
 // ============================================================================
 
 #[test]
-#[ignore = "BUG: (define c cond) fails with unbound variable: cond (not a first-class keyword value)"]
 fn control_forms_alias_cond() {
     assert_eq!(eval_ok("(define c cond) (c (#f 1) (#t 2) (else 3))"), "2");
 }
 
 #[test]
-#[ignore = "BUG: (define w when) fails with unbound variable: when (not a first-class keyword value)"]
 fn control_forms_alias_when() {
     assert_eq!(eval_ok("(define w when) (w #t 41 42)"), "42");
 }
@@ -302,13 +316,11 @@ fn hygiene_macro_cannot_bypass_define_macro_door() {
 // ============================================================================
 
 #[test]
-#[ignore = "BUG: (define => lambda) fails with unbound variable: lambda (not a first-class keyword value)"]
 fn kernel_keyword_alias_lambda() {
     assert_eq!(eval_ok("(define => lambda) ((=> (x) (* x x)) 6)"), "36");
 }
 
 #[test]
-#[ignore = "BUG: (define my-let let) fails with unbound variable: let (not a first-class keyword value)"]
 fn kernel_keyword_alias_let() {
     assert_eq!(eval_ok("(define my-let let) (my-let ((a 10) (b 20)) (+ a b))"), "30");
 }
@@ -353,14 +365,12 @@ fn quickstart_filter_example() {
 // ============================================================================
 
 #[test]
-#[ignore = "BUG: (car '()) errors [E-TYPE-ERROR]: car: expected pair, got nil (Rust has no loose mode returning nil)"]
 fn golden_loose_car_empty_returns_nil() {
     assert_eq!(eval_ok("(equal? (car '()) '())"), "#t");
     assert_eq!(eval_ok("(car '())"), "()");
 }
 
 #[test]
-#[ignore = "BUG: (cdr '()) errors [E-TYPE-ERROR]: cdr: expected pair, got nil (Rust has no loose mode returning nil)"]
 fn golden_loose_cdr_empty_returns_nil() {
     assert_eq!(eval_ok("(equal? (cdr '()) '())"), "#t");
     assert_eq!(eval_ok("(cdr '())"), "()");
@@ -368,8 +378,8 @@ fn golden_loose_cdr_empty_returns_nil() {
 
 #[test]
 fn golden_strict_car_cdr_empty_error() {
-    let car_err = eval_err("(car '())");
+    let car_err = helper::eval_strict_err("(car '())");
     assert!(car_err.contains("expected pair"), "unexpected car error: {car_err}");
-    let cdr_err = eval_err("(cdr '())");
+    let cdr_err = helper::eval_strict_err("(cdr '())");
     assert!(cdr_err.contains("expected pair"), "unexpected cdr error: {cdr_err}");
 }

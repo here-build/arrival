@@ -2,7 +2,7 @@
 //! `arrival-stdlib` native capability packs.
 
 use arrival_core::{
-    AExact, ArrivalError, SchemeNumber, ValueArena, ValueId, ValuePayload,
+    AExact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
 };
 use arrival_eval::{EvalContext, NativeOutcome};
 use arrival_semantic_model::{DoorCategory, DoorMeta};
@@ -322,18 +322,108 @@ pub(crate) fn dict_assoc_entries(
     updated
 }
 
+fn loose_pair_cmp(
+    arena: &ValueArena,
+    a: ValueId,
+    b: ValueId,
+    op: &str,
+) -> Result<Option<Ordering>, ArrivalError> {
+    let a_nil = matches!(arena.slot(a).payload, ValuePayload::Nil);
+    let b_nil = matches!(arena.slot(b).payload, ValuePayload::Nil);
+    if a_nil || b_nil {
+        return Ok(Some(match (a_nil, b_nil) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => unreachable!(),
+        }));
+    }
+    match (arena.slot(a).payload, arena.slot(b).payload) {
+        (ValuePayload::Exact(ea), ValuePayload::Exact(eb)) => {
+            Ok(SchemeNumber::Exact(ea).numeric_cmp(SchemeNumber::Exact(eb)))
+        }
+        (ValuePayload::Exact(ea), ValuePayload::Inexact(ib)) => {
+            Ok(SchemeNumber::Exact(ea).numeric_cmp(SchemeNumber::Inexact(ib)))
+        }
+        (ValuePayload::Inexact(ia), ValuePayload::Exact(eb)) => {
+            Ok(SchemeNumber::Inexact(ia).numeric_cmp(SchemeNumber::Exact(eb)))
+        }
+        (ValuePayload::Inexact(ia), ValuePayload::Inexact(ib)) => {
+            Ok(SchemeNumber::Inexact(ia).numeric_cmp(SchemeNumber::Inexact(ib)))
+        }
+        (ValuePayload::String(_), ValuePayload::String(_)) => {
+            let sa = arena.as_string(a).unwrap_or("");
+            let sb = arena.as_string(b).unwrap_or("");
+            Ok(Some(sa.cmp(sb)))
+        }
+        (ValuePayload::Char(ca), ValuePayload::Char(cb)) => Ok(Some(ca.cmp(&cb))),
+        (ValuePayload::Symbol(sa), ValuePayload::Symbol(sb)) => {
+            Ok(Some(arena.symbol_name(sa).cmp(arena.symbol_name(sb))))
+        }
+        (pa, pb) => Err(ArrivalError::type_error(
+            "comparable values of the same order",
+            format!("{} and {}", pa.kind().as_str(), pb.kind().as_str()),
+            format!(
+                "{op}: cannot compare {} and {} — incompatible types",
+                pa.kind().as_str(),
+                pb.kind().as_str()
+            ),
+        )),
+    }
+}
+
 pub(crate) fn apply_numeric_cmp(
     ctx: &mut EvalContext<'_>,
     args: &[ValueId],
     op: &str,
     pred: fn(Ordering) -> bool,
 ) -> Result<NativeOutcome, ArrivalError> {
-    let mut prev = as_number(ctx.arena, args[0], op)?;
+    if ctx.strict {
+        let mut prev = as_number(ctx.arena, args[0], op)?;
+        let mut ok = true;
+        for &arg in &args[1..] {
+            let cur = as_number(ctx.arena, arg, op)?;
+            match prev.numeric_cmp(cur) {
+                Some(ord) if pred(ord) => prev = cur,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let res = ctx.arena.bool_val(ok);
+        return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+    }
+    let has_nil = args
+        .iter()
+        .any(|&id| matches!(ctx.arena.slot(id).payload, ValuePayload::Nil));
+    if op == "=" {
+        if has_nil {
+            let all_nil = args
+                .iter()
+                .all(|&id| matches!(ctx.arena.slot(id).payload, ValuePayload::Nil));
+            let res = ctx.arena.bool_val(all_nil);
+            return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+        }
+        let mut prev = as_number(ctx.arena, args[0], op)?;
+        let mut ok = true;
+        for &arg in &args[1..] {
+            let cur = as_number(ctx.arena, arg, op)?;
+            match prev.numeric_cmp(cur) {
+                Some(ord) if pred(ord) => prev = cur,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let res = ctx.arena.bool_val(ok);
+        return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+    }
     let mut ok = true;
-    for &arg in &args[1..] {
-        let cur = as_number(ctx.arena, arg, op)?;
-        match prev.numeric_cmp(cur) {
-            Some(ord) if pred(ord) => prev = cur,
+    for pair in args.windows(2) {
+        match loose_pair_cmp(ctx.arena, pair[0], pair[1], op)? {
+            Some(ord) if pred(ord) => {}
             _ => {
                 ok = false;
                 break;
@@ -354,15 +444,33 @@ pub(crate) fn apply_cxr(
     let mut sources = Vec::with_capacity(ops.len() + 1);
     sources.push(args[0]);
     for &ch in ops.iter().rev() {
-        let Some((car, cdr)) = ctx.arena.as_pair(cur) else {
-            return Err(ArrivalError::type_error(
-                "pair",
-                ctx.arena.kind(cur).as_str(),
-                format!("{name}: expected pair, got {}", ctx.arena.kind(cur).as_str()),
-            ));
-        };
-        cur = if ch == 'a' { car } else { cdr };
-        sources.push(cur);
+        match ctx.arena.slot(cur).payload {
+            ValuePayload::Pair { car, cdr } => {
+                cur = if ch == 'a' { car } else { cdr };
+                sources.push(cur);
+            }
+            ValuePayload::Nil if !ctx.strict => {
+                cur = ctx.arena.nil();
+            }
+            ValuePayload::Vector { .. } if !ctx.strict => {
+                let elems = ctx.arena.as_vector(cur).unwrap_or(&[]).to_vec();
+                cur = if ch == 'a' {
+                    elems.first().copied().unwrap_or_else(|| ctx.arena.nil())
+                } else if elems.is_empty() {
+                    ctx.arena.nil()
+                } else {
+                    ctx.arena.alloc_vector(&elems[1..], ValueFlags::NONE)
+                };
+                sources.push(cur);
+            }
+            other => {
+                return Err(ArrivalError::type_error(
+                    "pair",
+                    other.kind().as_str(),
+                    format!("{name}: expected pair, got {}", other.kind().as_str()),
+                ));
+            }
+        }
     }
     Ok(NativeOutcome::Value(ctx.merge_prov(&sources, cur)))
 }

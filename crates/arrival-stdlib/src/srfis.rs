@@ -410,10 +410,13 @@ const SRFI_1_PRELUDE: &str = r#"
 
 const SRFI_95_PRELUDE: &str = r#"
 (define (%srfi95-default-less a b)
-  (cond ((and (number? a) (number? b)) (< a b))
+  (cond ((null? a) (not (null? b)))
+        ((null? b) #f)
+        ((and (number? a) (number? b)) (< a b))
         ((and (string? a) (string? b)) (string<? a b))
         ((and (char? a) (char? b)) (char<? a b))
-        (else (error "sort: default comparator supports numbers, strings, and chars"))))
+        ((and (symbol? a) (symbol? b)) (string<? (symbol->string a) (symbol->string b)))
+        (else (error "sort: default comparator supports numbers, strings, chars, symbols, and nil"))))
 
 (define (%srfi95-merge left right less? key-fn)
   (let loop ((a left) (b right) (acc '()))

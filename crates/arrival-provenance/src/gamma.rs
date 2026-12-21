@@ -956,6 +956,7 @@ fn value_to_json_inner(
         }
         ValuePayload::Lambda(_)
         | ValuePayload::NativeProc(_)
+        | ValuePayload::KernelKeyword(_)
         | ValuePayload::HostProc(_)
         | ValuePayload::HostObject(_)
         | ValuePayload::HostArray(_)

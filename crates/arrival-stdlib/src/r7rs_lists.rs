@@ -4,7 +4,7 @@ use crate::helpers::{
     apply_cxr, as_exact_index, assert_allocatable, circular_list_error, is_circular_list,
     prohibited_door, require_len_i64, require_proper_list,
 };
-use arrival_core::{ArrivalError, ValuePayload};
+use arrival_core::{ArrivalError, ValueFlags, ValuePayload};
 use arrival_eval::{NativeOutcome, RustCapability};
 use arrival_semantic_model::{RefPolicy, SymbolContractManifest};
 use std::sync::Arc;
@@ -127,7 +127,23 @@ pub fn lists_capability() -> RustCapability {
             .with_narrows(true)
             .with_ref_policy(RefPolicy::Eta),
         Arc::new(|ctx, args| {
-            let ok = matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil);
+            let slot = ctx.arena.slot(args[0]);
+            let ok = match slot.payload {
+                ValuePayload::Nil => true,
+                ValuePayload::Vector { len: 0, .. }
+                    if (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0 =>
+                {
+                    if ctx.strict {
+                        return Err(ArrivalError::type_error(
+                            "list",
+                            "vector",
+                            "null?: an empty borrowed JSON array is a VECTOR, and `null?` holds only of the empty LIST — test `(vector? x)` / `(= 0 (vector-length x))`, or adopt the list chart first",
+                        ));
+                    }
+                    true
+                }
+                _ => false,
+            };
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );

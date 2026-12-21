@@ -39,6 +39,7 @@ pub struct EvalContext<'a> {
     pub arena: &'a mut ValueArena,
     pub extensions: &'a ExtensionRegistry,
     pub prov_armed: bool,
+    pub strict: bool,
     pub envs: &'a mut EnvStore,
     pub current_env: FrameId,
 }
@@ -177,6 +178,7 @@ pub struct RustCapability {
     natives: Vec<NativeDef>,
     doors: Vec<(String, DoorMeta)>,
     keywords: Vec<String>,
+    kernel_keywords: Vec<String>,
 }
 
 impl RustCapability {
@@ -188,6 +190,7 @@ impl RustCapability {
             natives: Vec::new(),
             doors: Vec::new(),
             keywords: Vec::new(),
+            kernel_keywords: Vec::new(),
         }
     }
 
@@ -215,6 +218,10 @@ impl RustCapability {
         &self.keywords
     }
 
+    pub fn kernel_keywords(&self) -> &[String] {
+        &self.kernel_keywords
+    }
+
     /// Convert this runtime capability definition into a static [`CapabilityManifest`].
     pub fn to_manifest(&self) -> CapabilityManifest {
         let mut manifest = CapabilityManifest::new(&self.name);
@@ -239,6 +246,7 @@ pub struct RustCapabilityBuilder {
     natives: Vec<NativeDef>,
     doors: Vec<(String, DoorMeta)>,
     keywords: Vec<String>,
+    kernel_keywords: Vec<String>,
 }
 
 impl RustCapabilityBuilder {
@@ -259,6 +267,15 @@ impl RustCapabilityBuilder {
 
     pub fn keyword(mut self, kw: impl Into<String>) -> Self {
         self.keywords.push(kw.into());
+        self
+    }
+
+    pub fn kernel_keyword(mut self, kw: impl Into<String>) -> Self {
+        let kw = kw.into();
+        if !self.keywords.iter().any(|existing| existing == &kw) {
+            self.keywords.push(kw.clone());
+        }
+        self.kernel_keywords.push(kw);
         self
     }
 
@@ -305,6 +322,7 @@ impl RustCapabilityBuilder {
             natives: self.natives,
             doors: self.doors,
             keywords: self.keywords,
+            kernel_keywords: self.kernel_keywords,
         }
     }
 }
@@ -762,6 +780,14 @@ impl Vocabulary {
 
             match node {
                 CapabilityNode::Rust(rc) => {
+                    for kw in rc.kernel_keywords() {
+                        hasher.write_str("K");
+                        hasher.write_str(kw);
+                        let sym = arena.intern_symbol(kw);
+                        let kw_val = arena.alloc_kernel_keyword_id(sym);
+                        bindings.insert(sym, kw_val);
+                        doors.remove(&sym);
+                    }
                     for native in rc.natives() {
                         hasher.write_str("N");
                         hasher.write_str(&native.name);
@@ -991,6 +1017,14 @@ impl Vocabulary {
 
             match node {
                 CapabilityNode::Rust(rc) => {
+                    for kw in rc.kernel_keywords() {
+                        hasher.write_str("K");
+                        hasher.write_str(kw);
+                        let sym = arena.intern_symbol(kw);
+                        let kw_val = arena.alloc_kernel_keyword_id(sym);
+                        bindings.insert(sym, kw_val);
+                        doors.remove(&sym);
+                    }
                     for native in rc.natives() {
                         if let Some(sym) = arena.lookup_symbol(&native.name)
                             && (bindings.contains_key(&sym) || doors.contains_key(&sym))

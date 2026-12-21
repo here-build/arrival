@@ -6,7 +6,10 @@
 //! - `tail-call.test.ts` (all 22 pure-Scheme/native-counter cases; JS-tap balance test skipped)
 //! - `lambda-arity-door.test.ts` (all 7 cases)
 
-use arrival_core::{AExact, ExtensionRegistry, ValueArena, expand_program, read_program};
+use arrival_core::{
+    AExact, ExtensionRegistry, ReadOptions, ValueArena, expand_program, read_program,
+    read_program_with_options,
+};
 use arrival_eval::{
     CapabilityNode, EnvStore, Evaluator, NativeOutcome, RustCapability, StepOutcome, Vocabulary,
 };
@@ -40,6 +43,33 @@ mod helper {
         let last = *values.last().ok_or_else(|| "empty result".to_owned())?;
         let arena = eval.into_arena();
         Ok(arena.format_datum(last))
+    }
+
+    pub fn eval_deep_ok(src: &str) -> String {
+        let mut arena = ValueArena::new();
+        let mut envs = EnvStore::new();
+        let exts = ExtensionRegistry::new();
+        let chain = assemble_base_vocabulary(&[], &mut arena, &mut envs, &exts)
+            .expect("assemble error");
+        let full = format!("{}\n{}", base_macro_prelude(), src);
+        let opts = ReadOptions {
+            max_nesting_depth: 20_000,
+            ..ReadOptions::default()
+        };
+        let raw = read_program_with_options(&full, &mut arena, &opts).expect("read deep");
+        let expanded = expand_program(&raw, &mut arena).expect("expand deep");
+        let root = envs.alloc_frame(Some(arrival_eval::FrameId(0)));
+        let mut eval = Evaluator::with_state(arena, envs, Arc::new(chain), Arc::new(exts), false);
+        eval.eval_forms_in_frame(&expanded.forms, root);
+        let values = match eval.step_until_yield(None) {
+            StepOutcome::Done(vs) => vs,
+            StepOutcome::Err(err) => {
+                panic!("deep eval failed [{}]: {}", err.code(), err.message())
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let last = *values.last().expect("empty result");
+        eval.into_arena().format_datum(last)
     }
 
     pub fn eval_ok(src: &str) -> String {
@@ -231,29 +261,26 @@ fn evaluator_define_macro_rejected() {
 }
 
 #[test]
-#[ignore = "BUG: (delay (+ 1 2)) expected error (omitted by purity invariant), got ok: #<opaque 65535:0>"]
 fn evaluator_delay_omitted() {
     let _ = eval_err("(delay (+ 1 2))");
 }
 
 #[test]
-#[ignore = "BUG: stack overflow (SIGABRT) on 10k-deep nested (+ 1 ...) expression"]
 fn evaluator_deep_nested_plus_10k() {
     let mut expr = String::from("(+ 1 0)");
     for _ in 0..10_000 {
         expr = format!("(+ 1 {expr})");
     }
-    assert_eq!(eval_ok(&expr), "10001");
+    assert_eq!(helper::eval_deep_ok(&expr), "10001");
 }
 
 #[test]
-#[ignore = "BUG: stack overflow (SIGABRT) on 10k-deep nested (if #t ...) expression"]
 fn evaluator_deep_nested_if_10k() {
     let mut expr = String::from("42");
     for _ in 0..10_000 {
         expr = format!("(if #t {expr} 0)");
     }
-    assert_eq!(eval_ok(&expr), "42");
+    assert_eq!(helper::eval_deep_ok(&expr), "42");
 }
 
 #[test]

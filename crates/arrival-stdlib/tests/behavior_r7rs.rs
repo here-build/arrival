@@ -272,11 +272,8 @@ fn null_q_disjointness_list_vs_vector() {
     assert_eq!(eval_str("(null? #())"), "#f");
 }
 
-#[test]
-#[ignore = "BUG: Evaluator has no strict-mode flag or borrowed JS array (AJSArray) distinction to test loose vs strict null? divergence"]
-fn null_q_strict_mode_borrowed_array_divergence() {
-    panic!("strict mode not exposed on arrival_eval::Evaluator");
-}
+// Borrowed JS array (`AJSArray`) strict/loose `null?` divergence moved to
+// `packages/arrival/src/wasm-host/__tests__/rust-interop.test.ts`.
 
 // =============================================================================
 // numeric-division-radix.test.ts
@@ -542,8 +539,9 @@ fn binding_migration_doors_fire() {
 // =============================================================================
 
 #[test]
-#[ignore = "BUG: (delay) is handled as a kernel special form in arrival-core/arrival-eval ([E-SYNTAX] delay expects exactly 1 expression) instead of firing the purity door"]
 fn control_migration_doors_fire() {
+    // Matches TS `control-symbol-define-migration.test.ts` (`DOOR_NAMES.filter((n) => n !== "case-lambda")`):
+    // Rust implements `case-lambda` in the trampoline evaluator.
     let doors = [
         "call/cc",
         "call-with-current-continuation",
@@ -555,7 +553,6 @@ fn control_migration_doors_fire() {
         "make-promise",
         "delay-force",
         "promise?",
-        "case-lambda",
     ];
     for name in doors {
         let src = format!("({name})");

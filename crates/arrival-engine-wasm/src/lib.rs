@@ -147,6 +147,8 @@ struct ExecOptionsJson {
     #[serde(default)]
     prov_armed: bool,
     #[serde(default)]
+    strict: bool,
+    #[serde(default)]
     region_id: Option<String>,
     #[serde(default)]
     record_sigma: Option<bool>,
@@ -411,7 +413,9 @@ fn value_to_wire_json_inner(
         ValuePayload::HostArray(h) => host_handle_to_json(h, "array"),
         ValuePayload::OpaqueHandle(h) => host_handle_to_json(h, "opaque"),
         ValuePayload::HostProc(h) => host_handle_to_json(h, "proc"),
-        ValuePayload::Lambda(_) | ValuePayload::NativeProc(_) => {
+        ValuePayload::Lambda(_)
+        | ValuePayload::NativeProc(_)
+        | ValuePayload::KernelKeyword(_) => {
             serde_json::json!({
                 "__opaque": slot.kind().as_str(),
                 "repr": arena.format_datum(id),
@@ -553,7 +557,7 @@ fn js_json_to_value(
             for item in items {
                 elems.push(js_json_to_value(arena, item, false)?);
             }
-            Ok(arena.alloc_vector(&elems, ValueFlags::NONE))
+            Ok(arena.alloc_vector(&elems, ValueFlags::BORROWED_JS_ARRAY))
         }
         JsonValue::Object(map) => {
             let mut entries = Vec::with_capacity(map.len());
@@ -906,7 +910,8 @@ impl EngineSessionCore {
             Arc::clone(&self.chain),
             Arc::clone(&self.extensions),
             opts.prov_armed,
-        );
+        )
+        .with_strict(opts.strict);
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
         }

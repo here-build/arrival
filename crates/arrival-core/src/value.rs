@@ -34,6 +34,8 @@ impl ValueFlags {
     pub const MACRO_MINTED: u16 = 1 << 3;
     /// Symbol is a hygiene-renamed gensym introduced by macro expansion.
     pub const HYGIENE_GENSYM: u16 = 1 << 4;
+    /// Vector came from a borrowed JS array crossing the Wasm/host JSON boundary.
+    pub const BORROWED_JS_ARRAY: u16 = 1 << 5;
 }
 
 /// Discriminant for every Arrival Scheme value representation.
@@ -47,6 +49,7 @@ pub enum ValueKind {
     Char,
     Symbol,
     Keyword,
+    KernelKeyword,
     String,
     Pair,
     Vector,
@@ -72,6 +75,7 @@ impl ValueKind {
             Self::Char => "char",
             Self::Symbol => "symbol",
             Self::Keyword => "keyword",
+            Self::KernelKeyword => "kernel-keyword",
             Self::String => "string",
             Self::Pair => "pair",
             Self::Vector => "vector",
@@ -121,6 +125,7 @@ pub enum ValuePayload {
     Char(char),
     Symbol(SymbolId),
     Keyword(SymbolId),
+    KernelKeyword(SymbolId),
     String(u32),
     Pair { car: ValueId, cdr: ValueId },
     Vector { start: u32, len: u32 },
@@ -146,6 +151,7 @@ impl ValuePayload {
             Self::Char(_) => ValueKind::Char,
             Self::Symbol(_) => ValueKind::Symbol,
             Self::Keyword(_) => ValueKind::Keyword,
+            Self::KernelKeyword(_) => ValueKind::KernelKeyword,
             Self::String(_) => ValueKind::String,
             Self::Pair { .. } => ValueKind::Pair,
             Self::Vector { .. } => ValueKind::Vector,

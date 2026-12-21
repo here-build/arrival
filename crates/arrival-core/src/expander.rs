@@ -80,6 +80,43 @@ impl MacroEnv {
     }
 }
 
+enum ExpandFrame {
+    List {
+        orig: ValueId,
+        items: Vec<ValueId>,
+        tail: ValueId,
+        next: Vec<ValueId>,
+        next_idx: usize,
+        in_tail: bool,
+        changed: bool,
+        depth: usize,
+    },
+    Vector {
+        orig: ValueId,
+        elems: Vec<ValueId>,
+        next: Vec<ValueId>,
+        next_idx: usize,
+        changed: bool,
+        depth: usize,
+    },
+    Dict {
+        orig: ValueId,
+        entries: Vec<(ValueId, ValueId)>,
+        next: Vec<(ValueId, ValueId)>,
+        next_idx: usize,
+        in_val: bool,
+        pending_key: ValueId,
+        changed: bool,
+        depth: usize,
+    },
+    DefineValue {
+        orig: ValueId,
+        kw: ValueId,
+        name: ValueId,
+        orig_val: ValueId,
+    },
+}
+
 struct Expander<'a> {
     arena: &'a mut ValueArena,
     hygiene_bindings: HashMap<SymbolId, SymbolId>,
@@ -106,7 +143,6 @@ struct Expander<'a> {
     s_letrec_star: SymbolId,
     s_define: SymbolId,
     s_begin: SymbolId,
-    s_if: SymbolId,
     s_cond: SymbolId,
     s_case: SymbolId,
     s_else: SymbolId,
@@ -140,7 +176,6 @@ pub fn expand_program(
         s_letrec_star: arena.intern_symbol("letrec*"),
         s_define: arena.intern_symbol("define"),
         s_begin: arena.intern_symbol("begin"),
-        s_if: arena.intern_symbol("if"),
         s_cond: arena.intern_symbol("cond"),
         s_case: arena.intern_symbol("case"),
         s_else: arena.intern_symbol("else"),
@@ -300,61 +335,64 @@ impl<'a> Expander<'a> {
 
     fn expand_top_form(
         &mut self,
-        form: ValueId,
+        mut form: ValueId,
         env: &mut MacroEnv,
-        depth: usize,
+        mut depth: usize,
     ) -> Result<Option<ValueId>, ArrivalError> {
-        if depth > MAX_EXPANSION_DEPTH {
-            return Err(ArrivalError::budget_exceeded(format!(
-                "maximum macro expansion depth ({MAX_EXPANSION_DEPTH}) exceeded"
-            )));
-        }
-        if let Some((head, _)) = self.arena.as_pair(form)
-            && let Some(hsym) = self.arena.as_symbol(head)
-        {
-            // Expand macro invocations first so macros generating define-syntax / begin work.
-            if let Some(transformer) = env.lookup_macro(hsym).cloned() {
-                let renamed_input = self.rename_macro_args(form, &env.renames);
-                let rewritten = self.apply_transformer(&transformer, renamed_input, env)?;
-                return self.expand_top_form(rewritten, env, depth + 1);
+        loop {
+            if depth > MAX_EXPANSION_DEPTH {
+                return Err(ArrivalError::budget_exceeded(format!(
+                    "maximum macro expansion depth ({MAX_EXPANSION_DEPTH}) exceeded"
+                )));
             }
-            if hsym == self.s_define_syntax && self.is_core_form(head, hsym, env) {
-                self.register_define_syntax(form, env)?;
-                return Ok(None);
-            }
-            if hsym == self.s_define_syntax_rule && self.is_core_form(head, hsym, env) {
-                self.register_define_syntax_rule(form, env)?;
-                return Ok(None);
-            }
-            if hsym == self.s_begin && self.is_core_form(head, hsym, env) {
-                let (items, tail) = self.arena.split_list(form);
-                if matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
-                    let mut expanded_body = Vec::new();
-                    for &sub in &items[1..] {
-                        if let Some(e) = self.expand_top_form(sub, env, depth + 1)? {
-                            expanded_body.push(e);
+            if let Some((head, _)) = self.arena.as_pair(form)
+                && let Some(hsym) = self.arena.as_symbol(head)
+            {
+                // Expand macro invocations first so macros generating define-syntax / begin work.
+                if let Some(transformer) = env.lookup_macro(hsym).cloned() {
+                    let renamed_input = self.rename_macro_args(form, &env.renames);
+                    form = self.apply_transformer(&transformer, renamed_input, env)?;
+                    depth += 1;
+                    continue;
+                }
+                if hsym == self.s_define_syntax && self.is_core_form(head, hsym, env) {
+                    self.register_define_syntax(form, env)?;
+                    return Ok(None);
+                }
+                if hsym == self.s_define_syntax_rule && self.is_core_form(head, hsym, env) {
+                    self.register_define_syntax_rule(form, env)?;
+                    return Ok(None);
+                }
+                if hsym == self.s_begin && self.is_core_form(head, hsym, env) {
+                    let (items, tail) = self.arena.split_list(form);
+                    if matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
+                        let mut expanded_body = Vec::new();
+                        for &sub in &items[1..] {
+                            if let Some(e) = self.expand_top_form(sub, env, depth)? {
+                                expanded_body.push(e);
+                            }
                         }
+                        if expanded_body.is_empty() {
+                            return Ok(None);
+                        }
+                        if expanded_body.len() == 1 {
+                            return Ok(Some(expanded_body[0]));
+                        }
+                        let begin_sym = self.arena.alloc_symbol_id(self.s_begin);
+                        let mut list = Vec::with_capacity(1 + expanded_body.len());
+                        list.push(begin_sym);
+                        list.extend(expanded_body);
+                        let id = self.arena.alloc_list(&list);
+                        if let Some(sp) = self.arena.span(form) {
+                            self.arena.set_span(id, sp);
+                        }
+                        return Ok(Some(id));
                     }
-                    if expanded_body.is_empty() {
-                        return Ok(None);
-                    }
-                    if expanded_body.len() == 1 {
-                        return Ok(Some(expanded_body[0]));
-                    }
-                    let begin_sym = self.arena.alloc_symbol_id(self.s_begin);
-                    let mut list = Vec::with_capacity(1 + expanded_body.len());
-                    list.push(begin_sym);
-                    list.extend(expanded_body);
-                    let id = self.arena.alloc_list(&list);
-                    if let Some(sp) = self.arena.span(form) {
-                        self.arena.set_span(id, sp);
-                    }
-                    return Ok(Some(id));
                 }
             }
+            let expanded = self.expand_expr(form, env, depth)?;
+            return Ok(Some(expanded));
         }
-        let expanded = self.expand_expr(form, env, depth)?;
-        Ok(Some(expanded))
     }
 
     fn rename_macro_args(&mut self, call: ValueId, renames: &HashMap<SymbolId, SymbolId>) -> ValueId {
@@ -623,182 +661,374 @@ impl<'a> Expander<'a> {
 
     fn expand_expr(
         &mut self,
-        expr: ValueId,
+        root_expr: ValueId,
         env: &MacroEnv,
-        depth: usize,
+        root_depth: usize,
     ) -> Result<ValueId, ArrivalError> {
-        if depth > MAX_EXPANSION_DEPTH {
-            return Err(ArrivalError::budget_exceeded(format!(
-                "maximum macro expansion depth ({MAX_EXPANSION_DEPTH}) exceeded"
-            )));
-        }
+        let mut frames: Vec<ExpandFrame> = Vec::new();
+        let mut cur_expr = root_expr;
+        let mut cur_depth = root_depth;
 
-        match self.arena.slot(expr).payload {
-            ValuePayload::Symbol(s) => {
-                if (self.arena.flags(expr) & ValueFlags::MACRO_MINTED) == 0
-                    && let Some(&hyg) = env.renames.get(&s)
-                {
-                    let id = self.arena.alloc_symbol_id(hyg);
-                    if let Some(sp) = self.arena.span(expr) {
-                        self.arena.set_span(id, sp);
-                    }
-                    return Ok(id);
-                }
-                Ok(expr)
+        loop {
+            if cur_depth > MAX_EXPANSION_DEPTH {
+                return Err(ArrivalError::budget_exceeded(format!(
+                    "maximum macro expansion depth ({MAX_EXPANSION_DEPTH}) exceeded"
+                )));
             }
-            ValuePayload::Pair { .. } => {
-                let (items, tail) = self.arena.split_list(expr);
-                let proper = matches!(self.arena.slot(tail).payload, ValuePayload::Nil);
-                let head = items[0];
 
-                if let Some(hsym) = self.arena.as_symbol(head) {
-                    // If the head is a non-minted alpha-renamed local variable, treat as a call.
-                    if (self.arena.flags(head) & ValueFlags::MACRO_MINTED) == 0
-                        && env.renames.contains_key(&hsym)
+            let leaf_result: ValueId = match self.arena.slot(cur_expr).payload {
+                ValuePayload::Symbol(s) => {
+                    if (self.arena.flags(cur_expr) & ValueFlags::MACRO_MINTED) == 0
+                        && let Some(&hyg) = env.renames.get(&s)
                     {
-                        return self.expand_subforms_all(expr, env, depth + 1);
+                        let id = self.arena.alloc_symbol_id(hyg);
+                        if let Some(sp) = self.arena.span(cur_expr) {
+                            self.arena.set_span(id, sp);
+                        }
+                        id
+                    } else {
+                        cur_expr
+                    }
+                }
+                ValuePayload::Pair { .. } => {
+                    let (items, tail) = self.arena.split_list(cur_expr);
+                    let proper = matches!(self.arena.slot(tail).payload, ValuePayload::Nil);
+                    let head = items[0];
+
+                    let mut handled: Option<ValueId> = None;
+                    let mut macro_rewritten: Option<ValueId> = None;
+                    let mut pushed_child: Option<(ValueId, usize)> = None;
+
+                    if let Some(hsym) = self.arena.as_symbol(head) {
+                        // If the head is a non-minted alpha-renamed local variable, treat as a call.
+                        let is_renamed_call = (self.arena.flags(head) & ValueFlags::MACRO_MINTED)
+                            == 0
+                            && env.renames.contains_key(&hsym);
+
+                        if !is_renamed_call {
+                            // Check macro invocation first (respecting local shadows).
+                            if let Some(transformer) = env.lookup_macro(hsym).cloned() {
+                                let renamed_input = self.rename_macro_args(cur_expr, &env.renames);
+                                let rewritten =
+                                    self.apply_transformer(&transformer, renamed_input, env)?;
+                                macro_rewritten = Some(rewritten);
+                            } else if self.is_core_form(head, hsym, env) {
+                                if hsym == self.s_quote {
+                                    handled = Some(cur_expr);
+                                } else if hsym == self.s_quasiquote {
+                                    handled =
+                                        Some(self.expand_quasiquote(cur_expr, env, cur_depth)?);
+                                } else if hsym == self.s_let_syntax && proper {
+                                    handled = Some(self.expand_let_syntax(
+                                        cur_expr, env, false, cur_depth,
+                                    )?);
+                                } else if hsym == self.s_letrec_syntax && proper {
+                                    handled = Some(self.expand_let_syntax(
+                                        cur_expr, env, true, cur_depth,
+                                    )?);
+                                } else if hsym == self.s_lambda && proper {
+                                    handled = Some(self.expand_lambda(cur_expr, env, cur_depth)?);
+                                } else if hsym == self.s_case_lambda && proper {
+                                    handled =
+                                        Some(self.expand_case_lambda(cur_expr, env, cur_depth)?);
+                                } else if (hsym == self.s_let || hsym == self.s_let_star) && proper
+                                {
+                                    handled = Some(self.expand_let_like(
+                                        cur_expr,
+                                        env,
+                                        hsym == self.s_let_star,
+                                        cur_depth,
+                                    )?);
+                                } else if (hsym == self.s_letrec || hsym == self.s_letrec_star)
+                                    && proper
+                                {
+                                    handled =
+                                        Some(self.expand_letrec_like(cur_expr, env, cur_depth)?);
+                                } else if hsym == self.s_define && proper {
+                                    if items.len() >= 3
+                                        && self.arena.as_pair(items[1]).is_none()
+                                    {
+                                        let orig_val = items[2];
+                                        frames.push(ExpandFrame::DefineValue {
+                                            orig: cur_expr,
+                                            kw: items[0],
+                                            name: items[1],
+                                            orig_val,
+                                        });
+                                        pushed_child = Some((orig_val, cur_depth));
+                                    } else {
+                                        handled =
+                                            Some(self.expand_define(cur_expr, env, cur_depth)?);
+                                    }
+                                } else if hsym == self.s_cond && proper {
+                                    handled = Some(self.expand_cond(cur_expr, env, cur_depth)?);
+                                } else if hsym == self.s_case && proper {
+                                    handled = Some(self.expand_case(cur_expr, env, cur_depth)?);
+                                } else if hsym == self.s_guard && proper {
+                                    handled = Some(self.expand_guard(cur_expr, env, cur_depth)?);
+                                }
+                            }
+                        }
                     }
 
-                    // Check macro invocation first (respecting local shadows).
-                    if let Some(transformer) = env.lookup_macro(hsym).cloned() {
-                        let renamed_input = self.rename_macro_args(expr, &env.renames);
-                        let rewritten = self.apply_transformer(&transformer, renamed_input, env)?;
-                        return self.expand_expr(rewritten, env, depth + 1);
+                    if let Some(rewritten) = macro_rewritten {
+                        cur_expr = rewritten;
+                        cur_depth += 1;
+                        continue;
                     }
+                    if let Some((next_expr, next_depth)) = pushed_child {
+                        cur_expr = next_expr;
+                        cur_depth = next_depth;
+                        continue;
+                    }
+                    if let Some(val) = handled {
+                        val
+                    } else {
+                        let first = items[0];
+                        let len = items.len();
+                        frames.push(ExpandFrame::List {
+                            orig: cur_expr,
+                            items,
+                            tail,
+                            next: Vec::with_capacity(len),
+                            next_idx: 0,
+                            in_tail: false,
+                            changed: false,
+                            depth: cur_depth,
+                        });
+                        cur_expr = first;
+                        continue;
+                    }
+                }
+                ValuePayload::Vector { .. }
+                    if (self.arena.flags(cur_expr) & ValueFlags::EVAL_ELEMENTS) != 0 =>
+                {
+                    let elems: Vec<ValueId> =
+                        self.arena.as_vector(cur_expr).unwrap_or(&[]).to_vec();
+                    if let Some(&first) = elems.first() {
+                        let len = elems.len();
+                        frames.push(ExpandFrame::Vector {
+                            orig: cur_expr,
+                            elems,
+                            next: Vec::with_capacity(len),
+                            next_idx: 0,
+                            changed: false,
+                            depth: cur_depth,
+                        });
+                        cur_expr = first;
+                        continue;
+                    }
+                    cur_expr
+                }
+                ValuePayload::Dict { .. }
+                    if (self.arena.flags(cur_expr) & ValueFlags::DICT_LITERAL) != 0 =>
+                {
+                    let entries: Vec<(ValueId, ValueId)> =
+                        self.arena.as_dict(cur_expr).unwrap_or(&[]).to_vec();
+                    if let Some(&(first_k, _)) = entries.first() {
+                        let len = entries.len();
+                        let pending_key = self.arena.nil();
+                        frames.push(ExpandFrame::Dict {
+                            orig: cur_expr,
+                            entries,
+                            next: Vec::with_capacity(len),
+                            next_idx: 0,
+                            in_val: false,
+                            pending_key,
+                            changed: false,
+                            depth: cur_depth,
+                        });
+                        cur_expr = first_k;
+                        continue;
+                    }
+                    cur_expr
+                }
+                _ => cur_expr,
+            };
 
-                    if self.is_core_form(head, hsym, env) {
-                        if hsym == self.s_quote {
-                            return Ok(expr);
-                        }
-                        if hsym == self.s_quasiquote {
-                            return self.expand_quasiquote(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_let_syntax && proper {
-                            return self.expand_let_syntax(expr, env, false, depth + 1);
-                        }
-                        if hsym == self.s_letrec_syntax && proper {
-                            return self.expand_let_syntax(expr, env, true, depth + 1);
-                        }
-                        if hsym == self.s_lambda && proper {
-                            return self.expand_lambda(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_case_lambda && proper {
-                            return self.expand_case_lambda(expr, env, depth + 1);
-                        }
-                        if (hsym == self.s_let || hsym == self.s_let_star) && proper {
-                            return self.expand_let_like(
-                                expr,
-                                env,
-                                hsym == self.s_let_star,
-                                depth + 1,
-                            );
-                        }
-                        if (hsym == self.s_letrec || hsym == self.s_letrec_star) && proper {
-                            return self.expand_letrec_like(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_define && proper {
-                            return self.expand_define(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_cond && proper {
-                            return self.expand_cond(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_case && proper {
-                            return self.expand_case(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_guard && proper {
-                            return self.expand_guard(expr, env, depth + 1);
-                        }
-                        if hsym == self.s_if && proper {
-                            return self.expand_subforms_all(expr, env, depth + 1);
+            let mut val = leaf_result;
+            let mut next_dispatch: Option<(ValueId, usize)> = None;
+            while let Some(frame) = frames.last_mut() {
+                match frame {
+                    ExpandFrame::List {
+                        items,
+                        tail,
+                        next,
+                        next_idx,
+                        in_tail,
+                        changed,
+                        depth,
+                        ..
+                    } => {
+                        if !*in_tail {
+                            if val != items[*next_idx] {
+                                *changed = true;
+                            }
+                            next.push(val);
+                            *next_idx += 1;
+                            if *next_idx < items.len() {
+                                next_dispatch = Some((items[*next_idx], *depth));
+                                break;
+                            }
+                            if !matches!(self.arena.slot(*tail).payload, ValuePayload::Nil) {
+                                *in_tail = true;
+                                next_dispatch = Some((*tail, *depth));
+                                break;
+                            }
+                            let Some(ExpandFrame::List {
+                                orig,
+                                tail,
+                                next,
+                                changed,
+                                ..
+                            }) = frames.pop()
+                            else {
+                                unreachable!();
+                            };
+                            val = if !changed {
+                                orig
+                            } else {
+                                let id = self.arena.alloc_improper_list(&next, tail);
+                                if let Some(sp) = self.arena.span(orig) {
+                                    self.arena.set_span(id, sp);
+                                }
+                                id
+                            };
+                        } else {
+                            let Some(ExpandFrame::List {
+                                orig,
+                                tail,
+                                next,
+                                changed,
+                                ..
+                            }) = frames.pop()
+                            else {
+                                unreachable!();
+                            };
+                            let changed = changed || val != tail;
+                            val = if !changed {
+                                orig
+                            } else {
+                                let id = self.arena.alloc_improper_list(&next, val);
+                                if let Some(sp) = self.arena.span(orig) {
+                                    self.arena.set_span(id, sp);
+                                }
+                                id
+                            };
                         }
                     }
+                    ExpandFrame::Vector {
+                        elems,
+                        next,
+                        next_idx,
+                        changed,
+                        depth,
+                        ..
+                    } => {
+                        if val != elems[*next_idx] {
+                            *changed = true;
+                        }
+                        next.push(val);
+                        *next_idx += 1;
+                        if *next_idx < elems.len() {
+                            next_dispatch = Some((elems[*next_idx], *depth));
+                            break;
+                        }
+                        let Some(ExpandFrame::Vector {
+                            orig,
+                            next,
+                            changed,
+                            ..
+                        }) = frames.pop()
+                        else {
+                            unreachable!();
+                        };
+                        val = if !changed {
+                            orig
+                        } else {
+                            let id = self.arena.alloc_vector(&next, self.arena.flags(orig));
+                            if let Some(sp) = self.arena.span(orig) {
+                                self.arena.set_span(id, sp);
+                            }
+                            id
+                        };
+                    }
+                    ExpandFrame::Dict {
+                        entries,
+                        next,
+                        next_idx,
+                        in_val,
+                        pending_key,
+                        changed,
+                        depth,
+                        ..
+                    } => {
+                        if !*in_val {
+                            *pending_key = val;
+                            *in_val = true;
+                            next_dispatch = Some((entries[*next_idx].1, *depth));
+                            break;
+                        }
+                        let (ok, ov) = entries[*next_idx];
+                        if *pending_key != ok || val != ov {
+                            *changed = true;
+                        }
+                        next.push((*pending_key, val));
+                        *next_idx += 1;
+                        *in_val = false;
+                        if *next_idx < entries.len() {
+                            next_dispatch = Some((entries[*next_idx].0, *depth));
+                            break;
+                        }
+                        let Some(ExpandFrame::Dict {
+                            orig,
+                            next,
+                            changed,
+                            ..
+                        }) = frames.pop()
+                        else {
+                            unreachable!();
+                        };
+                        val = if !changed {
+                            orig
+                        } else {
+                            let id = self.arena.alloc_dict(&next, self.arena.flags(orig));
+                            if let Some(sp) = self.arena.span(orig) {
+                                self.arena.set_span(id, sp);
+                            }
+                            id
+                        };
+                    }
+                    ExpandFrame::DefineValue { .. } => {
+                        let Some(ExpandFrame::DefineValue {
+                            orig,
+                            kw,
+                            name,
+                            orig_val,
+                        }) = frames.pop()
+                        else {
+                            unreachable!();
+                        };
+                        val = if val == orig_val {
+                            orig
+                        } else {
+                            let id = self.arena.alloc_list(&[kw, name, val]);
+                            if let Some(sp) = self.arena.span(orig) {
+                                self.arena.set_span(id, sp);
+                            }
+                            id
+                        };
+                    }
                 }
+            }
 
-                self.expand_subforms_all(expr, env, depth + 1)
+            if let Some((next_expr, next_depth)) = next_dispatch {
+                cur_expr = next_expr;
+                cur_depth = next_depth;
+            } else {
+                return Ok(val);
             }
-            ValuePayload::Vector { .. }
-                if (self.arena.flags(expr) & ValueFlags::EVAL_ELEMENTS) != 0 =>
-            {
-                let orig: Vec<ValueId> = self.arena.as_vector(expr).unwrap_or(&[]).to_vec();
-                let mut next = Vec::with_capacity(orig.len());
-                let mut changed = false;
-                for el in orig {
-                    let e = self.expand_expr(el, env, depth + 1)?;
-                    if e != el {
-                        changed = true;
-                    }
-                    next.push(e);
-                }
-                if !changed {
-                    return Ok(expr);
-                }
-                let id = self.arena.alloc_vector(&next, self.arena.flags(expr));
-                if let Some(sp) = self.arena.span(expr) {
-                    self.arena.set_span(id, sp);
-                }
-                Ok(id)
-            }
-            ValuePayload::Dict { .. }
-                if (self.arena.flags(expr) & ValueFlags::DICT_LITERAL) != 0 =>
-            {
-                let orig: Vec<(ValueId, ValueId)> =
-                    self.arena.as_dict(expr).unwrap_or(&[]).to_vec();
-                let mut next = Vec::with_capacity(orig.len());
-                let mut changed = false;
-                for (k, v) in orig {
-                    let ek = self.expand_expr(k, env, depth + 1)?;
-                    let ev = self.expand_expr(v, env, depth + 1)?;
-                    if ek != k || ev != v {
-                        changed = true;
-                    }
-                    next.push((ek, ev));
-                }
-                if !changed {
-                    return Ok(expr);
-                }
-                let id = self.arena.alloc_dict(&next, self.arena.flags(expr));
-                if let Some(sp) = self.arena.span(expr) {
-                    self.arena.set_span(id, sp);
-                }
-                Ok(id)
-            }
-            _ => Ok(expr),
         }
-    }
-
-    fn expand_subforms_all(
-        &mut self,
-        expr: ValueId,
-        env: &MacroEnv,
-        depth: usize,
-    ) -> Result<ValueId, ArrivalError> {
-        let (items, tail) = self.arena.split_list(expr);
-        let mut next = Vec::with_capacity(items.len());
-        let mut changed = false;
-        for item in items {
-            let e = self.expand_expr(item, env, depth)?;
-            if e != item {
-                changed = true;
-            }
-            next.push(e);
-        }
-        let next_tail = if matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
-            tail
-        } else {
-            let et = self.expand_expr(tail, env, depth)?;
-            if et != tail {
-                changed = true;
-            }
-            et
-        };
-        if !changed {
-            return Ok(expr);
-        }
-        let id = self.arena.alloc_improper_list(&next, next_tail);
-        if let Some(sp) = self.arena.span(expr) {
-            self.arena.set_span(id, sp);
-        }
-        Ok(id)
     }
 
     fn expand_body(
@@ -2513,6 +2743,59 @@ mod tests {
         assert_eq!(
             arena.format_datum(expanded.forms[0]),
             "(let ((f (lambda (x) x))) (f 1))"
+        );
+    }
+
+    #[test]
+    fn expands_10k_deep_plus_and_if_without_stack_overflow() {
+        use crate::reader::{ReadOptions, read_program_with_options};
+
+        let opts = ReadOptions {
+            max_nesting_depth: 20_000,
+            ..ReadOptions::default()
+        };
+
+        let mut deep_plus = String::from("(+ 1 0)");
+        for _ in 0..10_000 {
+            deep_plus = format!("(+ 1 {deep_plus})");
+        }
+        let mut arena = ValueArena::new();
+        let forms = read_program_with_options(&deep_plus, &mut arena, &opts).unwrap();
+        let expanded = expand_program(&forms, &mut arena).unwrap();
+        assert_eq!(expanded.forms.len(), 1);
+        assert!(arena.site_id(expanded.forms[0]).is_some());
+
+        let mut deep_if = String::from("42");
+        for _ in 0..10_000 {
+            deep_if = format!("(if #t {deep_if} 0)");
+        }
+        let mut arena_if = ValueArena::new();
+        let forms_if = read_program_with_options(&deep_if, &mut arena_if, &opts).unwrap();
+        let expanded_if = expand_program(&forms_if, &mut arena_if).unwrap();
+        assert_eq!(expanded_if.forms.len(), 1);
+        assert!(arena_if.site_id(expanded_if.forms[0]).is_some());
+    }
+
+    #[test]
+    fn recursive_macro_still_hits_expansion_depth_limit() {
+        let mut arena = ValueArena::new();
+        let direct = "(define-syntax loop (syntax-rules () ((loop) (loop)))) (loop)";
+        let forms = read_program(direct, &mut arena).unwrap();
+        let err = expand_program(&forms, &mut arena).unwrap_err();
+        assert!(
+            err.message().contains("maximum macro expansion depth"),
+            "got: {}",
+            err.message()
+        );
+
+        let mut arena2 = ValueArena::new();
+        let indirect = "(define-syntax m (syntax-rules () ((m) (list (m))))) (m)";
+        let forms2 = read_program(indirect, &mut arena2).unwrap();
+        let err2 = expand_program(&forms2, &mut arena2).unwrap_err();
+        assert!(
+            err2.message().contains("maximum macro expansion depth"),
+            "got: {}",
+            err2.message()
         );
     }
 }

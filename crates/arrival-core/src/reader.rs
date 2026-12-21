@@ -17,10 +17,21 @@ use std::collections::{HashMap, HashSet};
 const MAX_NESTING_DEPTH: usize = 2000;
 
 /// Configuration options for [`read_program_with_options`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ReadOptions {
     pub dialect: Option<Dialect>,
     pub strict: bool,
+    pub max_nesting_depth: usize,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            dialect: None,
+            strict: false,
+            max_nesting_depth: MAX_NESTING_DEPTH,
+        }
+    }
 }
 
 /// Read all top-level Scheme datums from `source` into `arena`.
@@ -71,6 +82,7 @@ pub fn read_program_with_options(
         pos: 0,
         labels: HashMap::new(),
         arena,
+        max_nesting_depth: options.max_nesting_depth,
     };
 
     reader.read_all()
@@ -93,6 +105,7 @@ struct Reader<'a> {
     pos: usize,
     labels: HashMap<u32, ValueId>,
     arena: &'a mut ValueArena,
+    max_nesting_depth: usize,
 }
 
 enum ReadFrame {
@@ -154,9 +167,10 @@ impl<'a> Reader<'a> {
     }
 
     fn check_depth(&self, frames: &[ReadFrame], span: Span) -> Result<(), ArrivalError> {
-        if frames.len() >= MAX_NESTING_DEPTH {
+        if frames.len() >= self.max_nesting_depth {
             return Err(ArrivalError::syntax(format!(
-                "input nesting depth exceeded {MAX_NESTING_DEPTH}"
+                "input nesting depth exceeded {}",
+                self.max_nesting_depth
             ))
             .with_span(span));
         }

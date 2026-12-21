@@ -239,6 +239,25 @@ impl ValueArena {
         self.push_slot(ValuePayload::Keyword(sym), EMPTY_PROVENANCE, None, ValueFlags::NONE)
     }
 
+    pub fn alloc_kernel_keyword(&mut self, name: &str) -> ValueId {
+        let sym = self.intern_symbol(name);
+        self.push_slot(
+            ValuePayload::KernelKeyword(sym),
+            EMPTY_PROVENANCE,
+            None,
+            ValueFlags::NONE,
+        )
+    }
+
+    pub fn alloc_kernel_keyword_id(&mut self, sym: SymbolId) -> ValueId {
+        self.push_slot(
+            ValuePayload::KernelKeyword(sym),
+            EMPTY_PROVENANCE,
+            None,
+            ValueFlags::NONE,
+        )
+    }
+
     pub fn alloc_string(&mut self, s: impl Into<String>) -> ValueId {
         let idx = u32::try_from(self.strings.len()).expect("string pool overflow");
         self.strings.push(s.into());
@@ -518,6 +537,13 @@ impl ValueArena {
         }
     }
 
+    pub fn as_kernel_keyword(&self, id: ValueId) -> Option<SymbolId> {
+        match self.slots[id.0 as usize].payload {
+            ValuePayload::KernelKeyword(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn as_string(&self, id: ValueId) -> Option<&str> {
         match self.slots[id.0 as usize].payload {
             ValuePayload::String(idx) => Some(self.strings[idx as usize].as_str()),
@@ -612,6 +638,7 @@ impl ValueArena {
             (ValuePayload::Bool(x), ValuePayload::Bool(y)) => x == y,
             (ValuePayload::Symbol(x), ValuePayload::Symbol(y)) => x == y,
             (ValuePayload::Keyword(x), ValuePayload::Keyword(y)) => x == y,
+            (ValuePayload::KernelKeyword(x), ValuePayload::KernelKeyword(y)) => x == y,
             (ValuePayload::HostProc(x), ValuePayload::HostProc(y))
             | (ValuePayload::HostObject(x), ValuePayload::HostObject(y))
             | (ValuePayload::HostArray(x), ValuePayload::HostArray(y))
@@ -743,6 +770,11 @@ impl ValueArena {
             ValuePayload::Keyword(s) => {
                 out.push(':');
                 out.push_str(self.symbol_name(s));
+            }
+            ValuePayload::KernelKeyword(s) => {
+                out.push_str("#<keyword ");
+                out.push_str(self.symbol_name(s));
+                out.push('>');
             }
             ValuePayload::String(idx) => {
                 out.push_str(&arrival_syntax::encode_scheme_string(&self.strings[idx as usize]));
@@ -954,6 +986,13 @@ impl ValueArena {
             ValuePayload::Keyword(s) => {
                 let name = self.symbol_name(s);
                 let dst = target.alloc_keyword(name);
+                finish(target, dst, src_slot, origin_map, &self.extensions);
+                id_map.insert(src_id, dst);
+                dst
+            }
+            ValuePayload::KernelKeyword(s) => {
+                let name = self.symbol_name(s);
+                let dst = target.alloc_kernel_keyword(name);
                 finish(target, dst, src_slot, origin_map, &self.extensions);
                 id_map.insert(src_id, dst);
                 dst
@@ -1284,5 +1323,42 @@ mod tests {
         assert_eq!(arena.get_cached_origin_field(origin, key), None);
         arena.cache_origin_field(origin, key, val);
         assert_eq!(arena.get_cached_origin_field(origin, key), Some(val));
+    }
+
+    #[test]
+    fn kernel_keyword_eq_format_and_promote() {
+        let mut scratch = WireScratchArena::new();
+        let mut slab = SessionSlab::new();
+
+        let kw_lam_1 = scratch.alloc_kernel_keyword("lambda");
+        let kw_lam_2 = scratch.alloc_kernel_keyword("lambda");
+        let kw_let = scratch.alloc_kernel_keyword("let");
+        let data_kw = scratch.alloc_keyword("lambda");
+        let sym = scratch.alloc_symbol("lambda");
+
+        assert_eq!(scratch.kind(kw_lam_1), ValueKind::KernelKeyword);
+        assert_eq!(scratch.kind(kw_lam_1).as_str(), "kernel-keyword");
+        assert_eq!(scratch.format_datum(kw_lam_1), "#<keyword lambda>");
+        assert_eq!(
+            scratch.symbol_name(scratch.as_kernel_keyword(kw_lam_1).unwrap()),
+            "lambda"
+        );
+        assert_eq!(scratch.as_keyword(kw_lam_1), None);
+        assert_eq!(scratch.as_symbol(kw_lam_1), None);
+
+        assert!(scratch.eq(kw_lam_1, kw_lam_2));
+        assert!(scratch.eqv(kw_lam_1, kw_lam_2));
+        assert!(scratch.equal(kw_lam_1, kw_lam_2));
+
+        assert!(!scratch.eq(kw_lam_1, kw_let));
+        assert!(!scratch.eqv(kw_lam_1, kw_let));
+        assert!(!scratch.equal(kw_lam_1, kw_let));
+
+        assert!(!scratch.eq(kw_lam_1, data_kw));
+        assert!(!scratch.eq(kw_lam_1, sym));
+
+        let promoted = scratch.promote_to(kw_lam_1, &mut slab);
+        assert_eq!(slab.kind(promoted), ValueKind::KernelKeyword);
+        assert_eq!(slab.format_datum(promoted), "#<keyword lambda>");
     }
 }

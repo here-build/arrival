@@ -738,16 +738,9 @@ fn r7rs_special_forms_quasiquote_do_cond_case_letrec_delay_force() {
     let kw_res = eval_turn(&mut eval, &mut scope, "(:b {:a 1 :b 42})").unwrap();
     assert_eq!(eval.arena().as_exact(kw_res), Some(AExact::from_int(42).unwrap()));
 
-    let force_res = eval_turn(
-        &mut eval,
-        &mut scope,
-        r#"
-        (define p (delay (+ 20 22)))
-        (list (force p) (force p))
-        "#,
-    )
-    .unwrap();
-    assert_eq!(eval.arena().format_datum(force_res), "(42 42)");
+    // `delay`/`delay-force` are intentionally NOT kernel special forms; they resolve through the
+    // environment so capability rosters (e.g. `arrival-stdlib`) can enforce the purity door.
+    assert!(eval_turn(&mut eval, &mut scope, "(delay (+ 20 22))").is_err());
 
     // Step budget exceeded returns BudgetExceeded cleanly.
     let raw = read_program("(let loop ((n 1000)) (if (= n 0) 0 (loop (- n 1))))", eval.arena_mut())

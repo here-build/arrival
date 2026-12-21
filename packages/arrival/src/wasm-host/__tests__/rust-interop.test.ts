@@ -976,4 +976,41 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       }, 3, 10);
     });
   });
+
+  describe("null? loose vs strict divergence on borrowed JS arrays", () => {
+    it("treats empty JS [] as null? in loose mode, rejects it in strict mode, and keeps #()/#f disjoint", async () => {
+      const cap = EnvCapability.define("interop/borrowed-array-null", {
+        symbols: (symbol, z) => ({
+          "empty-js-array": symbol.rosetta`empty-js-array: returns []`(
+            { input: [], output: [z.dynamic] },
+            () => [],
+          ),
+          "nonempty-js-array": symbol.rosetta`nonempty-js-array: returns [1]`(
+            { input: [], output: [z.dynamic] },
+            () => [1],
+          ),
+        }),
+      });
+
+      const session = await RustExecSession.create({ capabilities: [cap] });
+      try {
+        // Loose mode (default): empty borrowed JS array answers #t to null?.
+        expect(await session.exec("(null? (empty-js-array))")).toEqual([true]);
+        expect(await session.exec("(null? (empty-js-array))", { strict: false })).toEqual([true]);
+        expect(await session.exec("(null? (nonempty-js-array))", { strict: false })).toEqual([false]);
+        expect(await session.exec("(null? #())", { strict: false })).toEqual([false]);
+        expect(await session.exec("(null? (vector))", { strict: false })).toEqual([false]);
+        expect(await session.exec("(null? '())", { strict: false })).toEqual([true]);
+
+        // Strict mode: empty borrowed JS array throws mentioning vector; native #() and [1] stay #f.
+        await expect(session.exec("(null? (empty-js-array))", { strict: true })).rejects.toThrow(/vector/i);
+        expect(await session.exec("(null? (nonempty-js-array))", { strict: true })).toEqual([false]);
+        expect(await session.exec("(null? #())", { strict: true })).toEqual([false]);
+        expect(await session.exec("(null? (vector))", { strict: true })).toEqual([false]);
+        expect(await session.exec("(null? '())", { strict: true })).toEqual([true]);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
 });

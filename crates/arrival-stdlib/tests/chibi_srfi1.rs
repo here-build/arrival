@@ -663,7 +663,8 @@ fn chibi_srfi1_conformance() {
             Arc::clone(&chain),
             Arc::clone(&exts),
             false,
-        );
+        )
+        .with_strict(true);
         eval.eval_forms_in_frame(new_forms, base_turn);
         let outcome = eval.step_until_yield(Some(200_000));
         let (next_arena, next_envs) = eval.into_arena_and_envs();

@@ -7,8 +7,7 @@
 //! - Ruling 3 fiber-local immutable exception handler stack (`Arc<Vec<ValueId>>`).
 //! - Full R7RS/Arrival special forms (`quote`, `quasiquote`, `if`, `begin`, `define`,
 //!   `lambda`, `let`, `let*`, `letrec`, `letrec*`, named `let`, `cond`, `case`, `and`,
-//!   `or`, `when`, `unless`, `do`, `guard`, `try`/`catch`/`finally`, `delay`/`force`/
-//!   `delay-force`).
+//!   `or`, `when`, `unless`, `do`, `guard`, `try`/`catch`/`finally`).
 //! - Keyword accessors (`(:key dict-or-host-obj)`), `apply` tail-call bounce,
 //!   `ValueExtension` propagation, and provenance unioning (P10/P11).
 
@@ -23,8 +22,6 @@ use arrival_core::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
-
-const PROMISE_REALM_ID: u16 = u16::MAX;
 
 /// Terminal or suspended outcome returned by [`Evaluator::step_until_yield`].
 #[derive(Debug, Clone)]
@@ -89,13 +86,6 @@ enum QqTask {
         flags: u16,
     },
     FinishQuotedHead { head: ValueId },
-}
-
-#[derive(Debug, Clone)]
-enum PromiseState {
-    Delayed { expr: ValueId, env: FrameId },
-    DelayedForce { expr: ValueId, env: FrameId },
-    Forced(ValueId),
 }
 
 const INLINE_ARGS: usize = 4;
@@ -398,11 +388,6 @@ enum Frame {
         inputs: Vec<ValueId>,
         idx: usize,
     },
-    ForcePromise {
-        promise_id: u32,
-        is_iterative: bool,
-        tail: bool,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -459,9 +444,6 @@ struct WellKnownSymbols {
     s_try: SymbolId,
     catch: SymbolId,
     finally: SymbolId,
-    delay: SymbolId,
-    delay_force: SymbolId,
-    force: SymbolId,
     apply: SymbolId,
     values: SymbolId,
     raise: SymbolId,
@@ -513,9 +495,6 @@ impl WellKnownSymbols {
         let s_try = arena.intern_symbol("try");
         let catch = arena.intern_symbol("catch");
         let finally = arena.intern_symbol("finally");
-        let delay = arena.intern_symbol("delay");
-        let delay_force = arena.intern_symbol("delay-force");
-        let force = arena.intern_symbol("force");
         let apply = arena.intern_symbol("apply");
         let values = arena.intern_symbol("values");
         let raise = arena.intern_symbol("raise");
@@ -541,6 +520,8 @@ impl WellKnownSymbols {
             case_lambda_dispatch,
             quote,
             quasiquote,
+            unquote,
+            unquote_splicing,
             s_if,
             begin,
             define,
@@ -560,8 +541,6 @@ impl WellKnownSymbols {
             s_while,
             guard,
             s_try,
-            delay,
-            delay_force,
             set_bang,
             set_car_bang,
             set_cdr_bang,
@@ -582,7 +561,6 @@ impl WellKnownSymbols {
             raise_continuable,
             error,
             with_exception_handler,
-            force,
             map,
             filter,
             fold,
@@ -623,9 +601,6 @@ impl WellKnownSymbols {
             s_try,
             catch,
             finally,
-            delay,
-            delay_force,
-            force,
             apply,
             values,
             raise,
@@ -668,11 +643,11 @@ pub struct Evaluator {
     extensions: Arc<ExtensionRegistry>,
     syms: WellKnownSymbols,
     prov_armed: bool,
+    pub strict: bool,
     frames: Vec<Frame>,
     control: Control,
     /// Ruling 3: fiber-local immutable exception handler stack.
     handlers: Arc<Vec<ValueId>>,
-    promises: Vec<PromiseState>,
     turn_frame: FrameId,
     turn_ran_expr: bool,
     turn_defines: HashSet<SymbolId>,
@@ -698,10 +673,10 @@ impl Evaluator {
             extensions,
             syms,
             prov_armed,
+            strict: false,
             frames: Vec::new(),
             control: Control::Idle(StepOutcome::Done(Vec::new())),
             handlers: Arc::new(Vec::new()),
-            promises: Vec::new(),
             turn_frame: FrameId(0),
             turn_ran_expr: false,
             turn_defines: HashSet::new(),
@@ -731,6 +706,19 @@ impl Evaluator {
 
     pub fn set_prov_armed(&mut self, armed: bool) {
         self.prov_armed = armed;
+    }
+
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+
+    pub fn strict(&self) -> bool {
+        self.strict
     }
 
     pub fn set_step_budget(&mut self, budget: Option<u64>) {
@@ -986,6 +974,16 @@ impl Evaluator {
                         )))
                     }
                     LookupResult::Missing => {
+                        if sym == self.syms.unquote || sym == self.syms.unquote_splicing {
+                            let name = self.arena.symbol_name(sym).to_owned();
+                            let mut err = ArrivalError::syntax(format!(
+                                "{name} may only appear inside quasiquote"
+                            ));
+                            if let Some(sp) = slot.span {
+                                err = err.with_span(sp);
+                            }
+                            return Control::Raise(RaisedValue::Host(err));
+                        }
                         let name = self.arena.symbol_name(sym).to_owned();
                         let mut err = ArrivalError::unbound(name);
                         if let Some(sp) = slot.span {
@@ -1040,9 +1038,15 @@ impl Evaluator {
                 }
             }
             ValuePayload::Pair { .. } => self.step_eval_list(expr, env, tail),
-            ValuePayload::Nil => Control::Raise(RaisedValue::Host(ArrivalError::syntax(
-                "cannot evaluate empty list '()'; quote it as '()",
-            ))),
+            ValuePayload::Nil => {
+                if !self.strict {
+                    Control::Return(expr)
+                } else {
+                    Control::Raise(RaisedValue::Host(ArrivalError::syntax(
+                        "cannot evaluate empty list '()'; quote it as '()",
+                    )))
+                }
+            }
             // Self-evaluating literals.
             _ => Control::Return(expr),
         }
@@ -1079,10 +1083,9 @@ impl Evaluator {
         };
 
         let head_slot = *self.arena.slot(head);
-        if let ValuePayload::Symbol(hsym) = head_slot.payload
-            && self.syms.maybe_special(hsym)
-        {
-            if hsym == self.syms.case_lambda_dispatch
+        if let ValuePayload::Symbol(hsym) = head_slot.payload {
+            if self.syms.maybe_special(hsym)
+                && hsym == self.syms.case_lambda_dispatch
                 && (head_slot.flags & ValueFlags::HYGIENE_GENSYM) != 0
             {
                 let (args, tail_node) = self.arena.split_list(arg_list);
@@ -1092,202 +1095,34 @@ impl Evaluator {
                 return self.step_case_lambda_dispatch(&args, env, tail);
             }
 
-            let is_special = hsym == self.syms.quote
-                || hsym == self.syms.quasiquote
-                || hsym == self.syms.s_if
-                || hsym == self.syms.begin
-                || hsym == self.syms.define
-                || hsym == self.syms.lambda
-                || hsym == self.syms.case_lambda
-                || hsym == self.syms.s_let
-                || hsym == self.syms.let_star
-                || hsym == self.syms.letrec
-                || hsym == self.syms.letrec_star
-                || hsym == self.syms.cond
-                || hsym == self.syms.case
-                || hsym == self.syms.and
-                || hsym == self.syms.or
-                || hsym == self.syms.when
-                || hsym == self.syms.unless
-                || hsym == self.syms.s_do
-                || hsym == self.syms.s_while
-                || hsym == self.syms.guard
-                || hsym == self.syms.s_try
-                || hsym == self.syms.delay
-                || hsym == self.syms.delay_force
-                || hsym == self.syms.set_bang
-                || hsym == self.syms.set_car_bang
-                || hsym == self.syms.set_cdr_bang
-                || hsym == self.syms.vector_set_bang
-                || hsym == self.syms.string_set_bang
-                || hsym == self.syms.call_cc
-                || hsym == self.syms.call_with_cc
-                || hsym == self.syms.dynamic_wind;
-
-            if is_special {
-                if !self.is_proper_list(arg_list) {
-                    return Control::Raise(RaisedValue::Host(ArrivalError::syntax(
-                        "cannot evaluate improper (dotted) list",
-                    )));
-                }
-                let shadowed = self.envs.lookup_cell(env, hsym) != LookupResult::Missing
-                    && self.chain.door_for(hsym).is_none();
-
-                if !shadowed {
-                    // Allocation-free fast paths for the hottest special forms.
-                    if hsym == self.syms.s_if {
-                        let ValuePayload::Pair { car: test, cdr: r1 } =
-                            self.arena.slot(arg_list).payload
-                        else {
-                            return self.syntax_err("if expects 2 or 3 subexpressions");
-                        };
-                        let ValuePayload::Pair {
-                            car: consequent,
-                            cdr: r2,
-                        } = self.arena.slot(r1).payload
-                        else {
-                            return self.syntax_err("if expects 2 or 3 subexpressions");
-                        };
-                        let alternate = match self.arena.slot(r2).payload {
-                            ValuePayload::Nil => None,
-                            ValuePayload::Pair { car: alt, cdr: r3 }
-                                if matches!(self.arena.slot(r3).payload, ValuePayload::Nil) =>
-                            {
-                                Some(alt)
-                            }
-                            _ => return self.syntax_err("if expects 2 or 3 subexpressions"),
-                        };
-                        self.frames.push(Frame::If {
-                            consequent,
-                            alternate,
-                            env,
-                            tail,
-                        });
-                        return Control::Eval {
-                            expr: test,
-                            env,
-                            tail: false,
-                        };
+            let dispatch_sym = match self.envs.lookup_cell(env, hsym) {
+                LookupResult::Bound(val) => self.arena.as_kernel_keyword(val).or_else(|| {
+                    if self.chain.door_for(hsym).is_some() && self.syms.maybe_special(hsym) {
+                        Some(hsym)
+                    } else {
+                        None
                     }
-                    if hsym == self.syms.quote {
-                        let ValuePayload::Pair { car: datum, cdr: r1 } =
-                            self.arena.slot(arg_list).payload
-                        else {
-                            return self.syntax_err("quote expects exactly 1 argument");
-                        };
-                        if !matches!(self.arena.slot(r1).payload, ValuePayload::Nil) {
-                            return self.syntax_err("quote expects exactly 1 argument");
-                        }
-                        return Control::Return(datum);
-                    }
-                    if hsym == self.syms.delay {
-                        let ValuePayload::Pair { car: body, cdr: r1 } =
-                            self.arena.slot(arg_list).payload
-                        else {
-                            return self.syntax_err("delay expects exactly 1 expression");
-                        };
-                        if !matches!(self.arena.slot(r1).payload, ValuePayload::Nil) {
-                            return self.syntax_err("delay expects exactly 1 expression");
-                        }
-                        let id = self.alloc_promise(PromiseState::Delayed { expr: body, env });
-                        return Control::Return(id);
-                    }
-                    if hsym == self.syms.delay_force {
-                        let ValuePayload::Pair { car: body, cdr: r1 } =
-                            self.arena.slot(arg_list).payload
-                        else {
-                            return self.syntax_err("delay-force expects exactly 1 expression");
-                        };
-                        if !matches!(self.arena.slot(r1).payload, ValuePayload::Nil) {
-                            return self.syntax_err("delay-force expects exactly 1 expression");
-                        }
-                        let id =
-                            self.alloc_promise(PromiseState::DelayedForce { expr: body, env });
-                        return Control::Return(id);
-                    }
-                    if hsym == self.syms.set_bang
-                        || hsym == self.syms.set_car_bang
-                        || hsym == self.syms.set_cdr_bang
-                        || hsym == self.syms.vector_set_bang
-                        || hsym == self.syms.string_set_bang
-                        || hsym == self.syms.call_cc
-                        || hsym == self.syms.call_with_cc
-                        || hsym == self.syms.dynamic_wind
-                    {
-                        let name = self.arena.symbol_name(hsym).to_owned();
-                        return Control::Raise(RaisedValue::Host(
-                            ArrivalError::ProhibitedDynamics {
-                                message: format!(
-                                    "'{name}' is prohibited in Arrival's pure immutable core"
-                                ),
-                                span: self.arena.span(expr),
-                                hint: Some(
-                                    "use immutable bindings (define/let), cons/dict-set, or guard/try for control flow"
-                                        .to_string(),
-                                ),
-                            },
-                        ));
-                    }
-
-                    let (args, _) = self.arena.split_list(arg_list);
-                    if hsym == self.syms.quasiquote {
-                        if args.len() != 1 {
-                            return self.syntax_err("quasiquote expects exactly 1 argument");
-                        }
-                        return self.start_quasiquote(args[0], env);
-                    }
-                    if hsym == self.syms.begin {
-                        return self.start_begin(&args, env, tail);
-                    }
-                    if hsym == self.syms.define {
-                        return self.start_define(&args, env);
-                    }
-                    if hsym == self.syms.lambda {
-                        return self.eval_lambda(&args, env, None);
-                    }
-                    if hsym == self.syms.case_lambda {
-                        return self.eval_case_lambda(&args, env);
-                    }
-                    if hsym == self.syms.s_let {
-                        return self.start_let(&args, env, false, tail);
-                    }
-                    if hsym == self.syms.let_star {
-                        return self.start_let(&args, env, true, tail);
-                    }
-                    if hsym == self.syms.letrec || hsym == self.syms.letrec_star {
-                        return self.start_letrec(&args, env, tail);
-                    }
-                    if hsym == self.syms.cond {
-                        return self.start_cond(&args, env, tail, None);
-                    }
-                    if hsym == self.syms.case {
-                        return self.start_case(&args, env, tail);
-                    }
-                    if hsym == self.syms.and {
-                        return self.start_and(&args, env, tail);
-                    }
-                    if hsym == self.syms.or {
-                        return self.start_or(&args, env, tail);
-                    }
-                    if hsym == self.syms.when {
-                        return self.start_when_unless(&args, env, tail, true);
-                    }
-                    if hsym == self.syms.unless {
-                        return self.start_when_unless(&args, env, tail, false);
-                    }
-                    if hsym == self.syms.s_do {
-                        return self.start_do(&args, env, tail);
-                    }
-                    if hsym == self.syms.s_while {
-                        return self.start_while(&args, env);
-                    }
-                    if hsym == self.syms.guard {
-                        return self.start_guard(&args, env, tail);
-                    }
-                    if hsym == self.syms.s_try {
-                        return self.start_try(&args, env, tail);
+                }),
+                LookupResult::Missing => {
+                    if self.syms.maybe_special(hsym) {
+                        Some(hsym)
+                    } else {
+                        None
                     }
                 }
+                LookupResult::Uninitialized => {
+                    if self.chain.door_for(hsym).is_some() && self.syms.maybe_special(hsym) {
+                        Some(hsym)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(kw_sym) = dispatch_sym
+                && let Some(ctrl) = self.dispatch_special_form(kw_sym, expr, arg_list, env, tail)
+            {
+                return ctrl;
             }
         }
 
@@ -1308,6 +1143,187 @@ impl Evaluator {
             env,
             tail: false,
         }
+    }
+
+    fn dispatch_special_form(
+        &mut self,
+        hsym: SymbolId,
+        expr: ValueId,
+        arg_list: ValueId,
+        env: FrameId,
+        tail: bool,
+    ) -> Option<Control> {
+        if hsym == self.syms.unquote || hsym == self.syms.unquote_splicing {
+            let name = self.arena.symbol_name(hsym).to_owned();
+            return Some(Control::Raise(RaisedValue::Host(ArrivalError::syntax(
+                format!("{name} may only appear inside quasiquote"),
+            ))));
+        }
+
+        let is_special = hsym == self.syms.quote
+            || hsym == self.syms.quasiquote
+            || hsym == self.syms.s_if
+            || hsym == self.syms.begin
+            || hsym == self.syms.define
+            || hsym == self.syms.lambda
+            || hsym == self.syms.case_lambda
+            || hsym == self.syms.s_let
+            || hsym == self.syms.let_star
+            || hsym == self.syms.letrec
+            || hsym == self.syms.letrec_star
+            || hsym == self.syms.cond
+            || hsym == self.syms.case
+            || hsym == self.syms.and
+            || hsym == self.syms.or
+            || hsym == self.syms.when
+            || hsym == self.syms.unless
+            || hsym == self.syms.s_do
+            || hsym == self.syms.s_while
+            || hsym == self.syms.guard
+            || hsym == self.syms.s_try
+            || hsym == self.syms.set_bang
+            || hsym == self.syms.set_car_bang
+            || hsym == self.syms.set_cdr_bang
+            || hsym == self.syms.vector_set_bang
+            || hsym == self.syms.string_set_bang
+            || hsym == self.syms.call_cc
+            || hsym == self.syms.call_with_cc
+            || hsym == self.syms.dynamic_wind;
+
+        if !is_special {
+            return None;
+        }
+        if !self.is_proper_list(arg_list) {
+            return Some(Control::Raise(RaisedValue::Host(ArrivalError::syntax(
+                "cannot evaluate improper (dotted) list",
+            ))));
+        }
+
+        // Allocation-free fast paths for the hottest special forms.
+        if hsym == self.syms.s_if {
+            let ValuePayload::Pair { car: test, cdr: r1 } = self.arena.slot(arg_list).payload
+            else {
+                return Some(self.syntax_err("if expects 2 or 3 subexpressions"));
+            };
+            let ValuePayload::Pair {
+                car: consequent,
+                cdr: r2,
+            } = self.arena.slot(r1).payload
+            else {
+                return Some(self.syntax_err("if expects 2 or 3 subexpressions"));
+            };
+            let alternate = match self.arena.slot(r2).payload {
+                ValuePayload::Nil => None,
+                ValuePayload::Pair { car: alt, cdr: r3 }
+                    if matches!(self.arena.slot(r3).payload, ValuePayload::Nil) =>
+                {
+                    Some(alt)
+                }
+                _ => return Some(self.syntax_err("if expects 2 or 3 subexpressions")),
+            };
+            self.frames.push(Frame::If {
+                consequent,
+                alternate,
+                env,
+                tail,
+            });
+            return Some(Control::Eval {
+                expr: test,
+                env,
+                tail: false,
+            });
+        }
+        if hsym == self.syms.quote {
+            let ValuePayload::Pair { car: datum, cdr: r1 } = self.arena.slot(arg_list).payload
+            else {
+                return Some(self.syntax_err("quote expects exactly 1 argument"));
+            };
+            if !matches!(self.arena.slot(r1).payload, ValuePayload::Nil) {
+                return Some(self.syntax_err("quote expects exactly 1 argument"));
+            }
+            return Some(Control::Return(datum));
+        }
+        if hsym == self.syms.set_bang
+            || hsym == self.syms.set_car_bang
+            || hsym == self.syms.set_cdr_bang
+            || hsym == self.syms.vector_set_bang
+            || hsym == self.syms.string_set_bang
+            || hsym == self.syms.call_cc
+            || hsym == self.syms.call_with_cc
+            || hsym == self.syms.dynamic_wind
+        {
+            let name = self.arena.symbol_name(hsym).to_owned();
+            return Some(Control::Raise(RaisedValue::Host(
+                ArrivalError::ProhibitedDynamics {
+                    message: format!("'{name}' is prohibited in Arrival's pure immutable core"),
+                    span: self.arena.span(expr),
+                    hint: Some(
+                        "use immutable bindings (define/let), cons/dict-set, or guard/try for control flow"
+                            .to_string(),
+                    ),
+                },
+            )));
+        }
+
+        let (args, _) = self.arena.split_list(arg_list);
+        if hsym == self.syms.quasiquote {
+            if args.len() != 1 {
+                return Some(self.syntax_err("quasiquote expects exactly 1 argument"));
+            }
+            return Some(self.start_quasiquote(args[0], env));
+        }
+        if hsym == self.syms.begin {
+            return Some(self.start_begin(&args, env, tail));
+        }
+        if hsym == self.syms.define {
+            return Some(self.start_define(&args, env));
+        }
+        if hsym == self.syms.lambda {
+            return Some(self.eval_lambda(&args, env, None));
+        }
+        if hsym == self.syms.case_lambda {
+            return Some(self.eval_case_lambda(&args, env));
+        }
+        if hsym == self.syms.s_let {
+            return Some(self.start_let(&args, env, false, tail));
+        }
+        if hsym == self.syms.let_star {
+            return Some(self.start_let(&args, env, true, tail));
+        }
+        if hsym == self.syms.letrec || hsym == self.syms.letrec_star {
+            return Some(self.start_letrec(&args, env, tail));
+        }
+        if hsym == self.syms.cond {
+            return Some(self.start_cond(&args, env, tail, None));
+        }
+        if hsym == self.syms.case {
+            return Some(self.start_case(&args, env, tail));
+        }
+        if hsym == self.syms.and {
+            return Some(self.start_and(&args, env, tail));
+        }
+        if hsym == self.syms.or {
+            return Some(self.start_or(&args, env, tail));
+        }
+        if hsym == self.syms.when {
+            return Some(self.start_when_unless(&args, env, tail, true));
+        }
+        if hsym == self.syms.unless {
+            return Some(self.start_when_unless(&args, env, tail, false));
+        }
+        if hsym == self.syms.s_do {
+            return Some(self.start_do(&args, env, tail));
+        }
+        if hsym == self.syms.s_while {
+            return Some(self.start_while(&args, env));
+        }
+        if hsym == self.syms.guard {
+            return Some(self.start_guard(&args, env, tail));
+        }
+        if hsym == self.syms.s_try {
+            return Some(self.start_try(&args, env, tail));
+        }
+        None
     }
 
     fn syntax_err(&self, msg: impl Into<String>) -> Control {
@@ -2436,25 +2452,35 @@ impl Evaluator {
                 None
             }
             FastOp::NullP => {
-                let ok = matches!(self.arena.slot(args[0]).payload, ValuePayload::Nil);
-                Some(Control::Return(self.arena.bool_val(ok)))
+                let slot = self.arena.slot(args[0]);
+                match slot.payload {
+                    ValuePayload::Nil => Some(Control::Return(self.arena.bool_val(true))),
+                    ValuePayload::Vector { len: 0, .. }
+                        if (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0 =>
+                    {
+                        if !self.strict {
+                            Some(Control::Return(self.arena.bool_val(true)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => Some(Control::Return(self.arena.bool_val(false))),
+                }
             }
             FastOp::PairP => {
                 let ok = matches!(self.arena.slot(args[0]).payload, ValuePayload::Pair { .. });
                 Some(Control::Return(self.arena.bool_val(ok)))
             }
-            FastOp::Car => {
-                if let ValuePayload::Pair { car, .. } = self.arena.slot(args[0]).payload {
-                    return Some(Control::Return(car));
-                }
-                None
-            }
-            FastOp::Cdr => {
-                if let ValuePayload::Pair { cdr, .. } = self.arena.slot(args[0]).payload {
-                    return Some(Control::Return(cdr));
-                }
-                None
-            }
+            FastOp::Car => match self.arena.slot(args[0]).payload {
+                ValuePayload::Pair { car, .. } => Some(Control::Return(car)),
+                ValuePayload::Nil if !self.strict => Some(Control::Return(self.arena.nil())),
+                _ => None,
+            },
+            FastOp::Cdr => match self.arena.slot(args[0]).payload {
+                ValuePayload::Pair { cdr, .. } => Some(Control::Return(cdr)),
+                ValuePayload::Nil if !self.strict => Some(Control::Return(self.arena.nil())),
+                _ => None,
+            },
             FastOp::Cons => Some(Control::Return(self.arena.cons(args[0], args[1]))),
             FastOp::Not => {
                 let slot = self.arena.slot(args[0]);
@@ -2607,6 +2633,7 @@ impl Evaluator {
                     arena: &mut self.arena,
                     extensions: &self.extensions,
                     prov_armed: self.prov_armed,
+                    strict: self.strict,
                     envs: &mut self.envs,
                     current_env: self.turn_frame,
                 };
@@ -3008,9 +3035,6 @@ impl Evaluator {
                 tail: false,
             });
         }
-        if name == self.syms.force {
-            return Some(self.start_force(args[0], tail));
-        }
         if name == self.syms.map {
             let (items, t) = self.arena.split_list(args[1]);
             if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
@@ -3136,57 +3160,6 @@ impl Evaluator {
             });
         }
         None
-    }
-
-    fn alloc_promise(&mut self, state: PromiseState) -> ValueId {
-        let id = u32::try_from(self.promises.len()).expect("promise pool overflow");
-        self.promises.push(state);
-        self.arena.alloc_opaque_handle(HostHandle {
-            realm_id: PROMISE_REALM_ID,
-            handle_id: id,
-            origin_id: id,
-        })
-    }
-
-    fn promise_id_of(&self, val: ValueId) -> Option<u32> {
-        match self.arena.slot(val).payload {
-            ValuePayload::OpaqueHandle(h) if h.realm_id == PROMISE_REALM_ID => Some(h.handle_id),
-            _ => None,
-        }
-    }
-
-    fn start_force(&mut self, val: ValueId, tail: bool) -> Control {
-        let Some(pid) = self.promise_id_of(val) else {
-            return Control::Return(val);
-        };
-        let state = self.promises[pid as usize].clone();
-        match state {
-            PromiseState::Forced(v) => Control::Return(v),
-            PromiseState::Delayed { expr, env } => {
-                self.frames.push(Frame::ForcePromise {
-                    promise_id: pid,
-                    is_iterative: false,
-                    tail,
-                });
-                Control::Eval {
-                    expr,
-                    env,
-                    tail: false,
-                }
-            }
-            PromiseState::DelayedForce { expr, env } => {
-                self.frames.push(Frame::ForcePromise {
-                    promise_id: pid,
-                    is_iterative: true,
-                    tail,
-                });
-                Control::Eval {
-                    expr,
-                    env,
-                    tail: false,
-                }
-            }
-        }
     }
 
     fn step_raise_continuable(&mut self, obj: ValueId) -> Control {
@@ -4198,49 +4171,6 @@ impl Evaluator {
                     };
                 }
                 Control::Return(self.arena.void())
-            }
-            Frame::ForcePromise {
-                promise_id,
-                is_iterative,
-                tail,
-            } => {
-                if is_iterative {
-                    if let Some(next_pid) = self.promise_id_of(val) {
-                        let next_state = self.promises[next_pid as usize].clone();
-                        match next_state {
-                            PromiseState::Forced(v) => {
-                                self.promises[promise_id as usize] = PromiseState::Forced(v);
-                                return Control::Return(v);
-                            }
-                            PromiseState::Delayed { expr, env } => {
-                                self.frames.push(Frame::ForcePromise {
-                                    promise_id,
-                                    is_iterative: false,
-                                    tail,
-                                });
-                                return Control::Eval {
-                                    expr,
-                                    env,
-                                    tail: false,
-                                };
-                            }
-                            PromiseState::DelayedForce { expr, env } => {
-                                self.frames.push(Frame::ForcePromise {
-                                    promise_id,
-                                    is_iterative: true,
-                                    tail,
-                                });
-                                return Control::Eval {
-                                    expr,
-                                    env,
-                                    tail: false,
-                                };
-                            }
-                        }
-                    }
-                }
-                self.promises[promise_id as usize] = PromiseState::Forced(val);
-                Control::Return(val)
             }
         }
     }

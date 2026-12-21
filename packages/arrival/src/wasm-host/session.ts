@@ -70,6 +70,7 @@ export interface ExecOptions {
   readonly stepBudget?: number;
   readonly maxSteps?: number;
   readonly provArmed?: boolean;
+  readonly strict?: boolean;
   readonly regionId?: string;
   readonly recordSigma?: boolean;
   readonly templateHash?: string;
