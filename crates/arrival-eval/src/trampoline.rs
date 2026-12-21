@@ -3346,11 +3346,21 @@ impl Evaluator {
                     ValuePayload::Exact(_) | ValuePayload::Inexact(_) => "number",
                     _ => other.kind().as_str(),
                 };
+                let hint = if kind_name == "string"
+                    && self
+                        .arena
+                        .lookup_symbol("detect-parse")
+                        .is_some_and(|dp| self.chain.lookup(dp).is_some())
+                {
+                    " If this is text that should be parsed first, try (detect-parse s)."
+                } else {
+                    ""
+                };
                 Control::Raise(RaisedValue::Host(ArrivalError::type_error(
                     "dict or host-object",
                     kind_name,
                     format!(
-                        ":{}: cannot access field on {kind_name}",
+                        ":{}: cannot access field on {kind_name}{hint}",
                         self.arena.symbol_name(key_sym),
                     ),
                 )))
@@ -3729,6 +3739,9 @@ impl Evaluator {
         let is_uncatchable = matches!(
             &raised,
             RaisedValue::Host(ArrivalError::BudgetExceeded { .. } | ArrivalError::Aborted { .. })
+        ) || matches!(
+            &raised,
+            RaisedValue::Host(ArrivalError::Door { door_code, .. }) if door_code == "E-STACK-OVERFLOW"
         );
         let has_outer_guard = !is_uncatchable
             && self

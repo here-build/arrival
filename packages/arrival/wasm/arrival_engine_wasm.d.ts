@@ -14,6 +14,10 @@ export class WasmEngineSession {
      */
     abortActive(code: string, message: string, run_finally: boolean): any;
     /**
+     * Return symbol names currently bound in this session's committed scope chain.
+     */
+    boundNames(): any;
+    /**
      * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
      * and continue the active `resumeExec` session.
      */
@@ -200,6 +204,7 @@ export interface InitOutput {
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
     readonly wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wasmenginesession_boundNames: (a: number) => [number, number, number];
     readonly wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
     readonly wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_continueSlice: (a: number) => [number, number, number];

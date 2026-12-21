@@ -12,6 +12,7 @@ use arrival_core::{
 use arrival_semantic_model::{DoorCategory, DoorMeta, RefPolicy, SymbolContractManifest};
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 fn prohibited_door(reason: &str) -> DoorMeta {
     DoorMeta {
@@ -329,6 +330,36 @@ pub fn core_capability() -> RustCapability {
     ] {
         b = b.door(name, prohibited_door(reason));
     }
+
+    let gensym_counter = Arc::new(AtomicU64::new(0));
+    b = b.native_pure(
+        "gensym",
+        0,
+        Some(1),
+        Arc::new(move |ctx, args| {
+            let prefix = match args.first() {
+                None => "g".to_string(),
+                Some(&v) => {
+                    if let Some(s) = ctx.arena.as_string(v) {
+                        s.to_owned()
+                    } else if let Some(sym) = ctx.arena.as_symbol(v) {
+                        ctx.arena.symbol_name(sym).to_owned()
+                    } else {
+                        return Err(ArrivalError::type_error(
+                            "string or symbol",
+                            ctx.arena.kind(v).as_str(),
+                            "gensym: optional hint must be a string or symbol",
+                        ));
+                    }
+                }
+            };
+            let n = gensym_counter.fetch_add(1, AtomicOrdering::Relaxed);
+            let sym_name = format!("__gensym_{prefix}_{n}");
+            let sym_id = ctx.arena.intern_symbol(&sym_name);
+            let out = ctx.arena.alloc_symbol_id(sym_id);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, out)))
+        }),
+    );
 
     // Arithmetic.
     b = b.native_pure(

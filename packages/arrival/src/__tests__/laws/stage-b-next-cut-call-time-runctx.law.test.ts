@@ -21,13 +21,24 @@
  * Before this cut the body ran under A's minting run — `read-config` read A's config, `car`
  * doored under A's tolerance. This suite pins that each now follows B.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { EnvCapability } from "../../common/capability.js";
 import { exec } from "../../eval/generator-exec.js";
 import { ACallable, applyCallback } from "../../values/primitives/ACallable.js";
 import type { CallCtx } from "../../run/CallCtx.js";
+
+// Exercises TS ALambda bodyCtx substitution via raw `sz.lambda({})` capture + `applyCallback`.
+let prevEngine: string | undefined;
+beforeEach(() => {
+  prevEngine = process.env.ARRIVAL_ENGINE;
+  process.env.ARRIVAL_ENGINE = "ts";
+});
+afterEach(() => {
+  if (prevEngine === undefined) delete process.env.ARRIVAL_ENGINE;
+  else process.env.ARRIVAL_ENGINE = prevEngine;
+});
 
 /** A capability whose verbs (a) read this run's configured greeting, (b) stash a closure into a
  *  cross-run JS holder, and (c) apply the stashed closure through THIS dispatch's own runCtx. A

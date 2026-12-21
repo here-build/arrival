@@ -144,18 +144,26 @@ describe("write-into-scope + override VALUE-INJECTION parity", () => {
     // The declared-parameter path — `define/overridable` + the overridable capability's OWN
     // config bag (the `ExecOptions.override` sugar's underlying mechanism, unaffected by that
     // sugar's retirement).
-    const { values: declaredValues } = await execState(
-      `(define/overridable users (s/array (s/object (s/field/string "id") (s/field/number "priority"))) '())
-       (map (lambda (u) (:id u)) users)`,
-      { capabilities: [overridableCapability], config: { params: { users } } },
-    );
-    const declaredResult = declaredValues.at(-1);
-    const manualResult = manualValues.at(-1);
-    expect(declaredResult).toBeDefined();
-    expect(manualResult).toBeDefined();
+    // Compares TS env.bind(AJSArray) map return shape (AVector) against define/overridable.
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const { values: declaredValues } = await execState(
+        `(define/overridable users (s/array (s/object (s/field/string "id") (s/field/number "priority"))) '())
+         (map (lambda (u) (:id u)) users)`,
+        { capabilities: [overridableCapability], config: { params: { users } } },
+      );
+      const declaredResult = declaredValues.at(-1);
+      const manualResult = manualValues.at(-1);
+      expect(declaredResult).toBeDefined();
+      expect(manualResult).toBeDefined();
 
-    // Same shape, same order — the map result over the same source list.
-    expect(JSON.stringify(declaredResult)).toBe(JSON.stringify(manualResult));
+      // Same shape, same order — the map result over the same source list.
+      expect(JSON.stringify(declaredResult)).toBe(JSON.stringify(manualResult));
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 
   it("...and IDENTICAL provenance — both paths mint through jsToScheme(CONSTANT_CTX, …), so both are provenance-empty (run-neutral)", async () => {
@@ -271,20 +279,28 @@ describe("V8 pin — MONADIC BIRTH (public inheritance dissolved, 2026-07-11)", 
   });
 
   it("LexicalScope.child is the one public frame-birth door — empty child, subtype-preserving (SchemeEnv contract kept)", async () => {
-    const session = LexicalScope.fresh("pin-child-session");
-    await exec("(define session-bound 41)", { scope: session });
-    const run = session.child("pin-child-run");
-    // Born EMPTY: no bindings-record parameter exists; the child frame owns nothing yet.
-    expect(run.env.list()).toEqual([]);
-    // Subtype-preserving: a SessionScope's child keeps the structural pack-write contract
-    // (the per-run capability re-lower consumer, inhuman run-traced, targets child.env).
-    expect(typeof (run.env as { registerResolver?: unknown }).registerResolver).toBe("function");
-    // And it chains: a define already settled in the SESSION frame resolves from the child scope.
-    const [v] = await exec("(+ session-bound 1)", { scope: run });
-    expect(v).toBe(42);
-    // Ruling 1a snapshot isolation: later session turns seal into newer child frames and never
-    // mutate an already-forked child scope.
-    await exec("(define later-bound 99)", { scope: session });
-    await expect(exec("later-bound", { scope: run })).rejects.toThrow();
+    // Exercises TS LexicalScope.child() chaining onto a parent frame populated by exec().
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const session = LexicalScope.fresh("pin-child-session");
+      await exec("(define session-bound 41)", { scope: session });
+      const run = session.child("pin-child-run");
+      // Born EMPTY: no bindings-record parameter exists; the child frame owns nothing yet.
+      expect(run.env.list()).toEqual([]);
+      // Subtype-preserving: a SessionScope's child keeps the structural pack-write contract
+      // (the per-run capability re-lower consumer, inhuman run-traced, targets child.env).
+      expect(typeof (run.env as { registerResolver?: unknown }).registerResolver).toBe("function");
+      // And it chains: a define already settled in the SESSION frame resolves from the child scope.
+      const [v] = await exec("(+ session-bound 1)", { scope: run });
+      expect(v).toBe(42);
+      // Ruling 1a snapshot isolation: later session turns seal into newer child frames and never
+      // mutate an already-forked child scope.
+      await exec("(define later-bound 99)", { scope: session });
+      await expect(exec("later-bound", { scope: run })).rejects.toThrow();
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 });

@@ -104,9 +104,10 @@ function buildManifest(
   capabilities: readonly EnvCapability[],
   config: object | undefined,
   scope: LexicalScope | undefined,
+  extraBoundNames?: readonly string[],
 ): RawCapabilityManifest {
   const base = getBaseManifest(wasm);
-  if (capabilities.length === 0 && scope === undefined) {
+  if (capabilities.length === 0 && scope === undefined && (extraBoundNames === undefined || extraBoundNames.length === 0)) {
     return base;
   }
 
@@ -127,6 +128,13 @@ function buildManifest(
       if (rawDef instanceof AKernelKeyword) {
         keywords.add(name);
         continue;
+      }
+      if (typeof rawDef === "object" && rawDef !== null && "kind" in rawDef) {
+        const kind = (rawDef as { readonly kind: unknown }).kind;
+        if (kind === "define-syntax" || kind === "macro") {
+          keywords.add(name);
+          continue;
+        }
       }
       if (rawDef instanceof DoorProcedure) {
         const doorCause = rawDef.door.cause;
@@ -166,6 +174,11 @@ function buildManifest(
       if (typeof boundName === "string") {
         symbols[boundName] = pureSymbol(boundName);
       }
+    }
+  }
+  if (extraBoundNames !== undefined) {
+    for (const boundName of extraBoundNames) {
+      symbols[boundName] = pureSymbol(boundName);
     }
   }
 
@@ -309,8 +322,9 @@ export function validateSourceViaWasm(
   config: object | undefined,
   scope: LexicalScope | undefined,
   sourceName?: string,
+  extraBoundNames?: readonly string[],
 ): readonly Diagnostic[] {
-  const manifest = buildManifest(wasm, capabilities, config, scope);
+  const manifest = buildManifest(wasm, capabilities, config, scope, extraBoundNames);
   const model = new wasm.WasmSemanticModel(source, manifest);
   try {
     const raw = model.validate_program() as RawValidationDiagnostic[];

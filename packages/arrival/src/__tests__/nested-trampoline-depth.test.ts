@@ -68,16 +68,24 @@ describe("nesting bookkeeping", () => {
 
 describe("fan concurrency is preserved", () => {
   it("map over async callbacks still runs the fan concurrently", async () => {
-    const opts = { capabilities: [sleepy], config: {} };
-    await exec(`(sleepy 1)`, opts); // warm-up: prelude + capability assembly
-    const t1 = performance.now();
-    await exec(`(begin (sleepy 1) (sleepy 2) (sleepy 3) (sleepy 4) (sleepy 5))`, opts);
-    const sequential = performance.now() - t1;
-    const t0 = performance.now();
-    const r = await exec(`(map (lambda (x) (sleepy x)) (list 1 2 3 4 5))`, opts);
-    const fan = performance.now() - t0;
-    expect(r.at(-1)).toEqual([1, 2, 3, 4, 5]);
-    expect(fan).toBeLessThan(sequential * 0.6);
+    // Exercises TS concurrent `map` fiber fan-out (not yet in single-threaded Wasm).
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const opts = { capabilities: [sleepy], config: {} };
+      await exec(`(sleepy 1)`, opts); // warm-up: prelude + capability assembly
+      const t1 = performance.now();
+      await exec(`(begin (sleepy 1) (sleepy 2) (sleepy 3) (sleepy 4) (sleepy 5))`, opts);
+      const sequential = performance.now() - t1;
+      const t0 = performance.now();
+      const r = await exec(`(map (lambda (x) (sleepy x)) (list 1 2 3 4 5))`, opts);
+      const fan = performance.now() - t0;
+      expect(r.at(-1)).toEqual([1, 2, 3, 4, 5]);
+      expect(fan).toBeLessThan(sequential * 0.6);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
   it("deep recursion whose callbacks await a host promise at the bottom", async () => {
     const r = await exec(

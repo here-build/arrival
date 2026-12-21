@@ -52,43 +52,51 @@ describe("W-R1: TICK-detected abort / budget settles open invocations", () => {
 
 describe("W-R1: a rejected fan track cancels its siblings", () => {
   it("map over async ports: after track 2 rejects, tracks 1 and 3 never reach their second port call", async () => {
-    const gates = new Map<number, Deferred>();
-    const afterCalls: number[] = [];
-    const probe = EnvCapability.define("test/fan-cancel-probe", {
-      symbols: (symbol, z) => ({
-        gate: symbol.rosetta`gate: park on a test-controlled promise`(
-          { input: [z.number], output: [z.number] },
-          function (this: CallCtx, n: number) {
-            const d = deferred();
-            gates.set(n, d);
-            return d.promise;
-          },
-        ),
-        after: symbol.rosetta`after: record that a track continued past its gate`(
-          { input: [z.number], output: [z.number] },
-          function (this: CallCtx, n: number) {
-            afterCalls.push(n);
-            return n;
-          },
-        ),
-      }),
-    });
+    // Exercises TS concurrent `map` fiber fan-out cancellation (not yet in single-threaded Wasm).
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const gates = new Map<number, Deferred>();
+      const afterCalls: number[] = [];
+      const probe = EnvCapability.define("test/fan-cancel-probe", {
+        symbols: (symbol, z) => ({
+          gate: symbol.rosetta`gate: park on a test-controlled promise`(
+            { input: [z.number], output: [z.number] },
+            function (this: CallCtx, n: number) {
+              const d = deferred();
+              gates.set(n, d);
+              return d.promise;
+            },
+          ),
+          after: symbol.rosetta`after: record that a track continued past its gate`(
+            { input: [z.number], output: [z.number] },
+            function (this: CallCtx, n: number) {
+              afterCalls.push(n);
+              return n;
+            },
+          ),
+        }),
+      });
 
-    const run = exec("(map (lambda (n) (begin (gate n) (after n))) '(1 2 3))", { capabilities: [probe] });
-    const settled = run.then(
-      () => "resolved",
-      () => "rejected",
-    );
-    while (gates.size < 3) await macrotask();
+      const run = exec("(map (lambda (n) (begin (gate n) (after n))) '(1 2 3))", { capabilities: [probe] });
+      const settled = run.then(
+        () => "resolved",
+        () => "rejected",
+      );
+      while (gates.size < 3) await macrotask();
 
-    gates.get(2)!.reject(new Error("port 2 down"));
-    expect(await settled).toBe("rejected");
+      gates.get(2)!.reject(new Error("port 2 down"));
+      expect(await settled).toBe("rejected");
 
-    gates.get(1)!.resolve(1);
-    gates.get(3)!.resolve(3);
-    await macrotask();
-    await macrotask();
-    expect(afterCalls).toEqual([]);
+      gates.get(1)!.resolve(1);
+      gates.get(3)!.resolve(3);
+      await macrotask();
+      await macrotask();
+      expect(afterCalls).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 });
 

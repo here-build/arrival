@@ -481,6 +481,10 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
 
   describe("4. Event-Sourced Session Snapshots (snapshotSession, restoreSession, EventSourcedSession)", () => {
     it("round-trips multi-turn Ruling 1a shadowing, cyclic mutual recursion, all pure datums & lexical builtin aliases through strict JSON", async () => {
+      // Exercises TS snapshotSession/restoreSession over TS LexicalScope frames.
+      const prev = process.env.ARRIVAL_ENGINE;
+      process.env.ARRIVAL_ENGINE = "ts";
+      try {
       const cap = EnvCapability.define("test/wave3-snap", {
         symbols: (symbol, z) => ({
           "read-x": symbol.rosetta`read-x: source`(
@@ -616,6 +620,10 @@ describe("Wave 3 — Defunctionalized ALambda, Unified Replay Walk, resumeExec, 
           { capabilities: [cap] },
         ),
       ).rejects.toThrow(SnapshotError);
+      } finally {
+        if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+        else process.env.ARRIVAL_ENGINE = prev;
+      }
     });
 
     it("EventSourcedSession recovers periodic snapshot + post-snapshot Σ delta turns in a fresh isolate with zero live calls", async () => {

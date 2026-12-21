@@ -309,6 +309,22 @@ pub fn lists_capability() -> RustCapability {
             Some(2),
             Arc::new(move |ctx, args| {
                 let needle = args[0];
+                if let Some(elems) = ctx.arena.as_vector(args[1]).map(|v| v.to_vec()) {
+                    for (i, &el) in elems.iter().enumerate() {
+                        let matched = match mode {
+                            0 => ctx.arena.eq(el, needle),
+                            1 => ctx.arena.eqv(el, needle),
+                            _ => ctx.arena.equal(el, needle),
+                        };
+                        if matched {
+                            let tail = ctx.arena.alloc_list(&elems[i..]);
+                            return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
+                        }
+                    }
+                    return Ok(NativeOutcome::Value(
+                        ctx.merge_prov(args, ctx.arena.bool_val(false)),
+                    ));
+                }
                 let mut cur = args[1];
                 let mut fast = Some(args[1]);
                 while let Some((car, cdr)) = ctx.arena.as_pair(cur) {

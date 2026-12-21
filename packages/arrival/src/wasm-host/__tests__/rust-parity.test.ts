@@ -324,7 +324,7 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
       const scope = LexicalScope.fresh("rust-parity-session");
       const first = await execState("(define x 10)", { scope });
       expect(first.scope).toBe(scope);
-      expect(first.runCtx.vocabulary).toBeUndefined();
+      expect(first.runCtx.vocabulary).toBeDefined();
 
       const second = await execState("(+ x 5)", { scope, runCtx: first.runCtx });
       expect(second.scope).toBe(scope);

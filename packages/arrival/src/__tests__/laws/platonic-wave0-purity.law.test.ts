@@ -181,15 +181,22 @@ describe("Wave 0.2 — fiber-local exception handler stack (Ruling 3)", () => {
       }),
     });
 
-    const runPromise = exec(program, { capabilities: [portCap] });
-    await bothEntered.promise;
-    gates[order[0]]!.resolve(order[0]);
-    await Promise.resolve();
-    await Promise.resolve();
-    gates[order[1]]!.resolve(order[1]);
+    const prevEngine = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const runPromise = exec(program, { capabilities: [portCap] });
+      await bothEntered.promise;
+      gates[order[0]]!.resolve(order[0]);
+      await Promise.resolve();
+      await Promise.resolve();
+      gates[order[1]]!.resolve(order[1]);
 
-    const [result] = await runPromise;
-    expect(result).toEqual(expected);
+      const [result] = await runPromise;
+      expect(result).toEqual(expected);
+    } finally {
+      if (prevEngine === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prevEngine;
+    }
   });
 
   it("outer with-exception-handler survives async iterations inside reduce", async () => {

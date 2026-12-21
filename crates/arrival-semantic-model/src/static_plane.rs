@@ -1756,7 +1756,31 @@ fn walk_references(
                 );
             }
         }
-        CoreFormKind::Quote { .. } | CoreFormKind::Lit { .. } | CoreFormKind::Require { .. } => {}
+        CoreFormKind::Require { .. } => {
+            if !scope.contains("require")
+                && let Some(sym) = manifest.lookup("require")
+                && let Some(door) = &sym.door
+            {
+                let site = SiteRef {
+                    symbol: "require".to_string(),
+                    span: form.span,
+                };
+                if let Some(cfg_key) = &door.needs_config {
+                    missing_config
+                        .entry(cfg_key.clone())
+                        .or_insert_with(|| (door.clone(), Vec::new()))
+                        .1
+                        .push(site);
+                } else {
+                    doors
+                        .entry("require".to_string())
+                        .or_insert_with(|| (door.clone(), Vec::new()))
+                        .1
+                        .push(site);
+                }
+            }
+        }
+        CoreFormKind::Quote { .. } | CoreFormKind::Lit { .. } => {}
     }
 }
 

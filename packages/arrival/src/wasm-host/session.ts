@@ -24,6 +24,7 @@ import {
   ComplexNumberError,
   type ErrorClass,
   EvalError,
+  InteropAccessError,
   LetrecUnassignedError,
   NotCallableError,
   ParseError,
@@ -173,6 +174,7 @@ export interface RustExecSessionOptions {
   readonly overridableParams?: Record<string, unknown> | null;
   readonly config?: object;
   readonly runCtx?: RunContext;
+  readonly signal?: AbortSignal;
   readonly capabilityConfigs?:
     | ReadonlyMap<EnvCapability, Record<string, unknown>>
     | Record<string, Record<string, unknown>>;
@@ -375,8 +377,13 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
       const name = m ? m[1]!.trim() : err.message;
       return attachRustMeta(new RedefinitionError(name), err);
     }
-    case err.code === "E-PROHIBITED-DYNAMICS" || err.kind === "prohibitedDynamics":
+    case err.code === "E-PROHIBITED-DYNAMICS" || err.kind === "prohibitedDynamics": {
+      const doorMatch = err.message.match(/^(\S+) @ (\S+) is not available\./);
+      if (doorMatch) {
+        return attachRustMeta(new PurityError(err.message, doorMatch[1]!, doorMatch[2]!), err);
+      }
       return attachRustMeta(new PurityError(`[${err.code}] ${err.message}`, err.code), err);
+    }
     case err.code === "E-PORTABILITY":
       return attachRustMeta(new PortabilityError(err.message, err.hint ?? err.message), err);
     case err.code === "E-BUDGET-EXCEEDED" || err.kind === "budgetExceeded":
@@ -615,6 +622,8 @@ export interface SchemeCallableRefWire {
 export interface SchemeCallableInvoker {
   readonly owner: object;
   readonly invoke: (handleId: number, args: unknown[]) => Promise<unknown>;
+  readonly invokeHostFn?: (hostFnId: number, args: unknown[]) => Promise<unknown>;
+  readonly hostFnName?: (hostFnId: number) => string | undefined;
 }
 
 export function isSchemeCallableWire(value: unknown): value is SchemeCallableWire {
@@ -660,7 +669,7 @@ export function wrapSchemeCallable(
   return fn;
 }
 
-function containsSchemeCallableDeep(value: unknown, seen = new WeakSet<object>()): boolean {
+export function containsSchemeCallableDeep(value: unknown, seen = new WeakSet<object>()): boolean {
   if (getSchemeCallableRef(value) !== undefined) return true;
   if (value === null || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
@@ -1094,10 +1103,14 @@ function compileCapabilities(
               const resources = maybeResources instanceof Promise ? await maybeResources : maybeResources;
               const runCtx = getRunCtx();
               const callCtx = makeHostCallCtx(runCtx, cfg, resources);
+              const inSchema = contract && "in" in contract ? contract.in : undefined;
+              const boxedArgs = args.map((arg, i) =>
+                boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)),
+              ) as SchemeValue[];
               if (contract && contract.kind === "native" && typeof contract.impl === "function") {
-                return contract.impl.apply(callCtx as never, args);
+                return contract.impl.apply(callCtx as never, boxedArgs);
               }
-              return def["arrival/tagless-final/apply"](args as never, callCtx as never);
+              return def["arrival/tagless-final/apply"](boxedArgs as never, callCtx as never);
             },
           });
         }
@@ -1298,6 +1311,15 @@ export function decodeValueFromWasm(
     const handle = wire.__hostHandle;
     if (handle.realmId === slab.realmId) {
       return slab.resolve(handle.handleId);
+    }
+    if (handle.realmId === 0 && handle.kind === "proc" && schemeCallableInvoker?.invokeHostFn) {
+      const invokeHostFn = schemeCallableInvoker.invokeHostFn;
+      const fn = async (...args: unknown[]): Promise<unknown> => invokeHostFn(handle.handleId, args);
+      (fn as unknown as Record<symbol, SchemeCallableRefMeta>)[SCHEME_CALLABLE_REF] = {
+        owner: schemeCallableInvoker.owner,
+        handleId: handle.handleId,
+      };
+      return fn;
     }
     // Preserve foreign-realm handle so the caller realm (e.g. main thread) resolves its own === object.
     return wire;
@@ -1579,6 +1601,19 @@ export function decodeBoxedWireValue(
       }
       return jsToScheme(runCtx, target) as SchemeValue;
     }
+    if (handle.realmId === 0 && handle.kind === "proc" && schemeCallableInvoker?.invokeHostFn) {
+      const invokeHostFn = schemeCallableInvoker.invokeHostFn;
+      const fnName = schemeCallableInvoker.hostFnName?.(handle.handleId) ?? "host-proc";
+      return new ANativeProcedure({
+        name: fnName,
+        arity: { min: 0, max: null },
+        impl: async (args) => {
+          const jsArgs = args.map((a) => (a instanceof AValue ? a["arrival/toJS"]() : a));
+          const res = await invokeHostFn(handle.handleId, jsArgs);
+          return jsToScheme(runCtx, res) as SchemeValue;
+        },
+      });
+    }
     return AOpaqueHandle.for(runCtx, raw as object);
   }
 
@@ -1847,6 +1882,9 @@ export function decodeBoxedWireValue(
 }
 
 function parseErrorCodeAndMessage(err: unknown): { code: string; message: string } {
+  if (err instanceof RangeError && /stack/i.test(err.message)) {
+    return { code: "E-STACK-OVERFLOW", message: err.message };
+  }
   if (typeof err === "object" && err !== null) {
     const code = "code" in err && typeof err.code === "string" ? err.code : "E-HOST-ERROR";
     const message =
@@ -2009,6 +2047,8 @@ export class RustExecSession {
   private readonly resourceDisposables = new Set<object>();
   private readonly disposedResources = new WeakSet<object>();
   private readonly callableInvoker: SchemeCallableInvoker;
+  private readonly exportSignal?: AbortSignal;
+  private callQueue: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
   constructor(options: RustExecSessionOptions = {}) {
@@ -2022,7 +2062,10 @@ export class RustExecSession {
     this.callableInvoker = {
       owner: this,
       invoke: (handleId, args) => this.invokeSchemeCallable(handleId, args),
+      invokeHostFn: (hostFnId, args) => this.invokeDirectHostFn(hostFnId, args),
+      hostFnName: (hostFnId) => this.hostFns.get(hostFnId)?.name,
     };
+    this.exportSignal = options.signal;
     this.invokeRemoteHostProc = options.invokeRemoteHostProc;
     this.readRemoteField = options.readRemoteField;
     this.onCrossing = options.onCrossing;
@@ -2081,6 +2124,12 @@ export class RustExecSession {
       track(produced);
     }
     return produced;
+  }
+
+  getBoundNames(): string[] {
+    if (this.disposed) return [];
+    const raw = this.wasmSession.boundNames();
+    return Array.isArray(raw) ? (raw as string[]) : [];
   }
 
   /** Asynchronously ensure Wasm is initialized (for browser/Worker/SharedWorker) and create a session. */
@@ -2310,7 +2359,23 @@ export class RustExecSession {
         try {
           let fieldValue: unknown;
           if (handle.realmId === this.slab.realmId) {
-            fieldValue = this.slab.readField(handle.handleId, key);
+            const target = this.slab.resolve(handle.handleId);
+            if (target instanceof Error && key === "stack") {
+              fieldValue = null;
+            } else {
+              try {
+                fieldValue = this.slab.readField(handle.handleId, key);
+              } catch (error) {
+                if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
+                  fieldValue = null;
+                } else {
+                  throw error;
+                }
+              }
+              if (typeof fieldValue === "function" && target !== null && typeof target === "object") {
+                fieldValue = (fieldValue as (...args: unknown[]) => unknown).bind(target);
+              }
+            }
           } else if (this.readRemoteField) {
             fieldValue = await raceExecBound(
               this.readRemoteField(handle.realmId, handle.handleId, key),
@@ -2379,20 +2444,43 @@ export class RustExecSession {
     );
   }
 
+  private async invokeDirectHostFn(hostFnId: number, args: unknown[]): Promise<unknown> {
+    if (this.disposed) {
+      throw new RunDisposedError();
+    }
+    const fnEntry = this.hostFns.get(hostFnId);
+    if (!fnEntry) {
+      throw new Error(`Unknown hostFnId ${hostFnId}`);
+    }
+    const raw = await fnEntry.invoke(args);
+    return raw instanceof AValue ? raw["arrival/toJS"]() : raw;
+  }
+
   /** Invoke an exported Scheme callable returning raw wire output (for Worker RPC). */
   async invokeSchemeCallableWire(handleId: number, args: unknown[]): Promise<unknown> {
     if (this.disposed) {
       throw new RunDisposedError();
     }
-    const encodedArgs = args.map((arg) => {
-      const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
-      return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
-    });
-    const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
-      perFormResults: false,
-    }) as StepOutcome;
-    const values = await this.driveOutcome(outcome);
-    return values.length > 0 ? values[0] : undefined;
+    const run = async (): Promise<unknown> => {
+      if (this.disposed) {
+        throw new RunDisposedError();
+      }
+      const encodedArgs = args.map((arg) => {
+        const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
+        return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
+      });
+      const signal = this.exportSignal;
+      const sliceSteps = signal !== undefined ? DEFAULT_SLICE_STEPS : undefined;
+      const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
+        perFormResults: false,
+        ...(sliceSteps === undefined ? {} : { sliceSteps }),
+      }) as StepOutcome;
+      const values = await this.driveOutcome(outcome, undefined, undefined, signal);
+      return values.length > 0 ? values[0] : undefined;
+    };
+    const next = this.callQueue.then(run, run);
+    this.callQueue = next.catch(() => {});
+    return next;
   }
 
   /** Invoke an exported Scheme callable directly from JS, preserving `===` object identity. */

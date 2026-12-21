@@ -141,6 +141,10 @@ function makeRendezvousCap(parties: number, log: string[]) {
 
 describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () => {
   it("1. runs args, let, named-let, vectors, and dicts in true concurrency while keeping let* and letrec* strictly sequential", async () => {
+    // Exercises TS P18 parallel evaluation (not yet in single-threaded Wasm).
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
     const parallelShapes: readonly {
       readonly name: string;
       readonly code: string;
@@ -189,6 +193,10 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
       });
       expect(toJS(seqState.values.at(-1)!), formName).toEqual(["a", "b"]);
       expect(seqLog, formName).toEqual(["a-start", "a-end", "b-start", "b-end"]);
+    }
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
     }
   });
 
@@ -353,6 +361,10 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
   });
 
   it("3. enforces scoped crash-stop cancellation past inner try/catch, preserves finally, and isolates concurrent exception handlers", async () => {
+    // Exercises TS P18 scoped crash-stop cancellation & concurrent fiber handlers.
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
     let branch0ReadyResolve!: () => void;
     const branch0Ready = new Promise<void>((resolve) => {
       branch0ReadyResolve = resolve;
@@ -444,6 +456,10 @@ describe("Wave 5 — P18 Automatic Parallelism & Partial-Order Enforcement", () 
     `;
     const excState = await execState(excCode, { capabilities: [yieldCap] });
     expect(toJS(excState.values.at(-1)!)).toEqual(["caught-a", "caught-b"]);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 
   it("4. packs disjoint concurrent sinks into single waves, orders conflicts by coordinate, preserves causal waves, and reports BurstDrainError", async () => {

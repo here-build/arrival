@@ -14,6 +14,7 @@ export const revolvePlan: (a: number, b: number) => [number, number, number];
 export const scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
 export const stripBranchTrackSegments: (a: number, b: number) => [number, number];
 export const wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+export const wasmenginesession_boundNames: (a: number) => [number, number, number];
 export const wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
 export const wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmenginesession_continueSlice: (a: number) => [number, number, number];

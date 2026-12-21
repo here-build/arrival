@@ -1006,12 +1006,26 @@ fn json_to_scheme(arena: &mut ValueArena, val: &serde_json::Value) -> Result<Val
     }
 }
 
+fn format_got_value(arena: &ValueArena, val_id: ValueId) -> String {
+    match arena.slot(val_id).payload {
+        ValuePayload::String(_) => serde_json::to_string(arena.as_string(val_id).unwrap_or(""))
+            .unwrap_or_else(|_| arena.format_datum(val_id)),
+        _ => arena.format_datum(val_id),
+    }
+}
+
 fn validate_against_schema_tag(
     arena: &ValueArena,
     tag_id: ValueId,
     val_id: ValueId,
     binding_name: &str,
+    is_override: bool,
 ) -> Result<(), ArrivalError> {
+    let source_suffix = if is_override {
+        " (from an environment override)"
+    } else {
+        " (from the in-form default)"
+    };
     if let Some(tag_str) = arena.as_string(tag_id) {
         let (base, is_opt) = strip_optional(tag_str);
         if is_opt && matches!(arena.slot(val_id).payload, ValuePayload::Nil) {
@@ -1040,8 +1054,8 @@ fn validate_against_schema_tag(
             return Err(ArrivalError::door_with_code(
                 "E-TYPE-TAG",
                 format!(
-                    "define/overridable {binding_name}: expected {base}, got {}",
-                    arena.format_datum(val_id)
+                    "define/overridable {binding_name}: expected {base}, got {}{source_suffix}",
+                    format_got_value(arena, val_id)
                 ),
             ));
         }
@@ -1065,11 +1079,16 @@ fn validate_against_schema_tag(
             "enum" => {
                 let matched = items[1..].iter().any(|&choice| arena.equal(choice, val_id));
                 if !matched {
+                    let choices = items[1..]
+                        .iter()
+                        .map(|&c| format_got_value(arena, c))
+                        .collect::<Vec<_>>()
+                        .join(",");
                     return Err(ArrivalError::door_with_code(
                         "E-TYPE-TAG",
                         format!(
-                            "define/overridable {binding_name}: value {} is not in enum",
-                            arena.format_datum(val_id)
+                            "define/overridable {binding_name}: expected one of [{choices}], got {}{source_suffix}",
+                            format_got_value(arena, val_id)
                         ),
                     ));
                 }
@@ -1086,13 +1105,13 @@ fn validate_against_schema_tag(
                     ArrivalError::door_with_code(
                         "E-TYPE-TAG",
                         format!(
-                            "define/overridable {binding_name}: expected array/list, got {}",
-                            arena.format_datum(val_id)
+                            "define/overridable {binding_name}: expected array/list, got {}{source_suffix}",
+                            format_got_value(arena, val_id)
                         ),
                     )
                 })?;
                 for elem in elems {
-                    validate_against_schema_tag(arena, elem_tag, elem, binding_name)?;
+                    validate_against_schema_tag(arena, elem_tag, elem, binding_name, is_override)?;
                 }
                 Ok(())
             }
@@ -1101,8 +1120,8 @@ fn validate_against_schema_tag(
                     ArrivalError::door_with_code(
                         "E-TYPE-TAG",
                         format!(
-                            "define/overridable {binding_name}: expected object/dict, got {}",
-                            arena.format_datum(val_id)
+                            "define/overridable {binding_name}: expected object/dict, got {}{source_suffix}",
+                            format_got_value(arena, val_id)
                         ),
                     )
                 })?;
@@ -1122,7 +1141,7 @@ fn validate_against_schema_tag(
                         .find(|(k, _)| dict_key_matches(arena, *k, fitems[0]))
                         .map(|(_, v)| *v);
                     match fval {
-                        Some(v) => validate_against_schema_tag(arena, ftag, v, binding_name)?,
+                        Some(v) => validate_against_schema_tag(arena, ftag, v, binding_name, is_override)?,
                         None => {
                             let is_field_opt = arena
                                 .as_string(ftag)
@@ -1135,7 +1154,8 @@ fn validate_against_schema_tag(
                                 return Err(ArrivalError::door_with_code(
                                     "E-TYPE-TAG",
                                     format!(
-                                        "define/overridable {binding_name}: missing required field '{fname}'"
+                                        "define/overridable {binding_name}: expected object with field '{fname}', got {}{source_suffix}",
+                                        format_got_value(arena, val_id)
                                     ),
                                 ));
                             }
@@ -1146,7 +1166,7 @@ fn validate_against_schema_tag(
             }
             unknown => Err(ArrivalError::door_with_code(
                 "E-TYPE-TAG",
-                format!("define/overridable {binding_name}: unrecognized composite tag '{unknown}'"),
+                format!("define/overridable {binding_name}: unrecognized type tag '{unknown}'"),
             )),
         }
     } else {
@@ -1188,12 +1208,12 @@ pub fn overridable_capability_with_params(
                 })?;
                 let binding_name = ctx.arena.symbol_name(sym).to_owned();
                 let type_tag = args[1];
-                let val = if let Some(json_override) = params.get(&binding_name) {
-                    json_to_scheme(ctx.arena, json_override)?
+                let (val, is_override) = if let Some(json_override) = params.get(&binding_name) {
+                    (json_to_scheme(ctx.arena, json_override)?, true)
                 } else {
-                    args[2]
+                    (args[2], false)
                 };
-                validate_against_schema_tag(ctx.arena, type_tag, val, &binding_name)?;
+                validate_against_schema_tag(ctx.arena, type_tag, val, &binding_name, is_override)?;
                 Ok(NativeOutcome::Value(ctx.merge_prov(args, val)))
             }),
         )

@@ -43,6 +43,17 @@ export class WasmEngineSession {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Return symbol names currently bound in this session's committed scope chain.
+     * @returns {any}
+     */
+    boundNames() {
+        const ret = wasm.wasmenginesession_boundNames(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
      * and continue the active `resumeExec` session.
      * @param {any} value_json

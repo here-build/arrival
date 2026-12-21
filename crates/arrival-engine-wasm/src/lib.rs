@@ -2643,6 +2643,29 @@ impl WasmEngineSession {
         to_js(&outcome)
     }
 
+    /// Return symbol names currently bound in this session's committed scope chain.
+    #[wasm_bindgen(js_name = "boundNames")]
+    pub fn bound_names(&self) -> Result<JsValue, JsValue> {
+        let mut syms = Vec::new();
+        let arena = if let Some(active) = self.inner.eval_stack.last() {
+            active
+                .evaluator
+                .envs()
+                .collect_bound_symbols(self.inner.scope.current_frame(), &mut syms);
+            active.evaluator.arena()
+        } else {
+            self.inner
+                .envs
+                .collect_bound_symbols(self.inner.scope.current_frame(), &mut syms);
+            self.inner.slab.arena()
+        };
+        let names: Vec<String> = syms
+            .into_iter()
+            .map(|s| arena.symbol_name(s).to_owned())
+            .collect();
+        to_js(&names)
+    }
+
     /// Continue stepping an active trampoline after a `yieldTimeSlice` outcome.
     #[wasm_bindgen(js_name = "continueSlice")]
     pub fn continue_slice(&mut self) -> Result<JsValue, JsValue> {
