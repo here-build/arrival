@@ -2517,7 +2517,7 @@ impl Evaluator {
                         }
                     }
                     if remaining.is_empty() {
-                        let vec_id = self.arena.alloc_vector(&acc, flags & !ValueFlags::EVAL_ELEMENTS);
+                        let vec_id = self.arena.alloc_vector(&acc, flags);
                         values.push(vec_id);
                     } else {
                         let next = remaining.remove(0);
@@ -2565,6 +2565,25 @@ impl Evaluator {
                     } else if let Some(val_node) = pending_pair
                         && let Some(k) = values.pop()
                     {
+                        if depth == 1
+                            && !matches!(
+                                self.arena.slot(k).payload,
+                                ValuePayload::Keyword(_)
+                                    | ValuePayload::Symbol(_)
+                                    | ValuePayload::String(_)
+                            )
+                        {
+                            let rendered = self.arena.format_datum(k);
+                            self.frames.pop();
+                            return Control::Raise(RaisedValue::Host(
+                                ArrivalError::syntax_with_code(
+                                    "E-DICT-BAD-KEY",
+                                    format!(
+                                        "dict literal key substituted a non-string value ({rendered}) — keys must be :keywords or \"strings\""
+                                    ),
+                                ),
+                            ));
+                        }
                         tasks.push(QqTask::BuildDict {
                             remaining,
                             acc,

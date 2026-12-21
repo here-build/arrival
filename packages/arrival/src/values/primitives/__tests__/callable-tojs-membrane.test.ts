@@ -28,8 +28,16 @@ import { ARosettaProcedure } from "../ARosettaProcedure.js";
 import { is_callable_value } from "../../value-guards.js";
 
 async function lastValue(src: string, opts?: Parameters<typeof execState>[1]): Promise<unknown> {
-  const { values } = await execState(src, opts as never);
-  return values.at(-1);
+  // This law suite tests live TS ALambda/ANativeProcedure reverse-membrane projections.
+  const prev = process.env.ARRIVAL_ENGINE;
+  process.env.ARRIVAL_ENGINE = "ts";
+  try {
+    const { values } = await execState(src, opts as never);
+    return values.at(-1);
+  } finally {
+    if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+    else process.env.ARRIVAL_ENGINE = prev;
+  }
 }
 
 describe("LAW — callable arrival/toJS is the reverse membrane", () => {

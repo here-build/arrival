@@ -22,14 +22,22 @@ describe("Audit 1.1: AString tagless map contract vs ACallable", () => {
   });
 
   it("negative: AString[tf('map')] rejects ACallable passed per AValue contract", async () => {
-    const state = await execState(`(lambda (ch) ch)`);
-    const fn = state.values[0];
-    const str: AValue = new AString("ab");
-    // AValue.ts declares ["arrival/tagless-final/map"](fn: unknown, runCtx: RunContext)
-    // expecting ACallable, whereas AString passes fn directly to Array.prototype.map.
-    const mapped = await str[tf("map")]?.(fn, CONSTANT_CTX);
-    expect(mapped).toBeInstanceOf(AString);
-    expect((mapped as AString).valueOf()).toBe("ab");
+    // Passes a live TS ALambda directly to AString[tf("map")].
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const state = await execState(`(lambda (ch) ch)`);
+      const fn = state.values[0];
+      const str: AValue = new AString("ab");
+      // AValue.ts declares ["arrival/tagless-final/map"](fn: unknown, runCtx: RunContext)
+      // expecting ACallable, whereas AString passes fn directly to Array.prototype.map.
+      const mapped = await str[tf("map")]?.(fn, CONSTANT_CTX);
+      expect(mapped).toBeInstanceOf(AString);
+      expect((mapped as AString).valueOf()).toBe("ab");
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 });
 

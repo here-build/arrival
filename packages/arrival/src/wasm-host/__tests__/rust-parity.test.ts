@@ -7,6 +7,13 @@ import { EnvCapability } from "../../common/capability.js";
 import { ArityMismatchError, ArrivalError, PurityError, UnboundVariableError } from "../../errors.js";
 import { overridableCapability } from "../../env/overridable/overridable.js";
 import srfi151 from "../../env/srfi/srfi-151.js";
+import { ABytevector } from "../../values/primitives/ABytevector.js";
+import { ACharacter } from "../../values/primitives/ACharacter.js";
+import { ADict } from "../../values/primitives/ADict.js";
+import { AExact } from "../../values/primitives/AExact.js";
+import { APair } from "../../values/primitives/APair.js";
+import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
+import { AVector } from "../../values/primitives/AVector.js";
 import { RustExecSession } from "../session.js";
 
 interface ParityCase {
@@ -401,6 +408,56 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
       }
       expect(resourceSpawns).toBe(2);
       expect(resourceDisposed).toBe(2);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.ARRIVAL_ENGINE;
+      } else {
+        process.env.ARRIVAL_ENGINE = prev;
+      }
+    }
+  });
+
+  it("execState() on Rust returns exact boxed SchemeValue classes losslessly", async () => {
+    const prev = process.env.ARRIVAL_ENGINE;
+    delete process.env.ARRIVAL_ENGINE;
+    try {
+      const state = await execState(String.raw`(/ 1 3) '(1 . 2) #(1 2) 'foo :bar #\a #u8(1 255) {:k 1}`);
+      try {
+        expect(state.values).toHaveLength(8);
+        const [rat, pair, vec, sym, kw, ch, bv, dict] = state.values;
+
+        expect(rat).toBeInstanceOf(AExact);
+        expect((rat as AExact).num).toBe(1);
+        expect((rat as AExact).denom).toBe(3);
+
+        expect(pair).toBeInstanceOf(APair);
+        expect((pair as APair<AExact, AExact>).car).toBeInstanceOf(AExact);
+        expect(((pair as APair<AExact, AExact>).car as AExact).num).toBe(1);
+        expect((pair as APair<AExact, AExact>).cdr).toBeInstanceOf(AExact);
+        expect(((pair as APair<AExact, AExact>).cdr as AExact).num).toBe(2);
+
+        expect(vec).toBeInstanceOf(AVector);
+        expect((vec as AVector).length).toBe(2);
+
+        expect(sym).toBeInstanceOf(ASymbol);
+        expect(sym).not.toBeInstanceOf(AKeywordSymbol);
+        expect((sym as ASymbol).__name__).toBe("foo");
+
+        expect(kw).toBeInstanceOf(AKeywordSymbol);
+        expect((kw as ASymbol).__name__).toBe(":bar");
+
+        expect(ch).toBeInstanceOf(ACharacter);
+        expect((ch as ACharacter).__char__).toBe("a");
+
+        expect(bv).toBeInstanceOf(ABytevector);
+        expect(Array.from((bv as ABytevector).__bytevector__)).toEqual([1, 255]);
+
+        expect(dict).toBeInstanceOf(ADict);
+        expect((dict as ADict).get("k")).toBeInstanceOf(AExact);
+        expect(((dict as ADict).get("k") as AExact).num).toBe(1);
+      } finally {
+        await disposeRunContext(state.runCtx);
+      }
     } finally {
       if (prev === undefined) {
         delete process.env.ARRIVAL_ENGINE;

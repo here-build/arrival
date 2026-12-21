@@ -355,10 +355,18 @@ describe("LAW — exported callables from exec preserve RunContext", () => {
     await expect(fnWithRes("b")).rejects.toThrow(RunDisposedError);
 
     // CONSTANT_CTX remains immune to disposeRunContext so detached toJS stays open
-    await disposeRunContext(CONSTANT_CTX);
-    const { values } = await execState(`(lambda (x) (+ x 1))`);
-    const lam = values.at(-1) as ALambda;
-    const detachedFn = toJS(lam) as (x: number) => Promise<number>;
-    expect(await detachedFn(41)).toBe(42);
+    // Exercises live TS ALambda reverse-membrane export.
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      await disposeRunContext(CONSTANT_CTX);
+      const { values } = await execState(`(lambda (x) (+ x 1))`);
+      const lam = values.at(-1) as ALambda;
+      const detachedFn = toJS(lam) as (x: number) => Promise<number>;
+      expect(await detachedFn(41)).toBe(42);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 });

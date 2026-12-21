@@ -47,11 +47,19 @@ import type { CallCtx } from "../../run/CallCtx.js";
 
 describe("LAW 1 — bare exec rides the self-hosted vocabulary path", () => {
   it("execState(code) with no options has runCtx.vocabulary defined and resolves a base symbol", async () => {
-    const state = await execState("(map (lambda (x) (+ x 1)) (list 1 2 3))");
-    expect(state.runCtx.vocabulary).toBeDefined();
-    expect(state.runCtx.vocabulary?.has("map")).toBe(true);
-    const [result] = state.values.map((v) => toJS(v, {}));
-    expect(result).toEqual([2, 3, 4]);
+    // Tests TS self-hosted vocabulary map directly.
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const state = await execState("(map (lambda (x) (+ x 1)) (list 1 2 3))");
+      expect(state.runCtx.vocabulary).toBeDefined();
+      expect(state.runCtx.vocabulary?.has("map")).toBe(true);
+      const [result] = state.values.map((v) => toJS(v, {}));
+      expect(result).toEqual([2, 3, 4]);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 
   it("an unbound reference still teaches (typo suggestion intact)", async () => {
@@ -75,15 +83,29 @@ describe("LAW 2 — isolation + sanctioned continuity", () => {
 
 describe("LAW 3 — shared-chain purity: run writes never touch the shared vocabulary", () => {
   it("a run's own define never lands in its RunContext.vocabulary (the shared map)", async () => {
-    const state = await execState("(define cut2-purity-witness 1)");
-    expect(state.runCtx.vocabulary?.has("cut2-purity-witness")).toBe(false);
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const state = await execState("(define cut2-purity-witness 1)");
+      expect(state.runCtx.vocabulary?.has("cut2-purity-witness")).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 
   it("a fresh, unrelated bare exec never sees a prior run's define (the tuple-level proof)", async () => {
-    await exec("(define cut2-purity-cross-run-witness 42)");
-    const second = await execState("(+ 1 1)");
-    expect(second.runCtx.vocabulary?.has("cut2-purity-cross-run-witness")).toBe(false);
-    await expect(exec("cut2-purity-cross-run-witness")).rejects.toThrow(/unbound/i);
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      await exec("(define cut2-purity-cross-run-witness 42)");
+      const second = await execState("(+ 1 1)");
+      expect(second.runCtx.vocabulary?.has("cut2-purity-cross-run-witness")).toBe(false);
+      await expect(exec("cut2-purity-cross-run-witness")).rejects.toThrow(/unbound/i);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 });
 

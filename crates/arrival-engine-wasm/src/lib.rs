@@ -158,6 +158,8 @@ struct ExecOptionsJson {
     template_hash: Option<String>,
     #[serde(default)]
     region_epoch: Option<String>,
+    #[serde(default)]
+    boxed_results: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -478,6 +480,425 @@ fn value_to_wire_json_inner(
             })
         }
     }
+}
+
+fn wrap_boxed_ext(
+    base: JsonValue,
+    ext: Option<ExtEntry>,
+    exts: &ExtensionRegistry,
+) -> JsonValue {
+    let Some(entry) = ext else {
+        return base;
+    };
+    let type_name = exts
+        .get(entry.tag)
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    let meta = match &entry.payload {
+        ExtPayload::Json(v) => v.clone(),
+        ExtPayload::HostHandle(h) => host_handle_to_json(*h, "opaque"),
+    };
+    serde_json::json!({
+        "__ext": {
+            "typeName": type_name,
+            "meta": meta,
+            "base": base,
+        }
+    })
+}
+
+fn r7rs_error_dict_parts(
+    arena: &ValueArena,
+    entries: &[(ValueId, ValueId)],
+) -> Option<(String, ValueId)> {
+    if entries.len() != 3 {
+        return None;
+    }
+    let mut is_error = false;
+    let mut message: Option<String> = None;
+    let mut irritants: Option<ValueId> = None;
+    for &(k, v) in entries {
+        let ValuePayload::Keyword(sym) = arena.slot(k).payload else {
+            return None;
+        };
+        match arena.symbol_name(sym) {
+            "error" => {
+                if matches!(arena.slot(v).payload, ValuePayload::Bool(true)) {
+                    is_error = true;
+                } else {
+                    return None;
+                }
+            }
+            "message" => {
+                if matches!(arena.slot(v).payload, ValuePayload::String(_)) {
+                    message = Some(arena.as_string(v).unwrap_or_default().to_owned());
+                } else {
+                    return None;
+                }
+            }
+            "irritants" => {
+                if matches!(
+                    arena.slot(v).payload,
+                    ValuePayload::Nil | ValuePayload::Pair { .. } | ValuePayload::Vector { .. }
+                ) {
+                    irritants = Some(v);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if is_error {
+        Some((message?, irritants?))
+    } else {
+        None
+    }
+}
+
+enum BoxedFrame {
+    Enter(ValueId),
+    FinishPair {
+        origin: OriginId,
+        cycle_id: u32,
+        ext: Option<ExtEntry>,
+    },
+    FinishVector {
+        origin: OriginId,
+        cycle_id: u32,
+        len: usize,
+        borrowed: bool,
+        eval_elements: bool,
+        ext: Option<ExtEntry>,
+    },
+    FinishDict {
+        origin: OriginId,
+        cycle_id: u32,
+        len: usize,
+        ext: Option<ExtEntry>,
+    },
+    FinishError {
+        origin: OriginId,
+        cycle_id: u32,
+        message: String,
+        ext: Option<ExtEntry>,
+    },
+}
+
+fn value_to_boxed_wire_json(
+    arena: &ValueArena,
+    exts: &ExtensionRegistry,
+    root: ValueId,
+) -> JsonValue {
+    let mut active: HashMap<OriginId, u32> = HashMap::new();
+    let mut used_refs: HashSet<u32> = HashSet::new();
+    let mut next_cycle_id: u32 = 1;
+    let mut stack: Vec<BoxedFrame> = vec![BoxedFrame::Enter(root)];
+    let mut out: Vec<JsonValue> = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            BoxedFrame::Enter(id) => {
+                let slot = arena.slot(id);
+                let ext = arena.extension_of(id).cloned();
+                match slot.payload {
+                    ValuePayload::Nil => {
+                        out.push(wrap_boxed_ext(serde_json::json!({ "__sv": "nil" }), ext, exts));
+                    }
+                    ValuePayload::Void => {
+                        out.push(wrap_boxed_ext(serde_json::json!({ "__sv": "void" }), ext, exts));
+                    }
+                    ValuePayload::Eof => {
+                        out.push(wrap_boxed_ext(serde_json::json!({ "__sv": "eof" }), ext, exts));
+                    }
+                    ValuePayload::Bool(b) => {
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "bool", "v": b }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Exact(e) => {
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "exact", "n": e.num(), "d": e.denom() }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Inexact(i) => {
+                        let v = if i.0.is_nan() {
+                            JsonValue::String("NaN".to_string())
+                        } else if i.0.is_infinite() {
+                            JsonValue::String(
+                                if i.0.is_sign_negative() {
+                                    "-Infinity"
+                                } else {
+                                    "Infinity"
+                                }
+                                .to_string(),
+                            )
+                        } else if i.0 == 0.0 && i.0.is_sign_negative() {
+                            JsonValue::String("-0".to_string())
+                        } else {
+                            serde_json::Number::from_f64(i.0)
+                                .map(JsonValue::Number)
+                                .unwrap_or(JsonValue::Null)
+                        };
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "inexact", "v": v }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Char(c) => {
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "char", "v": u32::from(c) }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::String(_) => {
+                        let s = arena.as_string(id).unwrap_or_default().to_owned();
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "string", "v": s }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Symbol(s) => {
+                        let name = arena.symbol_name(s).to_owned();
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "symbol", "v": name }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Keyword(s) => {
+                        let name = arena.symbol_name(s).to_owned();
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "keyword", "v": name }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Bytevector { .. } => {
+                        let bytes = arena.as_bytevector(id).unwrap_or(&[]);
+                        let vals: Vec<JsonValue> =
+                            bytes.iter().map(|&b| JsonValue::from(u64::from(b))).collect();
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({ "__sv": "bytevector", "v": vals }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                    ValuePayload::Pair { car, cdr } => {
+                        if let Some(&ref_id) = active.get(&slot.origin) {
+                            used_refs.insert(ref_id);
+                            out.push(wrap_boxed_ext(
+                                serde_json::json!({ "__sv": "cycleRef", "id": ref_id }),
+                                ext,
+                                exts,
+                            ));
+                        } else {
+                            let cycle_id = next_cycle_id;
+                            next_cycle_id += 1;
+                            active.insert(slot.origin, cycle_id);
+                            stack.push(BoxedFrame::FinishPair {
+                                origin: slot.origin,
+                                cycle_id,
+                                ext,
+                            });
+                            stack.push(BoxedFrame::Enter(cdr));
+                            stack.push(BoxedFrame::Enter(car));
+                        }
+                    }
+                    ValuePayload::Vector { .. } => {
+                        if let Some(&ref_id) = active.get(&slot.origin) {
+                            used_refs.insert(ref_id);
+                            out.push(wrap_boxed_ext(
+                                serde_json::json!({ "__sv": "cycleRef", "id": ref_id }),
+                                ext,
+                                exts,
+                            ));
+                        } else {
+                            let elems = arena.as_vector(id).unwrap_or(&[]);
+                            let cycle_id = next_cycle_id;
+                            next_cycle_id += 1;
+                            active.insert(slot.origin, cycle_id);
+                            let borrowed = (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0;
+                            let eval_elements = (slot.flags & ValueFlags::EVAL_ELEMENTS) != 0;
+                            stack.push(BoxedFrame::FinishVector {
+                                origin: slot.origin,
+                                cycle_id,
+                                len: elems.len(),
+                                borrowed,
+                                eval_elements,
+                                ext,
+                            });
+                            for &el in elems.iter().rev() {
+                                stack.push(BoxedFrame::Enter(el));
+                            }
+                        }
+                    }
+                    ValuePayload::Dict { .. } => {
+                        if let Some(&ref_id) = active.get(&slot.origin) {
+                            used_refs.insert(ref_id);
+                            out.push(wrap_boxed_ext(
+                                serde_json::json!({ "__sv": "cycleRef", "id": ref_id }),
+                                ext,
+                                exts,
+                            ));
+                        } else {
+                            let entries = arena.as_dict(id).unwrap_or(&[]);
+                            let cycle_id = next_cycle_id;
+                            next_cycle_id += 1;
+                            active.insert(slot.origin, cycle_id);
+                            if let Some((message, irritants)) = r7rs_error_dict_parts(arena, entries)
+                            {
+                                stack.push(BoxedFrame::FinishError {
+                                    origin: slot.origin,
+                                    cycle_id,
+                                    message,
+                                    ext,
+                                });
+                                stack.push(BoxedFrame::Enter(irritants));
+                            } else {
+                                stack.push(BoxedFrame::FinishDict {
+                                    origin: slot.origin,
+                                    cycle_id,
+                                    len: entries.len(),
+                                    ext,
+                                });
+                                for &(k, v) in entries.iter().rev() {
+                                    stack.push(BoxedFrame::Enter(v));
+                                    stack.push(BoxedFrame::Enter(k));
+                                }
+                            }
+                        }
+                    }
+                    ValuePayload::HostObject(h) => {
+                        out.push(wrap_boxed_ext(host_handle_to_json(h, "object"), ext, exts));
+                    }
+                    ValuePayload::HostArray(h) => {
+                        out.push(wrap_boxed_ext(host_handle_to_json(h, "array"), ext, exts));
+                    }
+                    ValuePayload::OpaqueHandle(h) => {
+                        out.push(wrap_boxed_ext(host_handle_to_json(h, "opaque"), ext, exts));
+                    }
+                    ValuePayload::HostProc(h) => {
+                        out.push(wrap_boxed_ext(host_handle_to_json(h, "proc"), ext, exts));
+                    }
+                    ValuePayload::Lambda(_)
+                    | ValuePayload::NativeProc(_)
+                    | ValuePayload::KernelKeyword(_) => {
+                        let label = match slot.payload {
+                            ValuePayload::Lambda(_) => arena
+                                .as_lambda(id)
+                                .and_then(|l| l.name)
+                                .map(|s| format!("#<procedure {}>", arena.symbol_name(s)))
+                                .unwrap_or_else(|| "#<lambda>".to_string()),
+                            ValuePayload::KernelKeyword(s) => arena.symbol_name(s).to_owned(),
+                            _ => arena.format_datum(id),
+                        };
+                        out.push(wrap_boxed_ext(
+                            serde_json::json!({
+                                "__sv": "opaque",
+                                "kind": slot.kind().as_str(),
+                                "label": label,
+                            }),
+                            ext,
+                            exts,
+                        ));
+                    }
+                }
+            }
+            BoxedFrame::FinishPair {
+                origin,
+                cycle_id,
+                ext,
+            } => {
+                active.remove(&origin);
+                let cdr = out.pop().unwrap_or(JsonValue::Null);
+                let car = out.pop().unwrap_or(JsonValue::Null);
+                let mut map = JsonMap::with_capacity(4);
+                map.insert("__sv".to_string(), JsonValue::String("pair".to_string()));
+                map.insert("car".to_string(), car);
+                map.insert("cdr".to_string(), cdr);
+                if used_refs.remove(&cycle_id) {
+                    map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
+                }
+                out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
+            }
+            BoxedFrame::FinishVector {
+                origin,
+                cycle_id,
+                len,
+                borrowed,
+                eval_elements,
+                ext,
+            } => {
+                active.remove(&origin);
+                let start = out.len().saturating_sub(len);
+                let elems: Vec<JsonValue> = out.drain(start..).collect();
+                let mut map = JsonMap::with_capacity(5);
+                map.insert("__sv".to_string(), JsonValue::String("vector".to_string()));
+                map.insert("v".to_string(), JsonValue::Array(elems));
+                if borrowed {
+                    map.insert("borrowed".to_string(), JsonValue::Bool(true));
+                }
+                if eval_elements {
+                    map.insert("evalElements".to_string(), JsonValue::Bool(true));
+                }
+                if used_refs.remove(&cycle_id) {
+                    map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
+                }
+                out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
+            }
+            BoxedFrame::FinishDict {
+                origin,
+                cycle_id,
+                len,
+                ext,
+            } => {
+                active.remove(&origin);
+                let start = out.len().saturating_sub(len * 2);
+                let flat: Vec<JsonValue> = out.drain(start..).collect();
+                let mut entries = Vec::with_capacity(len);
+                let mut iter = flat.into_iter();
+                while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                    entries.push(JsonValue::Array(vec![k, v]));
+                }
+                let mut map = JsonMap::with_capacity(3);
+                map.insert("__sv".to_string(), JsonValue::String("dict".to_string()));
+                map.insert("entries".to_string(), JsonValue::Array(entries));
+                if used_refs.remove(&cycle_id) {
+                    map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
+                }
+                out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
+            }
+            BoxedFrame::FinishError {
+                origin,
+                cycle_id,
+                message,
+                ext,
+            } => {
+                active.remove(&origin);
+                let irritants = out
+                    .pop()
+                    .unwrap_or_else(|| serde_json::json!({ "__sv": "nil" }));
+                let mut map = JsonMap::with_capacity(4);
+                map.insert("__sv".to_string(), JsonValue::String("error".to_string()));
+                map.insert("message".to_string(), JsonValue::String(message));
+                map.insert("irritants".to_string(), irritants);
+                if used_refs.remove(&cycle_id) {
+                    map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
+                }
+                out.push(wrap_boxed_ext(JsonValue::Object(map), ext, exts));
+            }
+        }
+    }
+
+    out.pop().unwrap_or(JsonValue::Null)
 }
 
 fn try_parse_host_handle(value: &JsonValue) -> Option<(HostHandle, &str)> {
@@ -905,6 +1326,7 @@ struct EngineSessionCore {
     has_overridable: bool,
     current_max_steps: Option<u64>,
     current_per_form: bool,
+    current_boxed_results: bool,
     recording: Option<RecordingCursor>,
     disposed: bool,
 }
@@ -931,6 +1353,7 @@ impl EngineSessionCore {
             has_overridable,
             current_max_steps: None,
             current_per_form: false,
+            current_boxed_results: false,
             recording: None,
             disposed: false,
         })
@@ -1024,6 +1447,7 @@ impl EngineSessionCore {
         };
         self.current_max_steps = opts.max_steps;
         self.current_per_form = opts.per_form_results;
+        self.current_boxed_results = opts.boxed_results;
 
         eval.start_turn(&self.scope, &expanded.forms);
         self.evaluator = Some(eval);
@@ -1165,12 +1589,16 @@ impl EngineSessionCore {
                 let js_values: Vec<JsonValue> = values
                     .iter()
                     .map(|&v| {
-                        value_to_wire_json_opts(
-                            eval.arena(),
-                            &self.extensions,
-                            v,
-                            self.current_per_form,
-                        )
+                        if self.current_boxed_results {
+                            value_to_boxed_wire_json(eval.arena(), &self.extensions, v)
+                        } else {
+                            value_to_wire_json_opts(
+                                eval.arena(),
+                                &self.extensions,
+                                v,
+                                self.current_per_form,
+                            )
+                        }
                     })
                     .collect();
                 eval.finish_turn(&mut self.scope);
@@ -1179,6 +1607,7 @@ impl EngineSessionCore {
                 self.envs = e;
                 self.recording = None;
                 self.current_per_form = false;
+                self.current_boxed_results = false;
                 Ok(StepOutcomeJson::Done { values: js_values })
             }
             StepOutcome::Err(err) => {
@@ -1188,6 +1617,7 @@ impl EngineSessionCore {
                 self.envs = e;
                 self.recording = None;
                 self.current_per_form = false;
+                self.current_boxed_results = false;
                 Ok(StepOutcomeJson::Error {
                     error: WasmErrorJson::from_arrival_with_stack(&err, stack),
                 })
@@ -2082,5 +2512,162 @@ mod tests {
             }
             other => panic!("expected Done, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn boxed_wire_encoding_preserves_exact_types_and_cycles() {
+        let mut session = EngineSessionCore::new(vec![], vec![], None).expect("init");
+        let opts = ExecOptionsJson {
+            per_form_results: true,
+            boxed_results: true,
+            ..Default::default()
+        };
+
+        let out = session
+            .start_exec(
+                "(/ 1 3) '(1 . 2) #(1 2) '(1 2) 'foo :foo \"foo\" #\\a #u8(1 2) {:a 1} (if #f #f) '()",
+                opts,
+            )
+            .expect("boxed exec");
+        match out {
+            StepOutcomeJson::Done { values } => {
+                assert_eq!(
+                    values,
+                    vec![
+                        json!({ "__sv": "exact", "n": 1, "d": 3 }),
+                        json!({
+                            "__sv": "pair",
+                            "car": { "__sv": "exact", "n": 1, "d": 1 },
+                            "cdr": { "__sv": "exact", "n": 2, "d": 1 },
+                        }),
+                        json!({
+                            "__sv": "vector",
+                            "v": [
+                                { "__sv": "exact", "n": 1, "d": 1 },
+                                { "__sv": "exact", "n": 2, "d": 1 },
+                            ],
+                        }),
+                        json!({
+                            "__sv": "pair",
+                            "car": { "__sv": "exact", "n": 1, "d": 1 },
+                            "cdr": {
+                                "__sv": "pair",
+                                "car": { "__sv": "exact", "n": 2, "d": 1 },
+                                "cdr": { "__sv": "nil" },
+                            },
+                        }),
+                        json!({ "__sv": "symbol", "v": "foo" }),
+                        json!({ "__sv": "keyword", "v": "foo" }),
+                        json!({ "__sv": "string", "v": "foo" }),
+                        json!({ "__sv": "char", "v": 97 }),
+                        json!({ "__sv": "bytevector", "v": [1, 2] }),
+                        json!({
+                            "__sv": "dict",
+                            "entries": [[
+                                { "__sv": "keyword", "v": "a" },
+                                { "__sv": "exact", "n": 1, "d": 1 },
+                            ]],
+                        }),
+                        json!({ "__sv": "void" }),
+                        json!({ "__sv": "nil" }),
+                    ]
+                );
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Verify special inexact values, EOF, cyclic pair, __proto__ dict, and R7RS error dict directly.
+        let mut arena = ValueArena::new();
+        let exts = ExtensionRegistry::new();
+
+        let neg_zero = arena.alloc_inexact(AInexact(-0.0));
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, neg_zero),
+            json!({ "__sv": "inexact", "v": "-0" })
+        );
+        let nan = arena.alloc_inexact(AInexact(f64::NAN));
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, nan),
+            json!({ "__sv": "inexact", "v": "NaN" })
+        );
+        let inf = arena.alloc_inexact(AInexact(f64::INFINITY));
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, inf),
+            json!({ "__sv": "inexact", "v": "Infinity" })
+        );
+        let ninf = arena.alloc_inexact(AInexact(f64::NEG_INFINITY));
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, ninf),
+            json!({ "__sv": "inexact", "v": "-Infinity" })
+        );
+        let eof = arena.eof();
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, eof),
+            json!({ "__sv": "eof" })
+        );
+
+        let one = arena.alloc_exact(AExact::from_int(1).expect("1"));
+        let placeholder = arena.cons(one, arena.nil());
+        let cyc = arena.cons(one, placeholder);
+        arena.tie_knot(placeholder, cyc);
+        let cyc_json = value_to_boxed_wire_json(&arena, &exts, cyc);
+        assert_eq!(cyc_json["__sv"], json!("pair"));
+        // `tie_knot(placeholder, cyc)` copies `cyc`'s payload onto `placeholder` keeping
+        // `placeholder`'s own OriginId, so `cyc.cdr` is the self-looping pair node.
+        let loop_node = &cyc_json["cdr"];
+        assert_eq!(loop_node["__sv"], json!("pair"));
+        let ref_id = loop_node["refId"].clone();
+        assert!(ref_id.is_u64());
+        assert_eq!(loop_node["cdr"], json!({ "__sv": "cycleRef", "id": ref_id }));
+
+        let proto_key = arena.alloc_string("__proto__");
+        let proto_val = arena.alloc_exact(AExact::from_int(42).expect("42"));
+        let proto_dict = arena.alloc_dict(&[(proto_key, proto_val)], ValueFlags::NONE);
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, proto_dict),
+            json!({
+                "__sv": "dict",
+                "entries": [[
+                    { "__sv": "string", "v": "__proto__" },
+                    { "__sv": "exact", "n": 42, "d": 1 },
+                ]],
+            })
+        );
+
+        let err_kw = arena.alloc_keyword("error");
+        let msg_kw = arena.alloc_keyword("message");
+        let irr_kw = arena.alloc_keyword("irritants");
+        let msg_v = arena.alloc_string("boom");
+        let irr_v = arena.alloc_list(&[one]);
+        let err_dict = arena.alloc_dict(
+            &[
+                (err_kw, arena.bool_val(true)),
+                (msg_kw, msg_v),
+                (irr_kw, irr_v),
+            ],
+            ValueFlags::NONE,
+        );
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, err_dict),
+            json!({
+                "__sv": "error",
+                "message": "boom",
+                "irritants": {
+                    "__sv": "pair",
+                    "car": { "__sv": "exact", "n": 1, "d": 1 },
+                    "cdr": { "__sv": "nil" },
+                },
+            })
+        );
+
+        let borrowed_vec = arena.alloc_vector(&[one], ValueFlags::BORROWED_JS_ARRAY);
+        assert_eq!(
+            value_to_boxed_wire_json(&arena, &exts, borrowed_vec),
+            json!({
+                "__sv": "vector",
+                "v": [{ "__sv": "exact", "n": 1, "d": 1 }],
+                "borrowed": true,
+            })
+        );
     }
 }

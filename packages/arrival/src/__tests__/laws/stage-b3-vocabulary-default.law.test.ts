@@ -173,8 +173,16 @@ describe("LAW 3 — static validation on the vocabulary path", () => {
 
 describe("router pin — an ordinary { capabilities } call carries a real vocabulary", () => {
   it("RunContext.vocabulary is present", async () => {
-    const cap = EnvCapability.define("law/b3-router-pin", { symbols: () => ({}) });
-    const state = await execState("(+ 1 1)", { capabilities: [cap] });
-    expect(state.runCtx.vocabulary).toBeDefined();
+    // Pins the TS vocabulary assembly path (`runCtx.vocabulary` is TS-engine-only).
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const cap = EnvCapability.define("law/b3-router-pin", { symbols: () => ({}) });
+      const state = await execState("(+ 1 1)", { capabilities: [cap] });
+      expect(state.runCtx.vocabulary).toBeDefined();
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 });

@@ -112,14 +112,22 @@ describe("Audit 3: arrival-serializer contracts & parseability", () => {
     const kw = (await execState(":foo")).values[0];
     expect(toSExprString(kw, { lineageEnvelopes: true })).toBe(":foo");
 
-    const anonFn = (await execState("(lambda (x) x)")).values[0];
-    expect(toSExprString(anonFn)).toBe("<function>");
+    // Inspects TS-side ALambda and ANativeProcedure class faces directly.
+    const prevEngine = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const anonFn = (await execState("(lambda (x) x)")).values[0];
+      expect(toSExprString(anonFn)).toBe("<function>");
 
-    const namedFn = (await execState("(define (my-fn x) x) my-fn")).values[1];
-    expect(toSExprString(namedFn)).toBe("(procedure my-fn)");
+      const namedFn = (await execState("(define (my-fn x) x) my-fn")).values[1];
+      expect(toSExprString(namedFn)).toBe("(procedure my-fn)");
 
-    const nativeFn = (await execState("car")).values[0];
-    expect(toSExprString(nativeFn)).toBe("(procedure car)");
+      const nativeFn = (await execState("car")).values[0];
+      expect(toSExprString(nativeFn)).toBe("(procedure car)");
+    } finally {
+      if (prevEngine === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prevEngine;
+    }
 
     class PrivateBox {}
     Object.defineProperty(PrivateBox, Symbol.for("scheme:interop-boundary"), { value: true });

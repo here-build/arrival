@@ -129,9 +129,17 @@ describe("LAW — host-function inbound reverse-membrane lens", () => {
 
   describe("reverse-then-forward: a callable's own host projection re-admits by identity", () => {
     it("hostProjectionOf's wrapper crossing back IN via jsToScheme re-admits as the ORIGINAL callable (eq?), never re-wrapped", async () => {
-      const lam = (await lastValue("(lambda (x) x)")) as ALambda;
-      const wrapper = lam["arrival/toJS"]() as (...args: unknown[]) => unknown;
-      expect(jsToScheme(CONSTANT_CTX, wrapper)).toBe(lam);
+      // Exercises live TS ALambda reverse-membrane projection identity.
+      const prev = process.env.ARRIVAL_ENGINE;
+      process.env.ARRIVAL_ENGINE = "ts";
+      try {
+        const lam = (await lastValue("(lambda (x) x)")) as ALambda;
+        const wrapper = lam["arrival/toJS"]() as (...args: unknown[]) => unknown;
+        expect(jsToScheme(CONSTANT_CTX, wrapper)).toBe(lam);
+      } finally {
+        if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+        else process.env.ARRIVAL_ENGINE = prev;
+      }
     });
 
     it("an ARosettaProcedure minted BY the inbound lens itself round-trips the same way once exported", async () => {

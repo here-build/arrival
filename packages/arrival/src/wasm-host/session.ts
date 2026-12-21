@@ -26,6 +26,7 @@ import {
   EvalError,
   LetrecUnassignedError,
   NotCallableError,
+  ParseError,
   PortabilityError,
   PurityError,
   R7RSError,
@@ -42,24 +43,27 @@ import { RunContext } from "../run/RunContext.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
-import { ABool } from "../values/primitives/ABool.js";
+import { ABool, schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
 import { ABytevector } from "../values/primitives/ABytevector.js";
 import { ACharacter } from "../values/primitives/ACharacter.js";
-import { DoorProcedure } from "../values/primitives/ACallable.js";
-import { ADict, type DictKey } from "../values/primitives/ADict.js";
+import { DoorProcedure, hostFnToCallable } from "../values/primitives/ACallable.js";
+import { ADict, foldKeyName, type DictKey } from "../values/primitives/ADict.js";
 import { AExact } from "../values/primitives/AExact.js";
 import { AInexact } from "../values/primitives/AInexact.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { nil } from "../values/primitives/ANil.js";
-import { APair } from "../values/primitives/APair.js";
+import { __tieKnot, APair } from "../values/primitives/APair.js";
 import { ARosettaProcedure, type RosettaMembrane } from "../values/primitives/ARosettaProcedure.js";
 import { AString } from "../values/primitives/AString.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { AVector } from "../values/primitives/AVector.js";
 import { theVoid } from "../values/primitives/AVoid.js";
+import { eof } from "../values/primitives/EOF.js";
+import { AJSArray } from "../membrane/AJSArray.js";
 import { AJSObject } from "../membrane/AJSObject.js";
+import { jsToScheme } from "../membrane/rosetta.js";
 import { AOpaqueHandle } from "../values/primitives/AOpaqueHandle.js";
-import { AValue } from "../values/primitives/AValue.js";
+import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import type { SchemeValue } from "../values/types.js";
 import type { WasmEngineSession } from "../../wasm/arrival_engine_wasm.js";
 import { getArrivalWasmSync, initArrivalWasm } from "./engine-loader.js";
@@ -125,6 +129,7 @@ export interface ExecOptions {
   readonly provArmed?: boolean;
   readonly strict?: boolean;
   readonly perFormResults?: boolean;
+  readonly boxedResults?: boolean;
   readonly regionId?: string;
   readonly recordSigma?: boolean;
   readonly templateHash?: string;
@@ -343,6 +348,8 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
       return attachRustMeta(new RegionEscapeError(), err);
     case err.code === "E-RUN-DISPOSED" || err.kind === "runDisposedError":
       return attachRustMeta(new RunDisposedError(), err);
+    case err.code === "E-NUMERIC-OVERFLOW" && err.span !== undefined:
+      return new ParseError(err.message, location, err.code);
     case err.code === "E-SYNTAX" || err.kind === "syntax": {
       const cleanMessage = err.message.replace(/^syntax:\s*/, "");
       if (isSyntaxRulesMessage(cleanMessage)) {
@@ -355,10 +362,28 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
           err,
         );
       }
+      let effectiveHint: string | string[] | undefined = err.hint;
+      if (
+        err.code === "E-LET-BRACKET-BINDINGS-LIST" &&
+        typeof err.hint === "string" &&
+        cleanMessage.includes("has an odd number of elements")
+      ) {
+        const inner = err.hint.slice(1, -1).trim();
+        const parts = inner.split(/\s+/).filter(Boolean);
+        const pairs: string[] = [];
+        for (let i = 0; i + 1 < parts.length; i += 2) {
+          pairs.push(`(${parts[i]} ${parts[i + 1]})`);
+        }
+        if (pairs.length > 0) {
+          effectiveHint = [err.hint, pairs.join(" ")];
+        }
+      } else if (err.code === "E-COND-BRACKET-CLAUSE" && cleanMessage.startsWith("case clause [] is empty")) {
+        effectiveHint = ["[(datum…) expr…]", "[else expr…]"];
+      }
       const colonIdx = cleanMessage.indexOf(":");
       const cause = new EvalError(cleanMessage, {
         code: err.code,
-        hint: err.hint,
+        hint: effectiveHint,
         location,
       });
       if (colonIdx > 0 && colonIdx < 32 && /^[a-zA-Z0-9_*\-+!?]+$/.test(cleanMessage.slice(0, colonIdx))) {
@@ -366,6 +391,7 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
         const problem = cleanMessage.slice(colonIdx + 1).trimStart();
         const shapeErr = new SpecialFormShapeError(form, problem, err.code, location);
         (shapeErr as { cause?: Error }).cause = cause;
+        if (effectiveHint !== undefined) (shapeErr as { hint?: string | string[] }).hint = effectiveHint;
         return attachRustMeta(shapeErr, err);
       }
       const shapeErr = new SpecialFormShapeError("syntax", cleanMessage, err.code, location);
@@ -373,6 +399,7 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
         ? `${cleanMessage} at ${location.line}:${location.col}`
         : cleanMessage;
       (shapeErr as { cause?: Error }).cause = cause;
+      if (effectiveHint !== undefined) (shapeErr as { hint?: string | string[] }).hint = effectiveHint;
       return attachRustMeta(shapeErr, err);
     }
     case err.code === "E-CLOJURE-ANON-FN-VECTOR":
@@ -380,6 +407,9 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
     case err.code === "E-DICT-AS-OPERATOR":
       return attachRustMeta(new NotCallableError("dict", "dict"), err);
     case err.code === "E-TYPE-ERROR" || err.kind === "typeError": {
+      if (/^:[^:]+: cannot access field on /.test(err.message)) {
+        return new TypeError(err.message);
+      }
       const notCallVec = err.message.match(/^Not callable: a vector sits in operator\/call-head position/);
       if (notCallVec) {
         return attachRustMeta(new NotCallableError("clojure-anon-fn", "vector"), err);
@@ -1164,6 +1194,206 @@ export function decodeValueFromWasm(
   return out;
 }
 
+function isPlainJsWorldValue(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (value === null || value === undefined) return true;
+  const t = typeof value;
+  if (t === "boolean" || t === "number" || t === "string") return true;
+  if (t !== "object") return false;
+  if (value instanceof AValue || value instanceof R7RSError) return false;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.every((el) => isPlainJsWorldValue(el, seen));
+  }
+  if (isPlainObject(value)) {
+    return Object.values(value).every((el) => isPlainJsWorldValue(el, seen));
+  }
+  return false;
+}
+
+function flattenErrorIrritants(value: SchemeValue): SchemeValue[] {
+  const out: SchemeValue[] = [];
+  let cur: unknown = value;
+  const seen = new Set<object>();
+  while (cur instanceof APair) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    out.push(cur.car);
+    cur = cur.cdr;
+  }
+  if (cur === nil) return out;
+  if (cur instanceof AVector && out.length === 0) return [...cur.__vector__];
+  if (cur instanceof AJSArray && out.length === 0) return [...cur.__vector__];
+  if (out.length === 0) return [value];
+  out.push(cur as SchemeValue);
+  return out;
+}
+
+/** Decode a lossless `__sv`-tagged wire value emitted with `boxedResults: true` into exact `SchemeValue` instances. */
+export function decodeBoxedWireValue(
+  raw: unknown,
+  slab: HostSlab,
+  extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
+  runCtx: RunContext,
+  refs: Map<number, SchemeValue> = new Map(),
+): SchemeValue {
+  if (raw === null || raw === undefined) return raw === null ? nil : theVoid;
+  if (typeof raw !== "object") return jsToScheme(runCtx, raw) as SchemeValue;
+
+  if (isHostHandleWire(raw)) {
+    const handle = raw.__hostHandle;
+    if (handle.realmId === slab.realmId) {
+      const target = slab.resolve(handle.handleId);
+      if (target instanceof AValue || target instanceof R7RSError) {
+        return target as SchemeValue;
+      }
+      if (handle.kind === "proc" && typeof target === "function") {
+        return hostFnToCallable(runCtx, target as (...args: unknown[]) => unknown, EMPTY_PROVENANCE) as SchemeValue;
+      }
+      if (handle.kind === "array" && Array.isArray(target)) {
+        return new AJSArray(target) as unknown as SchemeValue;
+      }
+      if (handle.kind === "opaque" && typeof target === "object" && target !== null) {
+        return AOpaqueHandle.for(runCtx, target);
+      }
+      if (handle.kind === "object" && typeof target === "object" && target !== null) {
+        return new AJSObject(target);
+      }
+      return jsToScheme(runCtx, target) as SchemeValue;
+    }
+    return AOpaqueHandle.for(runCtx, raw as object);
+  }
+
+  const obj = raw as Record<string, unknown>;
+
+  if ("__ext" in obj && typeof obj.__ext === "object" && obj.__ext !== null) {
+    const extObj = obj.__ext as { readonly typeName?: unknown; readonly meta?: unknown; readonly base?: unknown };
+    const baseVal = decodeBoxedWireValue(extObj.base, slab, extensionsByName, runCtx, refs);
+    if (typeof extObj.typeName === "string") {
+      const extDef = extensionsByName.get(extObj.typeName);
+      if (extDef) {
+        return extDef.materialize(baseVal, extObj.meta) as SchemeValue;
+      }
+    }
+    return baseVal;
+  }
+
+  const tag = obj.__sv;
+  if (typeof tag === "string") {
+    switch (tag) {
+      case "nil":
+        return nil;
+      case "void":
+        return theVoid;
+      case "eof":
+        return eof as unknown as SchemeValue;
+      case "bool":
+        return obj.v ? schemeTrue : schemeFalse;
+      case "exact":
+        return new AExact(Number(obj.n), Number(obj.d ?? 1));
+      case "inexact": {
+        const v = obj.v;
+        if (v === "NaN") return new AInexact(Number.NaN);
+        if (v === "Infinity") return new AInexact(Number.POSITIVE_INFINITY);
+        if (v === "-Infinity") return new AInexact(Number.NEGATIVE_INFINITY);
+        if (v === "-0") return new AInexact(-0);
+        return new AInexact(Number(v));
+      }
+      case "char":
+        return new ACharacter(String.fromCodePoint(Number(obj.v)));
+      case "string":
+        return new AString(String(obj.v));
+      case "symbol":
+        return new ASymbol(String(obj.v), undefined, true, true);
+      case "keyword": {
+        const name = String(obj.v);
+        return new ASymbol(name.startsWith(":") ? name : `:${name}`);
+      }
+      case "bytevector": {
+        const arr = Array.isArray(obj.v) ? (obj.v as number[]) : [];
+        return new ABytevector(Uint8Array.from(arr));
+      }
+      case "cycleRef": {
+        const id = Number(obj.id);
+        return refs.get(id) ?? nil;
+      }
+      case "pair": {
+        const refId = typeof obj.refId === "number" ? obj.refId : undefined;
+        if (refId !== undefined) {
+          const pair = new APair<SchemeValue, SchemeValue>(nil, nil);
+          refs.set(refId, pair);
+          const car = decodeBoxedWireValue(obj.car, slab, extensionsByName, runCtx, refs);
+          const cdr = decodeBoxedWireValue(obj.cdr, slab, extensionsByName, runCtx, refs);
+          __tieKnot(pair, "car", car);
+          __tieKnot(pair, "cdr", cdr);
+          return pair;
+        }
+        const car = decodeBoxedWireValue(obj.car, slab, extensionsByName, runCtx, refs);
+        const cdr = decodeBoxedWireValue(obj.cdr, slab, extensionsByName, runCtx, refs);
+        return new APair(car, cdr);
+      }
+      case "vector": {
+        const rawElems = Array.isArray(obj.v) ? obj.v : [];
+        const refId = typeof obj.refId === "number" ? obj.refId : undefined;
+        if (refId !== undefined) {
+          const elems: SchemeValue[] = [];
+          const vec = new AVector(elems);
+          if (obj.evalElements === true) vec.evalElements = true;
+          refs.set(refId, vec);
+          for (const el of rawElems) {
+            elems.push(decodeBoxedWireValue(el, slab, extensionsByName, runCtx, refs));
+          }
+          return vec;
+        }
+        const elems = rawElems.map((el) => decodeBoxedWireValue(el, slab, extensionsByName, runCtx, refs));
+        if (obj.borrowed === true) {
+          const unboxed = elems.map((el) => el["arrival/toJS"]());
+          if (isPlainJsWorldValue(unboxed)) {
+            return new AJSArray(unboxed) as unknown as SchemeValue;
+          }
+        }
+        const vec = new AVector(elems);
+        if (obj.evalElements === true) vec.evalElements = true;
+        return vec;
+      }
+      case "dict": {
+        const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+        const deduped = new Map<string, [DictKey, SchemeValue]>();
+        for (const entry of rawEntries) {
+          if (!Array.isArray(entry) || entry.length !== 2) continue;
+          const decodedKey = decodeBoxedWireValue(entry[0], slab, extensionsByName, runCtx, refs);
+          const key: DictKey =
+            decodedKey instanceof ASymbol || decodedKey instanceof AString || decodedKey instanceof ACharacter
+              ? decodedKey
+              : new ASymbol(String(entry[0]), undefined, true, true);
+          const val = decodeBoxedWireValue(entry[1], slab, extensionsByName, runCtx, refs);
+          deduped.set(foldKeyName(key), [key, val]);
+        }
+        return new ADict([...deduped.values()]);
+      }
+      case "error": {
+        const message = typeof obj.message === "string" ? obj.message : String(obj.message ?? "");
+        const rawIrritants =
+          obj.irritants === undefined
+            ? nil
+            : decodeBoxedWireValue(obj.irritants, slab, extensionsByName, runCtx, refs);
+        const irritants = flattenErrorIrritants(rawIrritants);
+        return new R7RSError(message, ...irritants) as unknown as SchemeValue;
+      }
+      case "opaque": {
+        if (obj.kind === "kernel-keyword" && typeof obj.label === "string") {
+          return new AKernelKeyword(obj.label);
+        }
+        return AOpaqueHandle.for(runCtx, { kind: obj.kind, label: obj.label });
+      }
+      default:
+        break;
+    }
+  }
+
+  return jsToScheme(runCtx, decodeValueFromWasm(raw, slab, extensionsByName, true)) as SchemeValue;
+}
+
 function parseErrorCodeAndMessage(err: unknown): { code: string; message: string } {
   if (typeof err === "object" && err !== null) {
     const code = "code" in err && typeof err.code === "string" ? err.code : "E-HOST-ERROR";
@@ -1390,6 +1620,11 @@ export class RustExecSession {
   /** Execute Scheme source and return boxed values with registered `ValueExtension` facades materialized. */
   async execState(code: string, opts?: ExecOptions): Promise<unknown[]> {
     const rawValues = await this.runTrampoline(code, opts);
+    if (opts?.boxedResults) {
+      return rawValues.map((v) =>
+        decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx),
+      );
+    }
     return rawValues.map((v) => decodeValueFromWasm(v, this.slab, this.extensionsByName, true));
   }
 

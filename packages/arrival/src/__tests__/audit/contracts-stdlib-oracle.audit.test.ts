@@ -106,9 +106,17 @@ describe("Audit 2.3: R7RS stdlib async comparator, memq, guard, provenance", () 
   });
 
   it("negative: memq contract should declare fixed 2-arg input instead of variadic inputRest: z.pair", async () => {
-    const { runCtx } = await execState(`(begin)`);
-    const c = contractOf(runCtx.vocabulary!.get("memq") as never) as { in?: unknown } | undefined;
-    expect(defOf(c?.in)?.rest ?? undefined).toBeUndefined();
+    // Inspects TS-side runCtx.vocabulary directly.
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const { runCtx } = await execState(`(begin)`);
+      const c = contractOf(runCtx.vocabulary!.get("memq") as never) as { in?: unknown } | undefined;
+      expect(defOf(c?.in)?.rest ?? undefined).toBeUndefined();
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 
   it("positive: guard catches raised value when no outer exception handler interferes", async () => {

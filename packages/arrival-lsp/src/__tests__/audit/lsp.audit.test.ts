@@ -36,15 +36,23 @@ describe("Audit 7: arrival-lsp drift, kwargs completions, mangling & signature h
   });
 
   it("negative: every builtin completion offered by LSP must actually be bound in runtime BASE_ROSTER", async () => {
-    const ls = createSchemeLanguageService();
-    const { runCtx } = await execState("(begin)", { capabilities: BASE_ROSTER });
-    const bound = new Set(runCtx.vocabulary ? Array.from(runCtx.vocabulary.entries(), ([k]) => k) : undefined);
-    const offered = ls
-      .getCompletionsAtPosition("(", 1)
-      .filter((e) => e.kind === "method")
-      .map((e) => e.name);
-    const phantoms = offered.filter((name) => !bound.has(name) && !/^c[ad]+r$/.test(name));
-    expect(phantoms).toEqual([]);
+    // Inspects TS-side runCtx.vocabulary directly.
+    const prev = process.env.ARRIVAL_ENGINE;
+    process.env.ARRIVAL_ENGINE = "ts";
+    try {
+      const ls = createSchemeLanguageService();
+      const { runCtx } = await execState("(begin)", { capabilities: BASE_ROSTER });
+      const bound = new Set(runCtx.vocabulary ? Array.from(runCtx.vocabulary.entries(), ([k]) => k) : undefined);
+      const offered = ls
+        .getCompletionsAtPosition("(", 1)
+        .filter((e) => e.kind === "method")
+        .map((e) => e.name);
+      const phantoms = offered.filter((name) => !bound.has(name) && !/^c[ad]+r$/.test(name));
+      expect(phantoms).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
+      else process.env.ARRIVAL_ENGINE = prev;
+    }
   });
 
   it("negative: compound (not (string? v)) narrowing should narrow the else branch", () => {

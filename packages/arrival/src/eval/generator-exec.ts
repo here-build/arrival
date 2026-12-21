@@ -578,17 +578,14 @@ async function acquireRustSession(
   return { session, baseScope, runCtx, runCtxOwned };
 }
 
-/** Whether `execState()` may opt into the Rust/Wasm path.
+/** Whether `execState()` may run on the Rust/Wasm engine.
  *
- *  `execState()` returns boxed `SchemeValue` instances (`APair`, `AExact(num, denom)`,
- *  `ASymbol`, `ALambda`, `ANativeProcedure`, `ARosettaProcedure`, `DoorProcedure`),
- *  `runCtx.vocabulary`, and sealed `scope.env` frames; the current Wasm wire JSON
- *  format is lossy for those exact classes, so `execState()` defaults to TS unless
- *  the caller opts in via `ARRIVAL_ENGINE=rust-state` (or reuses a Rust-attached scope). */
+ *  With lossless boxed wire encoding (`boxedResults: true`), `execState()` defaults
+ *  to Rust for all compatible calls while preserving TS gates for callers that require
+ *  TS `Vocabulary` on `runCtx`, `ANativeProcedure`, `export-callable`/`z.procedure`,
+ *  `staticValidation: "on"`, provenance/emission/playback, or pre-bound TS `scope`. */
 function canUseRustExecState(code: string | SchemeValue, options: ExecOptions): code is string {
-  const explicitRustState = typeof process !== "undefined" && process.env?.ARRIVAL_ENGINE === "rust-state";
-  const alreadyAttached = options.scope !== undefined && rustSessionByScope.has(options.scope);
-  return (explicitRustState || alreadyAttached) && canUseRustEngine(code, options);
+  return canUseRustEngine(code, options);
 }
 
 export async function execState(code: string | SchemeValue, options: ExecOptions = {}): Promise<ExecState> {
@@ -602,6 +599,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
       const rawValues = await session.execState(code, {
         ...(options.strict === undefined ? {} : { strict: options.strict }),
         perFormResults: true,
+        boxedResults: true,
       });
       succeeded = true;
       return {
@@ -875,6 +873,7 @@ function isScopeRustCompatible(scope: LexicalScope | undefined): boolean {
 
 function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
   if (runCtx === undefined) return true;
+  if (runCtx.bound.armed) return false;
   if (rustSessionByRunCtx.has(runCtx)) return true;
   if (vocabularyOf(runCtx) !== undefined) return false;
   if (
