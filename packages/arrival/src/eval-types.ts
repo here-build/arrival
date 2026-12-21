@@ -1,0 +1,47 @@
+/**
+ * Leaf type definitions shared by `errors.ts`, `run/RunContext.ts`, `provenance/trace.ts`,
+ * and the evaluator — keeps those modules free of any compile-time edge to `eval/evaluator.ts`.
+ */
+import type { SourceLocation } from "./errors.js";
+import type { Invocation } from "./eval/dynamic-call-site.js";
+import type { ASymbol } from "./values/primitives/ASymbol.js";
+import type { AListAlike, SchemeValue } from "./values/types.js";
+
+export interface StackFrame {
+  code: SchemeValue;
+  env_name?: string;
+  procedure?: string;
+  location?: SourceLocation;
+}
+
+/**
+ * Tap callback surface for tracing evaluation. Fires `enter` before evaluating
+ * a parsed Pair (one carrying a __location__ marker), and `exit` when that
+ * Pair's evaluation completes — sync or async, value or error.
+ */
+export interface EvalTap {
+  /**
+   * `tailPosition` is the evaluator's ground-truth: this Pair is in tail
+   * position (R7RS §3.5). Read this flag — don't infer TCO from flattened
+   * parent structure. Optional for taps that don't care.
+   */
+  enter(node: AListAlike, parent: Invocation | null, tailPosition?: boolean): Invocation;
+  /**
+   * Returning a value-shaped result substitutes the outgoing value. Provenance
+   * is computed at exit time (depends on children's provenance +
+   * symbolContributions, neither of which exists at enter). Without substitution
+   * the evaluator continues with the un-stamped result and lineage breaks at
+   * the next env binding. Tap-as-transformer lets a primitive-shaped binding
+   * inherit its producer's provenance.
+   */
+  exit(
+    invocation: Invocation,
+    result: { value: SchemeValue } | { error: unknown },
+  ): { value: SchemeValue } | { error: unknown } | void;
+  /**
+   * Fired when a SchemeSymbol is resolved, attributed to the currently-entered
+   * Pair invocation (or null at top level). Symbol eval is the one path that
+   * doesn't fire enter/exit — without this the resolved value never reaches the tap.
+   */
+  onSymbolResolved?(invocation: Invocation | null, symbol: ASymbol, value: SchemeValue): void;
+}

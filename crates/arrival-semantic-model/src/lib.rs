@@ -204,7 +204,19 @@ impl SchemeSemanticModel {
         for idx in 0..self.program.forms.len() {
             let _ = self.form_refs(idx);
         }
-        static_plane::validate_program(&self.program.forms, &self.manifest)
+        let mut diagnostics = static_plane::validate_program(&self.program.forms, &self.manifest);
+        for d in &mut diagnostics {
+            if d.code == DiagnosticCode::ProhibitedDynamics {
+                for site in &mut d.sites {
+                    if site.symbol == "prohibited-dynamics"
+                        && let Some(sym) = extract_head_symbol(&self.source, site.span)
+                    {
+                        site.symbol = sym;
+                    }
+                }
+            }
+        }
+        diagnostics
     }
 
     /// Whole-program prospective wireframe graph with pure-selector mux collapse.
@@ -267,6 +279,29 @@ impl SchemeSemanticModel {
             &self.type_facts,
         );
         mercury_views::compute_imports(&self.program.forms, &shake, &census)
+    }
+}
+
+fn extract_head_symbol(source: &str, span: [u32; 2]) -> Option<String> {
+    let target = span[0] as usize;
+    let mut utf16_pos = 0usize;
+    let mut byte_start = None;
+    for (idx, ch) in source.char_indices() {
+        if utf16_pos == target {
+            byte_start = Some(idx);
+            break;
+        }
+        utf16_pos += ch.len_utf16();
+    }
+    let slice = source.get(byte_start?..)?;
+    let trimmed = slice.trim_start_matches(|c: char| c == '(' || c == '[' || c.is_whitespace());
+    let end = trimmed
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"'))
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        None
+    } else {
+        Some(trimmed[..end].to_string())
     }
 }
 

@@ -584,6 +584,16 @@ impl Classifier {
         for clause in clauses.iter().rev() {
             let cspan = clause.span().unwrap_or(span);
             let Node::List(cl) = clause else {
+                let expr = self.classify_node(clause);
+                let nil_lit = self.alloc(cspan, CoreFormKind::Lit { value: Literal::Nil });
+                acc = Some(self.alloc(
+                    cspan,
+                    CoreFormKind::If {
+                        cond: Box::new(expr),
+                        then_branch: Box::new(nil_lit),
+                        else_branch: acc.map(Box::new),
+                    },
+                ));
                 continue;
             };
             if cl.list.is_empty() {

@@ -35,11 +35,11 @@ import {
   RunDisposedError,
   type SourceLocation,
   SpecialFormShapeError,
+  SyntaxRulesError,
   UnboundVariableError,
   Unterminated,
   WorldFlipError,
 } from "../errors.js";
-import { SyntaxRulesError } from "../eval/syntax-rules/error.js";
 import { RunContext } from "../run/RunContext.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";

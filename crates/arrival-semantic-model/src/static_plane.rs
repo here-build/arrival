@@ -575,7 +575,9 @@ pub fn validate_program(
 ) -> Vec<ValidationDiagnostic> {
     let mut top_level_defs = BTreeSet::new();
     let mut opaque_macros = BTreeSet::new();
+    let mut keyword_aliases = BTreeMap::new();
     collect_top_level_defines(forms, &mut top_level_defs, &mut opaque_macros);
+    collect_keyword_aliases(forms, &mut keyword_aliases);
 
     let mut unbound_sites: BTreeMap<String, Vec<SiteRef>> = BTreeMap::new();
     let mut door_sites: BTreeMap<String, (DoorMeta, Vec<SiteRef>)> = BTreeMap::new();
@@ -587,6 +589,7 @@ pub fn validate_program(
             form,
             &top_level_defs,
             &opaque_macros,
+            &keyword_aliases,
             manifest,
             &mut unbound_sites,
             &mut door_sites,
@@ -697,7 +700,9 @@ fn collect_top_level_defines(
 ) {
     for form in forms {
         match &form.kind {
-            CoreFormKind::Define { name, .. } | CoreFormKind::DefineFn { name, .. } => {
+            CoreFormKind::Define { name, .. } | CoreFormKind::DefineFn { name, .. }
+                if !out.contains("define") =>
+            {
                 out.insert(name.clone());
             }
             CoreFormKind::Begin { body } => collect_top_level_defines(body, out, macros),
@@ -763,11 +768,132 @@ fn extract_let_syntax_names(node: &CoreForm, out: &mut BTreeSet<String>) {
     }
 }
 
+fn is_special_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "lambda"
+            | "define-syntax"
+            | "define-syntax-rule"
+            | "define-macro"
+            | "let-syntax"
+            | "letrec-syntax"
+            | "try"
+            | "case"
+            | "do"
+            | "and-let*"
+            | "cut"
+            | "cute"
+    )
+}
+
+fn collect_keyword_aliases(forms: &[CoreForm], aliases: &mut BTreeMap<String, String>) {
+    let mut pending: Vec<(&str, &str)> = Vec::new();
+    for form in forms {
+        match &form.kind {
+            CoreFormKind::Define { name, value } => {
+                if let CoreFormKind::Ref { name: rhs } = &value.kind {
+                    pending.push((name.as_str(), rhs.as_str()));
+                }
+            }
+            CoreFormKind::Begin { body } => collect_keyword_aliases(body, aliases),
+            _ => {}
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(name, rhs) in &pending {
+            if aliases.contains_key(name) {
+                continue;
+            }
+            if is_special_keyword(rhs) {
+                aliases.insert(name.to_string(), rhs.to_string());
+                changed = true;
+            } else if let Some(target) = aliases.get(rhs).cloned() {
+                aliases.insert(name.to_string(), target);
+                changed = true;
+            }
+        }
+    }
+}
+
+fn without_shadowed(
+    aliases: &BTreeMap<String, String>,
+    name: &str,
+) -> Option<BTreeMap<String, String>> {
+    if aliases.contains_key(name) {
+        let mut next = aliases.clone();
+        next.remove(name);
+        Some(next)
+    } else {
+        None
+    }
+}
+
+fn extract_lambda_params<'a>(node: &'a CoreForm, out: &mut Vec<&'a str>) {
+    match &node.kind {
+        CoreFormKind::Ref { name } => out.push(name.as_str()),
+        CoreFormKind::Vector { items } => {
+            for item in items {
+                if let CoreFormKind::Ref { name } = &item.kind {
+                    if name != "." {
+                        out.push(name.as_str());
+                    }
+                }
+            }
+        }
+        CoreFormKind::App { callee, args } => {
+            if let CoreFormKind::Ref { name } = &callee.kind {
+                if name != "." {
+                    out.push(name.as_str());
+                }
+            }
+            for arg in args {
+                if let CoreFormKind::Ref { name } = &arg.kind {
+                    if name != "." {
+                        out.push(name.as_str());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_do_specs<'a>(
+    node: &'a CoreForm,
+) -> Vec<(&'a str, Option<&'a CoreForm>, Option<&'a CoreForm>)> {
+    let mut out = Vec::new();
+    let push_spec = |spec: &'a CoreForm, dst: &mut Vec<(&'a str, Option<&'a CoreForm>, Option<&'a CoreForm>)>| {
+        if let CoreFormKind::App { callee, args } = &spec.kind
+            && let CoreFormKind::Ref { name } = &callee.kind
+        {
+            dst.push((name.as_str(), args.first(), args.get(1)));
+        }
+    };
+    if let CoreFormKind::App { callee, args } = &node.kind {
+        match &callee.kind {
+            CoreFormKind::App { .. } => {
+                push_spec(callee, &mut out);
+                for arg in args {
+                    push_spec(arg, &mut out);
+                }
+            }
+            CoreFormKind::Ref { name } => {
+                out.push((name.as_str(), args.first(), args.get(1)));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_references(
     form: &CoreForm,
     scope: &BTreeSet<String>,
     opaque_macros: &BTreeSet<String>,
+    aliases: &BTreeMap<String, String>,
     manifest: &CapabilityManifest,
     unbound: &mut BTreeMap<String, Vec<SiteRef>>,
     doors: &mut BTreeMap<String, (DoorMeta, Vec<SiteRef>)>,
@@ -812,12 +938,44 @@ fn walk_references(
             }
         }
         CoreFormKind::Define { name, value } => {
+            if scope.contains("define") {
+                walk_references(
+                    &CoreForm {
+                        id: form.id,
+                        span: form.span,
+                        kind: CoreFormKind::Ref { name: name.clone() },
+                    },
+                    scope,
+                    opaque_macros,
+                    aliases,
+                    manifest,
+                    unbound,
+                    doors,
+                    missing_config,
+                    prohibited,
+                );
+                walk_references(
+                    value,
+                    scope,
+                    opaque_macros,
+                    aliases,
+                    manifest,
+                    unbound,
+                    doors,
+                    missing_config,
+                    prohibited,
+                );
+                return;
+            }
             let mut inner = scope.clone();
             inner.insert(name.clone());
+            let next_aliases = without_shadowed(aliases, name);
+            let active_aliases = next_aliases.as_ref().unwrap_or(aliases);
             walk_references(
                 value,
                 &inner,
                 opaque_macros,
+                active_aliases,
                 manifest,
                 unbound,
                 doors,
@@ -828,16 +986,29 @@ fn walk_references(
         CoreFormKind::DefineFn { name, params, body } => {
             let mut inner = scope.clone();
             let mut inner_macros = opaque_macros.clone();
+            let mut owned_aliases: Option<BTreeMap<String, String>> = None;
             inner.insert(name.clone());
+            if aliases.contains_key(name.as_str()) {
+                owned_aliases
+                    .get_or_insert_with(|| aliases.clone())
+                    .remove(name.as_str());
+            }
             for p in params.iter_names() {
                 inner.insert(p.to_string());
+                if aliases.contains_key(p) {
+                    owned_aliases
+                        .get_or_insert_with(|| aliases.clone())
+                        .remove(p);
+                }
             }
             collect_top_level_defines(body, &mut inner, &mut inner_macros);
+            let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
                     &inner_macros,
+                    active_aliases,
                     manifest,
                     unbound,
                     doors,
@@ -849,15 +1020,23 @@ fn walk_references(
         CoreFormKind::Lambda { params, body } => {
             let mut inner = scope.clone();
             let mut inner_macros = opaque_macros.clone();
+            let mut owned_aliases: Option<BTreeMap<String, String>> = None;
             for p in params.iter_names() {
                 inner.insert(p.to_string());
+                if aliases.contains_key(p) {
+                    owned_aliases
+                        .get_or_insert_with(|| aliases.clone())
+                        .remove(p);
+                }
             }
             collect_top_level_defines(body, &mut inner, &mut inner_macros);
+            let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
                     &inner_macros,
+                    active_aliases,
                     manifest,
                     unbound,
                     doors,
@@ -873,6 +1052,7 @@ fn walk_references(
         } => {
             let mut inner = scope.clone();
             let mut inner_macros = opaque_macros.clone();
+            let mut owned_aliases: Option<BTreeMap<String, String>> = None;
             match let_kind {
                 LetKind::Let => {
                     for b in bindings {
@@ -880,6 +1060,7 @@ fn walk_references(
                             &b.value,
                             scope,
                             opaque_macros,
+                            aliases,
                             manifest,
                             unbound,
                             doors,
@@ -889,14 +1070,21 @@ fn walk_references(
                     }
                     for b in bindings {
                         inner.insert(b.name.clone());
+                        if aliases.contains_key(b.name.as_str()) {
+                            owned_aliases
+                                .get_or_insert_with(|| aliases.clone())
+                                .remove(b.name.as_str());
+                        }
                     }
                 }
                 LetKind::LetStar => {
                     for b in bindings {
+                        let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
                         walk_references(
                             &b.value,
                             &inner,
                             opaque_macros,
+                            active_aliases,
                             manifest,
                             unbound,
                             doors,
@@ -904,17 +1092,29 @@ fn walk_references(
                             prohibited,
                         );
                         inner.insert(b.name.clone());
+                        if aliases.contains_key(b.name.as_str()) {
+                            owned_aliases
+                                .get_or_insert_with(|| aliases.clone())
+                                .remove(b.name.as_str());
+                        }
                     }
                 }
                 LetKind::LetRec | LetKind::LetRecStar => {
                     for b in bindings {
                         inner.insert(b.name.clone());
+                        if aliases.contains_key(b.name.as_str()) {
+                            owned_aliases
+                                .get_or_insert_with(|| aliases.clone())
+                                .remove(b.name.as_str());
+                        }
                     }
+                    let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
                     for b in bindings {
                         walk_references(
                             &b.value,
                             &inner,
                             opaque_macros,
+                            active_aliases,
                             manifest,
                             unbound,
                             doors,
@@ -925,11 +1125,13 @@ fn walk_references(
                 }
             }
             collect_top_level_defines(body, &mut inner, &mut inner_macros);
+            let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
                     &inner_macros,
+                    active_aliases,
                     manifest,
                     unbound,
                     doors,
@@ -948,6 +1150,7 @@ fn walk_references(
                     &b.value,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -957,16 +1160,29 @@ fn walk_references(
             }
             let mut inner = scope.clone();
             let mut inner_macros = opaque_macros.clone();
+            let mut owned_aliases: Option<BTreeMap<String, String>> = None;
             inner.insert(name.clone());
+            if aliases.contains_key(name.as_str()) {
+                owned_aliases
+                    .get_or_insert_with(|| aliases.clone())
+                    .remove(name.as_str());
+            }
             for b in bindings {
                 inner.insert(b.name.clone());
+                if aliases.contains_key(b.name.as_str()) {
+                    owned_aliases
+                        .get_or_insert_with(|| aliases.clone())
+                        .remove(b.name.as_str());
+                }
             }
             collect_top_level_defines(body, &mut inner, &mut inner_macros);
+            let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
             for expr in body {
                 walk_references(
                     expr,
                     &inner,
                     &inner_macros,
+                    active_aliases,
                     manifest,
                     unbound,
                     doors,
@@ -984,6 +1200,7 @@ fn walk_references(
                 cond,
                 scope,
                 opaque_macros,
+                aliases,
                 manifest,
                 unbound,
                 doors,
@@ -994,6 +1211,7 @@ fn walk_references(
                 then_branch,
                 scope,
                 opaque_macros,
+                aliases,
                 manifest,
                 unbound,
                 doors,
@@ -1005,6 +1223,7 @@ fn walk_references(
                     el,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -1019,6 +1238,7 @@ fn walk_references(
                     arg,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -1036,6 +1256,7 @@ fn walk_references(
                     expr,
                     &inner,
                     &inner_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -1046,12 +1267,210 @@ fn walk_references(
         }
         CoreFormKind::App { callee, args } => {
             if let CoreFormKind::Ref { name: head } = &callee.kind {
-                match head.as_str() {
+                let aliased = aliases.get(head.as_str()).map(String::as_str);
+                let effective = aliased.unwrap_or(head.as_str());
+                let unshadowed = aliased.is_some() || !scope.contains(head.as_str());
+                match effective {
+                    "lambda" if aliased.is_some() && !args.is_empty() => {
+                        let mut inner = scope.clone();
+                        let mut inner_macros = opaque_macros.clone();
+                        let mut owned_aliases: Option<BTreeMap<String, String>> = None;
+                        let mut params = Vec::new();
+                        extract_lambda_params(&args[0], &mut params);
+                        for p in params {
+                            inner.insert(p.to_string());
+                            if aliases.contains_key(p) {
+                                owned_aliases
+                                    .get_or_insert_with(|| aliases.clone())
+                                    .remove(p);
+                            }
+                        }
+                        let body = &args[1..];
+                        collect_top_level_defines(body, &mut inner, &mut inner_macros);
+                        let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
+                        for expr in body {
+                            walk_references(
+                                expr,
+                                &inner,
+                                &inner_macros,
+                                active_aliases,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        return;
+                    }
+                    "do" if unshadowed && args.len() >= 2 => {
+                        let specs = extract_do_specs(&args[0]);
+                        for &(_, init, _) in &specs {
+                            if let Some(init_form) = init {
+                                walk_references(
+                                    init_form,
+                                    scope,
+                                    opaque_macros,
+                                    aliases,
+                                    manifest,
+                                    unbound,
+                                    doors,
+                                    missing_config,
+                                    prohibited,
+                                );
+                            }
+                        }
+                        let mut inner = scope.clone();
+                        let mut inner_macros = opaque_macros.clone();
+                        let mut owned_aliases: Option<BTreeMap<String, String>> = None;
+                        for &(var, _, _) in &specs {
+                            inner.insert(var.to_string());
+                            if aliases.contains_key(var) {
+                                owned_aliases
+                                    .get_or_insert_with(|| aliases.clone())
+                                    .remove(var);
+                            }
+                        }
+                        let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
+                        for &(_, _, step) in &specs {
+                            if let Some(step_form) = step {
+                                walk_references(
+                                    step_form,
+                                    &inner,
+                                    &inner_macros,
+                                    active_aliases,
+                                    manifest,
+                                    unbound,
+                                    doors,
+                                    missing_config,
+                                    prohibited,
+                                );
+                            }
+                        }
+                        if let CoreFormKind::App {
+                            callee: test_callee,
+                            args: test_args,
+                        } = &args[1].kind
+                        {
+                            walk_references(
+                                test_callee,
+                                &inner,
+                                &inner_macros,
+                                active_aliases,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                            for t_arg in test_args {
+                                walk_references(
+                                    t_arg,
+                                    &inner,
+                                    &inner_macros,
+                                    active_aliases,
+                                    manifest,
+                                    unbound,
+                                    doors,
+                                    missing_config,
+                                    prohibited,
+                                );
+                            }
+                        }
+                        let body = &args[2..];
+                        collect_top_level_defines(body, &mut inner, &mut inner_macros);
+                        for expr in body {
+                            walk_references(
+                                expr,
+                                &inner,
+                                &inner_macros,
+                                active_aliases,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        return;
+                    }
+                    "case" if unshadowed && !args.is_empty() => {
+                        walk_references(
+                            &args[0],
+                            scope,
+                            opaque_macros,
+                            aliases,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        for clause in args.iter().skip(1) {
+                            if let CoreFormKind::App {
+                                callee: _,
+                                args: c_body,
+                            } = &clause.kind
+                            {
+                                if matches!(
+                                    c_body.first().map(|f| &f.kind),
+                                    Some(CoreFormKind::Ref { name }) if name == "=>"
+                                ) {
+                                    for recv in c_body.iter().skip(1) {
+                                        walk_references(
+                                            recv,
+                                            scope,
+                                            opaque_macros,
+                                            aliases,
+                                            manifest,
+                                            unbound,
+                                            doors,
+                                            missing_config,
+                                            prohibited,
+                                        );
+                                    }
+                                } else {
+                                    let mut inner = scope.clone();
+                                    let mut inner_macros = opaque_macros.clone();
+                                    collect_top_level_defines(c_body, &mut inner, &mut inner_macros);
+                                    for expr in c_body {
+                                        walk_references(
+                                            expr,
+                                            &inner,
+                                            &inner_macros,
+                                            aliases,
+                                            manifest,
+                                            unbound,
+                                            doors,
+                                            missing_config,
+                                            prohibited,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    "and-let*" | "cut" | "cute" if unshadowed => {
+                        walk_references(
+                            callee,
+                            scope,
+                            opaque_macros,
+                            aliases,
+                            manifest,
+                            unbound,
+                            doors,
+                            missing_config,
+                            prohibited,
+                        );
+                        return;
+                    }
                     "define/overridable" if !scope.contains("define/overridable") => {
                         walk_references(
                             callee,
                             scope,
                             opaque_macros,
+                            aliases,
                             manifest,
                             unbound,
                             doors,
@@ -1064,6 +1483,7 @@ fn walk_references(
                                 arg,
                                 scope,
                                 opaque_macros,
+                                aliases,
                                 manifest,
                                 unbound,
                                 doors,
@@ -1073,13 +1493,12 @@ fn walk_references(
                         }
                         return;
                     }
-                    "define-syntax" | "define-syntax-rule" | "define-macro"
-                        if !scope.contains(head.as_str()) =>
-                    {
+                    "define-syntax" | "define-syntax-rule" | "define-macro" if unshadowed => {
                         walk_references(
                             callee,
                             scope,
                             opaque_macros,
+                            aliases,
                             manifest,
                             unbound,
                             doors,
@@ -1089,11 +1508,12 @@ fn walk_references(
                         // Firewall macro rule bodies so pattern variables don't false-positive.
                         return;
                     }
-                    "let-syntax" | "letrec-syntax" if !scope.contains(head.as_str()) => {
+                    "let-syntax" | "letrec-syntax" if unshadowed => {
                         walk_references(
                             callee,
                             scope,
                             opaque_macros,
+                            aliases,
                             manifest,
                             unbound,
                             doors,
@@ -1117,6 +1537,7 @@ fn walk_references(
                                 expr,
                                 &inner_scope,
                                 &inner_macros,
+                                aliases,
                                 manifest,
                                 unbound,
                                 doors,
@@ -1126,11 +1547,12 @@ fn walk_references(
                         }
                         return;
                     }
-                    "try" if !scope.contains("try") => {
+                    "try" if unshadowed => {
                         walk_references(
                             callee,
                             scope,
                             opaque_macros,
+                            aliases,
                             manifest,
                             unbound,
                             doors,
@@ -1142,6 +1564,7 @@ fn walk_references(
                                 body_form,
                                 scope,
                                 opaque_macros,
+                                aliases,
                                 manifest,
                                 unbound,
                                 doors,
@@ -1160,6 +1583,7 @@ fn walk_references(
                                 if marker == "catch" {
                                     let mut inner = scope.clone();
                                     let mut inner_macros = opaque_macros.clone();
+                                    let mut owned_aliases: Option<BTreeMap<String, String>> = None;
                                     if let Some(var_spec) = c_args.first() {
                                         let var_name = match &var_spec.kind {
                                             CoreFormKind::Ref { name } => Some(name.as_str()),
@@ -1179,6 +1603,11 @@ fn walk_references(
                                         };
                                         if let Some(v) = var_name {
                                             inner.insert(v.to_string());
+                                            if aliases.contains_key(v) {
+                                                owned_aliases
+                                                    .get_or_insert_with(|| aliases.clone())
+                                                    .remove(v);
+                                            }
                                         }
                                     }
                                     let handlers = if c_args.len() > 1 {
@@ -1191,11 +1620,13 @@ fn walk_references(
                                         &mut inner,
                                         &mut inner_macros,
                                     );
+                                    let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
                                     for h in handlers {
                                         walk_references(
                                             h,
                                             &inner,
                                             &inner_macros,
+                                            active_aliases,
                                             manifest,
                                             unbound,
                                             doors,
@@ -1217,6 +1648,7 @@ fn walk_references(
                                             f,
                                             &inner,
                                             &inner_macros,
+                                            aliases,
                                             manifest,
                                             unbound,
                                             doors,
@@ -1231,6 +1663,7 @@ fn walk_references(
                                 clause,
                                 scope,
                                 opaque_macros,
+                                aliases,
                                 manifest,
                                 unbound,
                                 doors,
@@ -1245,6 +1678,7 @@ fn walk_references(
                             callee,
                             scope,
                             opaque_macros,
+                            aliases,
                             manifest,
                             unbound,
                             doors,
@@ -1260,6 +1694,7 @@ fn walk_references(
                 callee,
                 scope,
                 opaque_macros,
+                aliases,
                 manifest,
                 unbound,
                 doors,
@@ -1271,6 +1706,7 @@ fn walk_references(
                     arg,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -1285,6 +1721,7 @@ fn walk_references(
                     &e.key,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -1295,6 +1732,7 @@ fn walk_references(
                     &e.value,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,
@@ -1309,6 +1747,7 @@ fn walk_references(
                     item,
                     scope,
                     opaque_macros,
+                    aliases,
                     manifest,
                     unbound,
                     doors,

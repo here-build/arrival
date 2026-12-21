@@ -583,9 +583,20 @@ async function acquireRustSession(
  *  With lossless boxed wire encoding (`boxedResults: true`), `execState()` defaults
  *  to Rust for all compatible calls while preserving TS gates for callers that require
  *  TS `Vocabulary` on `runCtx`, `ANativeProcedure`, `export-callable`/`z.procedure`,
- *  `staticValidation: "on"`, provenance/emission/playback, or pre-bound TS `scope`. */
+ *  provenance/emission/playback, or pre-bound TS `scope`. */
 function canUseRustExecState(code: string | SchemeValue, options: ExecOptions): code is string {
   return canUseRustEngine(code, options);
+}
+
+function validateBeforeRustExec(code: string, options: ExecOptions, fnName: string): void {
+  if (options.staticValidation !== "on") return;
+  const wasm = getArrivalWasmSync();
+  if (wasm === null) return;
+  const normalizedCaps = normalizeCapabilitiesOption(options.capabilities, fnName);
+  const diagnostics = validateSourceViaWasm(wasm, code, normalizedCaps, options.config, options.scope);
+  if (diagnostics.some((d) => d.severity === "error")) {
+    throw new StaticValidationError(diagnostics);
+  }
 }
 
 export async function execState(code: string | SchemeValue, options: ExecOptions = {}): Promise<ExecState> {
@@ -593,6 +604,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
     normalizeCapabilitiesOption(options.capabilities, "execState");
   }
   if (canUseRustExecState(code, options)) {
+    validateBeforeRustExec(code, options, "execState");
     const { session, baseScope, runCtx, runCtxOwned } = await acquireRustSession(options);
     let succeeded = false;
     try {
@@ -922,7 +934,6 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): cod
     options.display === undefined &&
     options.silent === undefined &&
     options.eagerStamps === undefined &&
-    options.staticValidation !== "on" &&
     options.signal === undefined &&
     options.budgetMs === undefined &&
     (extendedMode
@@ -1030,6 +1041,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
     normalizeCapabilitiesOption(options.capabilities, "exec");
   }
   if (canUseRustEngine(code, options)) {
+    validateBeforeRustExec(code, options, "exec");
     if (options.scope !== undefined) {
       const { session, runCtx, runCtxOwned } = await acquireRustSession(options);
       let succeeded = false;

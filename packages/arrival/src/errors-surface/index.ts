@@ -58,6 +58,7 @@ export {
   SnapshotError,
   SpecialFormShapeError,
   SymbolKeyMismatchError,
+  SyntaxRulesError,
   TaglessProtocolError,
   TraceBudgetError,
   TypeTagError,
@@ -83,5 +84,4 @@ export {
 } from "../run/resource-paths.js";
 export { ExactOverflowError } from "../values/mint-numeric.js";
 export { StaticValidationError } from "../static-validation/validate-program.js";
-export { SyntaxRulesError } from "../eval/syntax-rules/error.js";
 export { KwargsRejectionError } from "../common/kwargs-rejection.js";

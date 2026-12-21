@@ -26,7 +26,7 @@ import { AString } from "../values/primitives/AString.js";
 import { AutoBindings } from "./lineage-auto-bindings.js";
 import { collapseProvenance } from "./provenance-collapse.js";
 import { chain, isSymbol, symSourceName } from "./surface.js";
-import type { EvalTap } from "../eval/evaluator.js";
+import type { EvalTap } from "../eval-types.js";
 import { APair } from "../values/primitives/APair.js";
 import type { ASymbol } from "../values/primitives/ASymbol.js";
 import { tf } from "../values/tagless-final.js";

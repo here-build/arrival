@@ -170,48 +170,11 @@ import { ADict, foldKeyName, isDictShaped, type DictKey } from "../values/primit
 // Quasiquote re-instantiates READER literals — evaluator reaches into the reader for re-mint.
 import { tf, TF_EXPAND } from "../values/tagless-final.js";
 
+import type { EvalTap, StackFrame } from "../eval-types.js";
+
 // ── Error Handling with Stack Traces ────────────────────────────────────────
 
-export interface StackFrame {
-  code: SchemeValue;
-  env_name?: string;
-  procedure?: string;
-  location?: SourceLocation;
-}
-
-// ── Types ───────────────────────────────────────────────────────────────────
-
-/**
- * Tap callback surface for tracing evaluation. Fires `enter` before evaluating
- * a parsed Pair (one carrying a __location__ marker), and `exit` when that
- * Pair's evaluation completes — sync or async, value or error.
- */
-export interface EvalTap {
-  /**
-   * `tailPosition` is the evaluator's ground-truth: this Pair is in tail
-   * position (R7RS §3.5). Read this flag — don't infer TCO from flattened
-   * parent structure. Optional for taps that don't care.
-   */
-  enter(node: AListAlike, parent: Invocation | null, tailPosition?: boolean): Invocation;
-  /**
-   * Returning a value-shaped result substitutes the outgoing value. Provenance
-   * is computed at exit time (depends on children's provenance +
-   * symbolContributions, neither of which exists at enter). Without substitution
-   * the evaluator continues with the un-stamped result and lineage breaks at
-   * the next env binding. Tap-as-transformer lets a primitive-shaped binding
-   * inherit its producer's provenance.
-   */
-  exit(
-    invocation: Invocation,
-    result: { value: SchemeValue } | { error: unknown },
-  ): { value: SchemeValue } | { error: unknown } | void;
-  /**
-   * Fired when a SchemeSymbol is resolved, attributed to the currently-entered
-   * Pair invocation (or null at top level). Symbol eval is the one path that
-   * doesn't fire enter/exit — without this the resolved value never reaches the tap.
-   */
-  onSymbolResolved?(invocation: Invocation | null, symbol: ASymbol, value: SchemeValue): void;
-}
+export type { EvalTap, StackFrame } from "../eval-types.js";
 
 /** Coordinates top-level single-assignment `define` visibility and shadow-splitting within one turn; cleared on `lambda`/named-`let` entry so inner scopes stay local. */
 export interface TurnDefineTracker {

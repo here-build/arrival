@@ -16,7 +16,7 @@
  * `loc?` argument from Parser to leaf mints, landing on the value's own `.location`.
  */
 
-import type { EvalTap } from "../eval/evaluator.js";
+import type { EvalTap } from "../eval-types.js";
 import type { AListAlike } from "../values/types.js";
 import type { RunCache } from "./run-cache.js";
 import type { DisplaySink, NoteSink } from "./note-sink.js";
