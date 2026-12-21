@@ -420,7 +420,7 @@ impl<'a> Reader<'a> {
                     let Some(next) = self.peek() else {
                         return Err(ArrivalError::syntax_with_code(
                             "E-UNTERMINATED",
-                            "unterminated dict '{'",
+                            "unterminated dict literal '{'",
                         )
                         .with_span(open_span));
                     };
