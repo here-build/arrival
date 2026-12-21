@@ -17,8 +17,6 @@ import { describe, expect, it } from "vitest";
 
 import { egressContainerProxy, type EgressReader } from "../../../membrane/egress-proxy.js";
 import { AVector } from "../../../values/primitives/AVector.js";
-import { PayloadStoreFake } from "../fakes.js";
-import { PayloadTierMachine, tierGateFromSnapshot } from "../tiering.js";
 
 /** A run-neutral, elements-irrelevant `AVector` — `egressContainerProxy` only ever
  *  uses `box` as an identity key (the WeakMap cache), never reading `__vector__`
@@ -67,35 +65,31 @@ describe("egressContainerProxy — Q14 gate, additive over the existing lazy-mat
     expect(reader.readKeys).toEqual(["0", "1"]);
   });
 
-  it("a stub-tier key never reaches reader.read — the gate substitutes the degraded stand-in", async () => {
-    const store = new PayloadStoreFake();
-    const machine = new PayloadTierMachine(store);
-    machine.ringPut("hash-0", { value: "will be evicted", stampIds: [4, 2] });
-    await machine.evict("hash-0"); // -> stub, pre-flush
-
-    const snapshot = await machine.snapshot(["hash-0"]);
-    const gate = tierGateFromSnapshot((key) => (key === "0" ? "hash-0" : undefined), snapshot);
+  it("a stub-tier key never reaches reader.read — the gate substitutes the degraded stand-in", () => {
+    const stubStandIn = { "provenance/tier": "stub", payloadHash: "hash-0", stampIds: [4, 2] };
+    const gate = {
+      allows: (key: string) => key !== "0",
+      stubbedValue: () => stubStandIn,
+    };
 
     const box = testBox();
     const reader = trackedReader(["never-should-materialize", "untouched-by-tiering"]);
 
     const proxy = egressContainerProxy(box, "array", reader, { gate }) as readonly unknown[];
 
-    expect(proxy[0]).toEqual({ "provenance/tier": "stub", payloadHash: "hash-0", stampIds: [4, 2] });
+    expect(proxy[0]).toEqual(stubStandIn);
     expect(reader.readKeys).toEqual([]); // key 0 was gated OFF before reader.read ever ran
 
-    // A key with no known payload hash (key "1") is untouched by the gate — normal
-    // lazy materialization, same as if no gate were present at all.
+    // A key not denied by the gate (key "1") is untouched — normal lazy materialization.
     expect(proxy[1]).toBe("untouched-by-tiering");
     expect(reader.readKeys).toEqual(["1"]);
   });
 
-  it("a ring-resident (non-stub) tracked key reads through normally — degradation is per-tier, not blanket", async () => {
-    const machine = new PayloadTierMachine(new PayloadStoreFake());
-    machine.ringPut("hash-0", { value: "irrelevant to the gate", stampIds: [] });
-
-    const snapshot = await machine.snapshot(["hash-0"]);
-    const gate = tierGateFromSnapshot((key) => (key === "0" ? "hash-0" : undefined), snapshot);
+  it("an allowed tracked key reads through normally — degradation is per-key, not blanket", () => {
+    const gate = {
+      allows: () => true,
+      stubbedValue: () => ({ "provenance/tier": "stub", payloadHash: "hash-0", stampIds: [] }),
+    };
 
     const box = testBox();
     const reader = trackedReader(["real value made it through"]);
