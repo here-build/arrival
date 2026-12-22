@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-serializer",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "S-expression serializer for Arrival - converts JavaScript objects to Scheme/Lisp representations",
   "keywords": [
     "arrival",
