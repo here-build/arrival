@@ -566,6 +566,21 @@ export function encodeSchemeIdent(name) {
 }
 
 /**
+ * Return the JSON Schema metadata for a named core capability, or `undefined` if unknown.
+ * @param {string} name
+ * @returns {any}
+ */
+export function getCapabilityMetadata(name) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.getCapabilityMetadata(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Check every leaf of `value_json` against recorded mints in `sigma_json` for `region_id`.
  * @param {string} sigma_json
  * @param {string} region_id
@@ -589,6 +604,18 @@ export function groundingVerdictFromSigma(sigma_json, region_id, value_json, pro
         throw e;
     }
     const ret = wasm.groundingVerdictFromSigma(ptr0, len0, ptr1, len1, value_json, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Return the names of all 34 `BASE_ROSTER` capabilities in C3 linearization order.
+ * @returns {any}
+ */
+export function listBaseCapabilityNames() {
+    const ret = wasm.listBaseCapabilityNames();
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }

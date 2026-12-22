@@ -6,12 +6,16 @@
 #![deny(unused_must_use)]
 
 mod helpers;
+pub mod metadata;
 pub mod polyglot;
 pub mod r7rs_data;
 pub mod r7rs_lists;
 pub mod r7rs_numeric;
 pub mod srfis;
 
+pub use metadata::{
+    get_capability_metadata, list_all_capability_names, list_base_capability_names,
+};
 pub use polyglot::{
     CLOJURE_MACRO_PRELUDE, OVERRIDABLE_MACRO_PRELUDE, RACKET_MACRO_PRELUDE,
     overridable_capability, overridable_capability_with_params, polyglot_clojure_capability,

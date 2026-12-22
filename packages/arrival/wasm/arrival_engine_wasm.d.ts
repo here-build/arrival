@@ -170,9 +170,19 @@ export function decodeSchemeIdent(ident: string): string;
 export function encodeSchemeIdent(name: string): string;
 
 /**
+ * Return the JSON Schema metadata for a named core capability, or `undefined` if unknown.
+ */
+export function getCapabilityMetadata(name: string): any;
+
+/**
  * Check every leaf of `value_json` against recorded mints in `sigma_json` for `region_id`.
  */
 export function groundingVerdictFromSigma(sigma_json: string, region_id: string, value_json: any, prov_ids: Uint32Array | number[]): any;
+
+/**
+ * Return the names of all 34 `BASE_ROSTER` capabilities in C3 linearization order.
+ */
+export function listBaseCapabilityNames(): any;
 
 /**
  * Parse Scheme source into lossless boxed wire datums with exact UTF-16 `[start, end]` spans.
@@ -210,7 +220,9 @@ export interface InitOutput {
     readonly collapseMdl: (a: any, b: number) => [number, number, number];
     readonly decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
     readonly encodeSchemeIdent: (a: number, b: number) => [number, number];
+    readonly getCapabilityMetadata: (a: number, b: number) => [number, number, number];
     readonly groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
+    readonly listBaseCapabilityNames: () => [number, number, number];
     readonly parseProgramBoxed: (a: number, b: number, c: number) => [number, number, number];
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];

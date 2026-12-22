@@ -8,8 +8,8 @@
 //! - [`WasmSemanticModel`]: incremental red-green `SchemeSemanticModel` wrapper with
 //!   static validation, S/Σ oracle prefix scan, wireframe construction, Mercury TS
 //!   compilation (`run` / `read`), and virtual TypeScript emission.
-//! - Standalone static exports: `baseRosterManifest`, `revolvePlan`,
-//!   `encodeSchemeIdent`, `decodeSchemeIdent`.
+//! - Standalone static exports: `baseRosterManifest`, `listBaseCapabilityNames`,
+//!   `getCapabilityMetadata`, `revolvePlan`, `encodeSchemeIdent`, `decodeSchemeIdent`.
 
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
@@ -42,7 +42,8 @@ use arrival_semantic_model::{
 };
 use arrival_stdlib::{
     OVERRIDABLE_MACRO_PRELUDE, assemble_base_vocabulary, base_macro_prelude, base_roster_manifest,
-    base_roster_nodes, overridable_capability_with_params, seed_env_frames,
+    base_roster_nodes, get_capability_metadata, list_base_capability_names,
+    overridable_capability_with_params, seed_env_frames,
 };
 use arrival_syntax::LineIndex;
 use serde::{Deserialize, Serialize};
@@ -3515,6 +3516,21 @@ pub fn wasm_parse_program_boxed(source: &str, strict: bool) -> Result<JsValue, J
 #[wasm_bindgen(js_name = "baseRosterManifest")]
 pub fn wasm_base_roster_manifest() -> Result<JsValue, JsValue> {
     to_js(&base_roster_manifest())
+}
+
+/// Return the names of all 34 `BASE_ROSTER` capabilities in C3 linearization order.
+#[wasm_bindgen(js_name = "listBaseCapabilityNames")]
+pub fn wasm_list_base_capability_names() -> Result<JsValue, JsValue> {
+    to_js(&list_base_capability_names())
+}
+
+/// Return the JSON Schema metadata for a named core capability, or `undefined` if unknown.
+#[wasm_bindgen(js_name = "getCapabilityMetadata")]
+pub fn wasm_get_capability_metadata(name: &str) -> Result<JsValue, JsValue> {
+    match get_capability_metadata(name) {
+        Some(value) => to_js(value),
+        None => Ok(JsValue::UNDEFINED),
+    }
 }
 
 /// Run the standalone Layer S/Σ oracle prefix scan with zero `WasmSemanticModel` allocation.
