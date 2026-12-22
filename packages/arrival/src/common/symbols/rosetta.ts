@@ -756,14 +756,12 @@ _installRosettaMembraneApply(async (proc, m, args, callCtx) => {
     const runCache = callCtx.runCtx.cache;
     const burstLog = callCtx.runCtx.effects;
     const runReads = callCtx.runCtx.reads;
-    const hostCallCtx: CallCtx =
-      crossingCoord === undefined ? callCtx : { ...callCtx, crossingCoordinate: crossingCoord };
     const fire = async (): Promise<unknown> => {
       try {
         return await applyMembraneClosure(callCtx.runCtx, () =>
           scope
-            ? withRegionScopeCall(scope, () => m.hostImpl.call(hostCallCtx, ...decodedArgs))
-            : m.hostImpl.call(hostCallCtx, ...decodedArgs),
+            ? withRegionScopeCall(scope, () => m.hostImpl.call(callCtx, ...decodedArgs))
+            : m.hostImpl.call(callCtx, ...decodedArgs),
         );
       } catch (error) {
         // A host impl that THROWS is a crossing that raised — recorded by the emission hook.

@@ -1249,10 +1249,6 @@ async function invokeRosettaThroughMembrane(
     }
 
     const callCtx = makeHostCallCtx(runCtx, configuration, resources, traceInv);
-    const hostCallCtx =
-      crossingCoord === undefined
-        ? callCtx
-        : { ...(callCtx as Record<string, unknown>), crossingCoordinate: crossingCoord };
     const runCache = runCtx.cache;
     const burstLog = runCtx.effects;
     const runReads = runCtx.reads;
@@ -1260,8 +1256,8 @@ async function invokeRosettaThroughMembrane(
       try {
         return await applyMembraneClosure(runCtx, () =>
           scope
-            ? withRegionScopeCall(scope, () => membrane.hostImpl.call(hostCallCtx as never, ...decodedArgs))
-            : membrane.hostImpl.call(hostCallCtx as never, ...decodedArgs),
+            ? withRegionScopeCall(scope, () => membrane.hostImpl.call(callCtx as never, ...decodedArgs))
+            : membrane.hostImpl.call(callCtx as never, ...decodedArgs),
         );
       } catch (error) {
         throw markCrossingRaise(error);

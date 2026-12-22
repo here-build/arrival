@@ -5,8 +5,7 @@
  * return this as the hygiene sentinel.
  *
  * Seal merges every layer's own bindings child-wins into one flat Map
- * (`env/vocabulary.ts` bake, `env/assemble-run.ts` run). `compileResolutionChain`
- * asserts no live resolver remains — the artifact cannot represent one.
+ * (`env/vocabulary.ts` bake, `env/assemble-run.ts` run).
  *
  * No write surface post-seal. REPL writes go on the session frame above the chain
  * (generator-exec defaultLexicalRoot). Glass `{ env }` keeps the live walk (no bake).
@@ -15,8 +14,7 @@
  * hashing for cross-deploy reuse (same shape currently shares a hash).
  */
 import { contentHash } from "../provenance/store/hash.js";
-import invariant from "tiny-invariant";
-import { type AmbientRuntime, type AmbientValue, ResolvingAmbient } from "../env/AmbientRuntime.js";
+import type { AmbientRuntime, AmbientValue } from "../env/AmbientRuntime.js";
 import type { RunContext } from "../run/RunContext.js";
 
 export class CompiledResolutionChain {
@@ -38,8 +36,8 @@ export class CompiledResolutionChain {
   }
 
   /** The composed base lookup — `undefined` on a miss. `ctx` is accepted for call-site
-   *  symmetry with the live resolver walk (`AmbientRuntime._lookupWithResolvers`) but
-   *  unused here: a flat map has no run-dependent middleware to thread it through. */
+   *  symmetry with the live walk (`AmbientRuntime.lookup`) but unused here: a flat map
+   *  has no run-dependent middleware to thread it through. */
   lookup(name: string | symbol, _ctx?: RunContext): AmbientValue | undefined {
     return this.flat.get(name);
   }
@@ -71,10 +69,9 @@ function hashFlatMap(flat: ReadonlyMap<string | symbol, AmbientValue>): string {
  * Compile a sealed env chain into its ambient artifact. Walks `base → … → root`
  * child-first, merging every layer's OWN bindings into ONE flat map (a closer layer's
  * entry overwrites — child-wins union, matching the live walk's own-bindings
- * precedence). Asserts, per layer, that no live resolver remains registered — the
- * artifact this module produces cannot represent one.
+ * precedence).
  */
-export function compileResolutionChain(base: AmbientRuntime): CompiledResolutionChain {
+function compileResolutionChain(base: AmbientRuntime): CompiledResolutionChain {
   const layers: AmbientRuntime[] = [];
   for (let layer: AmbientRuntime | null = base; layer !== null; layer = layer.__parent__) layers.push(layer);
 
@@ -82,14 +79,6 @@ export function compileResolutionChain(base: AmbientRuntime): CompiledResolution
   // Deepest layer first so a CLOSER layer's entry overwrites — child-wins union.
   for (let i = layers.length - 1; i >= 0; i--) {
     const layer = layers[i];
-    if (layer instanceof ResolvingAmbient) {
-      invariant(
-        layer.resolverSpecs().length === 0,
-        `compileResolutionChain: layer "${String(layer.__name__)}" still has ${layer.resolverSpecs().length} ` +
-          `live resolver(s) registered at seal time — the sealed chain has no resolver-interleaving ` +
-          `representation; the kernel bake-overlay must unregister before assembly resolves.`,
-      );
-    }
     const record = layer.__env__;
     for (const key of Object.keys(record)) merged.set(key, record[key]);
     for (const sym of Object.getOwnPropertySymbols(record)) merged.set(sym, record[sym]);

@@ -3,8 +3,7 @@
 //
 // `call_function` applies a Scheme function value (native builtin or
 // generator-lambda) with a fresh call frame. A generator-lambda applied here
-// via `fn.apply` returns `run(evalBegin(body))` itself (evaluator.ts —
-// `canBounce === false`), so the generator drives the body. HOFs
+// via `fn.apply` returns `run(evalBegin(body))` itself, so the generator drives the body. HOFs
 // (map/filter/fold) work through this path — env/r7rs/lists.ts is the live
 // consumer.
 //

@@ -53,12 +53,10 @@ describe("V0 pin — barrel surface", () => {
     expect(Object.keys(arrival)).not.toContain("rosettaTypesOf");
   });
 
-  it("LexicalScope.fresh exists (V1's one new public API, D6) and mints a SchemeEnv-contract root frame (V4)", () => {
+  it("LexicalScope.fresh exists (V1's one new public API, D6) and mints a ResolvingAmbient root frame (V4)", () => {
     expect(typeof arrival.LexicalScope.fresh).toBe("function");
     const scope = arrival.LexicalScope.fresh("pin-fresh");
-    // The V4 refinement: the fresh root frame carries the structural pack-write contract
-    // (registerResolver is the discriminating member — a plain lexical frame lacks it).
-    expect(typeof (scope.env as { registerResolver?: unknown }).registerResolver).toBe("function");
+    expect(scope.env).toBeInstanceOf(ResolvingAmbient);
   });
 
   it("the root barrel is EXACTLY the minimal runtime surface (export restructure pin — this enumeration IS the contract; update deliberately, on purpose, never by accident)", () => {

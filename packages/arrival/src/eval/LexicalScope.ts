@@ -107,8 +107,8 @@ export class LexicalScope<E extends AmbientRuntime = AmbientRuntime> {
    * While the env is still base-linked, this walks through to the base too;
    * the Resolver's `?? capabilities.lookup` is then never reached on a hit.
    */
-  lookup(name: string | symbol, ctx?: RunContext): AmbientValue | undefined {
-    return this.env._lookupWithResolvers(name, ctx);
+  lookup(name: string | symbol, _ctx?: RunContext): AmbientValue | undefined {
+    return this.env.lookup(name);
   }
 
   ownSymbolEntries(): [symbol, AmbientValue][] {

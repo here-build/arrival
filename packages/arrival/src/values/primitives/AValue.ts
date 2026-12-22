@@ -185,12 +185,10 @@ export abstract class AValue {
   /** The take-while remainder. */
   ["arrival/tagless-final/drop-while"]?(pred: ACallable, runCtx: RunContext): MaybePromise<SchemeValue>;
   /** Applicable — INVOKE this value as a procedure. Callability IS declaring this term.
-   *  `callCtx` threaded WHOLE (never via `this` — `this` is the callable value itself).
-   *  `canBounce` opts a lambda into TCO bounce protocol. */
+   *  `callCtx` threaded WHOLE (never via `this` — `this` is the callable value itself). */
   ["arrival/tagless-final/apply"]?(
     args: readonly SchemeValue[],
     callCtx: CallCtx,
-    canBounce?: boolean,
   ): SchemeBounceMarker | MaybePromise<SchemeValue>;
   /** Keyed member read — `:key` accessor and membrane `readMember` face. Absence IS
    *  the semantics: no term ⇒ no members (face answers nil). */

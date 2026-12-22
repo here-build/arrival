@@ -18,7 +18,6 @@ import { toJS } from "../../membrane/rosetta.js";
 import { AJSArray } from "../../membrane/AJSArray.js";
 import { AJSObject } from "../../membrane/AJSObject.js";
 import { EvalTrace } from "../../provenance/trace.js";
-import { eq, eqv } from "../../values/structural-equal.js";
 import { ABytevector } from "../../values/primitives/ABytevector.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import { AExact } from "../../values/primitives/AExact.js";
@@ -164,15 +163,14 @@ describe("Wave 0.3 — provenance non-interference law via .origin (Ruling 2b)",
     ["ABytevector", () => new ABytevector([1, 2])],
     ["AJSObject", () => new AJSObject({ a: 1 })],
     ["AJSArray", () => new AJSArray([1, 2])],
-  ] as readonly [string, () => AValue][])(
-    "%s preserves eq?/eqv? identity across withProvenance clones while keeping fresh allocations distinct",
+  ] as readonly [string, () => AValue & { readonly origin: unknown }][])(
+    "%s preserves .origin identity across withProvenance clones while keeping fresh allocations distinct",
     (_name, make) => {
       const a = make();
-      const cloned = a.withProvenance(new Set([42]));
+      const cloned = a.withProvenance(new Set([42])) as AValue & { readonly origin: unknown };
       const fresh = make();
-      expect(eq(a, cloned)).toBe(true);
-      expect(eqv(a, cloned)).toBe(true);
-      expect(eq(a, fresh)).toBe(false);
+      expect(a.origin).toBe(cloned.origin);
+      expect(a.origin).not.toBe(fresh.origin);
     },
   );
 });

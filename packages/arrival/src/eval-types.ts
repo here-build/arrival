@@ -5,8 +5,6 @@
  */
 import type { SourceLocation } from "./errors.js";
 import type { Invocation } from "./eval/dynamic-call-site.js";
-import type { ClosureCallWindow } from "./eval/provenance-hooks.js";
-import type { RunContext } from "./run/RunContext.js";
 import type { ASymbol } from "./values/primitives/ASymbol.js";
 import type { AListAlike, SchemeValue } from "./values/types.js";
 
@@ -47,31 +45,6 @@ export interface EvalTap {
    * doesn't fire enter/exit — without this the resolved value never reaches the tap.
    */
   onSymbolResolved?(invocation: Invocation | null, symbol: ASymbol, value: SchemeValue): void;
-}
-
-/** Coordinates top-level single-assignment `define` visibility and shadow-splitting within one turn. */
-export interface TurnDefineTracker {
-  readonly defined: Set<string | symbol>;
-  hasPriorForm: boolean;
-  currentResolver: unknown;
-  didBind: boolean;
-}
-
-export interface EvalContext {
-  resolver?: unknown;
-  tap?: EvalTap;
-  nodeFilter?: (node: AListAlike) => boolean;
-  currentInvocation?: Invocation;
-  signal?: AbortSignal;
-  tail?: boolean;
-  runCtx: RunContext;
-  closureCall?: ClosureCallWindow;
-  macroDepth?: number;
-  turnDefines?: TurnDefineTracker;
-  allowRedefine?: boolean;
-  exceptionHandlers?: readonly unknown[];
-  formSiteId?: string;
-  readonly branchSignal?: () => AbortSignal;
 }
 
 /** Expand-time lexical variable metadata carried across macro expansion boundaries. */

@@ -15,12 +15,8 @@
  *     invocation re-egressing the same box mints proxies bound to ITS scope instead
  *     of resurrecting wrappers pinned to a closed (or DETACHED) one. Elements
  *     materialize through `exit.element` — full recursive membrane crossing.
- *   • GATED (tier-state egress): identity = (gate, box). A gate is snapshot-scoped
- *     (`tierGateFromSnapshot` mints a fresh closure per snapshot). Never combined
- *     with a membrane exit today (tiering is bare-mode by design); if both are
- *     supplied, the membrane cache wins and the gate still governs materialization.
  *
- * BORROWED carriers (AJSArray/AJSObject) are a FOURTH egress class that never routes
+ * BORROWED carriers (AJSArray/AJSObject) are a THIRD egress class that never routes
  * here: they egress source identity (`return this.source`) — that IS their membrane
  * contract; a proxy or membrane walk would break it.
  *
@@ -52,30 +48,19 @@ import { InteropAccessError } from "../errors.js";
  *  scope) — serialization projection only. */
 const bareProxies = new WeakMap<AValue, object>();
 
-/** GATED-law tracker: gate is snapshot-scoped; its proxies are too. */
-const gatedProxies = new WeakMap<TierGate, WeakMap<AValue, object>>();
-
 /**
- * R9 RE-ADMISSION: every egress proxy this module mints — under ANY of the three
- * identity laws — registers here at mint time, proxy → original box. Makes the
- * membrane a genuine bifunctor at the container boundary:
- * `jsToScheme(toJS(box)) === box` (rosetta INBOUND_CLAIMS re-admits via this
- * map instead of re-borrowing as fresh AJSArray/AJSObject). One WeakMap, keyed by
- * the PROXY (not the box) — honest inverse of bare/membrane/gated slots above.
+ * R9 RE-ADMISSION: every egress proxy this module mints — under either identity law —
+ * registers here at mint time, proxy → original box. Makes the membrane a genuine
+ * bifunctor at the container boundary: `jsToScheme(toJS(box)) === box` (rosetta
+ * INBOUND_CLAIMS re-admits via this map instead of re-borrowing as fresh
+ * AJSArray/AJSObject). One WeakMap, keyed by the PROXY (not the box) — honest inverse
+ * of the bare/membrane slots above.
  */
 const PROXY_ORIGIN = new WeakMap<object, AValue>();
 
 /** Inverse of minting: undefined for anything that isn't one of THIS module's proxies. */
 export function originalBoxOf(proxy: object): AValue | undefined {
   return PROXY_ORIGIN.get(proxy);
-}
-
-/** Shallow read model a container hands to its proxy: keys() enumerates own string
- *  keys (index strings for array shape); read(key) returns the element (usually a
- *  box, or a raw FFI-passthrough value that never boxed). */
-export interface EgressReader {
-  keys(): readonly string[];
-  read(key: string): unknown;
 }
 
 /** Element exit. Membrane routes through exit.element (options + pinned scope +
@@ -86,31 +71,9 @@ function materializeElement(element: unknown, membrane?: MembraneExit): unknown 
   return element instanceof AValue ? element["arrival/toJS"]() : element;
 }
 
-/**
- * Payload-tiering tier-state gate seam. This module stays a LEAF (preamble) so this
- * interface is ABSTRACT — no PayloadTier/EvidenceTier import. Concrete implementation
- * (provenance/store/tiering.ts tierGateFromSnapshot) closes over its own tier state.
- *
- * Proxy traps are SYNCHRONOUS by spec — a gate can only consult an ALREADY-RESOLVED
- * view of tier state, never await.
- */
-export interface TierGate {
-  /** true: tier allows the real read through to reader.read(key) — the ONLY path when
-   *  a gate is omitted, or every backing payload is still ring-resident (unset ⇒ inert
-   *  pass-through). false: key's payload degraded (evicted to stub) — stubbedValue
-   *  substitutes; reader.read is never called. */
-  allows(key: string): boolean;
-  /** Degraded stand-in for a gated-off key. Never re-enters reader.read or
-   *  materializeElement — placed directly on the target. */
-  stubbedValue(key: string): unknown;
-}
-
 /** egressContainerProxy options — membrane pair (materializer + mode + scope-owned
  *  cache) travels as a unit and cannot drift apart at a call site. */
 interface EgressOpts {
-  /** Tier-state gate consulted BEFORE reader.read(key) on first materialization.
-   *  Omitting is inert pass-through. */
-  gate?: TierGate;
   /** Membrane exit — presence switches materialization from bare serialization to
    *  exit.element, and the cache to the exit's scope-owned (box, mode) slots. */
   membrane?: MembraneExit;
@@ -155,19 +118,9 @@ function boxSlot(cache: WeakMap<AValue, object>, box: AValue): ProxySlot {
   };
 }
 
-function gatedSlot(gate: TierGate, box: AValue): ProxySlot {
-  let byBox = gatedProxies.get(gate);
-  if (byBox === undefined) {
-    byBox = new WeakMap();
-    gatedProxies.set(gate, byBox);
-  }
-  return boxSlot(byBox, box);
-}
-
 /**
  * Build (or return the already-built) lazy egress proxy for `box`, under the identity
- * law its options select (preamble): membrane ⇒ (box, mode, scope); gated ⇒ (gate, box);
- * bare ⇒ (box) forever.
+ * law its options select (preamble): membrane ⇒ (box, mode, scope); bare ⇒ (box) forever.
  *
  * Identity is guaranteed HERE, at the single chokepoint every container's
  * `arrival/toJS(exit?)` calls — membrane.toJS needs no separate pre-check.
@@ -175,19 +128,14 @@ function gatedSlot(gate: TierGate, box: AValue): ProxySlot {
 export function egressContainerProxy(
   box: AValue,
   shape: "array" | "object",
-  reader: EgressReader,
+  reader: { keys(): readonly string[]; read(key: string): unknown },
   opts?: EgressOpts,
 ): object {
   const membrane = opts?.membrane;
-  const gate = opts?.gate;
   const slot =
-    // eslint-disable-next-line unicorn/no-negated-condition -- present membrane, then present gate; bare slot is the default
-    membrane !== undefined
-      ? membraneSlot(membrane.cache, box, membrane.modeKey)
-      : // eslint-disable-next-line unicorn/no-negated-condition -- present gate before the bare default
-        gate !== undefined
-        ? gatedSlot(gate, box)
-        : boxSlot(bareProxies, box);
+    membrane === undefined
+      ? boxSlot(bareProxies, box)
+      : membraneSlot(membrane.cache, box, membrane.modeKey);
 
   const cached = slot.get();
   if (cached) return cached;
@@ -204,10 +152,7 @@ export function egressContainerProxy(
     // defineProperty, not assignment: a `"__proto__"` entry must land as an OWN data prop, not hit the
     // Object.prototype setter (flags match plain assignment: writable/enumerable/configurable).
     Object.defineProperty(target, key, {
-      value:
-        gate === undefined || gate.allows(key)
-          ? materializeElement(reader.read(key), membrane)
-          : gate.stubbedValue(key),
+      value: materializeElement(reader.read(key), membrane),
       writable: true,
       enumerable: true,
       configurable: true,

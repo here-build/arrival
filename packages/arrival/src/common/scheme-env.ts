@@ -13,45 +13,8 @@
 // terms of. Capability `symbols`/`prelude` bake through the vocabulary path directly —
 // no separate bootstrap-lowering step.
 
-// Type-only edges (no runtime import — AmbientRuntime.ts imports THIS module's types, so a
-// value edge here would cycle; `import type` erases at emit): the storage union a resolver may
-// answer with, and the run identity a resolving read threads.
-import type { AmbientValue } from "../env/AmbientRuntime.js";
 import type { RunContext } from "../run/RunContext.js";
 import type { MaybePromise } from "../types/utility.js";
-
-/** What a resolver may answer with: a BOXED scheme/runtime binding (the same union
- *  environment storage holds), or a membrane primitive — a bare fn like the `:key`
- *  pluck, which is NOT rosetta-wrapped because it IS part of the membrane, like `@`.
- *  Deliberately NOT `unknown`: a raw JS scalar answer is a contract violation the
- *  probe sites door on at runtime (`assertResolvedBinding`, AmbientRuntime.ts) and this
- *  type walls off at compile time. */
-export type ResolvedBinding = AmbientValue | ((...args: never[]) => unknown);
-
-/** A catchall resolver contribution, mirroring arrival-scheme's `FallbackResolver`
- *  structurally (kept here so we don't import the runtime). It fires when the env
- *  did NOT bind `name`, mapping a NAME to a value — the polyglot member accessors
- *  (`:key`) and the unbounded `c[ad]+r` family are exactly this. */
-export interface ResolverSpec {
-  readonly id: string;
-  /** Resolve `name` to a boxed binding, or `undefined` for "not mine, keep looking".
-   *
-   *  `ctx` is the RESOLVING READ's RunContext when the lookup came from a live run
-   *  (the evaluator threads it through `Resolver.resolve`/`lookup`); absent on
-   *  run-less reads (host `env.get`, assembly probes). A resolver that MINTS a value
-   *  boxes at its own boundary: under `ctx` when it computes per-read (impure), but a
-   *  `pure` resolver mints RUN-NEUTRALLY (`CONSTANT_CTX`-class) — its hits are
-   *  memoized by the sealed chain and served across runs, so stamping the first
-   *  reader's ctx would leak run identity between runs. */
-  resolve(name: string, ctx?: RunContext): ResolvedBinding | undefined;
-  /** DECLARED purity (a drift alarm catches CONTRADICTIONS against this declaration,
-   *  never lies outright): `true` promises NAME-STABLE results (same
-   *  name ⇒ same value forever), which licenses the compiled resolution chain to
-   *  memoize hits through this step — and, iff EVERY resolver in a chain is pure, to
-   *  cache misses ("unbound") too. Absent/`false` (the safe default): nothing is cached
-   *  through this step — a dynamic middleware may start answering tomorrow. */
-  readonly pure?: boolean;
-}
 
 /** The minimal surface a scheme-env pack touches. arrival-scheme's `AmbientRuntime`
  *  satisfies this structurally — packs type against THIS, not the concrete class.
@@ -60,16 +23,10 @@ export interface ResolverSpec {
  *  read only from JS, never mutated or extended (docs/environments.md §HERMETIC). This contract is
  *  defined HERE, not imported from arrival-scheme, so the dependency only ever points
  *  arrival-scheme → arrival-scheme-env (no cycle). A pack contributes bindings DECLARATIVELY
- *  (`symbols`/`resolvers`/`bootstrap`); binding is the assembly machinery's own act, through
+ *  (`symbols`/`bootstrap`); binding is the assembly machinery's own act, through
  *  `AmbientRuntime.bind` / `.child` / `.root` (the concrete internals class, never barrel-exported). */
 export interface SchemeEnv {
   get(name: string, options?: { throwError?: boolean }): unknown;
-  /** Register a catchall resolver (fires on a name the env did not bind). This is the
-   *  APPLY-TIME landing door for a capability's declared `resolvers` and assembly-time
-   *  producers only. There is deliberately NO `unregisterResolver` on this contract:
-   *  resolver REMOVAL is not a pack-facing operation. Prelude uses a discarded
-   *  per-run frame (`assembleRun`), not a resolver overlay. */
-  registerResolver(resolver: ResolverSpec): void;
   /** Own bound names of THIS scope layer (string keys + symbols), not chained. The
    *  per-layer primitive `allBoundNames` walks; a consumer wanting only own-scope
    *  names (e.g. inspecting a freshly-minted child frame) reads this directly. */

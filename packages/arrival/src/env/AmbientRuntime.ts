@@ -1,9 +1,8 @@
-import { type ResolverSpec, type SchemeEnv } from "../common/scheme-env.js";
+import { type SchemeEnv } from "../common/scheme-env.js";
 import { AString } from "../values/primitives/AString.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import type { Macro } from "../eval/Macro.js";
 import type { SchemeValue } from "../values/types.js";
-import invariant from "tiny-invariant";
 import { isSchemeValue } from "../membrane/membrane.js";
 import { quote } from "../values/values-repr.js";
 import { APair } from "../values/primitives/APair.js";
@@ -71,7 +70,7 @@ let mintResolvingFrame!: (
  * ({@link LexicalScope}) or "Frame".
  *
  * HERMETIC FROM JS (docs/environments.md §HERMETIC). `SchemeEnv` is the hermetic JS
- * face — read-only: `get`/`registerResolver`/`list`/`allBoundNames`, no `set`, no
+ * face — read-only: `get`/`list`/`allBoundNames`, no `set`, no
  * `inherit`, no `merge`. Frame birth is {@link AmbientRuntime.child} / {@link AmbientRuntime.root}
  * (and the {@link ResolvingAmbient} overrides). Storage write lives on the prototype at
  * runtime but is **absent from this class type** — a public `LexicalScope.env` does not
@@ -167,15 +166,14 @@ export class AmbientRuntime {
   }
 
   /**
-   * One layer before parent. Own bindings win (closer module shadows). Resolver leg
-   * lives only on {@link ResolvingAmbient}; plain frame is own → parent.
+   * One layer before parent. Own bindings win (closer module shadows).
    */
-  _lookupWithResolvers(name: string | symbol, ctx?: RunContext): AmbientValue | undefined {
+  lookup(name: string | symbol): AmbientValue | undefined {
     if (Object.hasOwn(this.__env__, name)) {
       return this.__env__[name];
     }
 
-    return this.__parent__?._lookupWithResolvers(name, ctx);
+    return this.__parent__?.lookup(name);
   }
 
   toString(): string {
@@ -193,11 +191,11 @@ export class AmbientRuntime {
   get(symbol: BindingName, options: { throwError?: boolean; ctx?: RunContext } = {}): AmbientValue | undefined {
     // `:`-prefixed symbols are not bindings; they fall through to the polyglot
     // keyword-accessor resolver (same catchall path as `c[ad]+r`).
-    const { throwError = true, ctx } = options;
+    const { throwError = true } = options;
 
     const name = symbol instanceof ASymbol || symbol instanceof AString ? symbol.valueOf() : symbol;
 
-    const directValue = this._lookupWithResolvers(name, ctx);
+    const directValue = this.lookup(name);
     if (directValue !== undefined) {
       if (directValue instanceof APair) {
         directValue.mark_cycles();
@@ -351,27 +349,11 @@ function assertNotRawInStorage(value: unknown, name: string | symbol, where: str
 }
 
 /**
- * Resolver-boundary door: a {@link ResolverSpec} must hand back a BOXED scheme value
- * (or membrane primitive), never a raw JS scalar. Shared by the live walk
- * ({@link ResolvingAmbient}) and the sealed chain (eval/CompiledResolutionChain.ts).
- */
-export function assertResolvedBinding(value: unknown, name: string | symbol, resolverId: string): void {
-  if (isRawJsScalar(value)) throw new RawCrossingError("resolver", String(name), typeof value, resolverId);
-}
-
-/**
- * BAKED-ROOT specialization — the only place fallback resolvers live
- * (docs/environments.md §PRELUDE). Production producers: kernel prelude-scope resolver
- * and pack-declared `EnvCapability.resolvers`. Apply targets stay `ResolvingAmbient`
- * (`.child` preserves parent class, so a capability-augmented base stays resolver-capable).
- *
- * Plain lexical frames are deliberately NOT `ResolvingAmbient` — only the baked capability
- * base is ambient middleware. A glass caller that wants a resolver layer builds that layer
- * as `ResolvingAmbient` explicitly; otherwise a miss falls through to parent.
+ * BAKED-ROOT specialization of {@link AmbientRuntime} implementing {@link SchemeEnv}.
+ * Kept distinct so session/capability assembly roots preserve their nominal subtype
+ * across `.child()` calls.
  */
 export class ResolvingAmbient extends AmbientRuntime implements SchemeEnv {
-  private readonly __resolvers__: ResolverSpec[] = [];
-
   static {
     mintResolvingFrame = (name, bindings, parent) => new ResolvingAmbient(name, bindings, parent);
   }
@@ -386,47 +368,6 @@ export class ResolvingAmbient extends AmbientRuntime implements SchemeEnv {
     bindings: Record<string | symbol, AmbientValue> = Object.create(null),
   ): ResolvingAmbient {
     return mintResolvingFrame(name, bindings, this);
-  }
-
-  /** Register a fallback resolver; tried in order when normal lookup fails. */
-  registerResolver(resolver: ResolverSpec): this {
-    // Fail loud — silent push surfaces later as "cannot read 'resolve'" at lookup.
-    invariant(
-      resolver != null && typeof resolver.resolve === "function" && typeof resolver.id === "string",
-      "registerResolver: resolver must have a string id and a resolve() function",
-    );
-    if (!this.__resolvers__.some((r) => r.id === resolver.id)) {
-      this.__resolvers__.push(resolver);
-    }
-    return this;
-  }
-
-  /** Seal-time read for the chain compiler: specs in registration (= C3 apply) order.
-   *  Live view — compiler snapshots; callers must not mutate. */
-  resolverSpecs(): readonly ResolverSpec[] {
-    return this.__resolvers__;
-  }
-
-  /**
-   * Direct bindings → resolvers → parent. Explicit binding wins over own lazy resolver
-   * (pinned override not undone by same-layer catch-all); both win over parent.
-   * Resolver returns `undefined` = "not mine" — never a found nil.
-   */
-  override _lookupWithResolvers(name: string | symbol, ctx?: RunContext): AmbientValue | undefined {
-    if (Object.hasOwn(this.__env__, name)) {
-      return this.__env__[name];
-    }
-
-    for (const resolver of this.__resolvers__) {
-      const result = resolver.resolve(String(name), ctx);
-      if (result !== undefined) {
-        assertResolvedBinding(result, name, resolver.id);
-        // ResolvedBinding is wider than AmbientValue; the check above only rejects raw scalars.
-        return result as AmbientValue;
-      }
-    }
-
-    return this.__parent__?._lookupWithResolvers(name, ctx);
   }
 }
 

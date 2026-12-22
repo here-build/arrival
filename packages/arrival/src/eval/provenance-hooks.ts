@@ -56,8 +56,6 @@ export interface ClosureCallWindow {
   instance: number;
   /** Logical step/fork counter shared across sync/async/parallel: playback advances it without burning durable `instance` ordinals; live mints sync via `Math.max(step, instance)`. */
   logicalStep?: number;
-  /** Real enclosing closure owner when this window is a branch (`undefined` = closure window, `null` = root branch, `ClosureCallWindow` = enclosing closure); keeps tracks from nesting under `[-1, i]`. */
-  readonly closureParent?: ClosureCallWindow | null;
 }
 
 /** Per-run provenance point stamp counter when running without EvalTrace (`inv.id`). */

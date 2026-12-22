@@ -34,7 +34,7 @@ import { INTEROP_BOUNDARY } from "../../well-known/symbols.js";
 import { markInteropPrivate, isMarkedInteropPrivate, arrival } from "../interop-access.js";
 import { AJSObject } from "../AJSObject.js";
 import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
-import { eq, structuralEqual } from "../../values/structural-equal.js";
+import { structuralEqual } from "../../values/structural-equal.js";
 import { printValue } from "../../values/print.js";
 import { type } from "../typecheck.js";
 import type { SchemeValue } from "../../values/types.js";
@@ -101,11 +101,11 @@ describe("opaque-crossing contract — row 1: scheme-ward mint (jsToScheme level
     // immutability rule) — `eq?`/`equal?` must still hold via the Setoid, not `===`.
     const h2 = mintHandle(CONSTANT_CTX, w, new Set([999]));
     expect(h1).not.toBe(h2);
-    expect(eq(h1, h2)).toBe(true);
+    expect(h1["arrival/tagless-final/equals"](h2)).toBe(true);
     expect(structuralEqual(h1, h2)).toBe(true);
     // ...but a DIFFERENT instance is never eq?, even same class.
     const other = mintHandle(CONSTANT_CTX, new Widget("clone-trap"));
-    expect(eq(h1, other)).toBe(false);
+    expect(h1["arrival/tagless-final/equals"](other)).toBe(false);
   });
 
   it("run-scoped identity: the SAME instance crossed under TWO different RunContexts mints TWO different handles", () => {
@@ -119,7 +119,7 @@ describe("opaque-crossing contract — row 1: scheme-ward mint (jsToScheme level
     // WRAPPED object, independent of which run's cache minted the wrapper).
     expect(hA.instance).toBe(w);
     expect(hB.instance).toBe(w);
-    expect(eq(hA, hB)).toBe(true);
+    expect(hA["arrival/tagless-final/equals"](hB)).toBe(true);
   });
 
   it("round-trip: `arrival/toJS` on the handle answers the SAME instance (===), unconditionally", () => {

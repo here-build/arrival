@@ -700,7 +700,6 @@ export async function applyFan(
             runCtx: ctx.base.runCtx,
             scope: ctx.base.scope,
           } as unknown as Parameters<ANativeProcedure["arrival/tagless-final/apply"]>[1],
-          false,
         );
         results.push((await res) as SchemeValue);
       }

@@ -3,9 +3,8 @@
  * reconstructs by folding durable records. `foldRegionStream` is pure over
  * readStream output — recovery IS re-calling it (no second recovery machine).
  */
-import type { ProvenanceStore } from "./interfaces.js";
 import { assertNeverRecord, type HostScheduleRecord, type ProvenanceRecord } from "./records.js";
-import type { OrdinalPath, RegionEpoch, RegionId, RegionSeq, TemplateHash } from "./ids.js";
+import type { OrdinalPath, RegionEpoch, RegionSeq, TemplateHash } from "./ids.js";
 
 /**
  * Stream-derivable region state (opens/completions/schedules). Wrapper caches
@@ -65,11 +64,6 @@ export function foldRegionStream(records: readonly ProvenanceRecord[]): RegionFo
     }
   }
   return { started, completed, unsettledCloses, pending: started - completed, hostSchedules, lastSeq };
-}
-
-/** readStream + fold — same function for DO-wake recovery and post-hoc query. */
-export async function foldRegionState(store: ProvenanceStore, regionId: RegionId): Promise<RegionFoldState> {
-  return foldRegionStream(await store.readStream(regionId));
 }
 
 /** Track coordinate fields — local copy (store sits below region-scope). */

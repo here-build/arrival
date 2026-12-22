@@ -82,7 +82,7 @@ export { slotsOf, type AutoBindings } from "./lineage-auto-bindings.js";
 export { parseProgram, type ParsedProgram } from "../eval/exec-phases.js";
 export { flushEmission, type ClosureSite, type RecordCoordinate } from "../eval/provenance-hooks.js";
 export type { RunEmission } from "../run/RunContext.js";
-export { ReplayDivergenceError, ReplayRaise, ReplayScopeError, EpochRefusalError } from "../errors.js";
+export { ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
 export {
   FrozenMints,
   defaultWireframeBuildOptions,

@@ -18,12 +18,9 @@ import {
   type RegionSeq,
 } from "./ids.js";
 import type {
-  FanInstantiationRecord,
   HostScheduleRecord,
   HostScheduleTriple,
-  IngressBindingRecord,
   MintRecord,
-  MuxDecisionRecord,
   ProvenanceRecord,
   TrackCloseRecord,
   TrackOpenRecord,
@@ -138,9 +135,6 @@ export function claimInstanceOrdinal(emission: RunEmission): number {
   return ordinal;
 }
 
-/** Stream-header epoch when no richer interpreter version exists. Bump trailing digit on replay-relevant semantic change. */
-export const DEFAULT_SEMANTICS_EPOCH = "arrival-provenance-v0";
-
 /** Content hash over value + stampIds (stampIds prevent value-only collisions). */
 export function hashPayload(value: unknown, stampIds: readonly number[], raised = false): PayloadHash {
   let canonicalValue: string;
@@ -150,16 +144,6 @@ export function hashPayload(value: unknown, stampIds: readonly number[], raised 
     canonicalValue = String(value);
   }
   return `payload-v1:${contentHash("payload-v1", `${raised ? "raised:" : ""}${canonicalValue}#${stampIds.join(",")}`)}`;
-}
-
-/** Write stream header once (by absence); never overwrite an existing epoch. */
-export async function ensureStreamHeader(
-  store: ProvenanceStore,
-  regionId: RegionId,
-  semanticsEpoch: string = DEFAULT_SEMANTICS_EPOCH,
-): Promise<void> {
-  const existing = await store.getHeader(regionId);
-  if (existing === undefined) await store.putHeader(regionId, { semanticsEpoch });
 }
 
 /** Mint: put payload then append record (hash never dangles). */
@@ -194,46 +178,6 @@ export async function emitMint(opts: {
     ...(rootSite === undefined ? {} : { rootSite }),
     ...(argsHash === undefined ? {} : { argsHash }),
   };
-  await store.append(regionId, record);
-  return record;
-}
-
-/** Port-coupled mux arm index (pure-selector muxes are never recorded). */
-export async function emitMuxDecision(opts: {
-  readonly store: ProvenanceStore;
-  readonly regionId: RegionId;
-  readonly id: RecordId;
-  readonly arm: number;
-}): Promise<MuxDecisionRecord | undefined> {
-  const { store, regionId, id, arm } = opts;
-  const seq: RegionSeq = await store.allocateSeq(regionId);
-  const record: MuxDecisionRecord = { kind: "mux-decision", id, seq, arm };
-  await store.append(regionId, record);
-  return record;
-}
-
-/** Fan instance presence at ordinal (aggregation is fold's job). */
-export async function emitFanInstantiation(opts: {
-  readonly store: ProvenanceStore;
-  readonly regionId: RegionId;
-  readonly id: RecordId;
-}): Promise<FanInstantiationRecord | undefined> {
-  const { store, regionId, id } = opts;
-  const seq: RegionSeq = await store.allocateSeq(regionId);
-  const record: FanInstantiationRecord = { kind: "fan-instantiation", id, seq };
-  await store.append(regionId, record);
-  return record;
-}
-
-/** Stable binder ingress wiring (varying values are mints, not this kind). */
-export async function emitIngressBinding(opts: {
-  readonly store: ProvenanceStore;
-  readonly regionId: RegionId;
-  readonly id: RecordId;
-}): Promise<IngressBindingRecord | undefined> {
-  const { store, regionId, id } = opts;
-  const seq: RegionSeq = await store.allocateSeq(regionId);
-  const record: IngressBindingRecord = { kind: "ingress-binding", id, seq };
   await store.append(regionId, record);
   return record;
 }

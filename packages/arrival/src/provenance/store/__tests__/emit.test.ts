@@ -20,15 +20,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  DEFAULT_SEMANTICS_EPOCH,
-  emitFanInstantiation,
   emitHostSchedule,
-  emitIngressBinding,
   emitMint,
-  emitMuxDecision,
   emitTrackClose,
   emitTrackOpen,
-  ensureStreamHeader,
   claimInstanceOrdinal,
 } from "../emit.js";
 import type { RunEmission } from "../../../run/RunContext.js";
@@ -62,13 +57,6 @@ describe("no enable flag (P19) — emission is the run's `emission`, builders al
       claimInstanceOrdinal(b),
       claimInstanceOrdinal(a),
     ]).toEqual([0, 1, 0, 2]);
-  });
-
-  it("ensureStreamHeader writes the header once, never overwrites", async () => {
-    const store = new ProvenanceStoreFake();
-    await ensureStreamHeader(store, REGION, "epoch-1");
-    await ensureStreamHeader(store, REGION, "epoch-2");
-    expect(await store.getHeader(REGION)).toEqual({ semanticsEpoch: "epoch-1" });
   });
 });
 
@@ -133,7 +121,7 @@ describe("W3 port completeness — idempotent upsert through the REAL emission f
     expect(stream).toHaveLength(1);
   });
 
-  it("every kind (mint/mux-decision/fan-instantiation/ingress-binding/track-open/track-close/host-schedule) is independently idempotent under retry", async () => {
+  it("every live kind (mint/track-open/track-close/host-schedule) is independently idempotent under retry", async () => {
     const store = new ProvenanceStoreFake();
     const payloads = new PayloadStoreFake();
 
@@ -154,15 +142,6 @@ describe("W3 port completeness — idempotent upsert through the REAL emission f
       stampIds: [],
     });
 
-    await emitMuxDecision({ store, regionId: REGION, id: { ...ID_A, templateHash: "mux" }, arm: 1 });
-    await emitMuxDecision({ store, regionId: REGION, id: { ...ID_A, templateHash: "mux" }, arm: 1 });
-
-    await emitFanInstantiation({ store, regionId: REGION, id: { ...ID_A, templateHash: "fan" } });
-    await emitFanInstantiation({ store, regionId: REGION, id: { ...ID_A, templateHash: "fan" } });
-
-    await emitIngressBinding({ store, regionId: REGION, id: { ...ID_A, templateHash: "ingress" } });
-    await emitIngressBinding({ store, regionId: REGION, id: { ...ID_A, templateHash: "ingress" } });
-
     await emitTrackOpen({ store, regionId: REGION, id: { ...ID_A, templateHash: "track-open" } });
     await emitTrackOpen({ store, regionId: REGION, id: { ...ID_A, templateHash: "track-open" } });
 
@@ -175,17 +154,9 @@ describe("W3 port completeness — idempotent upsert through the REAL emission f
     await emitHostSchedule({ store, regionId: REGION, id: scheduleId, triples });
 
     const stream = await store.readStream(REGION);
-    expect(stream).toHaveLength(7); // one per DISTINCT id, despite 14 emit calls
+    expect(stream).toHaveLength(4); // one per DISTINCT id, despite 8 emit calls
     expect(new Set(stream.map((r) => r.kind))).toEqual(
-      new Set([
-        "mint",
-        "mux-decision",
-        "fan-instantiation",
-        "ingress-binding",
-        "track-open",
-        "track-close",
-        "host-schedule",
-      ]),
+      new Set(["mint", "track-open", "track-close", "host-schedule"]),
     );
   });
 
@@ -205,21 +176,6 @@ describe("W3 port completeness — idempotent upsert through the REAL emission f
 
     const stream = await store.readStream(REGION);
     expect(stream).toHaveLength(1); // exactly once, PER ID — never per write attempt (§5 C2/D1)
-  });
-});
-
-describe("ensureStreamHeader — §5 C6, write-once", () => {
-  it("writes the default semantics epoch when no header exists yet", async () => {
-    const store = new ProvenanceStoreFake();
-    await ensureStreamHeader(store, REGION);
-    expect(await store.getHeader(REGION)).toEqual({ semanticsEpoch: DEFAULT_SEMANTICS_EPOCH });
-  });
-
-  it("never overwrites an already-written header", async () => {
-    const store = new ProvenanceStoreFake();
-    await store.putHeader(REGION, { semanticsEpoch: "custom-epoch" });
-    await ensureStreamHeader(store, REGION, "a-different-epoch");
-    expect(await store.getHeader(REGION)).toEqual({ semanticsEpoch: "custom-epoch" });
   });
 });
 

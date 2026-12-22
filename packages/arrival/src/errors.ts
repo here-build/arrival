@@ -7,7 +7,6 @@
 // undefined when a subclass extends it. StackFrame / SchemeValue are TYPE-only.
 // -------------------------------------------------------------------------
 import type { StackFrame } from "./eval-types.js";
-import type { RegionId } from "./provenance/store/ids.js";
 import type { SchemeValue } from "./values/types.js";
 
 // SPEC-TAXONOMY CODES — stable ids (E-UNTERMINATED, E-DICT-DUP-KEY, …).
@@ -1376,23 +1375,6 @@ export class ReplayDivergenceError extends ArrivalError {
     this.expectedArgsHash = opts.expectedArgsHash;
     this.actualArgsHash = opts.actualArgsHash;
     this.expectedOp = opts.expectedOp;
-  }
-}
-
-/** Teaching door for offload stream epoch mismatch or verification disagreement. */
-export class EpochRefusalError extends Error {
-  constructor(
-    readonly requestEpoch: string,
-    readonly executorEpoch: string,
-    readonly regionId: RegionId,
-    readonly reason: "no-verification-offered" | "verification-disabled" | "verification-disagreed",
-    teach: string,
-  ) {
-    super(
-      `offload: stream epoch mismatch (request="${requestEpoch}" executor="${executorEpoch}") ` +
-        `for region "${regionId}" — ${teach}`,
-    );
-    this.name = "EpochRefusalError";
   }
 }
 

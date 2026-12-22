@@ -209,7 +209,7 @@ export class ALambda extends AValue {
   /** Positional parameter names, for tracer↔param-slot correlation. */
   __params__?: string[];
   readonly descriptor?: LambdaDescriptor;
-  readonly #runner: (args: readonly SchemeValue[], callCtx: CallCtx, canBounce: boolean) => CallResult;
+  readonly #runner: (args: readonly SchemeValue[], callCtx: CallCtx) => CallResult;
 
   constructor(opts: {
     name: string | symbol;
@@ -217,7 +217,7 @@ export class ALambda extends AValue {
     scope: unknown;
     origin?: ALambda;
     descriptor?: LambdaDescriptor;
-    runner: (args: readonly SchemeValue[], callCtx: CallCtx, canBounce: boolean) => CallResult;
+    runner: (args: readonly SchemeValue[], callCtx: CallCtx) => CallResult;
   }) {
     // Identity minted at bake/define time; live work threads callCtx per-call.
     super();
@@ -252,8 +252,8 @@ export class ALambda extends AValue {
     return this;
   }
 
-  ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx, canBounce = false): CallResult {
-    return this.#runner(args, callCtx, canBounce);
+  ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
+    return this.#runner(args, callCtx);
   }
 
   ["arrival/tagless-final/equals"](other: unknown): boolean {
@@ -314,7 +314,6 @@ export type ACallable = ALambda | ANativeProcedure | ARosettaProcedure | DoorPro
  * Single invocation seam every callback site routes through — evaluator call-head,
  * R7RS `apply`, every HOF element callback. Dispatches `arrival/tagless-final/apply`
  * when the callee is a callable VALUE. Bare host functions are DOORED.
- * `canBounce` stays false: HOF-applied callbacks are never in tail position.
  *
  * `args` is `readonly SchemeValue[]`. `callCtx` has no default — every remaining
  * `makeCallCtx(runCtx)` is a literal, grep-able confession (real CallCtx with no
@@ -344,7 +343,7 @@ export function applyCallback(
       ? "not applicable: bare host function (mint an ANativeProcedure / ARosettaProcedure / hostFnToCallable)"
       : `not applicable: ${fn === null ? "null" : typeof fn === "object" ? "a non-callable value" : typeof fn}`,
   );
-  const result = fn[tf("apply")](args, withResolvedCallee(callCtx, fn), false) as MaybePromise<SchemeValue>;
+  const result = fn[tf("apply")](args, withResolvedCallee(callCtx, fn)) as MaybePromise<SchemeValue>;
   if (fn instanceof ARosettaProcedure && fn.membrane === undefined) {
     const hook = _getRosettaExitHook();
     if (hook !== undefined) {
@@ -404,7 +403,7 @@ function wrapLambdaValue(
     scope: lambda.scope,
     origin: base,
     descriptor: base.descriptor,
-    runner: (values, callCtx, canBounce) => {
+    runner: (values, callCtx) => {
       const effectiveHandlers = callCtx.exceptionHandlers ?? exceptionHandlers;
       const effectiveClosure = callCtx.closureCall ?? closureCall;
       const effectiveCtx =
@@ -415,7 +414,7 @@ function wrapLambdaValue(
         callCtx.runCtx,
         dynSite,
         effectiveHandlers,
-        () => base[tf("apply")](values, effectiveCtx, canBounce),
+        () => base[tf("apply")](values, effectiveCtx),
         effectiveClosure,
         callNode,
       );

@@ -10,10 +10,6 @@
  *   2. emitting   — `emitMint` called N times against `ProvenanceStoreFake`/
  *                   `PayloadStoreFake`: hash + payload put + seq allocation + append,
  *                   the full per-record cost once a run's emission target IS set.
- *   3. the other three kinds — `emitMuxDecision`/`emitFanInstantiation`/
- *                   `emitIngressBinding` (no payload hashing/put — cheaper than a mint
- *                   by construction: per §4's record-kinds table, these three kinds
- *                   carry no payload of their own).
  *
  * No cloud/DO/R2 involved — the fakes are in-memory `Map`s (per store/fakes.ts's own
  * header: "DETERMINISTIC BY CONSTRUCTION... default CI, no cloud"), so these numbers
@@ -21,7 +17,7 @@
  * emission CORE's own overhead.
  */
 import { describe, it, expect } from "vitest";
-import { emitFanInstantiation, emitIngressBinding, emitMint, emitMuxDecision } from "../provenance/store/emit.js";
+import { emitMint } from "../provenance/store/emit.js";
 import { notePotentialRosettaExit } from "../eval/provenance-hooks.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../provenance/store/fakes.js";
 import type { RecordId } from "../provenance/store/ids.js";
@@ -76,33 +72,6 @@ describe("emission overhead — emitting (real store/payload work per record)", 
     }
     report("emitMint", ITERATIONS, performance.now() - start);
     expect(await store.readStream(REGION)).toHaveLength(ITERATIONS);
-  });
-
-  // eslint-disable-next-line sonarjs/assertions-in-tests -- benchmark: records timings, asserts nothing by design
-  it(`layer 3 — the payload-free kinds × ${ITERATIONS} each: mux-decision / fan-instantiation / ingress-binding`, async () => {
-    const store = new ProvenanceStoreFake();
-
-    const muxStart = performance.now();
-    for (let i = 0; i < ITERATIONS; i++) await emitMuxDecision({ store, regionId: REGION, id: idAt(i), arm: i % 2 });
-    report("emitMuxDecision", ITERATIONS, performance.now() - muxStart);
-
-    const fanStart = performance.now();
-    for (let i = 0; i < ITERATIONS; i++)
-      await emitFanInstantiation({
-        store,
-        regionId: REGION,
-        id: { templateHash: `fan-${i}`, ordinalPath: [i], regionEpoch: "e0" },
-      });
-    report("emitFanInstantiation", ITERATIONS, performance.now() - fanStart);
-
-    const ingressStart = performance.now();
-    for (let i = 0; i < ITERATIONS; i++)
-      await emitIngressBinding({
-        store,
-        regionId: REGION,
-        id: { templateHash: `ingress-${i}`, ordinalPath: [i], regionEpoch: "e0" },
-      });
-    report("emitIngressBinding", ITERATIONS, performance.now() - ingressStart);
   });
 });
 

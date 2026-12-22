@@ -23,7 +23,6 @@ export {
   ContractSlotKindError,
   DefineForwardReferenceError,
   DefineLocalityError,
-  EpochRefusalError,
   EvalError,
   ForeignProxyFreezeError,
   IngressBindingError,

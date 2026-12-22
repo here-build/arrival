@@ -21,7 +21,7 @@
  * Same source twice → same hash; α-renamed → different (pinned by tests).
  */
 import { contentHash } from "../store/hash.js";
-import type { SiteHash, TemplateHash } from "../store/ids.js";
+import type { TemplateHash } from "../store/ids.js";
 import type { Wire, WireframeGraph, WireframeNode, WireParam } from "./types.js";
 
 /** Domain-separated content hash (SHA-256/128 — `store/hash.ts`). */
@@ -105,15 +105,4 @@ export function hashGraph(graph: WireframeGraph): TemplateHash {
   const wiresCanon = graph.wires.map(canonicalWire).join("|");
   const canonical = `nodes:${nodesCanon}##wires:${wiresCanon}##egress:${graph.egress ?? "none"}`;
   return tagged("template-v1", canonical);
-}
-
-export function siteHash(templateHash: TemplateHash, site: string): SiteHash {
-  return tagged("site-v1", `${templateHash}::${site}`);
-}
-
-/** Sentinel site for program.main (single static instantiation). */
-export const MAIN_PROGRAM_SITE = "@main";
-
-export function siteOf(node: WireframeNode): string {
-  return node.span;
 }

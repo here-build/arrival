@@ -38,12 +38,6 @@ export type SiteHash = string;
  *  z-axis instance coordinate. */
 export type OrdinalPath = readonly number[];
 
-/** The empty path — a graph's own root, before any ordinal (root or instance) has been
- *  appended. Not itself a valid `RecordId.ordinalPath` for any real designated node
- *  (every node gets at least its root ordinal, per the comment above) — exists as the
- *  base case composition ops build from. */
-export const ROOT_ORDINAL_PATH: OrdinalPath = Object.freeze([]);
-
 /** Append one ordinal — a nested fan/loop INSTANCE's index — to a path. The
  *  z-axis ("instance-ordinal space") composition primitive: nested regions
  *  stack ordinals depth-first, one per enclosing instantiation, from a graph's

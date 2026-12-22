@@ -7,7 +7,6 @@
 import { CONSTANT_CTX, type RunContext } from "./RunContext.js";
 import { type InvocationLike } from "../membrane/rosetta.js";
 import type { ClosureCallWindow } from "../eval/provenance-hooks.js";
-import type { OrdinalPath } from "../provenance/store/ids.js";
 
 /**
  * The ONE `this` every callable body sees (docs/execution.md §CALLCTX) — dispatch-level
@@ -38,16 +37,8 @@ export interface CallCtx {
   readonly closureCall?: ClosureCallWindow;
   readonly configuration?: unknown;
   readonly resources?: unknown;
-  /** The evaluator grants this call permission to return a bounce token (its callee's body
-   *  generator) instead of running it — set ONLY by the apply term when `canBounce` is true,
-   *  and read only by `apply` (tail-call forwarding). Absent ⇒ run the callee to completion. */
-  readonly canBounce?: boolean;
   /** Immutable fiber-local R7RS §6.11 exception handler stack active at this call site. */
   readonly exceptionHandlers?: readonly unknown[];
-  /** Lazy cancellation provider so sibling P18 branches inherit updates dynamically; preserved across closures, overwritten only on nested fan-out. */
-  readonly branchSignal?: () => AbortSignal;
-  /** Structural crossing coordinate allocated synchronously before host dispatch (`P18`). */
-  readonly crossingCoordinate?: OrdinalPath;
 }
 
 /** Value → owning-capability association. Bind loop calls {@link associateCapability} once
@@ -121,7 +112,6 @@ export function makeCallCtx(
   resolver?: { readonly env: unknown },
   closureCall: ClosureCallWindow | undefined = runCtx.ambient.closureCall,
   exceptionHandlers: readonly unknown[] | undefined = runCtx.ambient.exceptionHandlers,
-  branchSignal?: () => AbortSignal,
 ): CallCtx {
   const owner =
     typeof resolvedValue === "object" && resolvedValue !== null ? capabilityByValue.get(resolvedValue) : undefined;
@@ -132,7 +122,6 @@ export function makeCallCtx(
     ...(resolver === undefined ? {} : { resolver }),
     ...(closureCall === undefined ? {} : { closureCall }),
     ...(exceptionHandlers === undefined ? {} : { exceptionHandlers }),
-    ...(branchSignal === undefined ? {} : { branchSignal }),
     // eslint-disable-next-line unicorn/no-negated-condition -- include configuration/resources only when the value has an owner
     ...(owner !== undefined
       ? {
@@ -144,15 +133,14 @@ export function makeCallCtx(
 }
 
 /** Re-derive `configuration`/`resources` for a callback `callee` invoked through `applyCallback`,
- *  stripping caller-only `canBounce` and falling back to `runCtx.ambient` when `callCtx` omitted
- *  the active call site or closure window. */
+ *  falling back to `runCtx.ambient` when `callCtx` omitted the active call site or closure window. */
 export function withResolvedCallee(callCtx: CallCtx, callee: unknown): CallCtx {
   const owner = typeof callee === "object" && callee !== null ? capabilityByValue.get(callee) : undefined;
   const currentInvocation =
     callCtx.invocation.currentInvocation ?? (callCtx.runCtx.ambient.dynSite as InvocationLike | undefined);
   const closureCall = callCtx.closureCall ?? callCtx.runCtx.ambient.closureCall;
   const exceptionHandlers = callCtx.exceptionHandlers ?? callCtx.runCtx.ambient.exceptionHandlers;
-  const { canBounce: _canBounce, configuration: _configuration, resources: _resources, ...rest } = callCtx;
+  const { configuration: _configuration, resources: _resources, ...rest } = callCtx;
   return {
     ...rest,
     invocation: { currentInvocation },
