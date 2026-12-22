@@ -15,6 +15,7 @@ export const scanOraclePrefix: (a: number, b: number, c: any) => [number, number
 export const stripBranchTrackSegments: (a: number, b: number) => [number, number];
 export const wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const wasmenginesession_boundNames: (a: number) => [number, number, number];
+export const wasmenginesession_commitPreludes: (a: number) => [number, number];
 export const wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
 export const wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmenginesession_continueSlice: (a: number) => [number, number, number];
@@ -28,6 +29,7 @@ export const wasmenginesession_resume_with_error: (a: number, b: number, c: numb
 export const wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
 export const wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
 export const wasmenginesession_startExecInFrame: (a: number, b: number, c: number, d: any) => [number, number, number];
+export const wasmenginesession_startExecPrelude: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number];
 export const wasmenginesession_startResumeExec: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
 export const wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];

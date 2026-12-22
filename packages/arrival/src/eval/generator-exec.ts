@@ -536,8 +536,18 @@ function boxForExecState(runCtx: RunContext, value: unknown): SchemeValue {
   return jsToScheme(runCtx, value) as SchemeValue;
 }
 
-function getAttachedRustSession(scope: LexicalScope | undefined): AttachedRustSession | undefined {
-  return scope === undefined ? undefined : rustSessionByScope.get(scope);
+function getAttachedRustSession(
+  scope: LexicalScope | undefined,
+  runCtx: RunContext | undefined,
+): AttachedRustSession | undefined {
+  if (scope !== undefined) {
+    const byScope = rustSessionByScope.get(scope);
+    if (byScope !== undefined) return byScope;
+  }
+  if (runCtx !== undefined) {
+    return rustSessionByRunCtx.get(runCtx);
+  }
+  return undefined;
 }
 
 async function acquireRustSession(
@@ -549,11 +559,13 @@ async function acquireRustSession(
   readonly runCtx: RunContext;
   readonly runCtxOwned: boolean;
 }> {
-  const existing = getAttachedRustSession(options.scope);
+  const existing = getAttachedRustSession(options.scope, options.runCtx);
   if (existing !== undefined) {
     const baseScope = options.scope ?? LexicalScope.fresh();
     const runCtx = options.runCtx ?? runCtxByRustSession.get(existing) ?? new RunContext({ strict: options.strict ?? false });
-    rustSessionByScope.set(baseScope, existing);
+    if (options.scope !== undefined) {
+      rustSessionByScope.set(baseScope, existing);
+    }
     rustSessionByRunCtx.set(runCtx, existing);
     return { session: existing, baseScope, runCtx, runCtxOwned: false };
   }
@@ -643,6 +655,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
   if (rustCode !== undefined) {
     validateBeforeRustExec(rustCode, options, "execState");
     const { session, baseScope, runCtx, runCtxOwned } = await acquireRustSession(options, true);
+    const ephemeralScope = options.scope === undefined && options.runCtx !== undefined;
     const callBound = armCall(runCtx, options.signal, options.budgetMs);
     const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
     let succeeded = false;
@@ -651,6 +664,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
         ...(options.strict === undefined ? {} : { strict: options.strict }),
         ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
         ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
+        ...(ephemeralScope ? { ephemeralScope: true } : {}),
         perFormResults: true,
         boxedResults: true,
       });
@@ -877,6 +891,50 @@ function isRustSupportedSymbolDef(def: unknown): boolean {
   return false;
 }
 
+function isPureSyntaxRulesDef(def: object): boolean {
+  const d = def as {
+    readonly kind?: unknown;
+    readonly hygienic?: readonly string[];
+    readonly body?: unknown;
+    readonly preludeOnly?: boolean;
+  };
+  if (d.kind !== "define-syntax") return false;
+  if (d.preludeOnly) return false;
+  if (d.hygienic !== undefined && d.hygienic.length > 0) return false;
+  if (typeof d.body !== "string") return false;
+  let i = 0;
+  const src = d.body;
+  while (i < src.length) {
+    const ch = src.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      i++;
+      continue;
+    }
+    if (ch === 59 /* ; */) {
+      while (i < src.length && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+      continue;
+    }
+    if (ch === 35 /* # */ && src.charCodeAt(i + 1) === 124 /* | */) {
+      let depth = 1;
+      i += 2;
+      while (i < src.length && depth > 0) {
+        if (src.charCodeAt(i) === 35 && src.charCodeAt(i + 1) === 124) {
+          depth++;
+          i += 2;
+        } else if (src.charCodeAt(i) === 124 && src.charCodeAt(i + 1) === 35) {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return /^\(\s*syntax-rules(?=[\s()[\]{};"']|$)/.test(src.slice(i));
+}
+
 function hasRustIncompatibleCapability(capabilities: readonly EnvCapability[] | undefined): boolean {
   if (!capabilities || capabilities.length === 0) return false;
   const seen = new Set<EnvCapability>();
@@ -896,7 +954,6 @@ function hasRustIncompatibleCapability(capabilities: readonly EnvCapability[] | 
       }
     }
     if (isNativeCap(cap.name)) return false;
-    if (cap.spec.prelude !== undefined) return true;
     const symbols = cap.spec.symbols;
     if (typeof symbols === "function") return true;
     if (symbols) {
@@ -904,7 +961,11 @@ function hasRustIncompatibleCapability(capabilities: readonly EnvCapability[] | 
         if (isAliasDef(def)) continue;
         if (typeof def === "object" && def !== null && "kind" in def) {
           const kind = (def as { readonly kind: unknown }).kind;
-          if (kind === "macro" || kind === "define-syntax") return true;
+          if (kind === "macro") return true;
+          if (kind === "define-syntax") {
+            if (!isPureSyntaxRulesDef(def)) return true;
+            continue;
+          }
         }
         if (def instanceof ANativeProcedure) continue;
         if (!isRustSupportedSymbolDef(def)) return true;
@@ -1086,6 +1147,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
     }
     if (options.scope !== undefined || options.runCtx !== undefined) {
       const { session, baseScope, runCtx, runCtxOwned } = await acquireRustSession(options);
+      const ephemeralScope = options.scope === undefined && options.runCtx !== undefined;
       const callBound = armCall(runCtx, options.signal, options.budgetMs);
       const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
       let succeeded = false;
@@ -1095,6 +1157,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
           ...(options.strict === undefined ? {} : { strict: options.strict }),
           ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
           ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
+          ...(ephemeralScope ? { ephemeralScope: true } : {}),
           perFormResults: true,
         });
         const out = applyOutputContract(values, options.output);

@@ -54,6 +54,16 @@ export class WasmEngineSession {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Commit bindings collected from `startExecPrelude(..., commitDefines: true)` into a
+     * new sealed frame above the base capability scope, leaving `preludeOnly` seeds invisible.
+     */
+    commitPreludes() {
+        const ret = wasm.wasmenginesession_commitPreludes(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
      * and continue the active `resumeExec` session.
      * @param {any} value_json
@@ -271,6 +281,27 @@ export class WasmEngineSession {
         const ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmenginesession_startExecInFrame(this.__wbg_ptr, ptr0, len0, opts_json);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Execute a capability prelude against an isolated `preludeOnly` seed frame layered
+     * above the current session scope. Macros defined in the prelude persist into `self.macros`,
+     * and when `commit_defines` is true, bindings created by the prelude are queued for
+     * promotion onto the user-facing session scope via `commitPreludes()`.
+     * @param {string} source
+     * @param {any} prelude_bindings_json
+     * @param {boolean} commit_defines
+     * @param {any} opts_json
+     * @returns {any}
+     */
+    startExecPrelude(source, prelude_bindings_json, commit_defines, opts_json) {
+        const val2 = +commit_defines;
+        const ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmenginesession_startExecPrelude(this.__wbg_ptr, ptr0, len0, prelude_bindings_json, val2, opts_json);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

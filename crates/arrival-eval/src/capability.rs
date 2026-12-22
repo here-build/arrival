@@ -166,6 +166,7 @@ pub struct HostFnSpec {
     pub max_arity: Option<u16>,
     pub is_rosetta: bool,
     pub out_of_time: bool,
+    pub prelude_only: bool,
     pub manifest: SymbolContractManifest,
 }
 
@@ -185,12 +186,18 @@ impl HostFnSpec {
             max_arity,
             is_rosetta,
             out_of_time: false,
+            prelude_only: false,
             manifest,
         }
     }
 
     pub fn with_out_of_time(mut self, out_of_time: bool) -> Self {
         self.out_of_time = out_of_time;
+        self
+    }
+
+    pub fn with_prelude_only(mut self, prelude_only: bool) -> Self {
+        self.prelude_only = prelude_only;
         self
     }
 }
@@ -384,7 +391,9 @@ impl HostCapabilitySpec {
             manifest.insert_keyword(kw.clone());
         }
         for hf in &self.host_fns {
-            manifest.insert(hf.manifest.clone());
+            if !hf.prelude_only {
+                manifest.insert(hf.manifest.clone());
+            }
         }
         for (name, door) in &self.doors {
             manifest.insert(SymbolContractManifest::door_symbol(name.clone(), door.clone()));
@@ -845,15 +854,17 @@ impl Vocabulary {
                         hasher.write_str("H");
                         hasher.write_str(&hf.name);
                         hasher.write_bytes(&hf.host_fn_id.to_le_bytes());
-                        let sym = arena.intern_symbol(&hf.name);
                         host_fns.insert(hf.host_fn_id, hf.clone());
-                        let proc_val = arena.alloc_host_proc(HostHandle {
-                            realm_id: 0,
-                            handle_id: hf.host_fn_id,
-                            origin_id: hf.host_fn_id,
-                        });
-                        bindings.insert(sym, proc_val);
-                        doors.remove(&sym);
+                        if !hf.prelude_only {
+                            let sym = arena.intern_symbol(&hf.name);
+                            let proc_val = arena.alloc_host_proc(HostHandle {
+                                realm_id: 0,
+                                handle_id: hf.host_fn_id,
+                                origin_id: hf.host_fn_id,
+                            });
+                            bindings.insert(sym, proc_val);
+                            doors.remove(&sym);
+                        }
                     }
                     for (door_name, meta) in &hc.doors {
                         hasher.write_str("D");
@@ -1088,7 +1099,8 @@ impl Vocabulary {
                 }
                 CapabilityNode::Host(hc) => {
                     for hf in &hc.host_fns {
-                        if let Some(sym) = arena.lookup_symbol(&hf.name)
+                        if !hf.prelude_only
+                            && let Some(sym) = arena.lookup_symbol(&hf.name)
                             && (bindings.contains_key(&sym) || doors.contains_key(&sym))
                         {
                             return Ok(None);
@@ -1096,15 +1108,17 @@ impl Vocabulary {
                         hasher.write_str("H");
                         hasher.write_str(&hf.name);
                         hasher.write_bytes(&hf.host_fn_id.to_le_bytes());
-                        let sym = arena.intern_symbol(&hf.name);
                         host_fns.insert(hf.host_fn_id, hf.clone());
-                        let proc_val = arena.alloc_host_proc(HostHandle {
-                            realm_id: 0,
-                            handle_id: hf.host_fn_id,
-                            origin_id: hf.host_fn_id,
-                        });
-                        bindings.insert(sym, proc_val);
-                        added_bindings.push((sym, proc_val));
+                        if !hf.prelude_only {
+                            let sym = arena.intern_symbol(&hf.name);
+                            let proc_val = arena.alloc_host_proc(HostHandle {
+                                realm_id: 0,
+                                handle_id: hf.host_fn_id,
+                                origin_id: hf.host_fn_id,
+                            });
+                            bindings.insert(sym, proc_val);
+                            added_bindings.push((sym, proc_val));
+                        }
                     }
                     for (door_name, meta) in &hc.doors {
                         if let Some(sym) = arena.lookup_symbol(door_name)

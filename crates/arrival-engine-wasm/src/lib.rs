@@ -88,6 +88,8 @@ struct HostCapabilitySpecJson {
     #[serde(default)]
     preludes: Vec<String>,
     #[serde(default)]
+    macro_preludes: Vec<String>,
+    #[serde(default)]
     host_fns: Vec<HostFnSpecJson>,
     #[serde(default)]
     doors: Vec<DoorSpecJson>,
@@ -108,6 +110,8 @@ struct HostFnSpecJson {
     is_rosetta: bool,
     #[serde(default)]
     out_of_time: bool,
+    #[serde(default)]
+    prelude_only: bool,
     #[serde(default)]
     manifest: Option<SymbolContractManifest>,
 }
@@ -168,6 +172,8 @@ struct ExecOptionsJson {
     boxed_results: bool,
     #[serde(default)]
     include_prov: bool,
+    #[serde(default)]
+    ephemeral_scope: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1401,7 +1407,8 @@ fn build_host_capabilities(specs: Vec<HostCapabilitySpecJson>) -> Vec<HostCapabi
                     hf.is_rosetta,
                     manifest,
                 )
-                .with_out_of_time(hf.out_of_time);
+                .with_out_of_time(hf.out_of_time)
+                .with_prelude_only(hf.prelude_only);
                 builder = builder.host_fn(fn_spec);
             }
             for door in spec.doors {
@@ -1465,6 +1472,7 @@ fn ensure_macros_seeded(
     macros: &mut MacroEnv,
     macros_seeded: &mut bool,
     has_overridable: bool,
+    macro_preludes: &[String],
     arena: &mut ValueArena,
 ) -> Result<(), ArrivalError> {
     if *macros_seeded {
@@ -1477,6 +1485,10 @@ fn ensure_macros_seeded(
     }
     let prelude_forms = read_program(&prelude, arena)?;
     expand_program_with_env(&prelude_forms, arena, macros)?;
+    for cap_macro in macro_preludes {
+        let forms = read_program(cap_macro, arena)?;
+        expand_program_with_env(&forms, arena, macros)?;
+    }
     *macros_seeded = true;
     Ok(())
 }
@@ -1636,6 +1648,14 @@ fn extract_wire_params(wire_expr: &str, ingress: &BTreeMap<String, JsonValue>) -
     ingress.keys().cloned().collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalMode {
+    Call,
+    Turn { ephemeral: bool },
+    SpillIntoParent,
+    Prelude { commit_defines: bool },
+}
+
 struct ActiveEval {
     evaluator: Evaluator,
     max_steps: Option<u64>,
@@ -1645,8 +1665,7 @@ struct ActiveEval {
     boxed_results: bool,
     include_prov: bool,
     recording: Option<RecordingCursor>,
-    is_turn: bool,
-    spill_into_parent: bool,
+    mode: EvalMode,
 }
 
 struct ActiveResume {
@@ -1663,8 +1682,13 @@ struct EngineSessionCore {
     extensions: Arc<ExtensionRegistry>,
     chain: Arc<CompiledResolutionChain>,
     scope: SessionScope,
+    base_frame: arrival_eval::FrameId,
     macros: MacroEnv,
     macros_seeded: bool,
+    macro_preludes: Vec<String>,
+    prelude_seed_frame: Option<arrival_eval::FrameId>,
+    prelude_eval_frame: Option<arrival_eval::FrameId>,
+    prelude_committed_defines: Vec<(arrival_core::SymbolId, ValueId)>,
     eval_stack: Vec<ActiveEval>,
     active_resume: Option<ActiveResume>,
     sigma: SigmaStore,
@@ -1679,18 +1703,28 @@ impl EngineSessionCore {
         overridable_params: Option<HashMap<String, JsonValue>>,
     ) -> Result<Self, ArrivalError> {
         let has_overridable = overridable_params.is_some();
+        let macro_preludes: Vec<String> = host_caps_specs
+            .iter()
+            .flat_map(|spec| spec.macro_preludes.iter().cloned())
+            .collect();
         let host_caps = build_host_capabilities(host_caps_specs);
         let extensions = Arc::new(build_extension_registry(ext_specs)?);
         let (slab, envs, chain, scope) =
             assemble_session_state(host_caps, Arc::clone(&extensions), overridable_params)?;
+        let base_frame = scope.current_frame();
         Ok(Self {
             slab,
             envs,
             extensions,
             chain,
             scope,
+            base_frame,
             macros: MacroEnv::new(),
             macros_seeded: false,
+            macro_preludes,
+            prelude_seed_frame: None,
+            prelude_eval_frame: None,
+            prelude_committed_defines: Vec::new(),
             eval_stack: Vec::new(),
             active_resume: None,
             sigma: SigmaStore::new(),
@@ -1746,6 +1780,137 @@ impl EngineSessionCore {
         self.start_exec_impl(source, opts, true)
     }
 
+    fn start_exec_prelude(
+        &mut self,
+        source: &str,
+        prelude_bindings: HashMap<String, u32>,
+        commit_defines: bool,
+        opts: ExecOptionsJson,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.ensure_alive()?;
+        let (arena, envs) = self.take_live_state();
+        let mut eval = Evaluator::with_state(
+            arena,
+            envs,
+            Arc::clone(&self.chain),
+            Arc::clone(&self.extensions),
+            opts.prov_armed,
+        )
+        .with_strict(opts.strict)
+        .with_per_form_results(opts.per_form_results);
+        if let Some(budget) = opts.step_budget {
+            eval.set_step_budget(Some(budget));
+        }
+
+        if let Err(err) = ensure_macros_seeded(
+            &mut self.macros,
+            &mut self.macros_seeded,
+            self.has_overridable,
+            &self.macro_preludes,
+            eval.arena_mut(),
+        ) {
+            let (a, e) = eval.into_arena_and_envs();
+            self.restore_live_state(a, e);
+            return Err(err);
+        }
+
+        let seed_frame = if let Some(existing) = self.prelude_seed_frame {
+            existing
+        } else {
+            let sf = eval.envs_mut().alloc_frame(Some(self.scope.current_frame()));
+            for (name, host_fn_id) in prelude_bindings {
+                if self.chain.host_fn(host_fn_id).is_none() {
+                    let (a, e) = eval.into_arena_and_envs();
+                    self.restore_live_state(a, e);
+                    return Err(ArrivalError::door_with_code(
+                        "E-UNKNOWN-HOST-FN",
+                        format!("unknown preludeOnly hostFnId {host_fn_id} for '{name}'"),
+                    ));
+                }
+                let sym = eval.arena_mut().intern_symbol(&name);
+                let proc_val = eval.arena_mut().alloc_host_proc(HostHandle {
+                    realm_id: 0,
+                    handle_id: host_fn_id,
+                    origin_id: host_fn_id,
+                });
+                let _ = eval.envs_mut().bind_once_raw(sf, sym, proc_val);
+            }
+            eval.envs_mut().seal(sf);
+            self.prelude_seed_frame = Some(sf);
+            sf
+        };
+
+        let read_opts = ReadOptions {
+            strict: opts.strict,
+            ..Default::default()
+        };
+        let raw_forms = match read_program_with_options(source, eval.arena_mut(), &read_opts) {
+            Ok(f) => f,
+            Err(err) => {
+                let (a, e) = eval.into_arena_and_envs();
+                self.restore_live_state(a, e);
+                return Ok(StepOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                });
+            }
+        };
+        let mut turn_macros = self.macros.clone();
+        let expanded = match expand_program_with_env(&raw_forms, eval.arena_mut(), &mut turn_macros)
+        {
+            Ok(ex) => ex,
+            Err(err) => {
+                let (a, e) = eval.into_arena_and_envs();
+                self.restore_live_state(a, e);
+                return Ok(StepOutcomeJson::Error {
+                    error: WasmErrorJson::from_arrival(&err),
+                });
+            }
+        };
+        self.macros = turn_macros;
+
+        let parent_frame = self.prelude_eval_frame.unwrap_or(seed_frame);
+        let turn_frame = eval.envs_mut().alloc_frame(Some(parent_frame));
+        eval.eval_forms_in_frame(&expanded.forms, turn_frame);
+        self.eval_stack.push(ActiveEval {
+            evaluator: eval,
+            max_steps: opts.max_steps,
+            slice_steps: opts.slice_steps.filter(|&s| s > 0),
+            slice_steps_used: 0,
+            per_form: opts.per_form_results,
+            boxed_results: opts.boxed_results,
+            include_prov: opts.include_prov,
+            recording: None,
+            mode: EvalMode::Prelude { commit_defines },
+        });
+        self.drive_active()
+    }
+
+    fn commit_preludes(&mut self) -> Result<(), ArrivalError> {
+        self.ensure_alive()?;
+        if !self.prelude_committed_defines.is_empty() {
+            let mut deduped: Vec<(arrival_core::SymbolId, ValueId)> = Vec::new();
+            let mut seen_idx: HashMap<arrival_core::SymbolId, usize> = HashMap::new();
+            for (sym, val) in self.prelude_committed_defines.drain(..) {
+                if let Some(&idx) = seen_idx.get(&sym) {
+                    deduped[idx].1 = val;
+                } else {
+                    seen_idx.insert(sym, deduped.len());
+                    deduped.push((sym, val));
+                }
+            }
+            let defines_frame = self.envs.alloc_frame(Some(self.scope.current_frame()));
+            for (sym, val) in deduped {
+                let _ = self.envs.bind_once_raw(defines_frame, sym, val);
+            }
+            self.envs.seal(defines_frame);
+            self.scope = SessionScope::from_frame(Arc::clone(&self.chain), defines_frame);
+            self.base_frame = defines_frame;
+        }
+        self.prelude_seed_frame = None;
+        self.prelude_eval_frame = None;
+        Ok(())
+    }
+
     fn start_exec_impl(
         &mut self,
         source: &str,
@@ -1755,9 +1920,12 @@ impl EngineSessionCore {
         self.ensure_alive()?;
 
         let parent_turn_idx = if in_frame {
-            self.eval_stack
-                .iter()
-                .rposition(|a| a.is_turn || a.spill_into_parent)
+            self.eval_stack.iter().rposition(|a| {
+                matches!(
+                    a.mode,
+                    EvalMode::Turn { .. } | EvalMode::SpillIntoParent | EvalMode::Prelude { .. }
+                )
+            })
         } else {
             None
         };
@@ -1782,6 +1950,7 @@ impl EngineSessionCore {
             &mut self.macros,
             &mut self.macros_seeded,
             self.has_overridable,
+            &self.macro_preludes,
             eval.arena_mut(),
         ) {
             let (a, e) = eval.into_arena_and_envs();
@@ -1828,12 +1997,16 @@ impl EngineSessionCore {
             None
         };
 
-        let (is_turn, spill_into_parent) = if let Some(target_frame) = parent_turn_frame {
+        let mode = if let Some(target_frame) = parent_turn_frame {
             eval.eval_forms_in_frame(&expanded.forms, target_frame);
-            (false, true)
+            EvalMode::SpillIntoParent
+        } else if opts.ephemeral_scope {
+            let ephemeral_scope = SessionScope::from_frame(Arc::clone(&self.chain), self.base_frame);
+            eval.start_turn(&ephemeral_scope, &expanded.forms);
+            EvalMode::Turn { ephemeral: true }
         } else {
             eval.start_turn(&self.scope, &expanded.forms);
-            (true, false)
+            EvalMode::Turn { ephemeral: false }
         };
         self.eval_stack.push(ActiveEval {
             evaluator: eval,
@@ -1844,8 +2017,7 @@ impl EngineSessionCore {
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
             recording,
-            is_turn,
-            spill_into_parent,
+            mode,
         });
         self.drive_active()
     }
@@ -1913,8 +2085,7 @@ impl EngineSessionCore {
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
             recording: None,
-            is_turn: false,
-            spill_into_parent: false,
+            mode: EvalMode::Call,
         });
         self.drive_active()
     }
@@ -2146,21 +2317,45 @@ impl EngineSessionCore {
                         }
                     })
                     .collect();
-                if active.spill_into_parent {
-                    let spilled_frame = active.evaluator.current_turn_frame();
-                    let spilled_defines = active.evaluator.take_turn_defines();
-                    if let Some(parent_turn) = self
-                        .eval_stack
-                        .iter_mut()
-                        .rev()
-                        .find(|a| a.is_turn || a.spill_into_parent)
-                    {
-                        parent_turn
-                            .evaluator
-                            .adopt_spilled_turn_frame(spilled_frame, spilled_defines);
+                match active.mode {
+                    EvalMode::SpillIntoParent => {
+                        let spilled_frame = active.evaluator.current_turn_frame();
+                        let spilled_defines = active.evaluator.take_turn_defines();
+                        if let Some(parent_turn) = self.eval_stack.iter_mut().rev().find(|a| {
+                            matches!(
+                                a.mode,
+                                EvalMode::Turn { .. }
+                                    | EvalMode::SpillIntoParent
+                                    | EvalMode::Prelude { .. }
+                            )
+                        }) {
+                            parent_turn
+                                .evaluator
+                                .adopt_spilled_turn_frame(spilled_frame, spilled_defines);
+                        }
                     }
-                } else if active.is_turn {
-                    active.evaluator.finish_turn(&mut self.scope);
+                    EvalMode::Turn { ephemeral } => {
+                        if ephemeral {
+                            let frame = active.evaluator.current_turn_frame();
+                            active.evaluator.envs_mut().seal(frame);
+                        } else {
+                            active.evaluator.finish_turn(&mut self.scope);
+                        }
+                    }
+                    EvalMode::Prelude { commit_defines } => {
+                        let frame = active.evaluator.current_turn_frame();
+                        active.evaluator.envs_mut().seal(frame);
+                        self.prelude_eval_frame = Some(frame);
+                        if commit_defines {
+                            for (sym, cell) in active.evaluator.envs().frame(frame).bindings_iter()
+                            {
+                                if let arrival_eval::BindingCell::Bound(val) = cell {
+                                    self.prelude_committed_defines.push((sym, val));
+                                }
+                            }
+                        }
+                    }
+                    EvalMode::Call => {}
                 }
                 let (a, e) = active.evaluator.into_arena_and_envs();
                 self.restore_live_state(a, e);
@@ -2334,6 +2529,10 @@ impl EngineSessionCore {
         if self.has_overridable {
             prelude.push('\n');
             prelude.push_str(OVERRIDABLE_MACRO_PRELUDE);
+        }
+        for cap_macro in &self.macro_preludes {
+            prelude.push('\n');
+            prelude.push_str(cap_macro);
         }
         prelude.push('\n');
         prelude.push_str(source);
@@ -2582,6 +2781,10 @@ impl EngineSessionCore {
             prelude.push('\n');
             prelude.push_str(OVERRIDABLE_MACRO_PRELUDE);
         }
+        for cap_macro in &self.macro_preludes {
+            prelude.push('\n');
+            prelude.push_str(cap_macro);
+        }
         prelude.push('\n');
         prelude.push_str(source);
         let raw_forms = read_program(&prelude, eval.arena_mut())?;
@@ -2685,6 +2888,37 @@ impl WasmEngineSession {
             .start_exec(source, opts)
             .map_err(|e| arrival_err_to_js(&e))?;
         to_js(&outcome)
+    }
+
+    /// Execute a capability prelude against an isolated `preludeOnly` seed frame layered
+    /// above the current session scope. Macros defined in the prelude persist into `self.macros`,
+    /// and when `commit_defines` is true, bindings created by the prelude are queued for
+    /// promotion onto the user-facing session scope via `commitPreludes()`.
+    #[wasm_bindgen(js_name = "startExecPrelude")]
+    pub fn start_exec_prelude(
+        &mut self,
+        source: &str,
+        prelude_bindings_json: JsValue,
+        commit_defines: bool,
+        opts_json: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let prelude_bindings: HashMap<String, u32> =
+            from_js_opt(prelude_bindings_json)?.unwrap_or_default();
+        let opts: ExecOptionsJson = from_js_opt(opts_json)?.unwrap_or_default();
+        let outcome = self
+            .inner
+            .start_exec_prelude(source, prelude_bindings, commit_defines, opts)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&outcome)
+    }
+
+    /// Commit bindings collected from `startExecPrelude(..., commitDefines: true)` into a
+    /// new sealed frame above the base capability scope, leaving `preludeOnly` seeds invisible.
+    #[wasm_bindgen(js_name = "commitPreludes")]
+    pub fn commit_preludes(&mut self) -> Result<(), JsValue> {
+        self.inner
+            .commit_preludes()
+            .map_err(|e| arrival_err_to_js(&e))
     }
 
     /// Parse and expand `source` using the session's active `macros` / `arena`, then evaluate
@@ -3174,6 +3408,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/host".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![
                 HostFnSpecJson {
                     host_fn_id: 1,
@@ -3182,6 +3417,7 @@ mod tests {
                     max_arity: Some(1),
                     is_rosetta: true,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
                 HostFnSpecJson {
@@ -3191,6 +3427,7 @@ mod tests {
                     max_arity: Some(0),
                     is_rosetta: false,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
             ],
@@ -3279,6 +3516,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/ext".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![
                 HostFnSpecJson {
                     host_fn_id: 1,
@@ -3287,6 +3525,7 @@ mod tests {
                     max_arity: Some(0),
                     is_rosetta: false,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
                 HostFnSpecJson {
@@ -3296,6 +3535,7 @@ mod tests {
                     max_arity: Some(0),
                     is_rosetta: false,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
             ],
@@ -3474,6 +3714,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/override".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![HostFnSpecJson {
                 host_fn_id: 77,
                 name: "even?".to_string(),
@@ -3481,6 +3722,7 @@ mod tests {
                 max_arity: Some(1),
                 is_rosetta: false,
                 out_of_time: false,
+                prelude_only: false,
                 manifest: None,
             }],
             doors: vec![],
@@ -3501,6 +3743,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/collide".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![
                 HostFnSpecJson {
                     host_fn_id: 0,
@@ -3509,6 +3752,7 @@ mod tests {
                     max_arity: Some(0),
                     is_rosetta: false,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
                 HostFnSpecJson {
@@ -3518,6 +3762,7 @@ mod tests {
                     max_arity: Some(0),
                     is_rosetta: true,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
             ],
@@ -3797,6 +4042,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/reentrant".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![
                 HostFnSpecJson {
                     host_fn_id: 1,
@@ -3805,6 +4051,7 @@ mod tests {
                     max_arity: Some(1),
                     is_rosetta: true,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
                 HostFnSpecJson {
@@ -3814,6 +4061,7 @@ mod tests {
                     max_arity: Some(1),
                     is_rosetta: true,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
             ],
@@ -3992,6 +4240,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/loader".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![HostFnSpecJson {
                 host_fn_id: 1,
                 name: "require-mod".to_string(),
@@ -3999,6 +4248,7 @@ mod tests {
                 max_arity: Some(1),
                 is_rosetta: false,
                 out_of_time: false,
+                prelude_only: false,
                 manifest: None,
             }],
             doors: vec![],
@@ -4121,6 +4371,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/hermetic".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![HostFnSpecJson {
                 host_fn_id: 1,
                 name: "fetch-secret".to_string(),
@@ -4128,6 +4379,7 @@ mod tests {
                 max_arity: Some(0),
                 is_rosetta: false,
                 out_of_time: false,
+                prelude_only: false,
                 manifest: None,
             }],
             doors: vec![],
@@ -4181,6 +4433,7 @@ mod tests {
         let caps = vec![HostCapabilitySpecJson {
             name: "test/resume".to_string(),
             preludes: vec![],
+            macro_preludes: vec![],
             host_fns: vec![
                 HostFnSpecJson {
                     host_fn_id: 1,
@@ -4189,6 +4442,7 @@ mod tests {
                     max_arity: Some(1),
                     is_rosetta: false,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
                 HostFnSpecJson {
@@ -4198,6 +4452,7 @@ mod tests {
                     max_arity: Some(1),
                     is_rosetta: false,
                     out_of_time: false,
+                    prelude_only: false,
                     manifest: None,
                 },
             ],
@@ -4303,6 +4558,7 @@ mod tests {
             vec![HostCapabilitySpecJson {
                 name: "test/resume".to_string(),
                 preludes: vec![],
+                macro_preludes: vec![],
                 host_fns: vec![
                     HostFnSpecJson {
                         host_fn_id: 1,
@@ -4311,6 +4567,7 @@ mod tests {
                         max_arity: Some(1),
                         is_rosetta: false,
                         out_of_time: false,
+                        prelude_only: false,
                         manifest: None,
                     },
                     HostFnSpecJson {
@@ -4320,6 +4577,7 @@ mod tests {
                         max_arity: Some(1),
                         is_rosetta: false,
                         out_of_time: false,
+                        prelude_only: false,
                         manifest: None,
                     },
                 ],

@@ -9,10 +9,12 @@ import {
 } from "../common/capability-internals.js";
 import * as schemeZod from "../common/scheme-zod/index.js";
 import { decodeKwargsStrict, drainDroppedKwargNotes } from "../common/kwargs-rejection.js";
+import { linearizeDag } from "../common/dag-linearize.js";
 import {
   collectKwargsObject,
   normalizeVector,
   type DefineSymbolDef,
+  type DefineSyntaxSymbolDef,
   type RosettaSymbolDef,
 } from "../common/symbols/_bake.js";
 import { formatPositionalRejection } from "../common/symbols/positional-rejection.js";
@@ -20,6 +22,8 @@ import {
   AliasTargetError,
   ArityMismatchError,
   ArrivalError,
+  AssembleCycleError,
+  AssembleLinearizationError,
   BudgetExceededError,
   ComplexNumberError,
   type ErrorClass,
@@ -40,6 +44,7 @@ import {
   SyntaxRulesError,
   UnboundVariableError,
   Unterminated,
+  VocabularyCapabilityConflictError,
   WorldFlipError,
 } from "../errors.js";
 import { applyMembraneClosure, RunContext } from "../run/RunContext.js";
@@ -98,6 +103,7 @@ export interface HostFnSpecWire {
   readonly maxArity?: number;
   readonly isRosetta?: boolean;
   readonly outOfTime?: boolean;
+  readonly preludeOnly?: boolean;
 }
 
 export interface DoorSpecWire {
@@ -111,6 +117,7 @@ export interface DoorSpecWire {
 export interface HostCapabilitySpecWire {
   readonly name: string;
   readonly preludes?: readonly string[];
+  readonly macroPreludes?: readonly string[];
   readonly hostFns?: readonly HostFnSpecWire[];
   readonly doors?: readonly DoorSpecWire[];
   readonly keywords?: readonly string[];
@@ -158,6 +165,8 @@ export interface ExecOptions {
   readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
   /** Enforce TS `exec()` membrane laws (`NoLensError` for unbranded class returns, `z.dynamic` callable door, boxed plain containers). Default `false` to preserve direct `HostSlab` pass-by-reference interop. */
   readonly strictMembrane?: boolean;
+  /** Evaluate against the post-prelude base scope without advancing the session's committed scope (used when reusing `runCtx` without an explicit `scope`). */
+  readonly ephemeralScope?: boolean;
 }
 
 export interface DegradedExtensionInfo {
@@ -193,6 +202,8 @@ export interface RustExecSessionOptions {
   readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
   /** Enforce TS `exec()` membrane laws (`NoLensError` for unbranded class returns, `z.dynamic` callable door, boxed plain containers). Default `false` to preserve direct `HostSlab` pass-by-reference interop. */
   readonly strictMembrane?: boolean;
+  /** Evaluate against the post-prelude base scope without advancing the session's committed scope (used when reusing `runCtx` without an explicit `scope`). */
+  readonly ephemeralScope?: boolean;
 }
 
 interface CompiledHostFn {
@@ -663,8 +674,8 @@ export function isSchemeCallableRefWire(value: unknown): value is SchemeCallable
 }
 
 export function getSchemeCallableRef(value: unknown): SchemeCallableRefMeta | undefined {
-  if (typeof value !== "function") return undefined;
-  const rec = (value as unknown as Record<symbol, unknown>)[SCHEME_CALLABLE_REF];
+  if (typeof value !== "function" && (typeof value !== "object" || value === null)) return undefined;
+  const rec = (value as Record<symbol, unknown>)[SCHEME_CALLABLE_REF];
   if (typeof rec === "object" && rec !== null && "handleId" in rec && "owner" in rec) {
     return rec as SchemeCallableRefMeta;
   }
@@ -806,7 +817,7 @@ function boxWireValue(
   if (typeof value === "function") {
     const ref = getSchemeCallableRef(value);
     if (ref !== undefined && schemaMayExpectCallable(schema)) {
-      return new ANativeProcedure({
+      const wrapped = new ANativeProcedure({
         name: value.name || "scheme-lambda",
         arity: {
           min: ref.minArity ?? 0,
@@ -824,6 +835,8 @@ function boxWireValue(
           return jsToScheme(callCtx.runCtx, res) as SchemeValue;
         },
       });
+      (wrapped as unknown as Record<symbol, SchemeCallableRefMeta>)[SCHEME_CALLABLE_REF] = ref;
+      return wrapped;
     }
     return value;
   }
@@ -1118,6 +1131,55 @@ function findOverridableParams(
   return null;
 }
 
+interface RuntimePreludeEntry {
+  readonly capName: string;
+  readonly text: string;
+  readonly commitDefines: boolean;
+}
+
+function stripLeadingSchemeComments(src: string): string {
+  let i = 0;
+  while (i < src.length) {
+    const ch = src.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      i++;
+      continue;
+    }
+    if (ch === 59 /* ; */) {
+      while (i < src.length && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+      continue;
+    }
+    if (ch === 35 /* # */ && src.charCodeAt(i + 1) === 124 /* | */) {
+      let depth = 1;
+      i += 2;
+      while (i < src.length && depth > 0) {
+        if (src.charCodeAt(i) === 35 && src.charCodeAt(i + 1) === 124) {
+          depth++;
+          i += 2;
+        } else if (src.charCodeAt(i) === 124 && src.charCodeAt(i + 1) === 35) {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return src.slice(i);
+}
+
+/** True when a `symbol.defineSyntax` entry is a pure non-`preludeOnly` `syntax-rules` transformer. */
+export function isPureSyntaxRulesDefineSyntax(def: DefineSyntaxSymbolDef): boolean {
+  if (def.kind !== "define-syntax") return false;
+  if (def.preludeOnly) return false;
+  if (def.hygienic !== undefined && def.hygienic.length > 0) return false;
+  if (typeof def.body !== "string") return false;
+  const trimmed = stripLeadingSchemeComments(def.body);
+  return /^\(\s*syntax-rules(?=[\s()[\]{};"']|$)/.test(trimmed);
+}
+
 function compileCapabilities(
   capabilities: readonly EnvCapability[],
   remoteCapabilities: readonly RemoteCapabilitySpec[],
@@ -1131,34 +1193,46 @@ function compileCapabilities(
 ): {
   hostCapsWire: HostCapabilitySpecWire[];
   hostFns: Map<number, CompiledHostFn>;
+  runtimePreludes: RuntimePreludeEntry[];
+  preludeOnlyHostFns: Record<string, number>;
 } {
   const hostCapsWire: HostCapabilitySpecWire[] = [];
   const hostFns = new Map<number, CompiledHostFn>();
-  const seen = new Set<EnvCapability>();
+  const preludeSeedDefines: RuntimePreludeEntry[] = [];
+  const runtimePreludes: RuntimePreludeEntry[] = [];
+  const preludeOnlyHostFnsMap = new Map<string, number>();
   let nextHostFnId = 1;
 
-  const visit = (cap: EnvCapability): void => {
-    if (seen.has(cap)) return;
-    seen.add(cap);
-    if (cap.spec.deps) {
-      for (const dep of cap.spec.deps) {
-        visit(dep);
-      }
-    }
+  const { order, byName } = linearizeDag(capabilities, {
+    onRevisit: (existing, candidate) => {
+      if (existing !== candidate) throw new VocabularyCapabilityConflictError(candidate.name);
+    },
+    onCycle: (path) => {
+      throw new AssembleCycleError(path);
+    },
+    onInconsistent: (owner, conflicting) => {
+      throw new AssembleLinearizationError(owner, conflicting);
+    },
+  });
+
+  // Deps-first (reverse C3 order), identity-deduped: matches `buildVocabulary`.
+  for (const capName of [...order].toReversed()) {
+    const cap = byName.get(capName)!;
     // Base R7RS/SRFI/polyglot capabilities (and native arrival/overridable + arrival/schema
     // when overridableParams is active) are implemented natively inside Rust.
     if (isBaseRosterCapabilityName(cap.name) || (useNativeOverridable && isRustNativeOverridableName(cap.name))) {
-      return;
+      continue;
     }
 
     const preludes: string[] = [];
+    const macroPreludes: string[] = [];
     const fnSpecs: HostFnSpecWire[] = [];
     const doors: DoorSpecWire[] = [];
     const keywords: string[] = [];
     const cfg = resolveCapConfig(cap, configs, flatConfig);
 
-    if (cap.spec.prelude && !isBaseRosterCapabilityName(cap.name)) {
-      preludes.push(cap.spec.prelude);
+    if (cap.spec.prelude !== undefined && cap.spec.prelude.length > 0 && !isBaseRosterCapabilityName(cap.name)) {
+      runtimePreludes.push({ capName: cap.name, text: cap.spec.prelude, commitDefines: true });
     }
 
     const symbols = cap.spec.symbols;
@@ -1195,25 +1269,43 @@ function compileCapabilities(
           const kind = (def as { readonly kind: unknown }).kind;
           if (kind === "define") {
             const defineDef = def as DefineSymbolDef;
-            if (defineDef.preludeOnly) continue;
             const missing = missingRequiresConfig(defineDef.requiresConfig, cfg);
             if (missing !== undefined) {
-              doors.push(missingConfigDoor(cap.name, key, missing, defineDef.doc));
+              if (!defineDef.preludeOnly) {
+                doors.push(missingConfigDoor(cap.name, key, missing, defineDef.doc));
+              }
+              continue;
+            }
+            if (defineDef.preludeOnly) {
+              preludeSeedDefines.push({
+                capName: cap.name,
+                text: `(define ${key} ${defineDef.body})`,
+                commitDefines: false,
+              });
               continue;
             }
             preludes.push(`(define ${key} ${defineDef.body})`);
             continue;
           }
-          if (kind === "macro" || kind === "define-syntax") {
+          if (kind === "define-syntax") {
+            const syntaxDef = def as DefineSyntaxSymbolDef;
+            if (isPureSyntaxRulesDefineSyntax(syntaxDef)) {
+              macroPreludes.push(`(define-syntax ${key} ${syntaxDef.body})`);
+            }
+            continue;
+          }
+          if (kind === "macro") {
             continue;
           }
         }
         if (def instanceof ARosettaProcedure) {
           const contract = def.contract as RosettaSymbolDef | undefined;
-          if (contract?.preludeOnly) continue;
+          const isPreludeOnly = Boolean(contract?.preludeOnly);
           const missing = missingRequiresConfig(contract?.requiresConfig, cfg);
           if (missing !== undefined) {
-            doors.push(missingConfigDoor(cap.name, key, missing, contract?.doc));
+            if (!isPreludeOnly) {
+              doors.push(missingConfigDoor(cap.name, key, missing, contract?.doc));
+            }
             continue;
           }
           const hostFnId = nextHostFnId++;
@@ -1225,7 +1317,11 @@ function compileCapabilities(
             ...(def.arity.max === null ? {} : { maxArity: def.arity.max }),
             isRosetta: true,
             outOfTime: Boolean(membrane?.outOfTime),
+            ...(isPreludeOnly ? { preludeOnly: true } : {}),
           });
+          if (isPreludeOnly) {
+            preludeOnlyHostFnsMap.set(key, hostFnId);
+          }
           hostFns.set(hostFnId, {
             hostFnId,
             capName: cap.name,
@@ -1258,11 +1354,13 @@ function compileCapabilities(
         }
         if (def instanceof ANativeProcedure) {
           const contract = def.contract;
-          if (contract && "preludeOnly" in contract && contract.preludeOnly) continue;
+          const isPreludeOnly = Boolean(contract && "preludeOnly" in contract && contract.preludeOnly);
           if (contract && (contract.kind === "native" || contract.kind === "sequence")) {
             const missing = missingRequiresConfig(contract.requiresConfig, cfg);
             if (missing !== undefined) {
-              doors.push(missingConfigDoor(cap.name, key, missing, contract.doc));
+              if (!isPreludeOnly) {
+                doors.push(missingConfigDoor(cap.name, key, missing, contract.doc));
+              }
               continue;
             }
           }
@@ -1274,7 +1372,11 @@ function compileCapabilities(
             ...(def.arity.max === null ? {} : { maxArity: def.arity.max }),
             isRosetta: false,
             outOfTime: false,
+            ...(isPreludeOnly ? { preludeOnly: true } : {}),
           });
+          if (isPreludeOnly) {
+            preludeOnlyHostFnsMap.set(key, hostFnId);
+          }
           hostFns.set(hostFnId, {
             hostFnId,
             capName: cap.name,
@@ -1299,19 +1401,22 @@ function compileCapabilities(
       }
     }
 
-    if (preludes.length > 0 || fnSpecs.length > 0 || doors.length > 0 || keywords.length > 0) {
+    if (
+      preludes.length > 0 ||
+      macroPreludes.length > 0 ||
+      fnSpecs.length > 0 ||
+      doors.length > 0 ||
+      keywords.length > 0
+    ) {
       hostCapsWire.push({
         name: cap.name,
         ...(preludes.length === 0 ? {} : { preludes }),
+        ...(macroPreludes.length === 0 ? {} : { macroPreludes }),
         ...(fnSpecs.length === 0 ? {} : { hostFns: fnSpecs }),
         ...(doors.length === 0 ? {} : { doors }),
         ...(keywords.length === 0 ? {} : { keywords }),
       });
     }
-  };
-
-  for (const cap of capabilities) {
-    visit(cap);
   }
 
   for (const remote of remoteCapabilities) {
@@ -1349,7 +1454,11 @@ function compileCapabilities(
     });
   }
 
-  return { hostCapsWire, hostFns };
+  const allRuntimePreludes =
+    preludeSeedDefines.length > 0 ? [...preludeSeedDefines, ...runtimePreludes] : runtimePreludes;
+  const preludeOnlyHostFns: Record<string, number> = Object.fromEntries(preludeOnlyHostFnsMap);
+
+  return { hostCapsWire, hostFns, runtimePreludes: allRuntimePreludes, preludeOnlyHostFns };
 }
 
 /** Encode a JS value (or `ValueExtension` mint/facade) for `WasmEngineSession.resume_with_value`. */
@@ -1465,6 +1574,10 @@ function encodePlainOrHandle(
     return items;
   }
   if (value instanceof AValue) {
+    const ref = getSchemeCallableRef(value);
+    if (ref && schemeCallableOwner !== undefined && ref.owner === schemeCallableOwner) {
+      return { __schemeCallableRef: ref.handleId };
+    }
     return value["arrival/toJS"]();
   }
   if (Array.isArray(value)) {
@@ -2333,6 +2446,8 @@ export class RustExecSession {
   readonly slab: HostSlab;
   private readonly wasmSession: WasmEngineSession;
   private readonly hostFns: Map<number, CompiledHostFn>;
+  private readonly runtimePreludes: readonly RuntimePreludeEntry[];
+  private readonly preludeOnlyHostFns: Record<string, number>;
   private readonly extensionsByName = new Map<string, DefinedValueExtension<any, any, any>>();
   private readonly invokeRemoteHostProc?: RustExecSessionOptions["invokeRemoteHostProc"];
   private readonly readRemoteField?: RustExecSessionOptions["readRemoteField"];
@@ -2381,7 +2496,7 @@ export class RustExecSession {
       options.config,
       options.overridableParams,
     );
-    const { hostCapsWire, hostFns } = compileCapabilities(
+    const { hostCapsWire, hostFns, runtimePreludes, preludeOnlyHostFns } = compileCapabilities(
       options.capabilities ?? [],
       options.remoteCapabilities ?? [],
       options.capabilityConfigs,
@@ -2393,6 +2508,8 @@ export class RustExecSession {
       Boolean(options.strictMembrane),
     );
     this.hostFns = hostFns;
+    this.runtimePreludes = runtimePreludes;
+    this.preludeOnlyHostFns = preludeOnlyHostFns;
 
     const extSpecsWire = extensions.map((ext) => ext.toWasmSpec());
     this.wasmSession = new api.WasmEngineSession(hostCapsWire, extSpecsWire, overridableParams);
@@ -2431,10 +2548,35 @@ export class RustExecSession {
     return Array.isArray(raw) ? (raw as string[]) : [];
   }
 
-  /** Asynchronously ensure Wasm is initialized (for browser/Worker/SharedWorker) and create a session. */
+  /** Asynchronously ensure Wasm is initialized (for browser/Worker/SharedWorker), create a session, and execute capability runtime preludes in C3 deps-first order. */
   static async create(options: RustExecSessionOptions = {}): Promise<RustExecSession> {
     await initArrivalWasm();
-    return new RustExecSession(options);
+    const session = new RustExecSession(options);
+    if (session.runtimePreludes.length > 0) {
+      try {
+        await session.runRuntimePreludes(options.signal);
+      } catch (err) {
+        await session.disposeAsync();
+        throw err;
+      }
+    }
+    return session;
+  }
+
+  private async runRuntimePreludes(signal?: AbortSignal): Promise<void> {
+    this.assertAlive();
+    const wireOpts: Record<string, unknown> =
+      signal !== undefined ? { sliceSteps: DEFAULT_SLICE_STEPS } : {};
+    for (const entry of this.runtimePreludes) {
+      const outcome = this.wasmSession.startExecPrelude(
+        entry.text,
+        this.preludeOnlyHostFns,
+        entry.commitDefines,
+        wireOpts,
+      ) as StepOutcome;
+      await this.driveOutcome(outcome, entry.text, this.onCrossing, signal);
+    }
+    this.wasmSession.commitPreludes();
   }
 
   private assertAlive(): void {

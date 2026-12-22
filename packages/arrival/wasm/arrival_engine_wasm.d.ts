@@ -18,6 +18,11 @@ export class WasmEngineSession {
      */
     boundNames(): any;
     /**
+     * Commit bindings collected from `startExecPrelude(..., commitDefines: true)` into a
+     * new sealed frame above the base capability scope, leaving `preludeOnly` seeds invisible.
+     */
+    commitPreludes(): void;
+    /**
      * Commit a live host call result (with optional provenance `stamp_ids`) to `SigmaStore`
      * and continue the active `resumeExec` session.
      */
@@ -79,6 +84,13 @@ export class WasmEngineSession {
      * suspended `yieldHostCall`) so top-level `define`s and macros spill into the caller.
      */
     startExecInFrame(source: string, opts_json: any): any;
+    /**
+     * Execute a capability prelude against an isolated `preludeOnly` seed frame layered
+     * above the current session scope. Macros defined in the prelude persist into `self.macros`,
+     * and when `commit_defines` is true, bindings created by the prelude are queued for
+     * promotion onto the user-facing session scope via `commitPreludes()`.
+     */
+    startExecPrelude(source: string, prelude_bindings_json: any, commit_defines: boolean, opts_json: any): any;
     /**
      * Start a `playback -> live` resume execution against `SigmaStore` for `region_id`.
      */
@@ -205,6 +217,7 @@ export interface InitOutput {
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
     readonly wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wasmenginesession_boundNames: (a: number) => [number, number, number];
+    readonly wasmenginesession_commitPreludes: (a: number) => [number, number];
     readonly wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
     readonly wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_continueSlice: (a: number) => [number, number, number];
@@ -218,6 +231,7 @@ export interface InitOutput {
     readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
     readonly wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly wasmenginesession_startExecInFrame: (a: number, b: number, c: number, d: any) => [number, number, number];
+    readonly wasmenginesession_startExecPrelude: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_startResumeExec: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
