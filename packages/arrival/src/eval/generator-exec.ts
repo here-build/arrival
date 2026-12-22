@@ -210,6 +210,7 @@ type AttachedRustSession = import("../wasm-host/session.js").RustExecSession;
 const rustSessionByRunCtx = new WeakMap<RunContext, AttachedRustSession>();
 const rustSessionByScope = new WeakMap<LexicalScope, AttachedRustSession>();
 const runCtxByRustSession = new WeakMap<AttachedRustSession, RunContext>();
+const disposedRunCtxs = new WeakSet<RunContext>();
 
 function boxForExecState(runCtx: RunContext, value: unknown): SchemeValue {
   if (value === undefined) return theVoid;
@@ -243,9 +244,53 @@ async function acquireRustSession(
   const existing = getAttachedRustSession(options.scope, options.runCtx);
   if (existing !== undefined) {
     const baseScope = options.scope ?? LexicalScope.fresh();
+    const prevRunCtx = runCtxByRustSession.get(existing);
+    const needsFreshRunCtx =
+      options.runCtx === undefined &&
+      (prevRunCtx === undefined ||
+        disposedRunCtxs.has(prevRunCtx) ||
+        prevRunCtx.cache !== options.cache ||
+        prevRunCtx.effects !== options.effects ||
+        prevRunCtx.reads !== options.reads);
     const runCtx =
-      options.runCtx ?? runCtxByRustSession.get(existing) ?? new RunContext({ strict: options.strict ?? false });
-    if (options.runCtx === undefined) {
+      options.runCtx ??
+      (needsFreshRunCtx
+        ? new RunContext({
+            strict: options.strict ?? prevRunCtx?.strict ?? false,
+            signal: options.signal,
+            ...(prevRunCtx?.degraded !== undefined && prevRunCtx.degraded.length > 0
+              ? { degraded: prevRunCtx.degraded }
+              : {}),
+            ...(options.notes === undefined ? {} : { notes: options.notes }),
+            ...(options.display === undefined ? {} : { display: options.display }),
+            ...(options.cache === undefined ? {} : { cache: options.cache }),
+            ...(options.effects === undefined ? {} : { effects: options.effects }),
+            ...(options.reads === undefined ? {} : { reads: options.reads }),
+            ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
+            ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
+            ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
+            ...(options.emission === undefined ? {} : { emission: options.emission }),
+            ...(options.playback === undefined ? {} : { playback: options.playback }),
+            ...(options.silent === undefined ? {} : { silent: options.silent }),
+            ...(options.eagerStamps === undefined ? {} : { eagerStamps: options.eagerStamps }),
+            ...(prevRunCtx?.vocabulary === undefined ? {} : { vocabulary: prevRunCtx.vocabulary }),
+            ...(prevRunCtx?.capabilityConfigurations === undefined
+              ? {}
+              : { capabilityConfigurations: prevRunCtx.capabilityConfigurations }),
+          })
+        : prevRunCtx!);
+    if (options.runCtx !== undefined || needsFreshRunCtx) {
+      existing.setRunCtx(runCtx);
+      runCtxByRustSession.set(existing, runCtx);
+      if (needsFreshRunCtx) {
+        onRunContextDispose(runCtx, async () => {
+          disposedRunCtxs.add(runCtx);
+          if (rustSessionByRunCtx.get(runCtx) === existing) {
+            rustSessionByRunCtx.delete(runCtx);
+          }
+        });
+      }
+    } else {
       const mutable = runCtx as {
         emission?: RunEmission;
         playback?: RunPlayback;
@@ -265,7 +310,7 @@ async function acquireRustSession(
       rustSessionByScope.set(baseScope, existing);
     }
     rustSessionByRunCtx.set(runCtx, existing);
-    return { session: existing, baseScope, runCtx, runCtxOwned: false };
+    return { session: existing, baseScope, runCtx, runCtxOwned: needsFreshRunCtx };
   }
 
   const { RustExecSession } = await import("../wasm-host/session.js");
@@ -307,11 +352,18 @@ async function acquireRustSession(
   rustSessionByRunCtx.set(runCtx, session);
   rustSessionByScope.set(baseScope, session);
   runCtxByRustSession.set(session, runCtx);
+  const sessionOwnedByScope = options.scope !== undefined;
   onRunContextDispose(runCtx, async () => {
-    if (rustSessionByScope.get(baseScope) === session) {
-      rustSessionByScope.delete(baseScope);
+    disposedRunCtxs.add(runCtx);
+    if (rustSessionByRunCtx.get(runCtx) === session) {
+      rustSessionByRunCtx.delete(runCtx);
     }
-    await session.disposeAsync();
+    if (!sessionOwnedByScope) {
+      if (rustSessionByScope.get(baseScope) === session) {
+        rustSessionByScope.delete(baseScope);
+      }
+      await session.disposeAsync();
+    }
   });
   return { session, baseScope, runCtx, runCtxOwned };
 }

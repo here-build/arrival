@@ -2037,6 +2037,11 @@ function compileCapabilities(
     preludeSeedDefines.length > 0 ? [...preludeSeedDefines, ...runtimePreludes] : runtimePreludes;
   const preludeOnlyHostFns: Record<string, number> = Object.fromEntries(preludeOnlyHostFnsMap);
 
+  // `hostCapsWire` was pushed in deps-first order (for `runtimePreludes` ordering);
+  // reverse it back to C3 order (dependents first, deps last) so Rust `Vocabulary`
+  // binds deps first and lets dependents override symbols cleanly.
+  hostCapsWire.reverse();
+
   return { hostCapsWire, hostFns, runtimePreludes: allRuntimePreludes, preludeOnlyHostFns };
 }
 
@@ -3175,7 +3180,7 @@ export class RustExecSession {
   private readonly onCrossing?: RustExecSessionOptions["onCrossing"];
   private readonly tap?: RustExecSessionOptions["tap"];
   private readonly strictMembrane: boolean;
-  private readonly runCtx: RunContext;
+  private runCtx: RunContext;
   private readonly ownRunCtx: boolean;
   private readonly capabilityResources = new Map<EnvCapability, unknown>();
   private readonly resourceDisposables = new Set<object>();
@@ -3868,6 +3873,23 @@ export class RustExecSession {
     const deadline = checkPreflightBound(signal, budgetMs);
     if (activeTap instanceof EvalTrace) {
       activeTap.beginRun();
+      try {
+        const topForms = parseProgramViaWasm(code, undefined, Boolean(opts.strict));
+        for (const form of topForms) {
+          if (
+            form instanceof APair &&
+            form.car instanceof ASymbol &&
+            (form.car.valueOf() === "define" || form.car.valueOf() === "define/overridable")
+          ) {
+            const inv = activeTap.enter(form, undefined);
+            if (inv !== undefined) {
+              activeTap.exit(inv, { value: theVoid });
+            }
+          }
+        }
+      } catch {
+        // Malformed source will surface through Rust's reader error path below.
+      }
     }
     const obsToken = this.runCtx.observation.arm(activeTap, this.runCtx.observation.nodeFilter);
     try {
@@ -4248,6 +4270,16 @@ export class RustExecSession {
     this.wasmSession.free();
     this.slab.dispose();
     await Promise.allSettled(tasks);
+  }
+
+  /** Rebind this session to a new `RunContext` (e.g., when a persistent `LexicalScope`
+   *  moves from a throwaway fold-replay run to its live run while preserving Rust bindings). */
+  setRunCtx(nextRunCtx: RunContext): void {
+    if (this.runCtx === nextRunCtx) return;
+    this.runCtx = nextRunCtx;
+    this.capabilityResources.clear();
+    sessionRunCtxByOwner.set(this, nextRunCtx);
+    rustExecInFrameByRunCtx.set(nextRunCtx, this.execInFrameEntry);
   }
 
   [Symbol.dispose](): void {

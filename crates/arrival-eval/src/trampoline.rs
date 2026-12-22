@@ -3678,6 +3678,45 @@ impl Evaluator {
                 };
                 Control::Return(out)
             }
+            ValuePayload::Pair { .. } if !self.strict => {
+                let (items, tail) = self.arena.split_list(target);
+                let is_alist = matches!(self.arena.slot(tail).payload, ValuePayload::Nil)
+                    && items.iter().all(|&item| self.arena.as_pair(item).is_some());
+                if !is_alist {
+                    return Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                        "dict, alist, or host-object",
+                        "pair",
+                        format!(
+                            ":{}: cannot access field on pair",
+                            self.arena.symbol_name(key_sym),
+                        ),
+                    )));
+                }
+                let key_name = self.arena.symbol_name(key_sym);
+                let found = items.iter().find_map(|&entry| {
+                    let (k, v) = self.arena.as_pair(entry)?;
+                    let matched = match self.arena.slot(k).payload {
+                        ValuePayload::Symbol(s) | ValuePayload::Keyword(s) => s == key_sym,
+                        ValuePayload::String(_) => self.arena.as_string(k) == Some(key_name),
+                        _ => false,
+                    };
+                    if matched { Some(v) } else { None }
+                });
+                let val = found.unwrap_or_else(|| {
+                    if args.len() == 2 {
+                        args[1]
+                    } else {
+                        self.arena.nil()
+                    }
+                });
+                let out = if self.prov_armed {
+                    let tp = self.arena.prov(target);
+                    self.arena.merge_provenance(val, tp)
+                } else {
+                    val
+                };
+                Control::Return(out)
+            }
             ValuePayload::HostObject(handle) | ValuePayload::OpaqueHandle(handle) => {
                 let origin = self.arena.origin(target);
                 if let Some(cached) = self.arena.get_cached_origin_field(origin, key_sym) {

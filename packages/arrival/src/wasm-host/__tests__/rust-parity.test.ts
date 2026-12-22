@@ -331,8 +331,10 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
       expect(second.values[0]?.["arrival/toJS"]()).toBe(15);
 
       await disposeRunContext(first.runCtx);
-      // Disposing the RunContext tears down the attached session cleanly (subsequent call starts fresh, x is unbound).
-      await expect(execState("x", { scope })).rejects.toBeInstanceOf(UnboundVariableError);
+      // Disposing a RunContext winds down its run resources while preserving LexicalScope bindings across a fresh RunContext.
+      const third = await execState("x", { scope });
+      expect(third.runCtx).not.toBe(first.runCtx);
+      expect(third.values[0]?.["arrival/toJS"]()).toBe(10);
     } finally {
       if (prev === undefined) {
         delete process.env.ARRIVAL_ENGINE;

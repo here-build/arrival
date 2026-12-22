@@ -1056,6 +1056,18 @@ fn validate_against_schema_tag(
                 _ => false,
             },
             "boolean" => matches!(arena.slot(val_id).payload, ValuePayload::Bool(_)),
+            "dict" | "object" => matches!(
+                arena.slot(val_id).payload,
+                ValuePayload::Dict { .. } | ValuePayload::HostObject(_)
+            ),
+            "array" | "list" => matches!(
+                arena.slot(val_id).payload,
+                ValuePayload::Nil
+                    | ValuePayload::Pair { .. }
+                    | ValuePayload::Vector { .. }
+                    | ValuePayload::HostArray(_)
+            ),
+            "any" => true,
             unknown => {
                 return Err(ArrivalError::door_with_code(
                     "E-TYPE-TAG",
