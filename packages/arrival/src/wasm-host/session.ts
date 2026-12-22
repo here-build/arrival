@@ -273,6 +273,7 @@ interface StepOutcomeDone {
 
 interface StepOutcomeYieldHostCall {
   readonly kind: "yieldHostCall";
+  readonly runId: number;
   readonly hostFnId: number;
   readonly args: unknown[];
   readonly regionId: number;
@@ -285,6 +286,7 @@ interface StepOutcomeYieldHostCall {
 
 interface StepOutcomeYieldHostProcCall {
   readonly kind: "yieldHostProcCall";
+  readonly runId: number;
   readonly realmId: number;
   readonly handleId: number;
   readonly args: unknown[];
@@ -292,12 +294,25 @@ interface StepOutcomeYieldHostProcCall {
 
 interface StepOutcomeYieldReadField {
   readonly kind: "yieldReadField";
+  readonly runId: number;
   readonly handle: { readonly realmId: number; readonly handleId: number; readonly originId: number };
   readonly key: string;
 }
 
+interface ParallelMapBranchWire {
+  readonly runId: number;
+  readonly outcome: StepOutcome;
+}
+
+interface StepOutcomeYieldParallelMap {
+  readonly kind: "yieldParallelMap";
+  readonly runId: number;
+  readonly branches: readonly ParallelMapBranchWire[];
+}
+
 interface StepOutcomeYieldTimeSlice {
   readonly kind: "yieldTimeSlice";
+  readonly runId: number;
 }
 
 interface StepOutcomeError {
@@ -317,6 +332,7 @@ type StepOutcome =
   | StepOutcomeYieldHostCall
   | StepOutcomeYieldHostProcCall
   | StepOutcomeYieldReadField
+  | StepOutcomeYieldParallelMap
   | StepOutcomeYieldTimeSlice
   | StepOutcomeError;
 
@@ -3104,8 +3120,6 @@ export class RustExecSession {
   private readonly callableInvoker: SchemeCallableInvoker;
   private readonly exportSignal?: AbortSignal;
   private readonly execInFrameEntry: RustExecInFrameFn;
-  private callQueue: Promise<unknown> = Promise.resolve();
-  private activeCallableDepth = 0;
   private inPrelude = false;
   private disposed = false;
 
@@ -3278,6 +3292,7 @@ export class RustExecSession {
     budgetMs?: number,
     traceCap?: number,
     sliceSteps?: number,
+    isCancelled?: () => boolean,
   ): Promise<unknown[]> {
     let outcome = initialOutcome;
     let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
@@ -3317,18 +3332,19 @@ export class RustExecSession {
       return null;
     };
 
-    const triggerBound = (hit: BoundHit): boolean => {
+    const triggerBound = (hit: BoundHit, runId: number): boolean => {
       if (!unwinding) {
         unwinding = true;
         terminalBound = hit;
         finallyDeadline = performance.now() + FINALLY_GRACE_MS;
-        outcome = this.wasmSession.abortActive(hit.code, hit.message, true) as StepOutcome;
+        outcome = this.wasmSession.abortActive(hit.code, hit.message, true, runId) as StepOutcome;
         return false;
       }
       this.wasmSession.abortActive(
         terminalBound?.code ?? hit.code,
         terminalBound?.message ?? hit.message,
         false,
+        runId,
       );
       return true;
     };
@@ -3337,15 +3353,18 @@ export class RustExecSession {
       outcome.kind === "yieldHostCall" ||
       outcome.kind === "yieldHostProcCall" ||
       outcome.kind === "yieldReadField" ||
+      outcome.kind === "yieldParallelMap" ||
       outcome.kind === "yieldTimeSlice"
     ) {
+      if (isCancelled?.()) return [];
+      const runId = outcome.runId;
       if (outcome.kind === "yieldTimeSlice") {
         if (traceStepBudget !== undefined && sliceSteps !== undefined) {
           traceSteps += sliceSteps;
         }
         const hit = checkBound();
         if (hit !== null) {
-          if (triggerBound(hit)) {
+          if (triggerBound(hit, runId)) {
             throw terminalBound!.error;
           }
           continue;
@@ -3357,25 +3376,70 @@ export class RustExecSession {
         } else {
           await Promise.resolve();
         }
+        if (isCancelled?.()) return [];
         const postYieldHit = checkBound();
         if (postYieldHit !== null) {
-          if (triggerBound(postYieldHit)) {
+          if (triggerBound(postYieldHit, runId)) {
             throw terminalBound!.error;
           }
           continue;
         }
-        outcome = this.wasmSession.continueSlice() as StepOutcome;
+        outcome = this.wasmSession.continueSlice(runId) as StepOutcome;
+        continue;
+      }
+
+      if (outcome.kind === "yieldParallelMap") {
+        const branchEntries = outcome.branches;
+        const branchRunIds = branchEntries.map((b) => b.runId);
+        let fanCancelled = false;
+        const branchIsCancelled = (): boolean => fanCancelled || Boolean(isCancelled?.());
+        try {
+          await Promise.all(
+            branchEntries.map(async (b) => {
+              if (b.outcome.kind === "done") {
+                await this.emitHostSchedules(b.outcome.hostSchedules);
+                return;
+              }
+              if (b.outcome.kind === "error") {
+                throw rustErrorToArrivalError(b.outcome.error, sourceCode);
+              }
+              await this.driveOutcome(
+                b.outcome,
+                sourceCode,
+                onCrossing,
+                signal,
+                deadline,
+                budgetMs,
+                traceCap,
+                sliceSteps,
+                branchIsCancelled,
+              );
+            }),
+          );
+          if (isCancelled?.()) return [];
+          outcome = this.wasmSession.resumeParallelMap(runId, branchRunIds) as StepOutcome;
+        } catch (error) {
+          fanCancelled = true;
+          if (isCancelled?.()) return [];
+          const { code: errCode, message } = parseErrorCodeAndMessage(error);
+          if (errCode === "E-HOST-ERROR") {
+            lastHostError = { error, message };
+          }
+          outcome = this.wasmSession.abortParallelMap(runId, branchRunIds, errCode, message) as StepOutcome;
+        }
         continue;
       }
 
       const activeDeadline = unwinding ? finallyDeadline : deadline;
       if (outcome.kind === "yieldHostCall") {
         await this.emitHostSchedules(outcome.hostSchedules);
+        if (isCancelled?.()) return [];
         const fnEntry = this.hostFns.get(outcome.hostFnId);
         if (!fnEntry) {
           outcome = this.wasmSession.resume_with_error(
             "E-UNKNOWN-HOST-FN",
             `Unknown hostFnId ${outcome.hostFnId}`,
+            runId,
           ) as StepOutcome;
           continue;
         }
@@ -3416,6 +3480,7 @@ export class RustExecSession {
             budgetMs,
             unwinding,
           );
+          if (isCancelled?.()) return [];
           encoded =
             fnEntry.voidOut && rawResult === undefined
               ? { value: { __void: true }, ext: null }
@@ -3427,6 +3492,7 @@ export class RustExecSession {
                   this,
                 );
         } catch (error) {
+          if (isCancelled?.()) return [];
           if (error instanceof ExecBoundRejected) {
             if (hasObserver) {
               onCrossing({
@@ -3437,7 +3503,7 @@ export class RustExecSession {
                 durationMs: performance.now() - t0,
               });
             }
-            if (triggerBound(error.hit)) {
+            if (triggerBound(error.hit, runId)) {
               throw terminalBound!.error;
             }
             continue;
@@ -3455,7 +3521,7 @@ export class RustExecSession {
           if (errCode === "E-HOST-ERROR") {
             lastHostError = { error, message };
           }
-          outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
+          outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
           continue;
         }
         if (hasObserver) {
@@ -3467,7 +3533,7 @@ export class RustExecSession {
             durationMs: performance.now() - t0,
           });
         }
-        outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, stampBox.stampId ?? null) as StepOutcome;
+        outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, stampBox.stampId ?? null, runId) as StepOutcome;
       } else if (outcome.kind === "yieldHostProcCall") {
         const { realmId, handleId, args } = outcome;
         try {
@@ -3502,11 +3568,13 @@ export class RustExecSession {
               `Cross-realm HostProc call for realmId=${realmId}, handleId=${handleId} has no invokeRemoteHostProc handler`,
             );
           }
+          if (isCancelled?.()) return [];
           const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true, this);
-          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
+          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
         } catch (error) {
+          if (isCancelled?.()) return [];
           if (error instanceof ExecBoundRejected) {
-            if (triggerBound(error.hit)) {
+            if (triggerBound(error.hit, runId)) {
               throw terminalBound!.error;
             }
             continue;
@@ -3515,7 +3583,7 @@ export class RustExecSession {
           if (errCode === "E-HOST-ERROR") {
             lastHostError = { error, message };
           }
-          outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
+          outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
         }
       } else {
         const { handle, key } = outcome;
@@ -3556,11 +3624,13 @@ export class RustExecSession {
               `Cross-realm field read for realmId=${handle.realmId}, handleId=${handle.handleId}, key=${key} has no readRemoteField handler`,
             );
           }
+          if (isCancelled?.()) return [];
           const encoded = encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
-          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null) as StepOutcome;
+          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
         } catch (error) {
+          if (isCancelled?.()) return [];
           if (error instanceof ExecBoundRejected) {
-            if (triggerBound(error.hit)) {
+            if (triggerBound(error.hit, runId)) {
               throw terminalBound!.error;
             }
             continue;
@@ -3569,7 +3639,7 @@ export class RustExecSession {
           if (errCode === "E-HOST-ERROR") {
             lastHostError = { error, message };
           }
-          outcome = this.wasmSession.resume_with_error(errCode, message) as StepOutcome;
+          outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
         }
       }
     }
@@ -3725,34 +3795,18 @@ export class RustExecSession {
     if (this.disposed) {
       throw new RunDisposedError();
     }
-    const run = async (): Promise<unknown> => {
-      if (this.disposed) {
-        throw new RunDisposedError();
-      }
-      this.activeCallableDepth += 1;
-      try {
-        const encodedArgs = args.map((arg) => {
-          const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
-          return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
-        });
-        const signal = this.exportSignal;
-        const sliceSteps = signal !== undefined ? DEFAULT_SLICE_STEPS : undefined;
-        const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
-          perFormResults: false,
-          ...(sliceSteps === undefined ? {} : { sliceSteps }),
-        }) as StepOutcome;
-        const values = await this.driveOutcome(outcome, undefined, undefined, signal);
-        return values.length > 0 ? values[0] : undefined;
-      } finally {
-        this.activeCallableDepth -= 1;
-      }
-    };
-    if (this.activeCallableDepth > 0) {
-      return run();
-    }
-    const next = this.callQueue.then(run, run);
-    this.callQueue = next.catch(() => {});
-    return next;
+    const encodedArgs = args.map((arg) => {
+      const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
+      return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
+    });
+    const signal = this.exportSignal;
+    const sliceSteps = signal !== undefined ? DEFAULT_SLICE_STEPS : undefined;
+    const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
+      perFormResults: false,
+      ...(sliceSteps === undefined ? {} : { sliceSteps }),
+    }) as StepOutcome;
+    const values = await this.driveOutcome(outcome, undefined, undefined, signal);
+    return values.length > 0 ? values[0] : undefined;
   }
 
   /** Invoke an exported Scheme callable directly from JS, preserving `===` object identity. */

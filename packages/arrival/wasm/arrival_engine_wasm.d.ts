@@ -12,7 +12,11 @@ export class WasmEngineSession {
      * When `run_finally` is true, `finally` blocks still unwind (bypassing `catch`/`guard`);
      * when false, the active frame is discarded immediately and live state is restored.
      */
-    abortActive(code: string, message: string, run_finally: boolean): any;
+    abortActive(code: string, message: string, run_finally: boolean, run_id?: number | null): any;
+    /**
+     * Abort a `yieldParallelMap` parent evaluator and clean up all sibling branch runs.
+     */
+    abortParallelMap(parent_run_id: number, branch_run_ids_json: any, code: string, message: string): any;
     /**
      * Return symbol names currently bound in this session's committed scope chain.
      */
@@ -35,7 +39,7 @@ export class WasmEngineSession {
     /**
      * Continue stepping an active trampoline after a `yieldTimeSlice` outcome.
      */
-    continueSlice(): any;
+    continueSlice(run_id?: number | null): any;
     /**
      * Release `SessionSlab`, mark active regions disposed, and close the session.
      */
@@ -64,15 +68,19 @@ export class WasmEngineSession {
      */
     replay_from_sigma(source: string, region_id: string, opts_json: any): any;
     /**
+     * Resume a parent evaluator suspended on `yieldParallelMap` once every branch finished.
+     */
+    resumeParallelMap(parent_run_id: number, branch_run_ids_json: any): any;
+    /**
      * Resume a suspended trampoline with a host error (catchable by Scheme `guard`/`try`).
      */
-    resume_with_error(code: string, message: string): any;
+    resume_with_error(code: string, message: string, run_id?: number | null): any;
     /**
      * Resume a suspended trampoline with a JSON value, a `HostHandle`
      * (`{ __hostHandle: { realmId, handleId, originId, kind } }`), or an extended value
      * (`{ value, ext: { tag, payload } }`), returning the next `StepOutcome`.
      */
-    resume_with_value(value_json: any, ext_json: any, provenance_point?: number | null): any;
+    resume_with_value(value_json: any, ext_json: any, provenance_point?: number | null, run_id?: number | null): any;
     /**
      * Invoke an exported Scheme callable (`__schemeCallable.handleId`) directly with a JSON
      * argument array (supporting re-entrant calls while an outer `HostCall` is suspended).
@@ -235,20 +243,22 @@ export interface InitOutput {
     readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
-    readonly wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly wasmenginesession_abortParallelMap: (a: number, b: number, c: any, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmenginesession_boundNames: (a: number) => [number, number, number];
     readonly wasmenginesession_commitPreludes: (a: number) => [number, number];
     readonly wasmenginesession_commitResumeLiveCall: (a: number, b: any, c: number, d: number) => [number, number, number];
     readonly wasmenginesession_commitResumeLiveError: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-    readonly wasmenginesession_continueSlice: (a: number) => [number, number, number];
+    readonly wasmenginesession_continueSlice: (a: number, b: number) => [number, number, number];
     readonly wasmenginesession_dispose: (a: number) => void;
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
     readonly wasmenginesession_hermeticApplyWire: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];
     readonly wasmenginesession_new: (a: any, b: any, c: any) => [number, number, number];
     readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
-    readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-    readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number) => [number, number, number];
+    readonly wasmenginesession_resumeParallelMap: (a: number, b: number, c: any) => [number, number, number];
+    readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
     readonly wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly wasmenginesession_startExecInFrame: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmenginesession_startExecPrelude: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number];

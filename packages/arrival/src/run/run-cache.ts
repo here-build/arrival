@@ -98,6 +98,10 @@ export function canonicalJson(value: unknown): string {
   }
   const proto: unknown = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
+    const canonFn = (value as Record<symbol, unknown>)[Symbol.for("arrival/canonical-json")];
+    if (typeof canonFn === "function") {
+      return canonicalJson(canonFn.call(value));
+    }
     throw new TypeError(
       "canonicalJson: a non-plain object (class instance / Map / Set / …) has no canonical JSON form — it cannot key a cache entry",
     );

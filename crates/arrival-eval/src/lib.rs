@@ -24,4 +24,4 @@ pub use env::{
 };
 pub use region::{RegionId, RegionScope, RegionTable};
 pub use stdlib::core_capability;
-pub use trampoline::{Evaluator, StepOutcome};
+pub use trampoline::{Evaluator, ParallelMapSplit, StepOutcome};

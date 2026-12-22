@@ -21,10 +21,12 @@ export class WasmEngineSession {
      * @param {string} code
      * @param {string} message
      * @param {boolean} run_finally
+     * @param {number | null} [run_id]
      * @returns {any}
      */
-    abortActive(code, message, run_finally) {
+    abortActive(code, message, run_finally, run_id) {
         const val3 = +run_finally;
+        const val4 = +(isLikeNone(run_id) ? Number.MAX_SAFE_INTEGER : (run_id) >>> 0);
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -36,7 +38,34 @@ export class WasmEngineSession {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.wasmenginesession_abortActive(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
+        const ret = wasm.wasmenginesession_abortActive(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Abort a `yieldParallelMap` parent evaluator and clean up all sibling branch runs.
+     * @param {number} parent_run_id
+     * @param {any} branch_run_ids_json
+     * @param {string} code
+     * @param {string} message
+     * @returns {any}
+     */
+    abortParallelMap(parent_run_id, branch_run_ids_json, code, message) {
+        const val3 = +parent_run_id;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmenginesession_abortParallelMap(this.__wbg_ptr, val3, branch_run_ids_json, ptr0, len0, ptr1, len1);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -106,10 +135,11 @@ export class WasmEngineSession {
     }
     /**
      * Continue stepping an active trampoline after a `yieldTimeSlice` outcome.
+     * @param {number | null} [run_id]
      * @returns {any}
      */
-    continueSlice() {
-        const ret = wasm.wasmenginesession_continueSlice(this.__wbg_ptr);
+    continueSlice(run_id) {
+        const ret = wasm.wasmenginesession_continueSlice(this.__wbg_ptr, isLikeNone(run_id) ? Number.MAX_SAFE_INTEGER : (run_id) >>> 0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -215,12 +245,27 @@ export class WasmEngineSession {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Resume a parent evaluator suspended on `yieldParallelMap` once every branch finished.
+     * @param {number} parent_run_id
+     * @param {any} branch_run_ids_json
+     * @returns {any}
+     */
+    resumeParallelMap(parent_run_id, branch_run_ids_json) {
+        const ret = wasm.wasmenginesession_resumeParallelMap(this.__wbg_ptr, parent_run_id, branch_run_ids_json);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Resume a suspended trampoline with a host error (catchable by Scheme `guard`/`try`).
      * @param {string} code
      * @param {string} message
+     * @param {number | null} [run_id]
      * @returns {any}
      */
-    resume_with_error(code, message) {
+    resume_with_error(code, message, run_id) {
+        const val3 = +(isLikeNone(run_id) ? Number.MAX_SAFE_INTEGER : (run_id) >>> 0);
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -232,7 +277,7 @@ export class WasmEngineSession {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.wasmenginesession_resume_with_error(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        const ret = wasm.wasmenginesession_resume_with_error(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -245,10 +290,11 @@ export class WasmEngineSession {
      * @param {any} value_json
      * @param {any} ext_json
      * @param {number | null} [provenance_point]
+     * @param {number | null} [run_id]
      * @returns {any}
      */
-    resume_with_value(value_json, ext_json, provenance_point) {
-        const ret = wasm.wasmenginesession_resume_with_value(this.__wbg_ptr, value_json, ext_json, isLikeNone(provenance_point) ? Number.MAX_SAFE_INTEGER : (provenance_point) >>> 0);
+    resume_with_value(value_json, ext_json, provenance_point, run_id) {
+        const ret = wasm.wasmenginesession_resume_with_value(this.__wbg_ptr, value_json, ext_json, isLikeNone(provenance_point) ? Number.MAX_SAFE_INTEGER : (provenance_point) >>> 0, isLikeNone(run_id) ? Number.MAX_SAFE_INTEGER : (run_id) >>> 0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

@@ -71,10 +71,19 @@ struct DoVar {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MapOutputKind {
+pub enum MapOutputKind {
     List,
     Vector,
     String,
+}
+
+/// Snapshot produced when a `map` frame suspends on an async host yield with remaining
+/// elements so the host can drive every branch concurrently via separate evaluator runs.
+pub struct ParallelMapSplit {
+    pub proc: ValueId,
+    pub first_eval: Evaluator,
+    pub first_idx: usize,
+    pub remaining: Vec<(usize, ValueId, Vec<i32>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -396,6 +405,11 @@ enum Frame {
         output_kind: MapOutputKind,
         fork_ord: i32,
     },
+    AwaitParallelMap {
+        prefix: Vec<ValueId>,
+        input_prov: ProvSetId,
+        output_kind: MapOutputKind,
+    },
     FilterStep {
         proc: ValueId,
         inputs: Vec<ValueId>,
@@ -679,6 +693,7 @@ enum TrampolineBuiltin {
     ForEach,
 }
 
+#[derive(Clone)]
 struct WellKnownSymbols {
     special_bloom: u64,
     trampoline_bloom: u64,
@@ -900,6 +915,7 @@ pub struct Evaluator {
     current_root_site: Option<(SymbolId, Span)>,
     user_ast_range: Option<(u32, u32)>,
     next_fork_ord: i32,
+    base_branch_track: Vec<i32>,
     host_schedule: HostScheduleBuf,
 }
 
@@ -937,6 +953,7 @@ impl Evaluator {
             current_root_site: None,
             user_ast_range: None,
             next_fork_ord: 0,
+            base_branch_track: Vec::new(),
             host_schedule: HostScheduleBuf::default(),
         }
     }
@@ -971,6 +988,14 @@ impl Evaluator {
 
     pub fn emit_meta(&self) -> bool {
         self.emit_meta
+    }
+
+    pub fn prov_armed(&self) -> bool {
+        self.prov_armed
+    }
+
+    pub fn step_budget(&self) -> Option<u64> {
+        self.step_budget
     }
 
     pub fn set_user_ast_range(&mut self, range: Option<(u32, u32)>) {
@@ -1161,6 +1186,7 @@ impl Evaluator {
         self.last_call_site = None;
         self.current_root_site = None;
         self.next_fork_ord = 0;
+        self.base_branch_track.clear();
         self.host_schedule.clear();
 
         if forms.is_empty() {
@@ -1187,6 +1213,194 @@ impl Evaluator {
             env: turn_frame,
             tail: true,
         };
+    }
+
+    pub fn set_base_branch_track(&mut self, track: Vec<i32>) {
+        self.base_branch_track = track;
+    }
+
+    pub fn base_branch_track(&self) -> &[i32] {
+        &self.base_branch_track
+    }
+
+    pub fn has_parallel_map_frame(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|f| matches!(f, Frame::MapStep { idx, inputs, .. } if idx + 1 < inputs.len()))
+    }
+
+    /// Split the outermost suspended `MapStep` frame that still has remaining elements into:
+    /// - `self` awaiting completion via `Frame::AwaitParallelMap`
+    /// - `first_eval` holding the already-suspended continuation for element `idx`
+    /// - `remaining` `(element_idx, element_val, branch_track)` entries for `idx + 1 .. len`.
+    pub fn try_split_map_fanout(&mut self) -> Option<ParallelMapSplit> {
+        let map_pos = self.frames.iter().position(
+            |f| matches!(f, Frame::MapStep { idx, inputs, .. } if idx + 1 < inputs.len()),
+        )?;
+
+        let mut prefix_track = self.base_branch_track.clone();
+        if self.track_meta() {
+            for frame in &self.frames[..map_pos] {
+                match frame {
+                    Frame::MapStep { fork_ord, idx, .. } => {
+                        prefix_track.push(*fork_ord);
+                        prefix_track.push(-1);
+                        prefix_track.push(*idx as i32);
+                    }
+                    Frame::EvalCallArgs {
+                        fork_ord: Some(ord),
+                        evaluated,
+                        ..
+                    } => {
+                        prefix_track.push(*ord);
+                        prefix_track.push(-1);
+                        prefix_track.push(evaluated.as_slice().len() as i32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let tail_frames = self.frames.split_off(map_pos + 1);
+        let Some(Frame::MapStep {
+            proc,
+            inputs,
+            idx,
+            acc,
+            input_prov,
+            output_kind,
+            fork_ord,
+        }) = self.frames.pop()
+        else {
+            unreachable!("map_pos pointed to Frame::MapStep");
+        };
+
+        self.frames.push(Frame::AwaitParallelMap {
+            prefix: acc,
+            input_prov,
+            output_kind,
+        });
+
+        let mut first_track = prefix_track.clone();
+        if self.track_meta() {
+            first_track.push(fork_ord);
+            first_track.push(-1);
+            first_track.push(idx as i32);
+        }
+
+        let remaining: Vec<(usize, ValueId, Vec<i32>)> = inputs[idx + 1..]
+            .iter()
+            .enumerate()
+            .map(|(offset, &item)| {
+                let elem_idx = idx + 1 + offset;
+                let mut track = prefix_track.clone();
+                if self.track_meta() {
+                    track.push(fork_ord);
+                    track.push(-1);
+                    track.push(elem_idx as i32);
+                }
+                (elem_idx, item, track)
+            })
+            .collect();
+
+        let first_eval = Evaluator {
+            arena: ValueArena::default(),
+            envs: EnvStore::default(),
+            regions: std::mem::take(&mut self.regions),
+            chain: Arc::clone(&self.chain),
+            extensions: Arc::clone(&self.extensions),
+            syms: self.syms.clone(),
+            prov_armed: self.prov_armed,
+            emit_meta: self.emit_meta,
+            strict: self.strict,
+            per_form_results: false,
+            frames: tail_frames,
+            control: self.control.clone(),
+            handlers: Arc::clone(&self.handlers),
+            turn_frame: self.turn_frame,
+            turn_ran_expr: self.turn_ran_expr,
+            turn_defines: HashSet::new(),
+            total_steps: self.total_steps,
+            step_budget: self.step_budget,
+            last_error_stack: Vec::new(),
+            last_call_site: self.last_call_site,
+            current_root_site: self.current_root_site,
+            user_ast_range: self.user_ast_range,
+            next_fork_ord: self.next_fork_ord,
+            base_branch_track: first_track,
+            host_schedule: std::mem::take(&mut self.host_schedule),
+        };
+
+        Some(ParallelMapSplit {
+            proc,
+            first_eval,
+            first_idx: idx,
+            remaining,
+        })
+    }
+
+    /// Resume a parent evaluator suspended on `Frame::AwaitParallelMap` with the ordered
+    /// branch result values (`idx .. inputs.len()`).
+    pub fn resume_parallel_map(&mut self, branch_results: Vec<ValueId>) -> Result<(), ArrivalError> {
+        let Some(frame) = self.frames.pop() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_parallel_map called when evaluator is not suspended",
+            ));
+        };
+        match frame {
+            Frame::AwaitParallelMap {
+                mut prefix,
+                input_prov,
+                output_kind,
+            } => {
+                prefix.extend(branch_results);
+                self.control = self.finalize_map_result(output_kind, prefix, input_prov);
+                Ok(())
+            }
+            other => {
+                self.frames.push(other);
+                Err(ArrivalError::door_with_code(
+                    "E-INVALID-RESUME",
+                    "resume_parallel_map called when top frame is not awaiting parallel map",
+                ))
+            }
+        }
+    }
+
+    fn finalize_map_result(
+        &mut self,
+        output_kind: MapOutputKind,
+        acc: Vec<ValueId>,
+        input_prov: ProvSetId,
+    ) -> Control {
+        let result = match output_kind {
+            MapOutputKind::List => self.arena.alloc_list(&acc),
+            MapOutputKind::Vector => self.arena.alloc_vector(&acc, ValueFlags::NONE),
+            MapOutputKind::String => {
+                let mut s = String::with_capacity(acc.len());
+                for &item in &acc {
+                    if let Some(c) = self.arena.as_char(item) {
+                        s.push(c);
+                    } else if let Some(part) = self.arena.as_string(item) {
+                        s.push_str(part);
+                    } else {
+                        return Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                            "char",
+                            self.arena.kind(item).as_str(),
+                            "map on string: callback must return a char",
+                        )));
+                    }
+                }
+                self.arena.alloc_string(s)
+            }
+        };
+        let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
+            self.arena.merge_provenance(result, input_prov)
+        } else {
+            result
+        };
+        Control::Return(out)
     }
 
     /// Resume a suspended [`StepOutcome::YieldHostCall`], [`StepOutcome::YieldHostProcCall`],
@@ -1246,7 +1460,7 @@ impl Evaluator {
                 self.control = Control::Raise(RaisedValue::Host(err));
                 Ok(())
             }
-            Frame::AwaitReadField { .. } => {
+            Frame::AwaitReadField { .. } | Frame::AwaitParallelMap { .. } => {
                 self.control = Control::Raise(RaisedValue::Host(err));
                 Ok(())
             }
@@ -3476,7 +3690,7 @@ impl Evaluator {
             region_id,
             arg_prov,
         });
-        let mut branch_track = Vec::new();
+        let mut branch_track = self.base_branch_track.clone();
         if self.track_meta() {
             for frame in &self.frames {
                 match frame {
@@ -4829,7 +5043,9 @@ impl Evaluator {
                     "exception handler returned from non-continuable raise",
                 ),
             )),
-            Frame::AwaitHostCall { .. } | Frame::AwaitReadField { .. } => {
+            Frame::AwaitHostCall { .. }
+            | Frame::AwaitReadField { .. }
+            | Frame::AwaitParallelMap { .. } => {
                 Control::Raise(RaisedValue::Host(ArrivalError::door_with_code(
                     "E-INTERNAL-YIELD",
                     "unexpected return into host-await frame",
@@ -4862,35 +5078,7 @@ impl Evaluator {
                         tail: false,
                     };
                 }
-                let result = match output_kind {
-                    MapOutputKind::List => self.arena.alloc_list(&acc),
-                    MapOutputKind::Vector => self.arena.alloc_vector(&acc, ValueFlags::NONE),
-                    MapOutputKind::String => {
-                        let mut s = String::with_capacity(acc.len());
-                        for &item in &acc {
-                            if let Some(c) = self.arena.as_char(item) {
-                                s.push(c);
-                            } else if let Some(part) = self.arena.as_string(item) {
-                                s.push_str(part);
-                            } else {
-                                return Control::Raise(RaisedValue::Host(
-                                    ArrivalError::type_error(
-                                        "char",
-                                        self.arena.kind(item).as_str(),
-                                        "map on string: callback must return a char",
-                                    ),
-                                ));
-                            }
-                        }
-                        self.arena.alloc_string(s)
-                    }
-                };
-                let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
-                    self.arena.merge_provenance(result, input_prov)
-                } else {
-                    result
-                };
-                Control::Return(out)
+                self.finalize_map_result(output_kind, acc, input_prov)
             }
             Frame::FilterStep {
                 proc,
