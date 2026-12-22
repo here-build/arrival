@@ -24,6 +24,7 @@ import {
   type MetadataRecord,
   type RestSpec,
   type VectorSpec,
+  NoCrossingBrand,
 } from "./_bake.js";
 import { assertNoResourcePathProducers } from "../../run/resource-paths.js";
 
@@ -36,7 +37,7 @@ type DefineFactory = {
     opts?: BakeRuntimeOpts,
   ): DefineSymbolDef;
   <const S extends z.ZodTypeAny>(
-    contract: import("./_bake.js").NoCrossingBrand<S> & S,
+    contract: NoCrossingBrand<S> & S,
     body: string,
     opts?: BakeRuntimeOpts,
   ): DefineSymbolDef;

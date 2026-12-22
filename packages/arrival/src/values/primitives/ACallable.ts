@@ -241,10 +241,6 @@ export class ALambda extends AValue {
     return this.descriptor?.rest;
   }
 
-  get bodyAst(): readonly SchemeValue[] {
-    return this.descriptor?.bodyAst ?? [];
-  }
-
   ["arrival/toJS"](exit?: MembraneExit): unknown {
     // see preamble, toJS IS the membrane
     return hostProjectionOf(this, exit);

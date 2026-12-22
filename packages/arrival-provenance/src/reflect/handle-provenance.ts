@@ -6,7 +6,7 @@
 // is too large to trace, `teleological()` throws a "provenance unavailable" door — the handle's VALUE
 // is unaffected, so discovery keeps operating on the data.
 
-import { deepProvenance, parseSync, type EnvCapability, type SchemeValue } from "@here.build/arrival";
+import { deepProvenance, parseSync } from "@here.build/arrival";
 import {
   FrozenMints,
   ReplayScopeError,

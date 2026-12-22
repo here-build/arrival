@@ -15,7 +15,7 @@ import { parseSyntax } from "@here.build/arrival-syntax";
 import { describe, expect, it, vi } from "vitest";
 
 import { lastTopLevelForm } from "../analysis.js";
-import { EvalTrace, traceToRegions } from "../index.js";
+import { EvalTrace } from "../index.js";
 import { resumeExec, SigmaStore } from "@here.build/arrival/provenance";
 import { arrivalReflectCapability } from "../reflect/capability.js";
 import {

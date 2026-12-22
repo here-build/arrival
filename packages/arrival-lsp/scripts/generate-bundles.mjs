@@ -21,7 +21,7 @@
 // `pnpm generate:bundles`. Generated files checked in for src/ consumers.
 
 import { createRequire } from "node:module";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
