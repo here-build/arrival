@@ -305,6 +305,8 @@ enum StepOutcomeJson {
         run_id: u32,
         host_fn_id: u32,
         args: Vec<JsonValue>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        arg_attested: Vec<bool>,
         region_id: u32,
         is_rosetta: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -835,6 +837,13 @@ fn mark_attested_deep(arena: &ValueArena, root: ValueId, attested: &mut HashSet<
                 if let Some(elems) = arena.as_vector(id) {
                     for &el in elems {
                         stack.push(el);
+                    }
+                }
+            }
+            ValuePayload::Dict { .. } => {
+                if let Some(entries) = arena.as_dict(id) {
+                    for &(_, val) in entries {
+                        stack.push(val);
                     }
                 }
             }
@@ -1506,7 +1515,7 @@ fn js_json_to_value(
     if let Some(items) = try_parse_list_wire(value) {
         let mut elems = Vec::with_capacity(items.len());
         for item in items {
-            elems.push(js_json_to_value(arena, item, false)?);
+            elems.push(js_json_to_value(arena, item, fresh_bool)?);
         }
         return Ok(arena.alloc_list(&elems));
     }
@@ -1562,7 +1571,7 @@ fn js_json_to_value(
         JsonValue::Array(items) => {
             let mut elems = Vec::with_capacity(items.len());
             for item in items {
-                elems.push(js_json_to_value(arena, item, false)?);
+                elems.push(js_json_to_value(arena, item, fresh_bool)?);
             }
             Ok(arena.alloc_vector(&elems, ValueFlags::BORROWED_JS_ARRAY))
         }
@@ -1570,7 +1579,7 @@ fn js_json_to_value(
             let mut entries = Vec::with_capacity(map.len());
             for (k, v) in map {
                 let key = arena.alloc_keyword(k);
-                let val = js_json_to_value(arena, v, false)?;
+                let val = js_json_to_value(arena, v, fresh_bool)?;
                 entries.push((key, val));
             }
             Ok(arena.alloc_dict(&entries, ValueFlags::NONE))
@@ -2428,6 +2437,7 @@ impl EngineSessionCore {
         self.drive_active_eval(run_id, active)
     }
 
+    #[cfg(test)]
     fn resume_with_value(
         &mut self,
         value_json: &JsonValue,
@@ -2435,16 +2445,33 @@ impl EngineSessionCore {
         provenance_point: Option<u32>,
         run_id: Option<u32>,
     ) -> Result<StepOutcomeJson, ArrivalError> {
+        self.resume_with_value_attested(value_json, ext_json, provenance_point, run_id, false)
+    }
+
+    fn resume_with_value_attested(
+        &mut self,
+        value_json: &JsonValue,
+        ext_json: Option<&JsonValue>,
+        provenance_point: Option<u32>,
+        run_id: Option<u32>,
+        attested: bool,
+    ) -> Result<StepOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
         let run_id = self.resolve_run_id(run_id, "resume_with_value")?;
         let mut active = self.take_run(run_id, "resume_with_value")?;
+
+        let inherited_attested = active
+            .evaluator
+            .pending_read_field_origin()
+            .is_some_and(|origin| self.attested_origins.contains(&origin));
+        let should_attest = attested || provenance_point.is_some() || inherited_attested;
 
         let decoded = decode_resumed_value(
             active.evaluator.arena_mut(),
             &self.extensions,
             value_json,
             ext_json,
-            provenance_point.is_some(),
+            should_attest,
         );
         let (mut val_id, inner_json, parsed_ext) = match decoded {
             Ok(res) => res,
@@ -2457,6 +2484,8 @@ impl EngineSessionCore {
         if let Some(pt) = provenance_point {
             let prov_id = active.evaluator.arena_mut().prov.mint(pt);
             val_id = active.evaluator.arena_mut().merge_provenance(val_id, prov_id);
+        }
+        if should_attest {
             mark_attested_deep(active.evaluator.arena(), val_id, &mut self.attested_origins);
         }
 
@@ -2717,10 +2746,18 @@ impl EngineSessionCore {
                     });
                 }
 
+                let mut arg_attested: Vec<bool> = args
+                    .iter()
+                    .map(|&v| is_value_attested(arena, v, Some(&self.attested_origins)))
+                    .collect();
+                if !arg_attested.iter().any(|&b| b) {
+                    arg_attested.clear();
+                }
                 Ok(StepOutcomeJson::YieldHostCall {
                     run_id,
                     host_fn_id,
                     args: js_args,
+                    arg_attested,
                     region_id: region_id.0,
                     is_rosetta,
                     site,
@@ -3499,12 +3536,19 @@ impl WasmEngineSession {
         ext_json: JsValue,
         provenance_point: Option<u32>,
         run_id: Option<u32>,
+        attested: Option<bool>,
     ) -> Result<JsValue, JsValue> {
         let value: JsonValue = from_js_opt(value_json)?.unwrap_or(JsonValue::Null);
         let ext: Option<JsonValue> = from_js_opt(ext_json)?;
         let outcome = self
             .inner
-            .resume_with_value(&value, ext.as_ref(), provenance_point, run_id)
+            .resume_with_value_attested(
+                &value,
+                ext.as_ref(),
+                provenance_point,
+                run_id,
+                attested.unwrap_or(false),
+            )
             .map_err(|e| arrival_err_to_js(&e))?;
         to_js(&outcome)
     }
@@ -5333,6 +5377,124 @@ mod tests {
             }
             other => panic!("expected Done, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn yield_host_call_propagates_arg_attested_and_inherits_pluck() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/attest-args".to_string(),
+            preludes: vec![],
+            macro_preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "src-val".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    prelude_only: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 2,
+                    name: "sink-fn".to_string(),
+                    min_arity: 0,
+                    max_arity: None,
+                    is_rosetta: true,
+                    out_of_time: false,
+                    prelude_only: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("session");
+
+        let opts = ExecOptionsJson {
+            boxed_results: true,
+            include_prov: true,
+            prov_armed: true,
+            ..Default::default()
+        };
+
+        // 1. Direct attested resume (without provenance_point) propagates arg_attested.
+        let out = session.start_exec("(sink-fn (src-val) 99)", opts.clone()).expect("start 1");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let out = session
+            .resume_with_value_attested(&json!(37), None, None, None, true)
+            .expect("resume 1");
+        match out {
+            StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
+                assert_eq!(arg_attested, vec![true, false]);
+            }
+            other => panic!("expected sink-fn YieldHostCall, got {other:?}"),
+        }
+        let _ = session.resume_with_value(&json!(null), None, None, None).expect("finish 1");
+
+        // 2. Derived computation drops arg_attested (omitted/empty on wire).
+        let out = session.start_exec("(sink-fn (+ (src-val) 1))", opts.clone()).expect("start 2");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let out = session
+            .resume_with_value_attested(&json!(37), None, None, None, true)
+            .expect("resume 2");
+        match out {
+            StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
+                assert!(arg_attested.is_empty(), "derived arg must not be attested");
+            }
+            other => panic!("expected sink-fn YieldHostCall, got {other:?}"),
+        }
+        let _ = session.resume_with_value(&json!(null), None, None, None).expect("finish 2");
+
+        // 3. Dict pluck inherits attestation from an attested dict return.
+        let out = session.start_exec("(sink-fn (:price (src-val)))", opts.clone()).expect("start 3");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let out = session
+            .resume_with_value_attested(&json!({ "price": 42, "ok": true }), None, None, None, true)
+            .expect("resume 3");
+        match out {
+            StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
+                assert_eq!(arg_attested, vec![true]);
+            }
+            other => panic!("expected sink-fn YieldHostCall, got {other:?}"),
+        }
+        let _ = session.resume_with_value(&json!(null), None, None, None).expect("finish 3");
+
+        // 4. HostObject YieldReadField pluck inherits attestation from parent handle.
+        let handle = json!({
+            "__hostHandle": { "realmId": 1, "handleId": 9, "originId": 12, "kind": "object" }
+        });
+        let out = session.start_exec("(sink-fn (:price (src-val)))", opts.clone()).expect("start 4");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let out = session
+            .resume_with_value_attested(&handle, None, None, None, true)
+            .expect("resume handle 4");
+        assert!(matches!(out, StepOutcomeJson::YieldReadField { key, .. } if key == "price"));
+        let out = session
+            .resume_with_value(&json!(55), None, None, None)
+            .expect("resume field 4");
+        match out {
+            StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
+                assert_eq!(arg_attested, vec![true]);
+            }
+            other => panic!("expected sink-fn YieldHostCall, got {other:?}"),
+        }
+        let _ = session.resume_with_value(&json!(null), None, None, None).expect("finish 4");
+
+        // 5. Attested boolean inside a dict does NOT leak onto bare #t singleton.
+        let out = session.start_exec("(sink-fn (:ok (src-val)) #t)", opts).expect("start 5");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let out = session
+            .resume_with_value_attested(&json!({ "ok": true }), None, None, None, true)
+            .expect("resume 5");
+        match out {
+            StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
+                assert_eq!(arg_attested, vec![true, false]);
+            }
+            other => panic!("expected sink-fn YieldHostCall, got {other:?}"),
+        }
+        let _ = session.resume_with_value(&json!(null), None, None, None).expect("finish 5");
     }
 
     #[test]

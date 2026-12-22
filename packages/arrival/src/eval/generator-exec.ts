@@ -34,7 +34,9 @@ import { ADict } from "../values/primitives/ADict.js";
 import { APair } from "../values/primitives/APair.js";
 import { AValue, mergeProvenance } from "../values/primitives/AValue.js";
 import { ABytevector } from "../values/primitives/ABytevector.js";
+import { ACharacter } from "../values/primitives/ACharacter.js";
 import { AString } from "../values/primitives/AString.js";
+import { ASymbol } from "../values/primitives/ASymbol.js";
 import { printValue } from "../values/print.js";
 import { AVector } from "../values/primitives/AVector.js";
 import { theVoid } from "../values/primitives/AVoid.js";
@@ -313,6 +315,8 @@ async function acquireRustSession(
 
 function datumToSchemeSource(value: unknown): string {
   if (value instanceof AString) return JSON.stringify(value.valueOf());
+  if (value instanceof ACharacter) return value.toString();
+  if (value instanceof ASymbol) return value.toString(true);
   if (value instanceof APair) {
     const parts: string[] = [];
     let cur: unknown = value;

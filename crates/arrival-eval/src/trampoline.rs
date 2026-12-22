@@ -1403,6 +1403,14 @@ impl Evaluator {
         Control::Return(out)
     }
 
+    /// If suspended on [`StepOutcome::YieldReadField`], return the container's `OriginId`.
+    pub fn pending_read_field_origin(&self) -> Option<OriginId> {
+        match self.frames.last() {
+            Some(Frame::AwaitReadField { origin, .. }) => Some(*origin),
+            _ => None,
+        }
+    }
+
     /// Resume a suspended [`StepOutcome::YieldHostCall`], [`StepOutcome::YieldHostProcCall`],
     /// or [`StepOutcome::YieldReadField`] with a host-supplied [`ValueId`].
     pub fn resume_with_value(&mut self, value: ValueId) -> Result<(), ArrivalError> {

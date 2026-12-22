@@ -510,13 +510,28 @@ pub fn strings_capability() -> RustCapability {
     b = b.native_pure(
         "string-contains",
         2,
-        Some(2),
+        Some(6),
         Arc::new(|ctx, args| {
             let haystack = require_string(ctx.arena, args[0], "string-contains")?;
             let needle = require_string(ctx.arena, args[1], "string-contains")?;
-            let res = match haystack.find(needle) {
-                Some(byte_idx) => {
-                    let char_idx = haystack[..byte_idx].chars().count();
+            let h_chars: Vec<char> = haystack.chars().collect();
+            let n_chars: Vec<char> = needle.chars().collect();
+            let (start1, end1) =
+                optional_slice_bounds(ctx.arena, args, h_chars.len(), 2, "string-contains")?;
+            let (start2, end2) =
+                optional_slice_bounds(ctx.arena, args, n_chars.len(), 4, "string-contains")?;
+            let h_slice = &h_chars[start1..end1];
+            let n_slice = &n_chars[start2..end2];
+            let found = if n_slice.is_empty() {
+                Some(start1)
+            } else {
+                h_slice
+                    .windows(n_slice.len())
+                    .position(|w| w == n_slice)
+                    .map(|rel| start1 + rel)
+            };
+            let res = match found {
+                Some(char_idx) => {
                     ctx.alloc_exact_i64(require_len_i64(char_idx, "string-contains")?)?
                 }
                 None => ctx.arena.bool_val(false),

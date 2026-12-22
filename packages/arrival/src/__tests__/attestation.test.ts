@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import * as z from "../common/scheme-zod/index.js";
 import * as symbol from "../common/symbols/index.js";
 import { attest, attestDeep, freshIfSingleton, isAttested } from "../values/attestation.js";
-import { exec, execState } from "../eval/generator-exec.js";
+import { exec, execState, parseSync } from "../eval/generator-exec.js";
 import { schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
 import { AJSArray } from "../membrane/AJSArray.js";
 import { AJSObject } from "../membrane/AJSObject.js";
@@ -21,6 +21,11 @@ import { AVector } from "../values/primitives/AVector.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { tf } from "../values/tagless-final.js";
 import { testCallCtx, type CallCtx } from "../run/CallCtx.js";
+import { EnvCapability } from "../common/capability.js";
+import { ABool } from "../values/primitives/ABool.js";
+import { ADict } from "../values/primitives/ADict.js";
+import { AExact } from "../values/primitives/AExact.js";
+import { AString } from "../values/primitives/AString.js";
 
 /** A SOURCE rosetta (default — not pure) returning a fixed JS value; its apply term
  *  called direct-JS (no evaluator ctx) exercises the bake step-4 walk.
@@ -185,5 +190,110 @@ describe("attestDeep", () => {
     for (const el of inner.__vector__) expect(isAttested(el)).toBe(true);
     // the shared nil list-terminator never enters the registry
     expect(isAttested(nil)).toBe(false);
+  });
+});
+
+describe("Wasm YieldHostCall attestation propagation & datum serialization", () => {
+  it("propagates attested flag through s/* wrappers, source returns, and dict pluck", async () => {
+    const seen: Record<string, boolean[]> = {};
+    const cap = EnvCapability.define("test/attest-wasm-flows", {
+      symbols: (sym, sz) => ({
+        "s/number": sym.native`s/number: attest number`(
+          { input: [sz.schemeValue], output: [sz.schemeValue] },
+          (v) => {
+            expect(v).toBeInstanceOf(AExact);
+            return attest(freshIfSingleton(v));
+          },
+        ),
+        "s/string": sym.native`s/string: attest string`(
+          { input: [sz.schemeValue], output: [sz.schemeValue] },
+          (v) => {
+            expect(v).toBeInstanceOf(AString);
+            return attest(freshIfSingleton(v));
+          },
+        ),
+        "s/boolean": sym.native`s/boolean: attest boolean`(
+          { input: [sz.schemeValue], output: [sz.schemeValue] },
+          (v) => {
+            expect(v).toBeInstanceOf(ABool);
+            return attest(freshIfSingleton(v));
+          },
+        ),
+        "s/object": sym.native`s/object: attest dict`(
+          { input: [sz.schemeValue], output: [sz.schemeValue] },
+          (v) => {
+            expect(v).toBeInstanceOf(ADict);
+            return attest(freshIfSingleton(v));
+          },
+        ),
+        "t/get": sym.rosetta`t/get: source returning dict`(
+          { input: [], output: [sz.dynamic] },
+          function (this: CallCtx) {
+            return { price: 37 };
+          },
+        ),
+        "t/pay": sym.native`t/pay: kwargs sink`(
+          {
+            input: [],
+            inputRest: sz.schemeValue,
+            output: [sz.boolean],
+            effectful: false,
+          },
+          (...args: unknown[]) => {
+            const val = args[1];
+            const ok = isAttested(val);
+            seen.pay = [...(seen.pay ?? []), ok];
+            return new ABool(ok);
+          },
+        ),
+        "t/inner": sym.native`t/inner: kwargs sink`(
+          {
+            input: [],
+            inputRest: sz.schemeValue,
+            output: [sz.boolean],
+            effectful: false,
+          },
+          (...args: unknown[]) => {
+            const val = args[1];
+            const ok = isAttested(val);
+            seen.inner = [...(seen.inner ?? []), ok];
+            return new ABool(ok);
+          },
+        ),
+        "t/say": sym.native`t/say: kwargs sink`(
+          {
+            input: [],
+            inputRest: sz.schemeValue,
+            output: [sz.boolean],
+            effectful: false,
+          },
+          (...args: unknown[]) => {
+            const flags: boolean[] = [];
+            for (let i = 1; i < args.length; i += 2) flags.push(isAttested(args[i]));
+            seen.say = [...(seen.say ?? []), ...flags];
+            return new ABool(flags.every(Boolean));
+          },
+        ),
+      }),
+    });
+
+    const opts = { capabilities: [cap] };
+    expect((await exec("(t/pay :amount (s/number 37))", opts)).at(-1)).toBe(true);
+    expect((await exec("(t/inner :a (t/get))", opts)).at(-1)).toBe(true);
+    expect((await exec("(t/pay :amount (:price (t/get)))", opts)).at(-1)).toBe(true);
+    expect((await exec('(t/say :text (s/string "hi") :flag (s/boolean #t))', opts)).at(-1)).toBe(true);
+    expect((await exec('(t/say :text (s/string "k") :meta (s/object {:a 1}))', opts)).at(-1)).toBe(true);
+    expect((await exec("(t/pay :amount (+ 1 2))", opts)).at(-1)).toBe(false);
+    expect(seen).toEqual({
+      pay: [true, true, false],
+      inner: [true],
+      say: [true, true, true, true],
+    });
+  });
+
+  it("datumToSchemeSource preserves character literal syntax (#\\l)", async () => {
+    const [form] = parseSync('(string-index "hello" #\\l)');
+    const [idx] = await exec(form!);
+    expect(idx).toBe(2);
   });
 });

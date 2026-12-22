@@ -80,7 +80,7 @@ export class WasmEngineSession {
      * (`{ __hostHandle: { realmId, handleId, originId, kind } }`), or an extended value
      * (`{ value, ext: { tag, payload } }`), returning the next `StepOutcome`.
      */
-    resume_with_value(value_json: any, ext_json: any, provenance_point?: number | null, run_id?: number | null): any;
+    resume_with_value(value_json: any, ext_json: any, provenance_point?: number | null, run_id?: number | null, attested?: boolean | null): any;
     /**
      * Invoke an exported Scheme callable (`__schemeCallable.handleId`) directly with a JSON
      * argument array (supporting re-entrant calls while an outer `HostCall` is suspended).
@@ -258,7 +258,7 @@ export interface InitOutput {
     readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_resumeParallelMap: (a: number, b: number, c: any) => [number, number, number];
     readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
-    readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
+    readonly wasmenginesession_resume_with_value: (a: number, b: any, c: any, d: number, e: number, f: number) => [number, number, number];
     readonly wasmenginesession_startCallCallable: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly wasmenginesession_startExecInFrame: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly wasmenginesession_startExecPrelude: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number];

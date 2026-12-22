@@ -117,6 +117,20 @@ fn srfi13_string_null_prefix_suffix() {
 }
 
 #[test]
+fn srfi13_string_contains_optional_bounds() {
+    assert_eq!(eval_str(r#"(string-contains "hello world" "world")"#), "6");
+    assert_eq!(eval_str(r#"(string-contains "hello world" "hello" 1)"#), "#f");
+    assert_eq!(eval_str(r#"(string-contains "abcabc" "abc" 1)"#), "3");
+    assert_eq!(eval_str(r#"(string-contains "abcabc" "abc" 1 5)"#), "#f");
+    assert_eq!(eval_str(r#"(string-contains "abcabc" "xxabcxx" 1 6 2 5)"#), "3");
+    assert_eq!(eval_str(r#"(string-contains "héllo héllo" "héllo" 2)"#), "6");
+    assert_eq!(eval_str(r#"(string-contains "abc" "" 2)"#), "2");
+    assert_eq!(eval_str(r#"(string-contains "abc" "xyz" 1 2 0 0)"#), "1");
+    assert_err_contains_any(r#"(string-contains "abc" "a" 2 1)"#, &["out of range"]);
+    assert_err_contains_any(r#"(string-contains "abc" "ab" 0 3 0 5)"#, &["out of range"]);
+}
+
+#[test]
 fn srfi13_string_index_and_count() {
     assert_eq!(eval_str(r#"(string-index "abc" #\b)"#), "1");
     assert_eq!(eval_str(r#"(string-index "abc" #\z)"#), "#f");

@@ -104,7 +104,7 @@ import { AJSObject } from "../membrane/AJSObject.js";
 import { hasInheritedInteropStamp, isMarkedInteropPrivate } from "../membrane/interop-access.js";
 import { jsToScheme } from "../membrane/rosetta.js";
 import { AOpaqueHandle } from "../values/primitives/AOpaqueHandle.js";
-import { attest, freshIfSingleton } from "../values/attestation.js";
+import { attest, freshIfSingleton, isAttested } from "../values/attestation.js";
 import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import type { SchemeValue } from "../values/types.js";
 import type { WasmEngineSession } from "../../wasm/arrival_engine_wasm.js";
@@ -244,6 +244,8 @@ export interface RustExecSessionOptions {
 
 interface HostFnStampBox {
   stampId?: number;
+  attested?: boolean;
+  argAttested?: readonly boolean[];
   internObjects?: boolean;
   site?: string;
   rootSite?: string;
@@ -277,6 +279,7 @@ interface StepOutcomeYieldHostCall {
   readonly runId: number;
   readonly hostFnId: number;
   readonly args: unknown[];
+  readonly argAttested?: readonly boolean[];
   readonly regionId: number;
   readonly isRosetta: boolean;
   readonly site?: string;
@@ -1219,13 +1222,15 @@ async function invokeRosettaThroughMembrane(
   let result: unknown;
   try {
     let boxedForLog: readonly unknown[] = rawArgs;
+    const argAttested = stampOut?.argAttested;
     const decode = (): readonly unknown[] => {
       if (membrane.kwargsShape) {
         const kwargsShape = membrane.kwargsShape;
         const boxedArgs = rawArgs.map((arg, i) => {
           if (i % 2 === 0) return arg;
           const key = String(rawArgs[i - 1]).replace(/^:/, "");
-          return boxWireValue(runCtx, arg, kwargsShape[key], undefined, strictMembrane, slab);
+          const boxed = boxWireValue(runCtx, arg, kwargsShape[key], undefined, strictMembrane, slab);
+          return applyBoxedAttestation(boxed as SchemeValue, argAttested?.[i] === true);
         });
         boxedForLog = boxedArgs;
         const decoded = decodeKwargsStrict(name, kwargsShape, collectKwargsObject(boxedArgs));
@@ -1237,7 +1242,10 @@ async function invokeRosettaThroughMembrane(
         return [decoded];
       }
       const boxedArgs = rawArgs.map((arg, i) =>
-        boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i), undefined, strictMembrane, slab),
+        applyBoxedAttestation(
+          boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i), undefined, strictMembrane, slab) as SchemeValue,
+          argAttested?.[i] === true,
+        ),
       );
       boxedForLog = boxedArgs;
       try {
@@ -1442,6 +1450,9 @@ async function invokeRosettaThroughMembrane(
   try {
     assertNoWorldFlip(name, result);
 
+    if (stampOut !== undefined && !membrane.forwards && membrane.outputPlan.origin !== "all-pipe") {
+      stampOut.attested = true;
+    }
     if (!membrane.forwards && (emitActive || runCtx.eagerStamps)) {
       stampId = claimRunStampId(runCtx);
       if (stampOut !== undefined && membrane.outputPlan.origin !== "all-pipe") {
@@ -1822,10 +1833,19 @@ function compileCapabilities(
                 trace.markProvenancePoint(traceInv);
               }
               try {
+                const argAttested = stampOut?.argAttested;
+                const callArgs = argAttested
+                  ? args.map((arg, i) =>
+                      argAttested[i] === true && arg instanceof AValue ? applyBoxedAttestation(arg as SchemeValue, true) : arg,
+                    )
+                  : args;
                 const rawResult = await def["arrival/tagless-final/apply"](
-                  args as never,
+                  callArgs as never,
                   makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack)) as never,
                 );
+                if (stampOut !== undefined && isAttested(rawResult)) {
+                  stampOut.attested = true;
+                }
                 if (traceInv !== undefined && trace !== undefined) {
                   if (stampOut !== undefined && stampOut.stampId === undefined) {
                     stampOut.stampId = traceInv.id;
@@ -1883,8 +1903,12 @@ function compileCapabilities(
               const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack));
               try {
                 const inSchema = contract && "in" in contract ? contract.in : undefined;
+                const argAttested = stampOut?.argAttested;
                 const boxedArgs = args.map((arg, i) =>
-                  boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)),
+                  applyBoxedAttestation(
+                    boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)) as SchemeValue,
+                    argAttested?.[i] === true,
+                  ),
                 ) as SchemeValue[];
                 const provActive =
                   runCtx.emission !== undefined ||
@@ -1896,6 +1920,9 @@ function compileCapabilities(
                   !provActive && contract && contract.kind === "native" && typeof contract.impl === "function"
                     ? await contract.impl.apply(callCtx as never, boxedArgs)
                     : await def["arrival/tagless-final/apply"](boxedArgs as never, callCtx as never);
+                if (stampOut !== undefined && isAttested(rawResult)) {
+                  stampOut.attested = true;
+                }
                 if (traceInv !== undefined && trace !== undefined) {
                   if (traceInv.isProvenancePoint && stampOut !== undefined && stampOut.stampId === undefined) {
                     stampOut.stampId = traceInv.id;
@@ -3560,6 +3587,9 @@ export class RustExecSession {
           ...(outcome.branchTrack === undefined || outcome.branchTrack.length === 0
             ? {}
             : { branchTrack: outcome.branchTrack }),
+          ...(outcome.argAttested === undefined || outcome.argAttested.length === 0
+            ? {}
+            : { argAttested: outcome.argAttested }),
         };
         let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
         try {
@@ -3635,7 +3665,13 @@ export class RustExecSession {
             durationMs: performance.now() - t0,
           });
         }
-        outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, stampBox.stampId ?? null, runId) as StepOutcome;
+        outcome = this.wasmSession.resume_with_value(
+          encoded.value,
+          encoded.ext,
+          stampBox.stampId ?? null,
+          runId,
+          stampBox.attested ?? null,
+        ) as StepOutcome;
       } else if (outcome.kind === "yieldHostProcCall") {
         const { realmId, handleId, args } = outcome;
         try {

@@ -291,10 +291,11 @@ export class WasmEngineSession {
      * @param {any} ext_json
      * @param {number | null} [provenance_point]
      * @param {number | null} [run_id]
+     * @param {boolean | null} [attested]
      * @returns {any}
      */
-    resume_with_value(value_json, ext_json, provenance_point, run_id) {
-        const ret = wasm.wasmenginesession_resume_with_value(this.__wbg_ptr, value_json, ext_json, isLikeNone(provenance_point) ? Number.MAX_SAFE_INTEGER : (provenance_point) >>> 0, isLikeNone(run_id) ? Number.MAX_SAFE_INTEGER : (run_id) >>> 0);
+    resume_with_value(value_json, ext_json, provenance_point, run_id, attested) {
+        const ret = wasm.wasmenginesession_resume_with_value(this.__wbg_ptr, value_json, ext_json, isLikeNone(provenance_point) ? Number.MAX_SAFE_INTEGER : (provenance_point) >>> 0, isLikeNone(run_id) ? Number.MAX_SAFE_INTEGER : (run_id) >>> 0, isLikeNone(attested) ? 0xFFFFFF : attested ? 1 : 0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
