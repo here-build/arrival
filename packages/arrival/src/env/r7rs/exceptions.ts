@@ -12,123 +12,7 @@
 // `enterCallSite` / `wrapLambdaArgs` — NEVER a mutable `WeakMap<RunContext, ...>` mutated
 // across `await`. Concurrent `map` fibers on one `RunContext` never contaminate each other.
 import { EnvCapability } from "../../common/capability.js";
-import { ArrivalError, GuardEscapeSignal, isUncatchable, R7RSError, rawRaisedValues } from "../../errors.js";
-import type { CallCtx } from "../../run/CallCtx.js";
-import { applyCallback, type ACallable } from "../../values/primitives/ACallable.js";
-import { AString } from "../../values/primitives/AString.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { theVoid } from "../../values/primitives/AVoid.js";
-import type { SchemeValue } from "../../values/types.js";
-import { to_array } from "../pack-helpers.js";
-
-interface GuardHandlerEntry {
-  readonly kind: "guard";
-  readonly testProc: ACallable;
-  readonly token: symbol;
-  readonly missSentinel: ASymbol;
-  readonly ctx: CallCtx;
-}
-
-type HandlerEntry = { readonly kind: "proc"; readonly fn: ACallable } | GuardHandlerEntry;
-
-// Records which guard entries already evaluated their clauses against a given thrown object
-// (via dispatchException falling through or throwing from testProc), without mutating shared
-// outer HandlerEntry objects across concurrent fibers.
-const guardTestedThrows = new WeakMap<GuardHandlerEntry, WeakSet<object>>();
-
-function markGuardTested(entries: readonly GuardHandlerEntry[], err: unknown): void {
-  if (typeof err !== "object" || err === null) return;
-  for (const g of entries) {
-    let set = guardTestedThrows.get(g);
-    if (set === undefined) {
-      set = new WeakSet();
-      guardTestedThrows.set(g, set);
-    }
-    set.add(err);
-  }
-}
-
-function wasGuardTested(entry: GuardHandlerEntry, err: unknown): boolean {
-  const set = guardTestedThrows.get(entry);
-  if (set === undefined || typeof err !== "object" || err === null) return false;
-  if (set.has(err)) return true;
-  if (err instanceof ArrivalError) {
-    if (err.cause !== undefined && set.has(err.cause)) return true;
-    const raw = rawRaisedValues.get(err);
-    if (typeof raw === "object" && raw !== null && set.has(raw)) return true;
-  }
-  return false;
-}
-
-function toSchemeErrorValue(error: unknown): SchemeValue {
-  if (error instanceof ArrivalError) {
-    const raw = rawRaisedValues.get(error);
-    if (raw !== undefined) return raw;
-  }
-  const base = error instanceof ArrivalError && error.cause instanceof Error ? error.cause : error;
-  const r7rs = base instanceof R7RSError ? base : new R7RSError(base instanceof Error ? base.message : String(base));
-  const errObj = r7rs as { stack?: unknown; cause?: unknown; fileName?: unknown };
-  delete errObj.stack;
-  delete errObj.cause;
-  delete errObj.fileName;
-  return r7rs;
-}
-
-async function dispatchException(
-  obj: SchemeValue,
-  continuable: boolean,
-  ctx: CallCtx,
-  testedGuards: readonly GuardHandlerEntry[] = [],
-): Promise<SchemeValue> {
-  const stack = (ctx.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
-  if (stack.length === 0) {
-    markGuardTested(testedGuards, obj);
-    throw obj;
-  }
-  const top = stack[stack.length - 1]!;
-  const rest = stack.slice(0, -1);
-  const restCtx: CallCtx = { ...ctx, exceptionHandlers: rest };
-
-  if (top.kind === "guard") {
-    // R7RS §4.2.7: evaluate guard clauses under the guard's enclosing handler stack.
-    const nextTested = [...testedGuards, top];
-    let outcome: SchemeValue;
-    try {
-      outcome = await applyCallback(top.testProc, [obj, top.missSentinel], {
-        ...top.ctx,
-        exceptionHandlers: rest,
-      });
-    } catch (clauseError) {
-      markGuardTested(nextTested, clauseError);
-      throw clauseError;
-    }
-    if (outcome !== top.missSentinel) {
-      throw new GuardEscapeSignal(top.token, outcome);
-    }
-    // All clauses returned #f without an else — forward in the original dynamic
-    // extent and continuability to outer handlers.
-    return await dispatchException(obj, continuable, restCtx, nextTested);
-  }
-
-  if (continuable) {
-    try {
-      return await applyCallback(top.fn, [obj], restCtx);
-    } catch (handlerError) {
-      markGuardTested(testedGuards, handlerError);
-      throw handlerError;
-    }
-  }
-
-  try {
-    await applyCallback(top.fn, [obj], restCtx);
-  } catch (handlerError) {
-    markGuardTested(testedGuards, handlerError);
-    throw handlerError;
-  }
-  // Handler returned for a non-continuable exception → secondary raise with `rest` active (R7RS §6.11).
-  const secondary = new R7RSError("exception handler returned for non-continuable exception");
-  return dispatchException(secondary, false, restCtx, testedGuards);
-}
+import { rustStdlibImpl } from "../pack-helpers.js";
 
 // raise/error carry arbitrary data (§6.11), including R7RSError. z.schemeValue is
 // instanceof AValue — R7RSError is a raw host Error (z.error exists because it is
@@ -144,19 +28,13 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
         output: [z.pipe(z.error)],
         effectful: false,
       },
-      function (message, ...irritants) {
-        const msg = message instanceof AString ? message.valueOf() : String(message);
-        return new R7RSError(msg, ...irritants);
-      },
+      rustStdlibImpl("make-error-object"),
     ),
 
     "%invoke-noncontinuable":
       symbol.native`%invoke-noncontinuable: invoke the current exception handler non-continuably (machinery)`(
         { input: [z.union([z.schemeValue, z.error])], output: [], effectful: false },
-        async function (obj) {
-          await dispatchException(obj, false, this);
-          return theVoid;
-        },
+        rustStdlibImpl("%invoke-noncontinuable"),
       ),
 
     "%invoke-continuable":
@@ -166,9 +44,7 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
           output: [z.pipe(z.union([z.schemeValue, z.error]))],
           effectful: false,
         },
-        async function (obj) {
-          return dispatchException(obj, true, this);
-        },
+        rustStdlibImpl("%invoke-continuable"),
       ),
 
     "%with-handler":
@@ -178,11 +54,7 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
           output: [z.pipe(z.union([z.schemeValue, z.error]))],
           effectful: false,
         },
-        async function (handler, thunk) {
-          const prev = (this.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
-          const nextCtx: CallCtx = { ...this, exceptionHandlers: [...prev, { kind: "proc", fn: handler }] };
-          return await applyCallback(thunk, [], nextCtx);
-        },
+        rustStdlibImpl("%with-handler"),
       ),
 
     "%guard-eval":
@@ -192,47 +64,13 @@ export default EnvCapability.define("scheme/r7rs/exceptions", {
           output: [z.pipe(z.union([z.schemeValue, z.error]))],
           effectful: false,
         },
-        async function (thunk, testProc) {
-          const prev = (this.exceptionHandlers as readonly HandlerEntry[] | undefined) ?? [];
-          const entry: GuardHandlerEntry = {
-            kind: "guard",
-            testProc,
-            token: Symbol("guard"),
-            missSentinel: new ASymbol(Symbol("guard-miss")),
-            ctx: this,
-          };
-          const nextCtx: CallCtx = { ...this, exceptionHandlers: [...prev, entry] };
-          try {
-            return await applyCallback(thunk, [], nextCtx);
-          } catch (error) {
-            if (error instanceof GuardEscapeSignal && error.token === entry.token) {
-              return error.value;
-            }
-            if (error instanceof GuardEscapeSignal || wasGuardTested(entry, error)) {
-              throw error;
-            }
-            if (error instanceof Error && isUncatchable(error, this.runCtx.bound.signal)) {
-              throw error;
-            }
-            // Direct host/native JS throw from body (never went through raise): run clauses once under `prev` (`this`).
-            const schemeErr = toSchemeErrorValue(error);
-            const outcome = await applyCallback(testProc, [schemeErr, entry.missSentinel], this);
-            if (outcome !== entry.missSentinel) {
-              return outcome;
-            }
-            throw error;
-          }
-        },
+        rustStdlibImpl("%guard-eval"),
       ),
 
     "%error-object-from-irritants":
       symbol.native`%error-object-from-irritants: build an R7RS error object from a message and a scheme list of irritants (machinery)`(
         { input: [z.string, z.schemeValue], output: [z.pipe(z.error)], effectful: false },
-        function (message, irritantsList) {
-          const msg = message instanceof AString ? message.valueOf() : String(message);
-          const irritants = to_array("error")(irritantsList);
-          return new R7RSError(msg, ...irritants);
-        },
+        rustStdlibImpl("%error-object-from-irritants"),
       ),
 
     raise:

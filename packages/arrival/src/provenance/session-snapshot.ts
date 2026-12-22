@@ -11,10 +11,10 @@ import type { EnvCapability } from "../common/capability.js";
 import { AmbientRuntime, ResolvingAmbient, type AmbientValue, type EnvWithInternals } from "../env/AmbientRuntime.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
-import { buildVocabulary } from "../env/vocabulary.js";
+import { buildVocabularyMetadata } from "../env/vocabulary.js";
 import { Capabilities } from "../eval/Capabilities.js";
 import { sealResolutionChain } from "../eval/CompiledResolutionChain.js";
-import { execExpr, execInFrame, parseSync } from "../eval/generator-exec.js";
+import { execState } from "../eval/generator-exec.js";
 import { LexicalScope, type SessionScope } from "../eval/LexicalScope.js";
 import { Resolver } from "../eval/Resolver.js";
 import { AJSObject } from "../membrane/AJSObject.js";
@@ -366,9 +366,7 @@ export async function restoreSession(
   }
   const { capabilities = [], config } = opts;
   const effectiveCapabilities = [...capabilities, ...BASE_ROSTER];
-  const evalScheme = (env: unknown, src: unknown, forms?: readonly unknown[]): unknown =>
-    execInFrame((forms ?? src) as string | readonly SchemeValue[], env as AmbientRuntime);
-  const vocab = await buildVocabulary(effectiveCapabilities, config, evalScheme);
+  const vocab = await buildVocabularyMetadata(effectiveCapabilities, config);
   const chainFrame = AmbientRuntime.root("restore-vocabulary") as EnvWithInternals;
   for (const [k, v] of vocab.map) chainFrame.bind(k, v);
   const chain = sealResolutionChain(chainFrame);
@@ -388,22 +386,13 @@ export async function restoreSession(
       const capEnv = ResolvingAmbient.root(`snap-cap-${ser.id}`) as EnvWithInternals<ResolvingAmbient>;
       const header = formatLambdaHeader(ser.formals, ser.rest);
       const lambdaSource = `(lambda ${header} ${ser.bodySource.join(" ")})`;
-      const [parsedLambda] = parseSync(lambdaSource);
-      if (ser.siteId !== undefined && typeof parsedLambda === "object" && parsedLambda !== null) {
-        // `parseSync` omits `[SITE_ID]`; attach non-enumerably before `execExpr` bakes `descriptor.siteId`.
-        Object.defineProperty(parsedLambda, SITE_ID, {
-          value: ser.siteId,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      }
-      const rawLam = await execExpr(parsedLambda!, {
-        resolver: new Resolver(capEnv, caps),
-        runCtx: tempRunCtx,
-      });
+      const lamState = await execState(lambdaSource, { capabilities, config });
+      const rawLam = lamState.values.at(-1);
       if (!(rawLam instanceof ALambda)) {
-        throw new SnapshotError(ser.id, `restored lambda source evaluated to non-lambda "${typeof rawLam}"`);
+        throw new SnapshotError(
+          ser.id,
+          `restored lambda source evaluated to non-ALambda "${typeof rawLam}" (Rust/Wasm closures cannot be capture-rewired)`,
+        );
       }
       rawLam.__name__ = ser.name;
       rehydratedLambdas.set(ser.id, rawLam);

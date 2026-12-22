@@ -38,8 +38,8 @@
  */
 import { R7RSError, ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
 import { currentCallNode, currentClosureCall } from "../eval/dynamic-call-site.js";
-import { ensureInferenceEnvPopulated, execInFrame, execState, resolverForRun } from "../eval/generator-exec.js";
-import { type EvalTap } from "../eval/evaluator.js";
+import { ensureInferenceEnvPopulated, execState } from "../eval/generator-exec.js";
+import { type EvalTap } from "../eval-types.js";
 import { flushEmission, type ClosureSite } from "../eval/provenance-hooks.js";
 import { scopeId, siteIdOf } from "./scope-id.js";
 import {
@@ -51,7 +51,7 @@ import {
 import { type LexicalScope, type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 import { Resolver } from "../eval/Resolver.js";
 import { Capabilities } from "../eval/Capabilities.js";
-import { buildVocabulary, buildVocabularyMetadata } from "../env/vocabulary.js";
+import { buildVocabularyMetadata } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
 import { baseNamePredicate } from "./base-names.js";
@@ -63,6 +63,8 @@ import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { ADict, type DictKey } from "../values/primitives/ADict.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { APair } from "../values/primitives/APair.js";
+import { AVector } from "../values/primitives/AVector.js";
+import { AJSArray } from "../membrane/AJSArray.js";
 import { nil } from "../values/primitives/ANil.js";
 import { toJS, jsToScheme } from "../membrane/rosetta.js";
 import { attestDeep, freshIfSingleton } from "../values/attestation.js";
@@ -78,14 +80,13 @@ import type { RunCache } from "../run/run-cache.js";
 import type { CallCtx } from "../run/CallCtx.js";
 import type { EffectLog } from "../run/effect-log.js";
 import type { SchemeValue } from "../values/types.js";
-import type { EnvCapability } from "../common/capability.js";
+import { EnvCapability } from "../common/capability.js";
 import { applyWireInEnv } from "./gamma.js";
 import { hermeticEnv, leaseNestedEnv, type HermeticEnv, type IngressBindings } from "./hermetic-env.js";
 import { seedResumeEmission } from "./store/emit.js";
 import { foldRegionStream } from "./store/fold.js";
 import type { Payload, PayloadStore, ProvenanceStore } from "./store/interfaces.js";
 import type { SigmaStore } from "./store/sigma.js";
-import { expandProgram } from "../eval/expand-program.js";
 import { parseProgram } from "../eval/exec-phases.js";
 import { buildWireframe, type WireframeBuildOptions } from "./wireframe/builder.js";
 import type { SymbolProvenanceMeta } from "../common/symbols/_bake.js";
@@ -676,6 +677,42 @@ export async function applyFan(
   fn: SchemeValue | undefined,
   sources: readonly SchemeValue[],
 ): Promise<SchemeValue> {
+  if (node.op === "map" && fn instanceof ANativeProcedure && sources.length === 1) {
+    const src0 = sources[0];
+    let items: SchemeValue[] | undefined;
+    let isList = false;
+    if (src0 instanceof APair || src0 === nil) {
+      const acc: SchemeValue[] = [];
+      let cur: SchemeValue | undefined = src0;
+      while (cur instanceof APair) {
+        acc.push(cur.car);
+        cur = cur.cdr;
+      }
+      if (cur === nil) {
+        items = acc;
+        isList = true;
+      }
+    } else if (src0 instanceof AVector) {
+      items = [...src0.__vector__];
+    } else if (src0 instanceof AJSArray) {
+      items = src0.source.map((el) => jsToScheme(ctx.base.runCtx, el, {}, src0.provenance) as SchemeValue);
+    }
+    if (items !== undefined) {
+      const results: SchemeValue[] = [];
+      for (const item of items) {
+        const res = fn["arrival/tagless-final/apply"](
+          [item],
+          {
+            runCtx: ctx.base.runCtx,
+            scope: ctx.base.scope,
+          } as unknown as Parameters<ANativeProcedure["arrival/tagless-final/apply"]>[1],
+          false,
+        );
+        results.push((await res) as SchemeValue);
+      }
+      return isList ? listOf(results) : new AVector(results);
+    }
+  }
   const ingress: Record<string, AmbientValue> = {};
   const names = sources.map((_, i) => `__fan_s${i}`);
   sources.forEach((v, i) => {
@@ -1226,69 +1263,64 @@ export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Pr
           coordinate: { templateHash: "replay-playback", ordinalPath: root, regionEpoch: "replay" },
           closureSites: closureSitesMap,
         };
-  const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], "", {}, config, emission);
-  const playbackScope = base.scope.child("provenance-playback") as LexicalScopeWithInternals<typeof base.scope>;
   const frozen = new FrozenMints();
   for (const [op, entries] of playback) {
     for (const entry of entries) frozen.push(op, entry, entry.track, entry.site, entry.siteId);
   }
-  for (const op of playback.keys()) {
-    // ARosettaProcedure — `.bind` doors a bare host fn. Fresh source point per
-    // fire (same mint as a live source crossing); recorded stamps ride in boxPayload.
-    playbackScope.env.bind(
-      op,
-      new ARosettaProcedure({
-        name: op,
-        arity: { min: 0, max: null },
-        contract: undefined,
-        hostApply: (_schemeArgs, callCtx) => {
-          const track =
-            emission === undefined
-              ? undefined
-              : ((callCtx.closureCall ?? currentClosureCall(callCtx.runCtx))?.coordinate.ordinalPath ?? root).slice(
-                  root.length,
-                );
-          const callNode = currentCallNode(callCtx.runCtx);
-          const site = callNode === undefined ? undefined : scopeId(callNode);
-          const siteId = siteIdOf(callNode);
-          const next = frozen.next(op, track, site, siteId);
-          if (next === undefined) {
+  const playbackCap = EnvCapability.define("arrival/playback", {
+    symbols: (symbol, z) => {
+      const symbols: Record<string, ReturnType<ReturnType<typeof symbol.rosetta>>> = {};
+      for (const op of playback.keys()) {
+        symbols[op] = symbol.rosetta`${op}: playback source`(
+          {
+            input: [],
+            inputRest: z.dynamic,
+            output: [z.dynamic],
+            effectful: false,
+          },
+          function () {
             throw new ReplayScopeError(
               "source",
               op,
               `playback queue for "${op}" underflowed — the replay demanded more penetrations than the record run crossed; the stream is incomplete or the program diverged (never answered live)`,
             );
-          }
-          const { runCtx, invocation } = callCtx;
-          const inv = invocation.currentInvocation;
-          let resultProvenance = EMPTY_PROVENANCE;
-          if (inv && typeof inv.id === "number") {
-            if (typeof inv.markProvenancePoint === "function") inv.markProvenancePoint();
-            else inv.isProvenancePoint = true;
-            resultProvenance = pointProvenance(inv.id);
-          }
-          if (next.raised === true) throw new ReplayRaise(String(next.value), op);
-          return resultProvenance.size > 0
-            ? attestDeep(freshIfSingleton(jsToScheme(runCtx, boxPayload(next, runCtx), undefined, resultProvenance)))
-            : boxPayload(next, runCtx);
-        },
-      }),
-    );
-  }
-  const expanded = await expandProgram(parsed, resolverForRun(playbackScope.env, base.runCtx), base.runCtx);
+          },
+        );
+      }
+      return symbols;
+    },
+  });
+  const runPlayback: RunPlayback = {
+    root,
+    consume(query) {
+      const next = frozen.next(query.op, query.track, query.site, query.siteId);
+      if (next === undefined) {
+        throw new ReplayScopeError(
+          "source",
+          query.op,
+          `playback queue for "${query.op}" underflowed — the replay demanded more penetrations than the record run crossed; the stream is incomplete or the program diverged (never answered live)`,
+        );
+      }
+      if (next.raised === true) {
+        throw new ReplayRaise(String(next.value), query.op);
+      }
+      return { hit: true, payload: next };
+    },
+  };
   if (wireframe !== undefined) {
-    const built = buildWireframe(expanded.forms, wireframe);
+    const built = buildWireframe(parsed.forms, wireframe);
     frozen.declareProgram(built);
     if (built.closureSites !== undefined) {
       for (const [k, v] of built.closureSites) closureSitesMap!.set(k, v);
     }
   }
   const state = await execState(source, {
-    capabilities: base.capabilities,
-    config: base.config,
-    scope: playbackScope,
-    runCtx: base.runCtx,
-    program: expanded,
+    capabilities: [playbackCap, ...basePacks],
+    config,
+    silent: true,
+    eagerStamps: true,
+    playback: runPlayback,
+    ...(emission === undefined ? {} : { emission }),
   });
   const boxed = state.values.at(-1);
   if (boxed === undefined) {
@@ -1379,46 +1411,6 @@ export interface ResumeExecResult {
  * deterministically from coordinate history (verifying `argsHash`), then transition
  * cleanly to live execution and durable emission on history underflow.
  */
-function wireframeNeedsTsResume(program: WireframeProgram): boolean {
-  const hasUnsupportedNode = (graph: WireframeGraph): boolean => {
-    for (const node of graph.nodes) {
-      if (node.kind === "guard") return true;
-      if (node.kind === "source" && (node.op === "gensym" || node.op === "with-exception-handler")) return true;
-      if ((node.kind === "closure" || node.kind === "fan") && node.template !== undefined) {
-        if (hasUnsupportedNode(node.template)) return true;
-      }
-    }
-    return false;
-  };
-  if (hasUnsupportedNode(program.main)) return true;
-  for (const template of program.templates.values()) {
-    if (hasUnsupportedNode(template.graph)) return true;
-  }
-  return false;
-}
-
-function hasCallerNativeProcedure(capabilities: readonly EnvCapability[]): boolean {
-  const seen = new Set<EnvCapability>();
-  const visit = (cap: EnvCapability): boolean => {
-    if (seen.has(cap)) return false;
-    seen.add(cap);
-    if (
-      cap.name.startsWith("scheme/") ||
-      cap.name.startsWith("srfi/") ||
-      cap.name === "arrival/core" ||
-      cap.name === "arrival/overridable" ||
-      cap.name === "arrival/schema"
-    ) {
-      return false;
-    }
-    if (cap.spec.deps?.some((d) => visit(d))) return true;
-    const symbols = cap.spec.symbols;
-    if (typeof symbols === "function" || !symbols) return false;
-    return Object.values(symbols).some((def) => def instanceof ANativeProcedure);
-  };
-  return capabilities.some((c) => visit(c));
-}
-
 export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecResult> {
   const {
     source,
@@ -1461,13 +1453,7 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
   });
 
   const effectiveCapabilities = [...capabilities, ...BASE_ROSTER];
-  const evalScheme = (env: unknown, src: unknown, forms?: readonly unknown[]): unknown =>
-    execInFrame((forms ?? src) as string | readonly SchemeValue[], env as AmbientRuntime);
-  const vocab = await buildVocabulary(effectiveCapabilities, config, evalScheme);
-  const baseFrame = ResolvingAmbient.root("resume-expand") as EnvWithInternals<ResolvingAmbient>;
-  for (const [k, v] of vocab.map) baseFrame.bind(k, v);
-  const baseLexical = scope?.env ?? (ResolvingAmbient.root("resume-lexical") as AmbientRuntime);
-  const expandResolver = new Resolver(baseLexical, new Capabilities(baseFrame));
+  const vocab = await buildVocabularyMetadata(effectiveCapabilities, config);
 
   const effectiveWireframe: WireframeBuildOptions = wireframe ?? {
     classifier: {
@@ -1481,8 +1467,7 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     strict,
     ...(sourceName === undefined ? {} : { source: sourceName }),
   });
-  const expanded = await expandProgram(parsed, expandResolver, CONSTANT_CTX);
-  const built = buildWireframe(expanded.forms, effectiveWireframe);
+  const built = buildWireframe(parsed.forms, effectiveWireframe);
   frozen.declareProgram(built);
 
   const emission = sigma.emissionFor(regionId, { templateHash, ordinalPath: root, regionEpoch }, built.closureSites);
@@ -1500,28 +1485,12 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     },
   };
 
-  // Keep `program: expanded` when Rust/Wasm lacks parity:
-  // - `tap`, `scope` (avoids TS/Rust split-brain across turns and snapshots), `sourceName` (dropped if re-parsed), `retryRaised`
-  // - non-empty `built.closureSites` (nested wireframe tracks)
-  // - `guard` / `try` / `with-exception-handler` (uncatchable `ReplayDivergenceError`, `markRaisedHandled`)
-  // - `gensym` (not emitted/replayed via SigmaStore on Rust VM)
-  // - caller `ANativeProcedure` caps (mixed ADict stamps, `ASymbol.is_gensym()`, multi-value tuple boxing)
-  const useRustResume =
-    tap === undefined &&
-    scope === undefined &&
-    sourceName === undefined &&
-    !retryRaised &&
-    typeof source === "string" &&
-    (built.closureSites?.size ?? 0) === 0 &&
-    !wireframeNeedsTsResume(built) &&
-    !hasCallerNativeProcedure(capabilities);
   let state;
   try {
     state = await execState(source, {
       capabilities,
       config,
       scope,
-      ...(useRustResume ? {} : { program: expanded }),
       emission,
       playback,
       signal,

@@ -9,12 +9,12 @@
  * Compiler: Contract.emit → RuntimeRef; RUNTIME_MANIFEST maps those symbols to
  * `@here.build/arrival-modules/handlebars/runtime` (the mercury reference example).
  */
-import { EnvCapability, execExpr, parse, toJS, type SchemeValue } from "@here.build/arrival";
+import { EnvCapability, toJS, type SchemeValue } from "@here.build/arrival";
 import { rustExecInFrameOf } from "@here.build/arrival/host-internals";
 import { Call, type EmitRule, type R } from "@here.build/arrival/emit";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
-import { contentsToText, runResolverOf } from "../loader.js";
+import { contentsToText } from "../loader.js";
 import { CompiledTemplate, compileTemplate, renderTemplateCall, runCompiledTemplate } from "./compile.js";
 import { hbsContentsToSchemeSource } from "./scheme.js";
 
@@ -53,9 +53,9 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
           const values = await execInFrameFn(hbsContentsToSchemeSource(contentsToText(contents)));
           return values.at(-1) as SchemeValue;
         }
-        const resolver = runResolverOf(this, "ext/handlebars/resolve");
-        const [form] = await parse(hbsContentsToSchemeSource(contentsToText(contents)));
-        return execExpr(form, { resolver, runCtx: this.runCtx });
+        throw new Error(
+          "ext/handlebars/resolve: the legacy TS evaluator has been removed; run inside RustExecSession.",
+        );
       },
     ),
     "handlebars/parse": symbol.rosetta`handlebars/parse: compiles a handlebars template source once (cached by source)`(

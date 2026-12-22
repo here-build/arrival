@@ -20,6 +20,7 @@ import {
   writeForm,
   type EvalTrace,
   type SigmaMintEntry,
+  type WireframeProgram,
 } from "@here.build/arrival/provenance";
 import { encodeSchemeString, formatBarSymbol, formatCharLiteral, formatSchemeNumber } from "@here.build/arrival-syntax";
 import { buildSlice, flowForwardCone, traceToFlowGraph, wireframeToFlowGraph, type FlowGraph } from "../analysis.js";
@@ -332,12 +333,36 @@ function sitesForStampIds(ids: readonly number[], siteById: ReadonlyMap<number, 
   return out;
 }
 
-function siteMapFromMints(mints: readonly SigmaMintEntry[]): Map<number, string> {
+function alignSiteWithProgram(site: string, op: string | undefined, program?: WireframeProgram): string {
+  const at = site.indexOf("@");
+  const head = at === -1 ? site : site.slice(0, at);
+  const loc = at === -1 ? "" : site.slice(at + 1);
+  if (program !== undefined) {
+    const allNodes = [
+      ...program.main.nodes,
+      ...[...program.templates.values()].flatMap((t) => t.graph.nodes),
+    ];
+    if (allNodes.some((n) => n.kind === "source" && n.op === op && n.span === site)) return site;
+    if (op !== undefined) {
+      const sameOp = allNodes.filter((n) => n.kind === "source" && n.op === op);
+      if (sameOp.length === 1) return sameOp[0]!.span;
+      const suffixMatch = sameOp.find((n) => n.span.endsWith(`:${loc}`) || n.span === `${op}@${loc}`);
+      if (suffixMatch !== undefined) return suffixMatch.span;
+    }
+  }
+  if (op !== undefined && at !== -1 && head !== op) {
+    return `${op}@${loc}`;
+  }
+  return site;
+}
+
+function siteMapFromMints(mints: readonly SigmaMintEntry[], program?: WireframeProgram): Map<number, string> {
   const siteByStamp = new Map<number, string>();
   for (const m of mints) {
     if (m.record.site === undefined) continue;
+    const aligned = alignSiteWithProgram(m.record.site, m.record.op, program);
     for (const id of m.payload.stampIds) {
-      if (!siteByStamp.has(id)) siteByStamp.set(id, m.record.site);
+      if (!siteByStamp.has(id)) siteByStamp.set(id, aligned);
     }
   }
   return siteByStamp;
@@ -367,7 +392,7 @@ export async function whereOf(h: ResultHandle, signal?: AbortSignal, path?: Fiel
   const view = await h.teleological(signal);
   if (isWireframeTeleologicalView(view)) {
     const mints = await view.sigma.readMintsByCoordinate(view.regionId, view.rootCoord);
-    const siteByStamp = siteMapFromMints(mints);
+    const siteByStamp = siteMapFromMints(mints, view.program);
     if (path !== undefined && path.length > 0) {
       const boxed = await ensureStampedBoxedResult(h, view, mints);
       const target = await navigateBoxedField(boxed, path);
@@ -524,14 +549,25 @@ function perLeafAdvisoryVerdict(leaf: VerdictLeaf, literals: ReadonlySet<string>
   return "signable";
 }
 
+function hasCoarseDictProvenance(value: unknown): boolean {
+  if (!(value instanceof ADict) || value.provenance.size === 0) return false;
+  const byKey = (value as unknown as { readonly byKey?: ReadonlyMap<unknown, unknown> }).byKey;
+  if (byKey === undefined || byKey.size === 0) return false;
+  for (const rawVal of byKey.values()) {
+    if (rawVal instanceof AValue && rawVal.provenance.size > 0) return false;
+  }
+  return true;
+}
+
 async function ensureStampedBoxedResult(
   h: ResultHandle,
   view: WireframeTeleologicalView,
   mints: readonly SigmaMintEntry[],
 ): Promise<unknown> {
   const raw = leafSourceValue(h);
-  if (view.eagerStamps === true && raw instanceof AValue) return raw;
-  if (raw instanceof AValue && deepProvenance(raw).size > 0) return raw;
+  const coarse = hasCoarseDictProvenance(raw);
+  if (!coarse && view.eagerStamps === true && raw instanceof AValue) return raw;
+  if (!coarse && raw instanceof AValue && deepProvenance(raw).size > 0) return raw;
   if (mints.length === 0 && raw instanceof AValue) return raw;
   if (view.forms.length === 0 && view.source.trim().length === 0) return raw;
   if (view.boxedResult !== undefined) return view.boxedResult;

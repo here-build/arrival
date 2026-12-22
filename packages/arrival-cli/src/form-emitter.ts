@@ -112,7 +112,7 @@ export async function emitForms(source: string, opts: FormEmitterOptions): Promi
   for (const [index, form] of forms.entries()) {
     const formStarted = Date.now();
     try {
-      const state = await execState(form, { capabilities, config, runCtx, scope, budgetMs });
+      const state = await execState(sources[index]!, { capabilities, config, runCtx, scope, budgetMs });
       const texts: string[] = [];
       for (const boxed of state.values) {
         const value = toJS(boxed);

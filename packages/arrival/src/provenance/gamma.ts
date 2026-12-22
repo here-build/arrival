@@ -15,8 +15,7 @@
  * closure; it does not re-verify it.
  */
 import { formatBarSymbol } from "@here.build/arrival-syntax";
-import invariant from "tiny-invariant";
-import { exec, execState, parseSync } from "../eval/generator-exec.js";
+import { exec, execWireApplication, parseSync } from "../eval/generator-exec.js";
 import type { ParsedProgram } from "../eval/exec-phases.js";
 import type { EnvCapability } from "../common/capability.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
@@ -190,7 +189,8 @@ function getCachedWireAst(wire: EmittedWire): ParsedProgram {
     WIRE_AST_CACHE.set(key, hit);
     return hit;
   }
-  const program: ParsedProgram = { forms: parseSync(wireApplication(wire)), strict: false };
+  const source = wireApplication(wire);
+  const program: ParsedProgram = { forms: parseSync(source), source, strict: false };
   if (WIRE_AST_CACHE.size >= MAX_WIRE_AST_CACHE) {
     const oldest = WIRE_AST_CACHE.keys().next().value;
     if (oldest !== undefined) WIRE_AST_CACHE.delete(oldest);
@@ -211,16 +211,11 @@ export async function applyWireInEnv(
   ingress: IngressBindings,
 ): Promise<SchemeValue> {
   assertIngressCovers(wire, ingress);
-  const wireScope = base.scope.child(`gamma-wire-${wire.span}`) as LexicalScopeWithInternals<typeof base.scope>;
-  for (const name of wire.params) wireScope.env.bind(name, ingress[name]!);
-  const state = await execState(wireApplication(wire), {
+  const args = wire.params.map((name) => ingress[name]!);
+  return execWireApplication(wire.source, wire.params, args, {
     capabilities: base.capabilities,
     config: base.config,
-    scope: wireScope,
+    scope: base.scope,
     runCtx: base.runCtx,
-    program: getCachedWireAst(wire),
   });
-  const boxed = state.values.at(-1);
-  invariant(boxed !== undefined, "applyWireInEnv: a wire application evaluates exactly one form — exec returned none");
-  return boxed;
 }

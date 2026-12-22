@@ -23,8 +23,7 @@
 // but are keyworded too, so no hygiene-renamed head ever misses dispatch.
 
 import { EnvCapability } from "../../common/capability.js";
-import { type CallCtx } from "../../run/CallCtx.js";
-import { gensym } from "../../values/values-repr.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
 
 export default EnvCapability.define("scheme/core", {
   // gensym resolves at macro-EXPANSION time; the floor (assembled first) binds it where
@@ -60,9 +59,7 @@ export default EnvCapability.define("scheme/core", {
         type: "(name?: string) => string",
         effectful: false,
       },
-      function (this: CallCtx | undefined, hint?: Parameters<typeof gensym>[0]) {
-        return gensym(hint);
-      },
+      rustStdlibImpl("gensym"),
     ),
 
     // Bare-ZodType contracts (not Contract<I,O>): z.boolean validates the literal

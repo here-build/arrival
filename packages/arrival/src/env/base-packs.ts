@@ -30,7 +30,6 @@
 import type { EnvCapability } from "../common/capability.js";
 import core from "./core/core.js";
 import polyglotStubs from "./polyglot/polyglot-stubs.js";
-import macros from "./macros/macros.js";
 import polyglot from "./polyglot/polyglot.js";
 import polyglotClojure from "./polyglot/polyglot-clojure.js";
 import polyglotLisp from "./polyglot/polyglot-lisp.js";
@@ -60,7 +59,6 @@ const srfiWithoutRepositioned = allSrfi.filter((pack) => pack !== srfi1);
 
 export const BASE_PACKS: readonly EnvCapability[] = [
   core,
-  macros,
   ...r7rsWithoutRepositioned,
   ...srfiWithoutRepositioned,
   polyglotStubs,

@@ -59,24 +59,20 @@
 // %any-null? / %some / %any / %every / %every-value / zip use that idiom. take/drop are
 // tagless dispatchers. validate:false unused — evidence-gated only.
 import { type CallCtx } from "../../run/CallCtx.js";
-import type { MaybePromise } from "../../types/utility.js";
 import dedent from "dedent";
 import { EnvCapability } from "../../common/capability.js";
 import type { EmitRule } from "../../emit/emit-rule.js";
-import { doorSymbols, exactly, freshBinding, requireTerm } from "../pack-helpers.js";
+import { doorSymbols, exactly, freshBinding, requireTerm, rustStdlibImpl } from "../pack-helpers.js";
 import { Arrow, Bin, Call, Lit, Method, Ref, type R } from "../../emit/residual-lite.js";
-import { is_false } from "../../values/value-guards.js";
-import { ANil } from "../../values/primitives/ANil.js";
-import { schemeFalse } from "../../values/primitives/ABool.js";
-import { maybeThen } from "../../utils/promises.js";
-import { applyCallback, assertNotClojureAnonFnVector, type ACallable } from "../../values/primitives/ACallable.js";
+import { assertNotClojureAnonFnVector } from "../../values/primitives/ACallable.js";
 import { ArityMismatchError, attachOffendingValue, EvalError } from "../../errors.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { AInexact } from "../../values/primitives/AInexact.js";
-import { APair, isCircularList } from "../../values/primitives/APair.js";
+import { APair } from "../../values/primitives/APair.js";
+import { ANil } from "../../values/primitives/ANil.js";
 import { type } from "../../membrane/typecheck.js";
 import { AVector } from "../../values/primitives/AVector.js";
-import type { AListAlike, SchemeValue } from "../../values/types.js";
+import type { SchemeValue } from "../../values/types.js";
 import equality from "../r7rs/equality.js";
 import exceptions from "../r7rs/exceptions.js";
 import lists from "../r7rs/lists.js";
@@ -176,25 +172,6 @@ const DOORS = {
 // call (not a dispatch-bound `this: CallCtx`) can't recover the live ctx any other
 // way, so it's threaded explicitly through every recursive step. The `find` binding
 // below is the thin dispatch-bound wrapper that supplies it from `this.runCtx`.
-function findImpl(arg: ACallable, list: AListAlike, callCtx: CallCtx): MaybePromise<SchemeValue> {
-  if (list instanceof ANil) {
-    // SRFI-1: `find` returns #f on no-match — '() is R7RS-truthy, so it can't double
-    // as the miss sentinel the way it would in a nil-as-false dialect.
-    return schemeFalse;
-  }
-  if (!(list instanceof APair)) {
-    throw attachOffendingValue(new TypeError(`find: expected proper list, got ${type(list)}`), list);
-  }
-  return maybeThen(applyCallback(arg, [list.car], callCtx), function (value) {
-    // R7RS truthiness: only #f is false — a '()-returning predicate IS a match
-    // (matches some/every/if; nil is never treated as false here).
-    if (!is_false(value)) {
-      return list.car;
-    }
-    return findImpl(arg, list.cdr as AListAlike, callCtx);
-  });
-}
-
 function parseTakeDropArgs(op: "take" | "drop", args: readonly SchemeValue[]) {
   if (args.length !== 2) {
     throw new ArityMismatchError(op, ["xs", "n"], false, args.length);
@@ -336,13 +313,7 @@ export default EnvCapability.define("scheme/srfi-1", {
           }
         `,
         },
-        // Thin dispatch-bound wrapper: supplies the recursive findImpl with the live
-        // `this.runCtx` (findImpl itself recurses via a plain call, so it cannot recover
-        // ctx off `this`). `arg` is `z.lambda({})` → ACallable.
-        function (arg, list) {
-          TypeError.invariant(!(list instanceof APair && isCircularList(list)), "find: circular list");
-          return findImpl(arg, list, this);
-        },
+        rustStdlibImpl("find"),
       ),
 
       // ============ SRFI-1 (list library completion) ============

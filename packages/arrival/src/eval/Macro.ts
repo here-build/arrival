@@ -14,7 +14,7 @@ import type { Resolver } from "./Resolver.js";
 // Type-only: `Syntax` is a sibling transformer class; importing its type here
 // (it imports types from this file) does not create a runtime cycle.
 import type { Syntax } from "./Syntax.js";
-import type { ExpandLexicalBinding } from "./syntax-rules/transcribe.js";
+import type { ExpandLexicalBinding } from "../eval-types.js";
 
 /**
  * Uniform result of the `TF_EXPAND` term — a transcribed FORM plus, for a

@@ -43,7 +43,6 @@ import {
 import { buildDegradationInfo, collectDegraded, type DegradedCapability } from "../common/degradation.js";
 import { bindCapabilityDefines, KEYWORD_SYNTAX_BASELINE } from "../common/symbols/define-bake.js";
 import core from "./core/core.js";
-import macros from "./macros/macros.js";
 import type { AEntity, DefineSymbolDef, DefineSyntaxSymbolDef, RosettaSymbolDef } from "../common/symbols/_bake.js";
 import type { PreludeBindTarget } from "../common/kernel.js";
 import { linearizeDag } from "../common/dag-linearize.js";
@@ -88,7 +87,6 @@ interface MemoNode {
   readonly byConfig: WeakMap<object, Promise<Vocabulary>>;
 }
 const freshNode = (): MemoNode => ({ children: new WeakMap(), byConfig: new WeakMap() });
-const rootMemo: MemoNode = freshNode();
 const rootMetadataMemo: MemoNode = freshNode();
 /** Stands in for `config === undefined` in the terminal WeakMap (object keys only). */
 const NO_CONFIG_SENTINEL: object = {};
@@ -353,15 +351,14 @@ function linearizeCapabilities(capabilities: readonly EnvCapability[]): {
 }
 
 /** Build (or reuse memoized) {@link Vocabulary} for `capabilities` + `config`.
- *  C3 deps-first (self overwrites dep); scratch frame mirrors binds so Pass-2 bake
- *  sees the same visibility. Result frozen + memoized by (closure, config) identity. */
+ *  Delegates to {@link buildVocabularyMetadata}; the legacy TS `evalScheme` parameter is
+ *  accepted for signature compatibility and never invoked (Rust handles execution natively). */
 export async function buildVocabulary(
   capabilities: readonly EnvCapability[],
   config: object | undefined,
-  evalScheme: EvalSchemeInto,
+  _evalScheme?: EvalSchemeInto,
 ): Promise<Vocabulary> {
-  const { order, closureByName, sortedClosure } = linearizeCapabilities(capabilities);
-  return memoized(rootMemo, sortedClosure, config, () => buildFresh(order, closureByName, config, evalScheme, false));
+  return buildVocabularyMetadata(capabilities, config);
 }
 
 /** Build (or reuse memoized) metadata-only {@link Vocabulary} without calling `evalScheme`.
@@ -392,15 +389,11 @@ async function buildFresh(
   const preludes: { capability: EnvCapability; text: string }[] = [];
   // Null-rooted scratch — resolves against THIS build's static core only (header).
   const bakeEnv = ResolvingAmbient.root("vocabulary-bake") as EnvWithInternals<ResolvingAmbient>;
-  // Pre-seed kernel baseline keywords, gensym, and syntax-rules before reversed-C3 bake so
+  // Pre-seed kernel baseline keywords and gensym before reversed-C3 bake so
   // dependent packs (and standalone packs without `core` in their transitive closure) bake cleanly.
   for (const kw of KEYWORD_SYNTAX_BASELINE) bakeEnv.bind(kw, new AKernelKeyword(kw));
   const coreGensym = (core.spec.symbols as Record<string, AmbientValue> | undefined)?.gensym;
   if (coreGensym !== undefined) bakeEnv.bind("gensym", coreGensym);
-  const syntaxRulesEntry = (macros.spec.symbols as Record<string, { macro?: AmbientValue } | undefined> | undefined)?.[
-    "syntax-rules"
-  ]?.macro;
-  if (syntaxRulesEntry !== undefined) bakeEnv.bind("syntax-rules", syntaxRulesEntry);
 
   // Deps-first (self overwrites dep); each capability fully (Pass 1 + 2) before next.
   for (const name of [...order].toReversed()) {

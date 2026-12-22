@@ -92,7 +92,7 @@ export type { SymbolDeclaration } from "./common/capability.js";
 export * as z from "./common/scheme-zod/index.js";
 
 // ── PROVENANCE AS DATA ───────────────────────────────────────────────────────────────────────
-export { type EvalTap } from "./eval/evaluator.js";
+export { type EvalTap } from "./eval-types.js";
 // Deep provenance of a value — the union of `.provenance` over every reachable `AValue`
 // (pair spine, vector, JS array elements). Containers are provenance-transparent, so this
 // is THE read for "which points fed this packed value".

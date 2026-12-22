@@ -17,31 +17,8 @@
  */
 
 import dedent from "dedent";
-import invariant from "tiny-invariant";
-import { ABytevector } from "../../values/primitives/ABytevector.js";
-import { AString } from "../../values/primitives/AString.js";
-import {
-  asBytevector,
-  assertAllocatable,
-  mintVerdict,
-  stringValue,
-  toIndex,
-  withInputProvenance,
-} from "../../values/op-helpers.js";
-import { AExact } from "../../values/primitives/AExact.js";
 import { EnvCapability } from "../../common/capability.js";
-import { attachOffendingValue } from "../../errors.js";
-import { sliceRange } from "../pack-helpers.js";
-
-/** A byte is an exact integer in 0..255 — `Uint8Array` would otherwise wrap 256 → 0,
- *  -1 → 255 and truncate 1.5 → 1, silently minting a different byte than the one named. */
-function byteValue(verb: string, b: unknown): number {
-  const n = toIndex(b);
-  if (!Number.isInteger(n) || n < 0 || n > 255) {
-    throw attachOffendingValue(new RangeError(`${verb}: a byte is an exact integer in 0..255, got ${String(n)}`), b);
-  }
-  return n;
-}
+import { rustStdlibImpl } from "../pack-helpers.js";
 
 export default EnvCapability.define("scheme/bytevectors", {
   symbols: (symbol, z) => ({
@@ -57,39 +34,12 @@ export default EnvCapability.define("scheme/bytevectors", {
           }
         `,
       },
-      function (obj) {
-        // Polymorphic by design: scheme producers mint SchemeBytevector, but raw
-        // binary legitimately flows from FFI through the membrane unboxed (it
-        // preserves Uint8Array identity), and a raw Uint8Array/ArrayBuffer/
-        // DataView/Buffer genuinely IS bytevector-like. The predicate accepts boxed
-        // OR raw, mirroring asBytevector's coercion. (Vectors differ: a raw JS array
-        // is an R7RS list, not a vector, so vector? is instanceof-only.)
-        return mintVerdict(
-          this.runCtx,
-          [obj],
-          obj instanceof ABytevector ||
-            obj instanceof Uint8Array ||
-            obj instanceof ArrayBuffer ||
-            obj instanceof DataView ||
-            (typeof Buffer !== "undefined" && obj instanceof Buffer),
-        );
-      },
+      rustStdlibImpl("bytevector?"),
     ),
 
     "make-bytevector": symbol.native`make-bytevector: a bytevector of length k filled with byte`(
       { input: [z.schemeNumber, z.schemeNumber.optional()], output: [z.pipe(z.bytevector)], effectful: false },
-      function (k, byte) {
-        const len = toIndex(k);
-        // Allocation cap + non-negative-integer door BEFORE the typed array materializes
-        // (a negative length otherwise leaks a raw RangeError, an oversized one kills the host).
-        assertAllocatable(len, "make-bytevector");
-        invariant(Number.isInteger(len), `make-bytevector: length must be an exact integer, got ${len}`);
-        const arr = new Uint8Array(len);
-        if (byte !== undefined) {
-          arr.fill(byteValue("make-bytevector", byte));
-        }
-        return withInputProvenance(this.runCtx, byte === undefined ? [k] : [k, byte], new ABytevector(arr));
-      },
+      rustStdlibImpl("make-bytevector"),
     ),
 
     bytevector: symbol.native`bytevector: a bytevector built from the byte arguments`(
@@ -99,34 +49,17 @@ export default EnvCapability.define("scheme/bytevectors", {
       // toIndex(b) below, exactly like make-bytevector's byte/k args — z.schemeNumber
       // is that same op's own precedent for "this slot is a scheme number".
       { input: [], inputRest: z.schemeNumber, output: [z.pipe(z.bytevector)], effectful: false },
-      function (...bytes) {
-        return withInputProvenance(
-          this.runCtx,
-          bytes,
-          new ABytevector(new Uint8Array(bytes.map((b) => byteValue("bytevector", b)))),
-        );
-      },
+      rustStdlibImpl("bytevector"),
     ),
 
     "bytevector-length": symbol.native`bytevector-length: number of bytes in the bytevector`(
       { input: [z.bytevector], output: [z.pipe(z.number)], effectful: false },
-      function (bv) {
-        return withInputProvenance(this.runCtx, [bv], new AExact(asBytevector(bv, "bytevector-length").byteLength));
-      },
+      rustStdlibImpl("bytevector-length"),
     ),
 
     "bytevector-u8-ref": symbol.native`bytevector-u8-ref: the byte at index k`(
       { input: [z.bytevector, z.schemeNumber], output: [z.pipe(z.number)], effectful: false },
-      function (bv, k) {
-        const view = asBytevector(bv, "bytevector-u8-ref");
-        const idx = toIndex(k);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= view.byteLength) {
-          throw new RangeError(
-            `bytevector-u8-ref: index ${idx} out of range for a bytevector of length ${view.byteLength}`,
-          );
-        }
-        return withInputProvenance(this.runCtx, [bv, k], new AExact(view[idx]));
-      },
+      rustStdlibImpl("bytevector-u8-ref"),
     ),
 
     // ── PURITY DOORS — bytevector mutators OMITTED by design (R7RS §6.9) ─────────
@@ -143,11 +76,7 @@ export default EnvCapability.define("scheme/bytevectors", {
         output: [z.pipe(z.bytevector)],
         effectful: false,
       },
-      function (bv, start, end) {
-        const view = asBytevector(bv, "bytevector-copy");
-        const range = sliceRange("bytevector-copy", view.byteLength, start, end, "bytevector");
-        return withInputProvenance(this.runCtx, [bv], new ABytevector(view.slice(range.start, range.end)));
-      },
+      rustStdlibImpl("bytevector-copy"),
     ),
 
     "bytevector-append": symbol.native`bytevector-append: concatenation of all bytevector arguments`(
@@ -156,17 +85,7 @@ export default EnvCapability.define("scheme/bytevectors", {
       // FFI polymorphism asBytevector tolerates stays a runtime-only property,
       // unaffected by this types-only schema (see the module doc comment).
       { input: [], inputRest: z.bytevector, output: [z.pipe(z.bytevector)], effectful: false },
-      function (...bvs) {
-        const views = bvs.map((bv) => asBytevector(bv, "bytevector-append"));
-        const totalLen = views.reduce((sum, v) => sum + v.byteLength, 0);
-        const result = new Uint8Array(totalLen);
-        let offset = 0;
-        for (const view of views) {
-          result.set(view, offset);
-          offset += view.byteLength;
-        }
-        return withInputProvenance(this.runCtx, bvs, new ABytevector(result));
-      },
+      rustStdlibImpl("bytevector-append"),
     ),
 
     "utf8->string": symbol.native`utf8->string: decode a bytevector slice as UTF-8`(
@@ -175,15 +94,7 @@ export default EnvCapability.define("scheme/bytevectors", {
         output: [z.pipe(z.string)],
         effectful: false,
       },
-      function (bv, start, end) {
-        const view = asBytevector(bv, "utf8->string");
-        const range = sliceRange("utf8->string", view.byteLength, start, end, "bytevector");
-        return withInputProvenance(
-          this.runCtx,
-          [bv],
-          new AString(new TextDecoder("utf-8").decode(view.subarray(range.start, range.end))),
-        );
-      },
+      rustStdlibImpl("utf8->string"),
     ),
     "string->utf8": symbol.native`string->utf8: encode a string slice as UTF-8 bytes`(
       {
@@ -191,16 +102,7 @@ export default EnvCapability.define("scheme/bytevectors", {
         output: [z.pipe(z.bytevector)],
         effectful: false,
       },
-      function (str, start, end) {
-        const chars = [...stringValue(str)];
-        const range = sliceRange("string->utf8", chars.length, start, end, "string");
-        const inputs = [str, ...(start === undefined ? [] : [start]), ...(end === undefined ? [] : [end])];
-        return withInputProvenance(
-          this.runCtx,
-          inputs,
-          new ABytevector(new TextEncoder().encode(chars.slice(range.start, range.end).join(""))),
-        );
-      },
+      rustStdlibImpl("string->utf8"),
     ),
   }),
 });

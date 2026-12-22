@@ -4,10 +4,7 @@
 // AND carries a non-enumerable own `[tf("apply")]` gated by `strictGate` so legacy 0-arg
 // `(default-comparator)` calls keep working in loose mode while strict mode enforces SRFI-128.
 import { EnvCapability } from "../../common/capability.js";
-import { ArityMismatchError, strictGate } from "../../errors.js";
-import type { CallCtx } from "../../run/CallCtx.js";
-import { tf } from "../../values/tagless-final.js";
-import type { SchemeValue } from "../../values/types.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
 import equality from "../r7rs/equality.js";
 import numeric from "../r7rs/numeric.js";
 import chars from "../r7rs/chars.js";
@@ -30,24 +27,7 @@ export default EnvCapability.define("scheme/srfi-128", {
       "%wrap-default-comparator":
         symbol.native`%wrap-default-comparator: attach loose-only 0-arg callable compatibility onto default-comparator`(
           { input: [comparatorSchema], output: [z.pipe(comparatorSchema)], effectful: false },
-          function (comp) {
-            Object.defineProperty(comp, tf("apply"), {
-              value: (args: readonly SchemeValue[], callCtx: CallCtx) => {
-                strictGate(callCtx.runCtx, {
-                  op: "default-comparator",
-                  rule: "`default-comparator` (SRFI-128) is a comparator value, not a 0-arg thunk",
-                  alternative: "pass `default-comparator` directly (or call `(make-default-comparator)`)",
-                });
-                if (args.length > 0) {
-                  throw new ArityMismatchError("default-comparator", [], false, args.length);
-                }
-                return comp;
-              },
-              enumerable: false,
-              configurable: true,
-            });
-            return comp;
-          },
+          rustStdlibImpl("%wrap-default-comparator"),
         ),
 
       "make-comparator":

@@ -61,6 +61,7 @@ export {
 export { buildWireframe, type WireframeBuildOptions } from "./wireframe/builder.js";
 export { baseNamePredicate } from "./base-names.js";
 export { hermeticApply, type HermeticApplyOptions } from "./gamma.js";
+export { execWireApplication } from "../eval/generator-exec.js";
 
 // Cross-package reads from arrival-provenance `/analysis` (lineage engine stays core).
 export {

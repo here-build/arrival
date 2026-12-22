@@ -14,11 +14,7 @@
 // like opaque until a binding-aware walker lands — honest classification, not behavior.
 
 import { EnvCapability } from "../../common/capability.js";
-import { EvalError, SpecialFormShapeError } from "../../errors.js";
-import { schemeTrue } from "../../values/primitives/ABool.js";
-import { ANil } from "../../values/primitives/ANil.js";
-import { APair } from "../../values/primitives/APair.js";
-import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
 
 // Library / inclusion / feature-expand forms (§4.1.7 / §4.2.1 / §4.3.3 / §5.2 / §5.6.1)
 // are doored: file inclusion and library reification are ambient I/O + module-plane
@@ -36,21 +32,7 @@ export default EnvCapability.define("scheme/r7rs/syntax", {
   symbols: (symbol, z) => ({
     "%check-define-syntax": symbol.native`%check-define-syntax: validate (define-syntax name transformer) form shape`(
       { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
-      function (rawArgs) {
-        if (!(rawArgs instanceof APair) || !(rawArgs.cdr instanceof APair) || !(rawArgs.cdr.cdr instanceof ANil)) {
-          throw new SpecialFormShapeError("define-syntax", "expected (define-syntax name transformer)");
-        }
-        if (rawArgs.car instanceof APair) {
-          throw new EvalError(
-            "`(define-syntax (name stx) ...)` is Racket procedural syntax-transformer shorthand. Procedural and unhygienic macros are omitted from the Scheme sandbox; use hygienic pattern rules `(define-syntax name (syntax-rules () ((name arg ...) template)))` or `(define-syntax-rule (name arg ...) template)` instead.",
-            { code: "E-DEFINE-SYNTAX-PROCEDURAL" },
-          );
-        }
-        if (!(rawArgs.car instanceof ASymbol) || rawArgs.car instanceof AKeywordSymbol) {
-          throw new SpecialFormShapeError("define-syntax", "expected symbol for syntax name");
-        }
-        return schemeTrue;
-      },
+      rustStdlibImpl("%check-define-syntax"),
     ),
 
     "define-macro":

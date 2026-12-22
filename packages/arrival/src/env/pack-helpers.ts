@@ -125,6 +125,13 @@ export function doorSymbols(
   return Object.fromEntries(Object.entries(doors).map(([name, reason]) => [name, notImplemented`${name}: ${reason}`]));
 }
 
+/** Placeholder JS impl for native/rosetta stdlib procedures whose runtime body lives in Rust/Wasm. */
+export function rustStdlibImpl(name: string): (..._args: unknown[]) => never {
+  return () => {
+    throw new Error(`"${name}" is a Rust/Wasm stdlib procedure and has no legacy JS runtime body.`);
+  };
+}
+
 // ── Emit-rule helpers (shared by the lists / numeric / equality / srfi-1 rules) ──
 
 /** Fixed-arity refusal: wrong arity is a static defect → `ctx.door`, not a walker

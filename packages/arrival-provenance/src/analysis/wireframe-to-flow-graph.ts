@@ -93,8 +93,11 @@ interface MintIndex {
   readonly bySiteId: Map<string, SigmaMintEntry[]>;
   readonly bySite: Map<string, SigmaMintEntry[]>;
   readonly byNormalizedSite: Map<string, SigmaMintEntry[]>;
+  readonly byDefineOp: Map<string, SigmaMintEntry[]>;
   readonly unmatched: Set<SigmaMintEntry>;
 }
+
+const TEMPLATE_SITE_RE = /^([^@]+)@[^#]*#([^:]+):/;
 
 function addMintBucket(map: Map<string, SigmaMintEntry[]>, key: string | undefined, entry: SigmaMintEntry): void {
   if (key === undefined) return;
@@ -107,14 +110,22 @@ function indexMints(mints: readonly SigmaMintEntry[]): MintIndex {
   const bySiteId = new Map<string, SigmaMintEntry[]>();
   const bySite = new Map<string, SigmaMintEntry[]>();
   const byNormalizedSite = new Map<string, SigmaMintEntry[]>();
+  const byDefineOp = new Map<string, SigmaMintEntry[]>();
   for (const m of mints) {
     addMintBucket(bySiteId, m.record.siteId, m);
     addMintBucket(bySite, m.record.site, m);
     if (m.record.site !== undefined) {
       addMintBucket(byNormalizedSite, stripSourcePrefix(m.record.site), m);
+      const atIdx = m.record.site.indexOf("@");
+      if (atIdx !== -1 && m.record.op !== undefined) {
+        const siteHead = m.record.site.slice(0, atIdx);
+        if (siteHead !== m.record.op) {
+          addMintBucket(byDefineOp, `${siteHead}\0${m.record.op}`, m);
+        }
+      }
     }
   }
-  return { bySiteId, bySite, byNormalizedSite, unmatched: new Set<SigmaMintEntry>(mints) };
+  return { bySiteId, bySite, byNormalizedSite, byDefineOp, unmatched: new Set<SigmaMintEntry>(mints) };
 }
 
 function lookupMints(index: MintIndex, site: string, siteId?: string): readonly SigmaMintEntry[] {
@@ -125,6 +136,12 @@ function lookupMints(index: MintIndex, site: string, siteId?: string): readonly 
     if (norm !== undefined && norm.length > 0) {
       const firstSite = norm[0]?.record.site;
       if (norm.every((e) => e.record.site === firstSite)) entries = norm;
+    }
+  }
+  if (entries === undefined || entries.length === 0) {
+    const tmpl = TEMPLATE_SITE_RE.exec(site);
+    if (tmpl !== null && tmpl[1] !== undefined && tmpl[2] !== undefined) {
+      entries = index.byDefineOp.get(`${tmpl[2]}\0${tmpl[1]}`);
     }
   }
   const resolved = entries ?? [];

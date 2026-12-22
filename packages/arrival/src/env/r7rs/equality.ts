@@ -21,25 +21,10 @@
  * already binds them.)
  */
 
-import { AJSArray } from "../../membrane/AJSArray.js";
-import { strictGate } from "../../errors.js";
 import dedent from "dedent";
 import { withContractFields } from "../../common/symbols/_bake.js";
-import { ABool } from "../../values/primitives/ABool.js";
-import { AJSObject } from "../../membrane/AJSObject.js";
-import { ADict } from "../../values/primitives/ADict.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { eq, eqv, structuralEqual } from "../../values/structural-equal.js";
 import { EnvCapability } from "../../common/capability.js";
-import { exactly, provesArray } from "../pack-helpers.js";
-import { is_false } from "../../values/value-guards.js";
-import { is_callable, is_macro } from "../../eval/guards.js";
-import { ANil } from "../../values/primitives/ANil.js";
-import { AString } from "../../values/primitives/AString.js";
-import { APair, isCircularList } from "../../values/primitives/APair.js";
-import { mintVerdict, stringValue, withInputProvenance } from "../../values/op-helpers.js";
-import { printValue } from "../../values/print.js";
-import { SchemeValue } from "../../values/types.js";
+import { exactly, provesArray, rustStdlibImpl } from "../pack-helpers.js";
 // TYPE-ONLY import of the compiler-facing Contract.emit surface.
 import type { EmitRule } from "../../emit/emit-rule.js";
 import { Bin, Call, Lit, Member, Un, type R } from "../../emit/residual-lite.js";
@@ -112,38 +97,13 @@ export default EnvCapability.define("scheme/equality", {
       // z.schemeValue BY DESIGN: unwrap accepts raw JS boolean OR boxed ABool.
       // z.boolean would reject the raw half. Output is always ABool flyweight.
       { input: [], inputRest: z.schemeValue, output: [z.pipe(z.boolean)], effectful: false },
-      function (...bools) {
-        if (bools.length < 2) return mintVerdict(this.runCtx, bools, true);
-        // Representation-blind: raw JS boolean OR boxed ABool (rosetta membrane).
-        const unwrap = (b: SchemeValue): boolean | undefined => {
-          if (typeof b === "boolean") return b;
-          if (b instanceof ABool) return b.value;
-          return undefined;
-        };
-        const first = unwrap(bools[0]);
-        if (first === undefined) return mintVerdict(this.runCtx, bools, false);
-        return mintVerdict(
-          this.runCtx,
-          bools,
-          bools.every((b) => unwrap(b) === first),
-        );
-      },
+      rustStdlibImpl("boolean=?"),
     ),
 
     // R7RS 6.5 — NOT representation-blind: only ASymbol (no plain-JS symbol codec).
     "symbol=?": symbol.native`symbol=?: typed equivalence over symbols`(
       { input: [z.symbol, z.symbol], inputRest: z.symbol, output: [z.pipe(z.boolean)], effectful: false },
-      function (...syms) {
-        if (syms.length < 2) return mintVerdict(this.runCtx, syms, true);
-        const first = syms[0];
-        if (!(first instanceof ASymbol)) return mintVerdict(this.runCtx, syms, false);
-        const firstName = first.__name__;
-        return mintVerdict(
-          this.runCtx,
-          syms,
-          syms.every((s) => s instanceof ASymbol && s.__name__ === firstName),
-        );
-      },
+      rustStdlibImpl("symbol=?"),
     ),
 
     // R7RS 6.5 — symbol/string conversion. NATIVE (below the membrane): they touch the
@@ -151,20 +111,11 @@ export default EnvCapability.define("scheme/equality", {
     // Provenance PLUMBING: forward the input's provenance via withInputProvenance, never mint.
     "symbol->string": symbol.native`symbol->string: the symbol's name as a string`(
       { input: [z.symbol], output: [z.pipe(z.string)], effectful: false },
-      function (s) {
-        const name = s.__name__;
-        const str = typeof name === "string" ? name : (name as symbol).toString();
-        return withInputProvenance(this.runCtx, [s], new AString(str));
-      },
+      rustStdlibImpl("symbol->string"),
     ),
     "string->symbol": symbol.native`string->symbol: a symbol whose name is the string's characters`(
       { input: [z.string], output: [z.pipe(z.symbol)], effectful: false },
-      function (s) {
-        // deferred: ASymbol interns into the permanent global table (no per-run ctx on
-        // AValue) — `(string->symbol unique)` mint-loops grow unbounded until ambient
-        // run-context restores per-run scoping.
-        return withInputProvenance(this.runCtx, [s], new ASymbol(stringValue(s)));
-      },
+      rustStdlibImpl("string->symbol"),
     ),
 
     "procedure?": symbol.native`procedure?: callable, excluding macros`(
@@ -179,50 +130,37 @@ export default EnvCapability.define("scheme/equality", {
           }
         `,
       },
-      // Callable excluding macros — includes membrane SchemeJSFunction (typeof "object").
-      function (obj) {
-        return mintVerdict(this.runCtx, [obj], is_callable(obj) && !is_macro(obj));
-      },
+      rustStdlibImpl("procedure?"),
     ),
 
     // value→string print protocol (values/print.ts). deferred: 2-arg write-mode form.
     repr: symbol.native`repr: render a value to its external representation string`(
       { input: [z.schemeValue], output: [z.pipe(z.string)], effectful: false },
-      function (obj) {
-        return withInputProvenance(this.runCtx, [obj], new AString(printValue(obj)));
-      },
+      rustStdlibImpl("repr"),
     ),
 
     // R8 mint (RULINGS.md R8): lineage-derived verdict carries stamped operands' union;
     // provenance-free path uses bool's shared flyweight.
     "equal?": symbol.native`equal?: representation-blind structural equality`(
       { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false, emit: equalQEmitRule },
-      function (a, b) {
-        return mintVerdict(this.runCtx, [a, b], structuralEqual(a, b));
-      },
+      rustStdlibImpl("equal?"),
     ),
 
     // R7RS 6.1 — pointer/scalar identity; both delegate to structural-equal.ts.
     "eq?": symbol.native`eq?: pointer/scalar-grade identity`(
       { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
-      function (x, y) {
-        return mintVerdict(this.runCtx, [x, y], eq(x, y));
-      },
+      rustStdlibImpl("eq?"),
     ),
 
     "eqv?": symbol.native`eqv?: eq? plus explicit number/char equality`(
       { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
-      function (x, y) {
-        return mintVerdict(this.runCtx, [x, y], eqv(x, y));
-      },
+      rustStdlibImpl("eqv?"),
     ),
 
     // R7RS 6.3 — only #f is falsy; is_false (not `!value` — ABool is truthy in JS).
     not: symbol.native`not: #t iff value is #f (the only scheme-falsy)`(
       { input: [z.schemeValue], output: [z.pipe(z.boolean)], effectful: false, emit: notEmitRule },
-      function (value) {
-        return mintVerdict(this.runCtx, [value], is_false(value));
-      },
+      rustStdlibImpl("not"),
     ),
 
     // ── R7RS type predicates ──────────────────────────────────────────────────
@@ -241,9 +179,7 @@ export default EnvCapability.define("scheme/equality", {
           }
         `,
       },
-      function (obj) {
-        return mintVerdict(this.runCtx, [obj], obj instanceof AString);
-      },
+      rustStdlibImpl("string?"),
     ),
 
     // tagless: receiver's own tf(pair?); default #f — no instanceof APair reach-around.
@@ -278,34 +214,7 @@ export default EnvCapability.define("scheme/equality", {
         narrows: { witness: "null?" },
         refPolicy: "eta",
       },
-      // ANil (and provenance clones). Raw JS null/undefined never arrive (membrane
-      // boxes null→nil, undefined→theVoid).
-      //
-      // TOLERANCE (loose mode): an empty AJSArray — a borrowed JSON `[]`, which a required
-      // data file or a tool result both produce — also answers #t. Genuine scheme vector
-      // `(null? #())` stays #f: R7RS disjointness holds for values that were always vectors.
-      // At the EMPTY value the vector and list charts converge on "no elements", and
-      // answering #f makes `(if (null? results) … (car results))` take the else branch on
-      // empty data, which is the reading nobody wants. Contracted list verbs never reach
-      // here — they see nil through adoption.
-      //
-      // STRICT mode refuses instead of answering: the tolerance is a loose-mode convenience,
-      // and a program declaring strict portability is asking to be told that this value is a
-      // vector, not a list. The two modes disagree ON PURPOSE, which is what `strictGate`
-      // exists to express — the cost of the loose answer is one value reading #t to both
-      // `null?` and `vector?`, and strict declines to pay it.
-      function (obj) {
-        if (obj instanceof ANil) return mintVerdict(this.runCtx, [obj], true);
-        if (obj instanceof AJSArray && obj.source.length === 0) {
-          strictGate(this.runCtx, {
-            op: "null?",
-            rule: "an empty borrowed JSON array is a VECTOR, and `null?` holds only of the empty LIST",
-            alternative: "test `(vector? x)` / `(= 0 (vector-length x))`, or adopt the list chart first",
-          });
-          return mintVerdict(this.runCtx, [obj], true);
-        }
-        return mintVerdict(this.runCtx, [obj], false);
-      },
+      rustStdlibImpl("null?"),
     ),
     // Clojure / polyglot spelling — same empty-list test as null? (arrival's nil ≡ '()).
     // Alias stays in this pack (symbol.alias is same-capability only). Card teaches null?;
@@ -324,10 +233,7 @@ export default EnvCapability.define("scheme/equality", {
           }
         `,
       },
-      // harvest `type:` is the dual boolean guard
-      function (obj) {
-        return mintVerdict(this.runCtx, [obj], obj instanceof ABool);
-      },
+      rustStdlibImpl("boolean?"),
     ),
 
     // Symbol prints as string in the harvest image (no separate ambient Symbol carrier).
@@ -362,9 +268,7 @@ export default EnvCapability.define("scheme/equality", {
           }
         `,
         },
-        function (obj) {
-          return mintVerdict(this.runCtx, [obj], obj instanceof AJSObject || obj instanceof ADict);
-        },
+        rustStdlibImpl("dict?"),
       ),
 
     "list?": symbol.native`list?: proper-list test (cycle-safe)`(
@@ -379,26 +283,7 @@ export default EnvCapability.define("scheme/equality", {
           }
         `,
       },
-      // A circular list is NOT a proper list (R7RS); detect runtime cycles too
-      // (have_cycles below only catches reader #0= cycles).
-      function (obj) {
-        if (obj instanceof APair && isCircularList(obj)) {
-          return mintVerdict(this.runCtx, [obj], false);
-        }
-        let node: unknown = obj;
-        while (true) {
-          if (node instanceof ANil) {
-            return mintVerdict(this.runCtx, [obj], true);
-          }
-          if (!(node instanceof APair)) {
-            return mintVerdict(this.runCtx, [obj], false);
-          }
-          if (node.have_cycles("cdr")) {
-            return mintVerdict(this.runCtx, [obj], false);
-          }
-          node = node.cdr;
-        }
-      },
+      rustStdlibImpl("list?"),
     ),
   }),
 });

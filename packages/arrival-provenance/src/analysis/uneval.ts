@@ -8,7 +8,6 @@
 
 import {
   deepProvenance,
-  execState,
   parse,
   parseSync,
   toJS,
@@ -24,6 +23,7 @@ import {
   buildWireframe,
   defaultWireframeBuildOptions,
   defineNameOf,
+  execWireApplication,
   referencedSymbols,
   replayGraphEgress,
   replayProgramWithPlayback,
@@ -260,15 +260,12 @@ export function buildUneval(opts: BuildUnevalFromSigmaOptions | BuildUnevalFromT
         boundResult = await cachedSigmaStamped;
       }
 
-      // Bind `result` in an isolated child frame (`silent: true, eagerStamps: true`) so caller scope stays untouched and primitives carry stamps.
-      const selectorScope = scope.child("uneval-selector") as UnevalWritableScope;
-      selectorScope.env.bind("result", boundResult as never);
-      const state = await execState(selector, {
-        scope: selectorScope,
+      // Evaluate `selector` with `result` passed directly into the Rust/Wasm session (`silent: true, eagerStamps: true`) so caller scope stays untouched and primitives carry stamps.
+      let v: unknown = await execWireApplication(`(lambda (result) ${selector})`, ["result"], [boundResult], {
+        scope,
         silent: true,
         eagerStamps: true,
       });
-      let v: unknown = state.values.at(-1);
       if (v != null && typeof (v as { then?: unknown }).then === "function") v = await (v as Promise<unknown>);
       const provenance = [...deepProvenance(v)];
 

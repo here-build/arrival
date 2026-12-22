@@ -42,6 +42,7 @@ import {
   type SourceLocation,
   SpecialFormShapeError,
   SyntaxRulesError,
+  TraceBudgetError,
   UnboundVariableError,
   Unterminated,
   VocabularyCapabilityConflictError,
@@ -69,6 +70,8 @@ import { emitHostSchedule, trackEmission } from "../provenance/store/emit.js";
 import { appendOrdinal, type OrdinalPath } from "../provenance/store/ids.js";
 import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
 import { SITE_ID } from "../provenance/scope-id.js";
+import { EvalTrace, type Invocation } from "../provenance/trace.js";
+import type { EvalTap } from "../eval-types.js";
 import { is_promise } from "../values/value-guards.js";
 import { closeRegionScope, openRegionScope, withRegionScope, withRegionScopeCall } from "../membrane/region-scope.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
@@ -93,6 +96,7 @@ import { AJSObject } from "../membrane/AJSObject.js";
 import { hasInheritedInteropStamp, isMarkedInteropPrivate } from "../membrane/interop-access.js";
 import { jsToScheme } from "../membrane/rosetta.js";
 import { AOpaqueHandle } from "../values/primitives/AOpaqueHandle.js";
+import { attest, freshIfSingleton } from "../values/attestation.js";
 import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import type { SchemeValue } from "../values/types.js";
 import type { WasmEngineSession } from "../../wasm/arrival_engine_wasm.js";
@@ -179,6 +183,8 @@ export interface ExecOptions {
   readonly templateHash?: string;
   readonly regionEpoch?: string;
   readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
+  /** Optional `EvalTap` (`EvalTrace` crossing-mode when running on Rust/Wasm). */
+  readonly tap?: EvalTap;
   /** Enforce TS `exec()` membrane laws (`NoLensError` for unbranded class returns, `z.dynamic` callable door, boxed plain containers). Default `false` to preserve direct `HostSlab` pass-by-reference interop. */
   readonly strictMembrane?: boolean;
   /** Evaluate against the post-prelude base scope without advancing the session's committed scope (used when reusing `runCtx` without an explicit `scope`). */
@@ -218,6 +224,8 @@ export interface RustExecSessionOptions {
   readonly invokeRemoteHostProc?: (realmId: number, handleId: number, args: unknown[]) => Promise<unknown>;
   readonly readRemoteField?: (realmId: number, handleId: number, key: string) => Promise<unknown>;
   readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
+  /** Optional `EvalTap` (`EvalTrace` crossing-mode when running on Rust/Wasm). */
+  readonly tap?: EvalTap;
   /** Enforce TS `exec()` membrane laws (`NoLensError` for unbranded class returns, `z.dynamic` callable door, boxed plain containers). Default `false` to preserve direct `HostSlab` pass-by-reference interop. */
   readonly strictMembrane?: boolean;
   /** Evaluate against the post-prelude base scope without advancing the session's committed scope (used when reusing `runCtx` without an explicit `scope`). */
@@ -578,10 +586,11 @@ function makeHostCallCtx(
   runCtx: RunContext,
   configuration: Record<string, unknown>,
   resources: unknown,
+  currentInvocation?: Invocation,
 ): unknown {
   return {
     runCtx,
-    invocation: { currentInvocation: undefined },
+    invocation: { currentInvocation },
     configuration,
     resources,
   };
@@ -727,7 +736,7 @@ export function wrapSchemeCallable(
   invoke: (handleId: number, args: unknown[]) => Promise<unknown>,
 ): (...args: unknown[]) => Promise<unknown> {
   const fn = async (...args: unknown[]): Promise<unknown> => invoke(meta.handleId, args);
-  Object.defineProperty(fn, "name", { value: meta.name ?? "scheme-lambda" });
+  Object.defineProperty(fn, "name", { value: meta.name ?? "" });
   (fn as unknown as Record<symbol, SchemeCallableRefMeta>)[SCHEME_CALLABLE_REF] = {
     owner,
     handleId: meta.handleId,
@@ -1076,6 +1085,9 @@ async function invokeRosettaThroughMembrane(
     : undefined;
   const emission = runCtx.emission;
   const emitActive = emission !== undefined && !runCtx.silent && !membrane.forwards;
+  const tap = runCtx.observation.tap;
+  const trace = tap instanceof EvalTrace ? tap : undefined;
+  let traceInv: Invocation | undefined;
   const site = stampOut?.site;
   const rootSite = stampOut?.rootSite ?? runCtx.observation.rootSite;
   const branchTrack = stampOut?.branchTrack;
@@ -1231,7 +1243,12 @@ async function invokeRosettaThroughMembrane(
       });
     }
 
-    const callCtx = makeHostCallCtx(runCtx, configuration, resources);
+    traceInv = trace?.enterCrossing(name, site);
+    if (traceInv !== undefined && trace !== undefined && !membrane.forwards) {
+      trace.markProvenancePoint(traceInv);
+    }
+
+    const callCtx = makeHostCallCtx(runCtx, configuration, resources, traceInv);
     const hostCallCtx =
       crossingCoord === undefined
         ? callCtx
@@ -1300,102 +1317,124 @@ async function invokeRosettaThroughMembrane(
           error,
         });
       }
+      if (traceInv !== undefined && trace !== undefined) {
+        trace.failCrossing(traceInv, error);
+        traceInv = undefined;
+      }
       throw error;
     }
   } finally {
     if (scope) closeRegionScope(scope);
   }
-  assertNoWorldFlip(name, result);
-
   let stampId: number | undefined;
-  if (!membrane.forwards && (emitActive || runCtx.eagerStamps)) {
-    stampId = claimRunStampId(runCtx);
-    if (stampOut !== undefined && membrane.outputPlan.origin !== "all-pipe") {
-      stampOut.stampId = stampId;
-    }
-  }
-
   let outValue: unknown;
-  const assertHasLens = (val: unknown): void => {
-    if (
-      val !== null &&
-      typeof val === "object" &&
-      !Array.isArray(val) &&
-      !isPlainObject(val) &&
-      !isMarkedInteropPrivate(val) &&
-      !hasInheritedInteropStamp(val) &&
-      !(val instanceof Error) &&
-      !(val instanceof Uint8Array)
-    ) {
-      throw new NoLensError("unbranded-class", val.constructor?.name ?? "<anonymous object>");
-    }
-  };
-  if (membrane.voidOut) {
-    outValue = undefined;
-  } else if (membrane.singleOut) {
-    if (membrane.escapeSlots[0]) {
-      if (strictMembrane) assertHasLens(result);
-      outValue = result;
-    } else {
-      outValue = (schemeZod.withMarshalCtx(runCtx, () => schemeZod.encode(membrane.outSchema, [result])) as unknown[])[0];
-    }
-  } else {
-    invariant(Array.isArray(result), `${name}: multi-value rosetta impl must return an array`);
-    const resultVector: readonly unknown[] = result;
-    const outputSlots = membrane.outputSlots;
-    outValue = schemeZod.withMarshalCtx(runCtx, () =>
-      membrane.escapeSlots.some(Boolean) && outputSlots
-        ? resultVector.map((v, i) => {
-            const slot = outputSlots[i];
-            return membrane.escapeSlots[i] || slot === undefined
-              ? v
-              : (schemeZod.encode(normalizeVector([slot]), [v]) as unknown[])[0];
-          })
-        : (schemeZod.encode(membrane.outSchema, resultVector) as unknown[]),
-    );
-  }
+  try {
+    assertNoWorldFlip(name, result);
 
-  if (emitActive && startedId !== undefined) {
-    let peeledValue: unknown;
-    const rawSnapshot = snapshotRawOf(outValue);
-    if (hasSnapshotPromise(rawSnapshot)) {
-      try {
-        peeledValue = peelSnapshotValue(await awaitResolveSnapshotPromises(rawSnapshot));
-      } catch (error) {
-        emission.onCrossing?.({
-          phase: "reject",
-          id: startedId,
-          op: name,
-          ...(site === undefined ? {} : { site }),
-          ...(rootSite === undefined ? {} : { rootSite }),
-          error,
-        });
-        throw error;
+    if (!membrane.forwards && (emitActive || runCtx.eagerStamps)) {
+      stampId = claimRunStampId(runCtx);
+      if (stampOut !== undefined && membrane.outputPlan.origin !== "all-pipe") {
+        stampOut.stampId = stampId;
+      }
+    } else if (traceInv !== undefined && (!membrane.forwards || traceInv.isProvenancePoint)) {
+      stampId = traceInv.id;
+      if (stampOut !== undefined && membrane.outputPlan.origin !== "all-pipe") {
+        stampOut.stampId = stampId;
+      }
+    }
+
+    const assertHasLens = (val: unknown): void => {
+      if (
+        val !== null &&
+        typeof val === "object" &&
+        !Array.isArray(val) &&
+        !isPlainObject(val) &&
+        !isMarkedInteropPrivate(val) &&
+        !hasInheritedInteropStamp(val) &&
+        !(val instanceof Error) &&
+        !(val instanceof Uint8Array)
+      ) {
+        throw new NoLensError("unbranded-class", val.constructor?.name ?? "<anonymous object>");
+      }
+    };
+    if (membrane.voidOut) {
+      outValue = undefined;
+    } else if (membrane.singleOut) {
+      if (membrane.escapeSlots[0]) {
+        if (strictMembrane) assertHasLens(result);
+        outValue = result;
+      } else {
+        outValue = (schemeZod.withMarshalCtx(runCtx, () => schemeZod.encode(membrane.outSchema, [result])) as unknown[])[0];
       }
     } else {
-      peeledValue = peelSnapshotValue(outValue);
+      invariant(Array.isArray(result), `${name}: multi-value rosetta impl must return an array`);
+      const resultVector: readonly unknown[] = result;
+      const outputSlots = membrane.outputSlots;
+      outValue = schemeZod.withMarshalCtx(runCtx, () =>
+        membrane.escapeSlots.some(Boolean) && outputSlots
+          ? resultVector.map((v, i) => {
+              const slot = outputSlots[i];
+              return membrane.escapeSlots[i] || slot === undefined
+                ? v
+                : (schemeZod.encode(normalizeVector([slot]), [v]) as unknown[])[0];
+            })
+          : (schemeZod.encode(membrane.outSchema, resultVector) as unknown[]),
+      );
     }
-    const stampIds = stampId === undefined ? [] : [stampId];
-    emitCrossingMint({
-      runCtx,
-      id: startedId,
-      op: name,
-      ...(site === undefined ? {} : { site }),
-      ...(rootSite === undefined ? {} : { rootSite }),
-      argsHash,
-      value: peeledValue,
-      stampIds,
-    });
-    emission.onCrossing?.({
-      phase: "resolve",
-      id: startedId,
-      op: name,
-      ...(site === undefined ? {} : { site }),
-      ...(rootSite === undefined ? {} : { rootSite }),
-      value: peeledValue,
-      stampIds,
-      ...(wasCached ? { cached: true } : {}),
-    });
+
+    if (emitActive && startedId !== undefined) {
+      let peeledValue: unknown;
+      const rawSnapshot = snapshotRawOf(outValue);
+      if (hasSnapshotPromise(rawSnapshot)) {
+        try {
+          peeledValue = peelSnapshotValue(await awaitResolveSnapshotPromises(rawSnapshot));
+        } catch (error) {
+          emission.onCrossing?.({
+            phase: "reject",
+            id: startedId,
+            op: name,
+            ...(site === undefined ? {} : { site }),
+            ...(rootSite === undefined ? {} : { rootSite }),
+            error,
+          });
+          throw error;
+        }
+      } else {
+        peeledValue = peelSnapshotValue(outValue);
+      }
+      const stampIds = stampId === undefined ? [] : [stampId];
+      emitCrossingMint({
+        runCtx,
+        id: startedId,
+        op: name,
+        ...(site === undefined ? {} : { site }),
+        ...(rootSite === undefined ? {} : { rootSite }),
+        argsHash,
+        value: peeledValue,
+        stampIds,
+      });
+      emission.onCrossing?.({
+        phase: "resolve",
+        id: startedId,
+        op: name,
+        ...(site === undefined ? {} : { site }),
+        ...(rootSite === undefined ? {} : { rootSite }),
+        value: peeledValue,
+        stampIds,
+        ...(wasCached ? { cached: true } : {}),
+      });
+    }
+    if (traceInv !== undefined && trace !== undefined) {
+      if (wasCached) traceInv.cached = true;
+      trace.exitCrossing(traceInv, outValue);
+      traceInv = undefined;
+    }
+  } catch (error) {
+    if (traceInv !== undefined && trace !== undefined) {
+      trace.failCrossing(traceInv, error);
+      traceInv = undefined;
+    }
+    throw error;
   }
   return outValue;
 }
@@ -1661,10 +1700,30 @@ function compileCapabilities(
                   stampOut,
                 );
               }
-              return def["arrival/tagless-final/apply"](
-                args as never,
-                makeHostCallCtx(runCtx, cfg, resources) as never,
-              );
+              const tap = runCtx.observation.tap;
+              const trace = tap instanceof EvalTrace ? tap : undefined;
+              const traceInv = trace?.enterCrossing(key, stampOut?.site);
+              if (traceInv !== undefined && trace !== undefined) {
+                trace.markProvenancePoint(traceInv);
+              }
+              try {
+                const rawResult = await def["arrival/tagless-final/apply"](
+                  args as never,
+                  makeHostCallCtx(runCtx, cfg, resources, traceInv) as never,
+                );
+                if (traceInv !== undefined && trace !== undefined) {
+                  if (stampOut !== undefined && stampOut.stampId === undefined) {
+                    stampOut.stampId = traceInv.id;
+                  }
+                  trace.exitCrossing(traceInv, rawResult);
+                }
+                return rawResult;
+              } catch (error) {
+                if (traceInv !== undefined && trace !== undefined) {
+                  trace.failCrossing(traceInv, error);
+                }
+                throw error;
+              }
             },
           });
           continue;
@@ -1703,27 +1762,71 @@ function compileCapabilities(
               const maybeResources = getCapResources(cap, cfg);
               const resources = maybeResources instanceof Promise ? await maybeResources : maybeResources;
               const runCtx = getRunCtx();
-              const callCtx = makeHostCallCtx(runCtx, cfg, resources);
-              const inSchema = contract && "in" in contract ? contract.in : undefined;
-              const boxedArgs = args.map((arg, i) =>
-                boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)),
-              ) as SchemeValue[];
-              const provActive =
-                runCtx.emission !== undefined ||
-                runCtx.playback !== undefined ||
-                runCtx.eagerStamps ||
-                runCtx.silent;
-              const rawResult =
-                !provActive && contract && contract.kind === "native" && typeof contract.impl === "function"
-                  ? await contract.impl.apply(callCtx as never, boxedArgs)
-                  : await def["arrival/tagless-final/apply"](boxedArgs as never, callCtx as never);
-              if (stampOut !== undefined && rawResult instanceof AValue && rawResult.provenance.size > 0) {
-                stampOut.stampId = rawResult.provenance.values().next().value;
+              const tap = runCtx.observation.tap;
+              const trace = tap instanceof EvalTrace ? tap : undefined;
+              const traceInv = trace?.enterCrossing(key, stampOut?.site);
+              const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv);
+              try {
+                const inSchema = contract && "in" in contract ? contract.in : undefined;
+                const boxedArgs = args.map((arg, i) =>
+                  boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)),
+                ) as SchemeValue[];
+                const provActive =
+                  runCtx.emission !== undefined ||
+                  runCtx.playback !== undefined ||
+                  runCtx.eagerStamps ||
+                  runCtx.silent ||
+                  trace !== undefined;
+                const rawResult =
+                  !provActive && contract && contract.kind === "native" && typeof contract.impl === "function"
+                    ? await contract.impl.apply(callCtx as never, boxedArgs)
+                    : await def["arrival/tagless-final/apply"](boxedArgs as never, callCtx as never);
+                if (traceInv !== undefined && trace !== undefined) {
+                  if (traceInv.isProvenancePoint && stampOut !== undefined && stampOut.stampId === undefined) {
+                    stampOut.stampId = traceInv.id;
+                  }
+                  trace.exitCrossing(traceInv, rawResult);
+                }
+                if (stampOut !== undefined && stampOut.stampId === undefined && rawResult instanceof AValue && rawResult.provenance.size > 0) {
+                  stampOut.stampId = rawResult.provenance.values().next().value;
+                }
+                return rawResult;
+              } catch (error) {
+                if (traceInv !== undefined && trace !== undefined) {
+                  trace.failCrossing(traceInv, error);
+                }
+                throw error;
               }
-              return rawResult;
             },
           });
+          continue;
         }
+        // `symbol.value`: bind any Scheme/JS value via a 0-arg prelude-only host thunk so
+        // primitives, AValues, dicts, vectors, and opaque/host objects all cross losslessly.
+        const valHostFnId = nextHostFnId++;
+        const valThunkName = `%arrival-val-thunk-${valHostFnId}`;
+        fnSpecs.push({
+          hostFnId: valHostFnId,
+          name: valThunkName,
+          minArity: 0,
+          maxArity: 0,
+          isRosetta: false,
+          outOfTime: false,
+          preludeOnly: true,
+        });
+        preludeOnlyHostFnsMap.set(valThunkName, valHostFnId);
+        hostFns.set(valHostFnId, {
+          hostFnId: valHostFnId,
+          capName: cap.name,
+          name: valThunkName,
+          isRosetta: false,
+          invoke: async () => def,
+        });
+        preludeSeedDefines.push({
+          capName: cap.name,
+          text: `(define ${key} (${valThunkName}))`,
+          commitDefines: true,
+        });
       }
     }
 
@@ -1912,7 +2015,11 @@ function encodePlainOrHandle(
     if (ref && schemeCallableOwner !== undefined && ref.owner === schemeCallableOwner) {
       return { __schemeCallableRef: ref.handleId };
     }
-    return value["arrival/toJS"]();
+    const jsVal = value["arrival/toJS"]();
+    if (typeof jsVal === "function") {
+      return slab.internWire(jsVal, "proc");
+    }
+    return jsVal;
   }
   if (Array.isArray(value)) {
     return value.map((item) =>
@@ -2226,6 +2333,39 @@ function parseBoxedProv(rawProv: unknown): ReadonlySet<number> {
   return out.size === 0 ? EMPTY_PROVENANCE : out;
 }
 
+function applyBoxedAttestation(val: SchemeValue, attestedFlag: boolean): SchemeValue {
+  return attestedFlag ? attest(freshIfSingleton(val)) : val;
+}
+
+interface UnwrappedHostHandleWire {
+  readonly handle: {
+    readonly realmId: number;
+    readonly handleId: number;
+    readonly originId: number;
+    readonly kind: "object" | "array" | "opaque" | "proc";
+  };
+  readonly prov: ReadonlySet<number>;
+  readonly attested: boolean;
+}
+
+function unwrapHostHandleWire(raw: unknown): UnwrappedHostHandleWire | undefined {
+  if (isHostHandleWire(raw)) {
+    return { handle: raw.__hostHandle, prov: EMPTY_PROVENANCE, attested: false };
+  }
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (!("__hostHandle" in rec)) return undefined;
+  for (const k of Object.keys(rec)) {
+    if (k !== "__hostHandle" && k !== "prov" && k !== "attested") return undefined;
+  }
+  if (!isHostHandleWire({ __hostHandle: rec.__hostHandle })) return undefined;
+  return {
+    handle: (rec as { readonly __hostHandle: UnwrappedHostHandleWire["handle"] }).__hostHandle,
+    prov: parseBoxedProv(rec.prov),
+    attested: rec.attested === true,
+  };
+}
+
 function readerErrorToArrivalError(err: StepOutcomeError["error"], location?: SourceLocation): Error {
   switch (err.code) {
     case "E-UNTERMINATED":
@@ -2296,44 +2436,82 @@ export function decodeBoxedWireValue(
   if (typeof raw !== "object") return jsToScheme(runCtx, raw) as SchemeValue;
 
   if (isSchemeCallableWire(raw)) {
-    return decodeValueFromWasm(raw, slab, extensionsByName, true, schemeCallableInvoker) as SchemeValue;
+    const meta = raw.__schemeCallable;
+    const fn = decodeValueFromWasm(raw, slab, extensionsByName, true, schemeCallableInvoker);
+    if (typeof fn === "function") {
+      const wrapped = new ANativeProcedure({
+        name: meta.name ?? "",
+        arity: {
+          min: typeof meta.minArity === "number" ? meta.minArity : 0,
+          max: meta.maxArity === undefined ? null : meta.maxArity,
+        },
+        contract: undefined,
+        impl: async (callArgs: readonly SchemeValue[]) =>
+          jsToScheme(
+            runCtx,
+            await (fn as (...a: unknown[]) => Promise<unknown>)(
+              ...callArgs.map((a) => (a instanceof AValue ? a["arrival/toJS"]() : a)),
+            ),
+          ) as SchemeValue,
+      });
+      const ref = getSchemeCallableRef(fn);
+      if (ref !== undefined) {
+        (wrapped as unknown as Record<symbol, SchemeCallableRefMeta>)[SCHEME_CALLABLE_REF] = ref;
+      }
+      return wrapped;
+    }
+    return fn as SchemeValue;
   }
 
-  if (isHostHandleWire(raw)) {
-    const handle = raw.__hostHandle;
+  const handleWire = unwrapHostHandleWire(raw);
+  if (handleWire) {
+    const { handle, prov, attested: attestedFlag } = handleWire;
     if (handle.realmId === slab.realmId) {
       const target = slab.resolve(handle.handleId);
-      if (target instanceof AValue || target instanceof R7RSError) {
-        return target as SchemeValue;
+      if (target instanceof AValue) {
+        const stamped = (prov.size > 0 ? target.withProvenance(prov) : target) as SchemeValue;
+        return applyBoxedAttestation(stamped, attestedFlag);
+      }
+      if (target instanceof R7RSError) {
+        return target as unknown as SchemeValue;
       }
       if (handle.kind === "proc" && typeof target === "function") {
-        return hostFnToCallable(runCtx, target as (...args: unknown[]) => unknown, EMPTY_PROVENANCE) as SchemeValue;
+        return applyBoxedAttestation(
+          hostFnToCallable(runCtx, target as (...args: unknown[]) => unknown, prov),
+          attestedFlag,
+        ) as SchemeValue;
       }
       if (handle.kind === "array" && Array.isArray(target)) {
-        return new AJSArray(target) as unknown as SchemeValue;
+        const arr = new AJSArray(target, prov);
+        return applyBoxedAttestation(arr as unknown as SchemeValue, attestedFlag);
       }
       if (handle.kind === "opaque" && typeof target === "object" && target !== null) {
-        return AOpaqueHandle.for(runCtx, target);
+        const h = AOpaqueHandle.for(runCtx, target);
+        return applyBoxedAttestation(prov.size > 0 ? h.withProvenance(prov) : h, attestedFlag);
       }
       if (handle.kind === "object" && typeof target === "object" && target !== null) {
-        return new AJSObject(target);
+        return applyBoxedAttestation(new AJSObject(target, prov), attestedFlag);
       }
-      return jsToScheme(runCtx, target) as SchemeValue;
+      return applyBoxedAttestation(jsToScheme(runCtx, target, {}, prov) as SchemeValue, attestedFlag);
     }
     if (handle.realmId === 0 && handle.kind === "proc" && schemeCallableInvoker?.invokeHostFn) {
       const invokeHostFn = schemeCallableInvoker.invokeHostFn;
       const fnName = schemeCallableInvoker.hostFnName?.(handle.handleId) ?? "host-proc";
-      return new ANativeProcedure({
-        name: fnName,
-        arity: { min: 0, max: null },
-        impl: async (args) => {
-          const jsArgs = args.map((a) => (a instanceof AValue ? a["arrival/toJS"]() : a));
-          const res = await invokeHostFn(handle.handleId, jsArgs);
-          return jsToScheme(runCtx, res) as SchemeValue;
-        },
-      });
+      return applyBoxedAttestation(
+        new ANativeProcedure({
+          name: fnName,
+          arity: { min: 0, max: null },
+          impl: async (args) => {
+            const jsArgs = args.map((a) => (a instanceof AValue ? a["arrival/toJS"]() : a));
+            const res = await invokeHostFn(handle.handleId, jsArgs);
+            return jsToScheme(runCtx, res) as SchemeValue;
+          },
+        }),
+        attestedFlag,
+      );
     }
-    return AOpaqueHandle.for(runCtx, raw as object);
+    const opaque = AOpaqueHandle.for(runCtx, raw as object);
+    return applyBoxedAttestation(prov.size > 0 ? opaque.withProvenance(prov) : opaque, attestedFlag);
   }
 
   const obj = raw as Record<string, unknown>;
@@ -2362,6 +2540,7 @@ export function decodeBoxedWireValue(
   if (typeof tag === "string") {
     const loc = lineIndex?.locationAt(obj.span);
     const prov = parseBoxedProv(obj.prov);
+    const attestedFlag = obj.attested === true;
     switch (tag) {
       case "nil":
         return prov.size > 0 ? nil.withProvenance(prov) : nil;
@@ -2371,33 +2550,34 @@ export function decodeBoxedWireValue(
         return eof as unknown as SchemeValue;
       case "bool": {
         const b = obj.v ? schemeTrue : schemeFalse;
-        return prov.size > 0 ? b.withProvenance(prov) : b;
+        const stamped = prov.size > 0 ? b.withProvenance(prov) : b;
+        return applyBoxedAttestation(stamped, attestedFlag);
       }
       case "exact":
-        return new AExact(Number(obj.n), Number(obj.d ?? 1), prov, loc);
+        return applyBoxedAttestation(new AExact(Number(obj.n), Number(obj.d ?? 1), prov, loc), attestedFlag);
       case "inexact": {
         const v = obj.v;
         if (v === "NaN") {
           const base = lineIndex ? READER_NAN : new AInexact(Number.NaN);
-          return prov.size > 0 ? base.withProvenance(prov) : base;
+          return applyBoxedAttestation(prov.size > 0 ? base.withProvenance(prov) : base, attestedFlag);
         }
         if (v === "Infinity") {
           const base = lineIndex ? READER_POS_INF : new AInexact(Number.POSITIVE_INFINITY);
-          return prov.size > 0 ? base.withProvenance(prov) : base;
+          return applyBoxedAttestation(prov.size > 0 ? base.withProvenance(prov) : base, attestedFlag);
         }
         if (v === "-Infinity") {
           const base = lineIndex ? READER_NEG_INF : new AInexact(Number.NEGATIVE_INFINITY);
-          return prov.size > 0 ? base.withProvenance(prov) : base;
+          return applyBoxedAttestation(prov.size > 0 ? base.withProvenance(prov) : base, attestedFlag);
         }
-        if (v === "-0") return new AInexact(-0, prov, loc);
-        return new AInexact(Number(v), prov, loc);
+        if (v === "-0") return applyBoxedAttestation(new AInexact(-0, prov, loc), attestedFlag);
+        return applyBoxedAttestation(new AInexact(Number(v), prov, loc), attestedFlag);
       }
       case "char":
-        return new ACharacter(String.fromCodePoint(Number(obj.v)), prov, loc);
+        return applyBoxedAttestation(new ACharacter(String.fromCodePoint(Number(obj.v)), prov, loc), attestedFlag);
       case "string": {
         const str = new AString(String(obj.v), prov, loc);
         if (lineIndex) str.freeze();
-        return str;
+        return applyBoxedAttestation(str, attestedFlag);
       }
       case "symbol": {
         const sym = new ASymbol(String(obj.v), undefined, true, true);
@@ -2410,7 +2590,7 @@ export function decodeBoxedWireValue(
       }
       case "bytevector": {
         const arr = Array.isArray(obj.v) ? (obj.v as number[]) : [];
-        return new ABytevector(Uint8Array.from(arr), prov, loc);
+        return applyBoxedAttestation(new ABytevector(Uint8Array.from(arr), prov, loc), attestedFlag);
       }
       case "cycleRef": {
         const id = Number(obj.id);
@@ -2444,7 +2624,7 @@ export function decodeBoxedWireValue(
           );
           __tieKnot(pair, "car", car);
           __tieKnot(pair, "cdr", cdr);
-          return pair;
+          return applyBoxedAttestation(pair, attestedFlag);
         }
         const car = decodeBoxedWireValue(
           obj.car,
@@ -2468,7 +2648,7 @@ export function decodeBoxedWireValue(
         if (typeof obj.siteId === "string") {
           Object.defineProperty(pair, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
         }
-        return pair;
+        return applyBoxedAttestation(pair, attestedFlag);
       }
       case "vector": {
         const rawElems = Array.isArray(obj.v) ? obj.v : [];
@@ -2494,7 +2674,7 @@ export function decodeBoxedWireValue(
               ),
             );
           }
-          return vec;
+          return applyBoxedAttestation(vec, attestedFlag);
         }
         const elems = rawElems.map((el) =>
           decodeBoxedWireValue(
@@ -2511,7 +2691,8 @@ export function decodeBoxedWireValue(
           const unboxed = elems.map((el) => el["arrival/toJS"]());
           if (isPlainJsWorldValue(unboxed)) {
             const arr = new AJSArray(unboxed);
-            return (prov.size > 0 ? arr.withProvenance(prov) : arr) as unknown as SchemeValue;
+            const stamped = (prov.size > 0 ? arr.withProvenance(prov) : arr) as unknown as SchemeValue;
+            return applyBoxedAttestation(stamped, attestedFlag);
           }
         }
         const vec = new AVector(elems, prov, loc);
@@ -2519,7 +2700,7 @@ export function decodeBoxedWireValue(
         if (typeof obj.siteId === "string") {
           Object.defineProperty(vec, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
         }
-        return vec;
+        return applyBoxedAttestation(vec, attestedFlag);
       }
       case "dict": {
         const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
@@ -2555,7 +2736,7 @@ export function decodeBoxedWireValue(
           if (typeof obj.siteId === "string") {
             Object.defineProperty(stamped, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
           }
-          return stamped;
+          return applyBoxedAttestation(stamped, attestedFlag);
         }
         const deduped = new Map<string, [DictKey, SchemeValue]>();
         for (const entry of rawEntries) {
@@ -2588,7 +2769,7 @@ export function decodeBoxedWireValue(
         if (typeof obj.siteId === "string") {
           Object.defineProperty(dict, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
         }
-        return dict;
+        return applyBoxedAttestation(dict, attestedFlag);
       }
       case "error": {
         const message = typeof obj.message === "string" ? obj.message : String(obj.message ?? "");
@@ -2742,10 +2923,11 @@ function raceExecBound<T>(
 function splitExecWireOpts(opts: ExecOptions): {
   readonly wireOpts: Record<string, unknown>;
   readonly onCrossing: ExecOptions["onCrossing"];
+  readonly tap: ExecOptions["tap"];
   readonly signal: AbortSignal | undefined;
   readonly budgetMs: number | undefined;
 } {
-  const { onCrossing, signal, budgetMs, sliceSteps, ...rest } = opts;
+  const { onCrossing, tap, signal, budgetMs, sliceSteps, ...rest } = opts;
   const wireOpts: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rest)) {
     if (v !== undefined) wireOpts[k] = v;
@@ -2755,7 +2937,7 @@ function splitExecWireOpts(opts: ExecOptions): {
   if (effectiveSlice !== undefined) {
     wireOpts.sliceSteps = effectiveSlice;
   }
-  return { wireOpts, onCrossing, signal, budgetMs };
+  return { wireOpts, onCrossing, tap, signal, budgetMs };
 }
 
 function splitTopLevelFormSources(code: string, strict: boolean): string[] | undefined {
@@ -2819,6 +3001,7 @@ export class RustExecSession {
   private readonly invokeRemoteHostProc?: RustExecSessionOptions["invokeRemoteHostProc"];
   private readonly readRemoteField?: RustExecSessionOptions["readRemoteField"];
   private readonly onCrossing?: RustExecSessionOptions["onCrossing"];
+  private readonly tap?: RustExecSessionOptions["tap"];
   private readonly strictMembrane: boolean;
   private readonly runCtx: RunContext;
   private readonly ownRunCtx: boolean;
@@ -2849,6 +3032,7 @@ export class RustExecSession {
     this.invokeRemoteHostProc = options.invokeRemoteHostProc;
     this.readRemoteField = options.readRemoteField;
     this.onCrossing = options.onCrossing;
+    this.tap = options.tap;
     this.strictMembrane = Boolean(options.strictMembrane);
     this.ownRunCtx = options.runCtx === undefined;
     this.runCtx = options.runCtx ?? new RunContext({ strict: false });
@@ -2989,6 +3173,8 @@ export class RustExecSession {
     signal?: AbortSignal,
     deadline?: number,
     budgetMs?: number,
+    traceCap?: number,
+    sliceSteps?: number,
   ): Promise<unknown[]> {
     let outcome = initialOutcome;
     let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
@@ -2998,6 +3184,8 @@ export class RustExecSession {
     let unwinding = false;
     let finallyDeadline: number | undefined;
     let terminalBound: BoundHit | undefined;
+    const traceStepBudget = traceCap !== undefined ? Math.max(100, traceCap * 50) * 2 : undefined;
+    let traceSteps = 0;
 
     const checkBound = (): BoundHit | null => {
       if (!unwinding) {
@@ -3009,6 +3197,13 @@ export class RustExecSession {
             code: "E-BUDGET-EXCEEDED",
             message: `execution budget exceeded (${budgetMs}ms)`,
             error: budgetExceededOf(budgetMs ?? 0),
+          };
+        }
+        if (traceStepBudget !== undefined && traceSteps >= traceStepBudget) {
+          return {
+            code: "E-BUDGET-EXCEEDED",
+            message: `trace budget exceeded (${traceCap} entries)`,
+            error: new TraceBudgetError(traceCap!),
           };
         }
         return null;
@@ -3042,6 +3237,9 @@ export class RustExecSession {
       outcome.kind === "yieldTimeSlice"
     ) {
       if (outcome.kind === "yieldTimeSlice") {
+        if (traceStepBudget !== undefined && sliceSteps !== undefined) {
+          traceSteps += sliceSteps;
+        }
         const hit = checkBound();
         if (hit !== null) {
           if (triggerBound(hit)) {
@@ -3291,12 +3489,15 @@ export class RustExecSession {
     return outcome.values;
   }
 
-  private applyProvWireOpts(wireOpts: Record<string, unknown>, opts: ExecOptions): void {
+  private applyProvWireOpts(wireOpts: Record<string, unknown>, opts: ExecOptions, activeTap?: EvalTap): void {
+    const hasEvalTrace = activeTap instanceof EvalTrace;
     const propagateProv = Boolean(
-      this.runCtx.eagerStamps || this.runCtx.silent || this.runCtx.playback !== undefined,
+      this.runCtx.eagerStamps || this.runCtx.silent || this.runCtx.playback !== undefined || hasEvalTrace,
     );
     const wantsEmitMeta =
-      (this.runCtx.emission !== undefined && !this.runCtx.silent) || this.runCtx.playback !== undefined;
+      (this.runCtx.emission !== undefined && !this.runCtx.silent) ||
+      this.runCtx.playback !== undefined ||
+      hasEvalTrace;
     if (propagateProv && opts.provArmed === undefined) {
       wireOpts.provArmed = true;
     }
@@ -3310,62 +3511,98 @@ export class RustExecSession {
 
   private async runTrampoline(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
     this.assertAlive();
-    const { wireOpts, onCrossing, signal, budgetMs } = splitExecWireOpts(opts);
-    this.applyProvWireOpts(wireOpts, opts);
+    const { wireOpts, onCrossing, tap, signal, budgetMs } = splitExecWireOpts(opts);
+    const activeTap = tap ?? this.runCtx.observation.tap ?? this.tap;
+    this.applyProvWireOpts(wireOpts, opts, activeTap);
+    const traceCap =
+      activeTap instanceof EvalTrace && Number.isFinite(activeTap.maxEntries) ? activeTap.maxEntries : undefined;
+    if (traceCap !== undefined && wireOpts.sliceSteps === undefined) {
+      wireOpts.sliceSteps = Math.max(100, traceCap * 50);
+    }
+    const effectiveSliceSteps = typeof wireOpts.sliceSteps === "number" ? wireOpts.sliceSteps : undefined;
     const deadline = checkPreflightBound(signal, budgetMs);
-    const runReads = this.runCtx.reads;
-    const checkReadsAfterForm = (): void => {
-      if (
-        runReads !== undefined &&
-        this.runCtx.effects !== undefined &&
-        this.runCtx.cache?.mode !== "replay"
-      ) {
-        checkReadWriteGuard(this.runCtx.effects.entries, runReads.tracker.log, runReads.writeSetOf);
+    if (activeTap instanceof EvalTrace) {
+      activeTap.beginRun();
+    }
+    const obsToken = this.runCtx.observation.arm(activeTap, this.runCtx.observation.nodeFilter);
+    try {
+      const runReads = this.runCtx.reads;
+      const checkReadsAfterForm = (): void => {
+        if (
+          runReads !== undefined &&
+          this.runCtx.effects !== undefined &&
+          this.runCtx.cache?.mode !== "replay"
+        ) {
+          checkReadWriteGuard(this.runCtx.effects.entries, runReads.tracker.log, runReads.writeSetOf);
+        }
+      };
+      const runOnce = async (source: string): Promise<unknown[]> => {
+        const outcome = this.wasmSession.start_exec(source, wireOpts) as StepOutcome;
+        return this.driveOutcome(outcome, source, onCrossing, signal, deadline, budgetMs, traceCap, effectiveSliceSteps);
+      };
+      if (runReads === undefined) {
+        return await runOnce(code);
       }
-    };
-    const runOnce = async (source: string): Promise<unknown[]> => {
-      const outcome = this.wasmSession.start_exec(source, wireOpts) as StepOutcome;
-      return this.driveOutcome(outcome, source, onCrossing, signal, deadline, budgetMs);
-    };
-    if (runReads === undefined) {
-      return runOnce(code);
-    }
-    const formSources = splitTopLevelFormSources(code, Boolean(opts.strict));
-    if (formSources === undefined) {
-      const values = await runReads.tracker.region(() => runOnce(code));
-      checkReadsAfterForm();
-      return values;
-    }
-    const results: unknown[] = [];
-    for (const formSource of formSources) {
-      const formValues = await runReads.tracker.region(() => runOnce(formSource));
-      if (opts.perFormResults) {
-        results.push(...formValues);
-      } else {
-        results.length = 0;
-        results.push(...formValues);
+      const formSources = splitTopLevelFormSources(code, Boolean(opts.strict));
+      if (formSources === undefined) {
+        const values = await runReads.tracker.region(() => runOnce(code));
+        checkReadsAfterForm();
+        return values;
       }
-      checkReadsAfterForm();
+      const results: unknown[] = [];
+      for (const formSource of formSources) {
+        const formValues = await runReads.tracker.region(() => runOnce(formSource));
+        if (opts.perFormResults) {
+          results.push(...formValues);
+        } else {
+          results.length = 0;
+          results.push(...formValues);
+        }
+        checkReadsAfterForm();
+      }
+      return results;
+    } finally {
+      this.runCtx.observation.disarm(obsToken);
     }
-    return results;
   }
 
   /** Evaluate Scheme source directly inside the session's active turn frame (standalone or re-entrant inside a suspended host call) so top-level defines and macros spill into the caller. */
   async execInFrame(code: string, opts: ExecOptions = {}): Promise<unknown[]> {
     this.assertAlive();
-    const { wireOpts, onCrossing, signal, budgetMs } = splitExecWireOpts(opts);
-    this.applyProvWireOpts(wireOpts, opts);
-    const deadline = checkPreflightBound(signal, budgetMs);
-    const outcome = this.wasmSession.startExecInFrame(code, wireOpts) as StepOutcome;
-    const rawValues = await this.driveOutcome(outcome, code, onCrossing, signal, deadline, budgetMs);
-    if (opts.boxedResults) {
-      return rawValues.map((v) =>
-        decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
-      );
+    const { wireOpts, onCrossing, tap, signal, budgetMs } = splitExecWireOpts(opts);
+    const activeTap = tap ?? this.runCtx.observation.tap ?? this.tap;
+    this.applyProvWireOpts(wireOpts, opts, activeTap);
+    const traceCap =
+      activeTap instanceof EvalTrace && Number.isFinite(activeTap.maxEntries) ? activeTap.maxEntries : undefined;
+    if (traceCap !== undefined && wireOpts.sliceSteps === undefined) {
+      wireOpts.sliceSteps = Math.max(100, traceCap * 50);
     }
-    return rawValues.map((v) =>
-      decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
-    );
+    const effectiveSliceSteps = typeof wireOpts.sliceSteps === "number" ? wireOpts.sliceSteps : undefined;
+    const deadline = checkPreflightBound(signal, budgetMs);
+    const obsToken = this.runCtx.observation.arm(activeTap, this.runCtx.observation.nodeFilter);
+    try {
+      const outcome = this.wasmSession.startExecInFrame(code, wireOpts) as StepOutcome;
+      const rawValues = await this.driveOutcome(
+        outcome,
+        code,
+        onCrossing,
+        signal,
+        deadline,
+        budgetMs,
+        traceCap,
+        effectiveSliceSteps,
+      );
+      if (opts.boxedResults) {
+        return rawValues.map((v) =>
+          decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+        );
+      }
+      return rawValues.map((v) =>
+        decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
+      );
+    } finally {
+      this.runCtx.observation.disarm(obsToken);
+    }
   }
 
   private async invokeDirectHostFn(hostFnId: number, args: unknown[]): Promise<unknown> {
@@ -3411,6 +3648,14 @@ export class RustExecSession {
   async invokeSchemeCallable(handleId: number, args: unknown[]): Promise<unknown> {
     const raw = await this.invokeSchemeCallableWire(handleId, args);
     return decodeValueFromWasm(raw, this.slab, this.extensionsByName, false, this.callableInvoker);
+  }
+
+  /** Invoke an exported Scheme callable directly from JS and decode the result as a boxed `SchemeValue`. */
+  async invokeSchemeCallableBoxed(handleId: number, args: unknown[]): Promise<unknown> {
+    const raw = await this.invokeSchemeCallableWire(handleId, args);
+    return applyMembraneClosure(this.runCtx, () =>
+      decodeBoxedWireValue(raw, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+    );
   }
 
   /** Execute Scheme source and return plain JS values (with local `HostHandle`s resolved to `===` objects). */

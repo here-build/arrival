@@ -17,25 +17,21 @@
 // Config consumed by `buildVocabulary` directly. Slice mirrors loader-facing fields of
 // the session builder so the ONE shared config bag feeds this capability with no adapter
 // (real structural zod checks; ignores the rest of the bag).
-import { EnvCapability, execExpr, type EvalTap, type RunContext, type SchemeValue, z } from "@here.build/arrival";
+import { EnvCapability, type EvalTap, type RunContext, type SchemeValue, z } from "@here.build/arrival";
 import {
   AmbientRuntime,
   type AmbientValue,
-  applyCallback,
   createRuntimeAssembler,
   ensurePreludeDefineFrame,
-  expandProgram,
   type EnvPack,
   type EnvWithInternals,
   getCapabilityResources,
-  HYGIENE_BINDINGS_KEY,
-  is_applyable,
   isAmbientRuntime,
   type ResolvingAmbient,
   type RuntimeAssembler,
   rustExecInFrameOf,
 } from "@here.build/arrival/host-internals";
-import { ABytevector, AString, theVoid } from "@here.build/arrival/reflect-internals";
+import { theVoid } from "@here.build/arrival/reflect-internals";
 import invariant from "tiny-invariant";
 
 import { RequireCycleError, RequireResolverError } from "./errors.js";
@@ -412,84 +408,9 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               }
             }
 
-            const resolver = runResolverOf(this, "require");
-            const { inflight, rootDir } = session;
-            const frame = (resolver.meta?.get(REQUIRE_FRAME_KEY) as RequireBranchFrame | undefined) ?? {
-              dir: rootDir,
-              chain: [],
-            };
-            const specifierArg = args[0];
-            const path = await loader.resolve(String(specifierArg), frame.dir);
-
-            // Real cycle iff `path` is already an active ancestor on THIS branch's require chain.
-            RequireCycleError.invariant(!frame.chain.includes(path), [...frame.chain, path]);
-            const pending = inflight.get(path);
-            if (pending) {
-              return (await pending) as SchemeVal;
-            }
-
-            const load = (async (): Promise<SchemeValue> => {
-              let contents: string | Uint8Array;
-              try {
-                contents = await loader.read(path);
-              } catch (error) {
-                throw readModuleError(path, error);
-              }
-              // Capability-registered suffix wins over builtin table. Registry stores NAME —
-              // late-bound against THIS env (resource-armed resolver sees THIS env's resource).
-              // Registered but unbound verb ⇒ fall through to builtin; missing handler IS the
-              // scoping guarantee (must root the capability).
-              const resolverName = lookupExtensionResolverIn(loaderRegistryOf(this.runCtx), path);
-              const registered = resolverName === undefined ? undefined : resolver.lookup(resolverName);
-              if (is_applyable(registered)) {
-                // Scheme verb: contents boxed, return IS the module value (yaml/toml native
-                // returns dataToScheme; handlebars native returns the pretreat lambda).
-                const boxed = typeof contents === "string" ? new AString(contents) : new ABytevector(contents);
-                return applyCallback(registered, [boxed], this);
-              }
-              const handler = pickHandler(path, loader.resolvers);
-              RequireResolverError.invariant(handler !== undefined, "no-resolver", path);
-              const result = await handler.resolve(contents, { path });
-
-              let value: SchemeValue = theVoid;
-              if (result.kind === "value") {
-                // dataToScheme: arrays→lists, objects→member-readable. DATA only — JS function
-                // would void (CALLABLE RULE, loader.ts); callables use kind:"eval" + scheme lambda.
-                value = dataToScheme(result.value);
-              } else {
-                // load/eval: thread immutable branch frame on Resolver.meta so nested requires
-                // see this module's directory and ancestry without racing sibling fibers.
-                const isLoad = result.kind === "load";
-                const baseModuleResolver = resolver.withMeta(REQUIRE_FRAME_KEY, {
-                  dir: dirOf(path),
-                  chain: isLoad ? [...frame.chain, path] : frame.chain,
-                } satisfies RequireBranchFrame);
-                const expanded = await expandProgram(result.forms, baseModuleResolver, this.runCtx, {
-                  sitePrefix: `mod:${path}`,
-                });
-                const moduleResolver =
-                  expanded.hygieneBindings.size > 0
-                    ? baseModuleResolver.withMeta(HYGIENE_BINDINGS_KEY, expanded.hygieneBindings)
-                    : baseModuleResolver;
-                for (const form of expanded.forms) {
-                  value = await execExpr(form, { resolver: moduleResolver, tap, runCtx: this.runCtx });
-                }
-                // load returns void singleton, not raw JS undefined.
-                if (isLoad) value = theVoid;
-              }
-              return value;
-            })();
-
-            inflight.set(path, load);
-            try {
-              return (await load) as SchemeVal;
-            } catch (error) {
-              // Don't poison cache — drop so path can retry. Annotate requireChain (deepest
-              // wins). Best-effort if frozen.
-              inflight.delete(path);
-              annotateRequireChain(error, [...frame.chain, path]);
-              throw error;
-            }
+            throw new Error(
+              "require: the legacy TS evaluator has been removed; run inside RustExecSession or supply `execInFrame` / `rustSession` in loader config.",
+            );
           },
         ),
 

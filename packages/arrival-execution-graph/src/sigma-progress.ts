@@ -225,6 +225,8 @@ interface PlanStepIndex {
   readonly byNormalizedSpan: Map<string, IndexedPlanStep[]>;
   readonly byCallbackHost: Map<string, IndexedPlanStep[]>;
   readonly byNormalizedCallbackHost: Map<string, IndexedPlanStep[]>;
+  readonly byAncestorHost: Map<string, IndexedPlanStep[]>;
+  readonly byNormalizedAncestorHost: Map<string, IndexedPlanStep[]>;
   readonly bySymbol: Map<string, IndexedPlanStep[]>;
 }
 
@@ -261,6 +263,8 @@ function indexPlanSteps(root: PlanFrame): PlanStepIndex {
   const byNormalizedSpan = new Map<string, IndexedPlanStep[]>();
   const byCallbackHost = new Map<string, IndexedPlanStep[]>();
   const byNormalizedCallbackHost = new Map<string, IndexedPlanStep[]>();
+  const byAncestorHost = new Map<string, IndexedPlanStep[]>();
+  const byNormalizedAncestorHost = new Map<string, IndexedPlanStep[]>();
   const bySymbol = new Map<string, IndexedPlanStep[]>();
   const walk = (frame: PlanFrame, ancestors: readonly PlanFrame[]): void => {
     for (const child of frame.children) {
@@ -273,6 +277,10 @@ function indexPlanSteps(root: PlanFrame): PlanStepIndex {
           pushIndexed(byCallbackHost, `${hostSpan}\0${child.symbol}`, entry);
           pushIndexed(byNormalizedCallbackHost, `${stripSourcePrefix(hostSpan)}\0${child.symbol}`, entry);
         }
+        for (const anc of ancestors) {
+          pushIndexed(byAncestorHost, `${anc.span}\0${child.symbol}`, entry);
+          pushIndexed(byNormalizedAncestorHost, `${stripSourcePrefix(anc.span)}\0${child.symbol}`, entry);
+        }
         pushIndexed(bySymbol, child.symbol, entry);
       } else {
         walk(child, [...ancestors, child]);
@@ -280,7 +288,15 @@ function indexPlanSteps(root: PlanFrame): PlanStepIndex {
     }
   };
   walk(root, []);
-  return { bySpan, byNormalizedSpan, byCallbackHost, byNormalizedCallbackHost, bySymbol };
+  return {
+    bySpan,
+    byNormalizedSpan,
+    byCallbackHost,
+    byNormalizedCallbackHost,
+    byAncestorHost,
+    byNormalizedAncestorHost,
+    bySymbol,
+  };
 }
 
 function isAbortLike(error: unknown, signal: AbortSignal | undefined): boolean {
@@ -490,6 +506,12 @@ export class SigmaProgressProjector implements ProgressLike {
 
         const normCbHost = this.#stepIndex.byNormalizedCallbackHost.get(`${stripSourcePrefix(rec.site)}\0${rec.op}`);
         if (normCbHost !== undefined && normCbHost.length > 0) return normCbHost;
+
+        const ancHost = this.#stepIndex.byAncestorHost.get(`${rec.site}\0${rec.op}`);
+        if (ancHost !== undefined && ancHost.length > 0) return ancHost;
+
+        const normAncHost = this.#stepIndex.byNormalizedAncestorHost.get(`${stripSourcePrefix(rec.site)}\0${rec.op}`);
+        if (normAncHost !== undefined && normAncHost.length > 0) return normAncHost;
       }
 
       if (rec.rootSite !== undefined) {
@@ -497,6 +519,11 @@ export class SigmaProgressProjector implements ProgressLike {
           this.#stepIndex.bySpan.get(rec.rootSite) ??
           this.#stepIndex.byNormalizedSpan.get(stripSourcePrefix(rec.rootSite));
         if (byRoot !== undefined && byRoot.length > 0) return byRoot;
+
+        const byRootAnc =
+          this.#stepIndex.byAncestorHost.get(`${rec.rootSite}\0${rec.op}`) ??
+          this.#stepIndex.byNormalizedAncestorHost.get(`${stripSourcePrefix(rec.rootSite)}\0${rec.op}`);
+        if (byRootAnc !== undefined && byRootAnc.length > 0) return byRootAnc;
       }
 
       return undefined;
@@ -508,10 +535,24 @@ export class SigmaProgressProjector implements ProgressLike {
       rec: SigmaCrossingRecord,
     ): MutableBody => {
       const rootCoordLen = this.capture.rootCoord.length;
+      const relRaw = rec.id.ordinalPath.slice(rootCoordLen, -1);
       // Strip P18 `[forkOrd, -1, branchIdx]` 3-int segments via Rust/Wasm so `trackCursor += 2` only walks `[rootOrd, k]` closure tracks.
-      const relTrack = stripBranchTrackSegmentsWasm(rec.id.ordinalPath.slice(rootCoordLen, -1));
+      const relTrack = stripBranchTrackSegmentsWasm(relRaw);
+      const branchTracks: string[] = [];
+      for (let j = 0; j + 2 < relRaw.length; j++) {
+        if (relRaw[j + 1] === -1) {
+          branchTracks.push(`b:${relRaw[j]}.${relRaw[j + 2]}`);
+          j += 2;
+        }
+      }
+      const parFrameCount = ancestors.filter((a) => a.frame === "par" || a.frame === "callback").length;
+      const alignedBranchTracks =
+        parFrameCount > 0 && branchTracks.length > parFrameCount
+          ? branchTracks.slice(-parFrameCount)
+          : branchTracks;
       let currentBody = rootBody;
       let trackCursor = 0;
+      let branchCursor = 0;
 
       for (let i = 0; i < ancestors.length; i++) {
         const anc = ancestors[i]!;
@@ -532,7 +573,9 @@ export class SigmaProgressProjector implements ProgressLike {
           const trackKey =
             trackCursor + 1 < relTrack.length
               ? `${relTrack[trackCursor]}.${relTrack[trackCursor + 1]}`
-              : `occ:${tracksMap.size}`;
+              : branchCursor < alignedBranchTracks.length
+                ? alignedBranchTracks[branchCursor++]!
+                : `occ:${tracksMap.size}`;
           trackCursor += 2;
           let trackBody = tracksMap.get(trackKey);
           if (trackBody === undefined) {

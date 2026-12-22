@@ -17,28 +17,13 @@
  * Callers MUST partition with `classifyProgramPrelude` / `assertPreludeEligible`
  * first — a port-reaching define must never enter `prelude` (source smuggling).
  */
-import invariant from "tiny-invariant";
-import { isAmbientRuntime, type AmbientValue, type ResolvingAmbient } from "../env/AmbientRuntime.js";
+import { type AmbientValue } from "../env/AmbientRuntime.js";
 import { LexicalScope, type LexicalScopeWithInternals, type SessionScope } from "../eval/LexicalScope.js";
 import type { EnvCapability } from "../common/capability.js";
-import type { EvalPreludeInto, EvalSchemeInto } from "../common/scheme-env.js";
-import { assembleRun, preludeDefinesOf } from "../env/assemble-run.js";
-import { execState, execInFrame } from "../eval/generator-exec.js";
+import { buildVocabularyMetadata } from "../env/vocabulary.js";
+import { execState } from "../eval/generator-exec.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
-import type { RunContext, RunEmission } from "../run/RunContext.js";
-
-/** Bake seam for basePack `symbol.define` / `defineSyntax` — `execInFrame`, same
- *  internal path as generator-exec's capability bake (no public-exec bootstrap gate). */
-const replayEvalScheme: EvalSchemeInto = (env, source, forms) => {
-  invariant(isAmbientRuntime(env), "hermeticEnv: expected a concrete AmbientRuntime");
-  return execInFrame((forms as readonly import("../values/types.js").SchemeValue[] | undefined) ?? source, env);
-};
-
-/** Bake seam for basePack `.spec.prelude` via assembleRun's per-run pass. */
-const replayEvalPrelude: EvalPreludeInto = (env, source, runCtx) => {
-  invariant(isAmbientRuntime(env), "hermeticEnv: expected a concrete AmbientRuntime");
-  return execInFrame(source, env, runCtx);
-};
+import { RunContext, type RunEmission } from "../run/RunContext.js";
 
 /** Recorded port/slot payloads a wire's parameters resolve to — already-boxed
  *  `AmbientValue`s (`.bind`'s honest type), not raw JS. */
@@ -89,22 +74,17 @@ export async function hermeticEnv(
 ): Promise<HermeticEnv> {
   // Own RunContext (not via execState, which would dispose it at its call's end) —
   // must outlive prelude eval and every later γ against this base.
-  const runCtx = await assembleRun({
-    capabilities: basePacks,
-    config,
-    evalScheme: replayEvalScheme,
-    evalPrelude: replayEvalPrelude,
+  const vocabulary = await buildVocabularyMetadata(basePacks, config);
+  const runCtx = new RunContext({
     // Hermetic γ: region-silent, value-plane eager stamps (P19 — flags ride the run, not a global).
     silent: true,
     eagerStamps: true,
     emission,
+    capabilityConfigurations: vocabulary.configsByCapability,
+    vocabulary: vocabulary.map,
+    degraded: vocabulary.degraded,
   });
-  const defines = preludeDefinesOf(runCtx);
-  const preludeScope = (
-    defines === undefined
-      ? LexicalScope.fresh("provenance-hermetic-replay")
-      : LexicalScope.for(defines.child("provenance-hermetic-replay") as ResolvingAmbient)
-  ) as LexicalScopeWithInternals<SessionScope>;
+  const preludeScope = LexicalScope.fresh("provenance-hermetic-replay") as LexicalScopeWithInternals<SessionScope>;
   try {
     // Prelude as ordinary top-level into persistent root (header: non-discarded bindings).
     if (prelude.length > 0) {

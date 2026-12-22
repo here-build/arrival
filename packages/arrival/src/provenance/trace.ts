@@ -19,7 +19,7 @@
  * reads `snapshotTrace` over plain objects. Core stays mobx-free.
  */
 import invariant from "tiny-invariant";
-import { TraceBudgetError } from "../errors.js";
+import { TraceBudgetError, type SourceLocation } from "../errors.js";
 
 import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import { AString } from "../values/primitives/AString.js";
@@ -27,8 +27,9 @@ import { AutoBindings } from "./lineage-auto-bindings.js";
 import { collapseProvenance } from "./provenance-collapse.js";
 import { chain, isSymbol, symSourceName } from "./surface.js";
 import type { EvalTap } from "../eval-types.js";
+import { nil } from "../values/primitives/ANil.js";
 import { APair } from "../values/primitives/APair.js";
-import type { ASymbol } from "../values/primitives/ASymbol.js";
+import { ASymbol } from "../values/primitives/ASymbol.js";
 import { tf } from "../values/tagless-final.js";
 import type { AListAlike, SchemeValue } from "../values/types.js";
 
@@ -100,6 +101,22 @@ function proxiedMapContainerProvenance(inv: Invocation, trace: EvalTrace): Reado
 function headNameOf(node: APair<SchemeValue, SchemeValue>): string | null {
   const head = (node as { car: unknown }).car;
   return isSymbol(head) ? (symSourceName(head) ?? null) : null;
+}
+
+/** Parse a `scopeId`-style site string (`op@line:col` or `op@source:line:col`) into a `SourceLocation`. */
+function parseSiteLocation(site: string | undefined): SourceLocation | undefined {
+  if (site === undefined) return undefined;
+  const at = site.lastIndexOf("@");
+  if (at === -1) return undefined;
+  const match = /^(?:(.*):)?(\d+):(\d+)$/.exec(site.slice(at + 1));
+  if (!match) return undefined;
+  const source = match[1];
+  return {
+    line: Number(match[2]),
+    col: Number(match[3]),
+    offset: 0,
+    ...(source ? { source } : {}),
+  };
 }
 
 /** Bare field name of `(:field x)` → `"verdict"`, else null. Head `":"` (no field) is not one. */
@@ -405,6 +422,28 @@ export class EvalTrace implements EvalTap {
     const rec = this.records.get(inv.node);
     if (rec) rec.exited += 1;
   };
+
+  /**
+   * Crossing-level entry for host/Wasm execution (`RustExecSession`).
+   * Builds a synthetic `(op)` pair carrying parsed `location` from `site`
+   * (e.g. `"op@line:col"` or `"op@source:line:col"`) so `headNameOf` and
+   * `toolNameFor` return `op` while sharing the exact bookkeeping of `enter`.
+   */
+  enterCrossing(op: string, site?: string): Invocation {
+    const loc = parseSiteLocation(site);
+    const node = new APair<SchemeValue, SchemeValue>(new ASymbol(op), nil, EMPTY_PROVENANCE, loc);
+    return this.enter(node, null);
+  }
+
+  /** Crossing-level resolve twin of {@link enterCrossing}. */
+  exitCrossing(inv: Invocation, value: unknown): void {
+    this.exit(inv, { value: value as SchemeValue });
+  }
+
+  /** Crossing-level reject twin of {@link enterCrossing}. */
+  failCrossing(inv: Invocation, error: unknown): void {
+    this.exit(inv, { error });
+  }
 
   /**
    * Drop child provenance Sets once parent has folded them (one level at exit).

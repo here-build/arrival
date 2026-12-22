@@ -24,7 +24,7 @@ export { is_callable_value, is_applyable } from "../values/value-guards.js";
 
 // Run-neutral evaluation context + the evaluator's per-frame contract.
 export { CONSTANT_CTX, applyMembraneClosure, type MembraneClosure } from "../run/RunContext.js";
-export { type EvalContext, type StackFrame } from "../eval/evaluator.js";
+export { type EvalContext, type StackFrame } from "../eval-types.js";
 
 // RUN-READER DOOR — cross-cutting prerequisite for MCP DI: discovery takes run context,
 // extracts each symbol whose owning capability is an mcp capability, renders it in
@@ -97,7 +97,7 @@ export {
   type ResolvingAmbient,
 } from "../env/AmbientRuntime.js";
 export { HYGIENE_BINDINGS_KEY } from "../eval/Resolver.js";
-export { expandProgram, type ExpandedProgram, type ExpandProgramOptions } from "../eval/expand-program.js";
+export { type ExpandedProgram, type ExpandProgramOptions } from "../eval-types.js";
 export { type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 // Per-run prelude-define frame + capability resource bag — `require/extension`
 // copies pack prelude defines here; `require/register-extension` reads the

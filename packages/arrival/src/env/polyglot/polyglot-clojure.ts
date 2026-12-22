@@ -47,64 +47,14 @@
 
 import { EnvCapability } from "../../common/capability.js";
 import dedent from "dedent";
-import { CallCtx } from "../../run/CallCtx.js";
-import { type, typeErrorMessage } from "../../membrane/typecheck.js";
-import { attachOffendingValue } from "../../errors.js";
-import { resolveMethod } from "../../common/symbols/_bake.js";
-import { tf } from "../../values/tagless-final.js";
-import { asVector, toIndex } from "../../values/op-helpers.js";
-import { APair } from "../../values/primitives/APair.js";
-import { ANil } from "../../values/primitives/ANil.js";
-import { ADict, foldKeyName, type DictKey } from "../../values/primitives/ADict.js";
-import { AString } from "../../values/primitives/AString.js";
-import { applyCallback } from "../../values/primitives/ACallable.js";
-import { is_applyable } from "../../values/value-guards.js";
-import { maybeThen } from "../../utils/promises.js";
-import type { SchemeValue } from "../../values/types.js";
-import type { AValue } from "../../values/primitives/AValue.js";
-import type { MaybePromise } from "../../types/utility.js";
-import { asReceiver, to_array } from "../pack-helpers.js";
-import polyglot, { asDictKey, memberEntries, readMember } from "./polyglot.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
+import polyglot from "./polyglot.js";
 import equality from "../r7rs/equality.js";
 import numeric from "../r7rs/numeric.js";
 import strings from "../r7rs/strings.js";
 import vectors from "../r7rs/vectors.js";
 import lists from "../r7rs/lists.js";
 import srfi1 from "../srfi/srfi-1.js";
-
-/** Rebuild `d` with `k` set to `v`. A term-less receiver (nil included) mints a one-key dict.
- *  An existing fold-name keeps its position; the new pair is last-write-wins. */
-function dictSet(ctx: CallCtx, d: AValue | null, k: SchemeValue, v: SchemeValue): MaybePromise<ADict> {
-  return maybeThen(memberEntries(ctx, d), (entries) => {
-    const byName = new Map<string, [DictKey, SchemeValue]>(
-      entries.map(([name, value]) => [name, [new AString(name), value]]),
-    );
-    const key = asDictKey(k);
-    byName.set(foldKeyName(key), [key, v]);
-    return new ADict([...byName.values()]);
-  });
-}
-
-function getIn(ctx: CallCtx, obj: SchemeValue, ks: SchemeValue): MaybePromise<SchemeValue> {
-  const keys = to_array("get-in")(ks);
-  const step = (node: SchemeValue, i: number): MaybePromise<SchemeValue> =>
-    i >= keys.length ? node : maybeThen(readMember(ctx, asReceiver(node), keys[i]!), (next) => step(next, i + 1));
-  return step(obj, 0);
-}
-
-function assocIn(ctx: CallCtx, obj: SchemeValue, ks: SchemeValue, v: SchemeValue): MaybePromise<SchemeValue> {
-  const keys = to_array("assoc-in")(ks);
-  if (keys.length === 0) return v;
-  const step = (node: SchemeValue, i: number): MaybePromise<ADict> => {
-    const receiver = asReceiver(node);
-    const key = keys[i]!;
-    if (i === keys.length - 1) return dictSet(ctx, receiver, key, v);
-    return maybeThen(readMember(ctx, receiver, key), (child) =>
-      maybeThen(step(child, i + 1), (built) => dictSet(ctx, receiver, key, built)),
-    );
-  };
-  return step(obj, 0);
-}
 
 // See polyglot.ts's own note: a one-line local const is cheaper than a cross-pack
 // named export for a pure contract-vocabulary helper. Same definition, same
@@ -165,46 +115,7 @@ export default EnvCapability.define("scheme/polyglot-clojure", {
           }
         `,
         },
-        function (index, obj) {
-          const idx = toIndex(index);
-          if (!Number.isInteger(idx) || idx < 0) {
-            throw attachOffendingValue(
-              new TypeError(`nth: index must be a non-negative exact integer, got ${String(idx)}`),
-              index,
-            );
-          }
-          if (obj instanceof APair) {
-            let node: APair<SchemeValue, SchemeValue> = obj;
-            for (let count = 0; count < idx; count++) {
-              const next = node.cdr;
-              if (!(next instanceof APair)) {
-                throw attachOffendingValue(
-                  new RangeError(`nth: index ${idx} out of range for a list of length ${count + 1}`),
-                  obj,
-                );
-              }
-              if (node.have_cycles("cdr")) {
-                throw attachOffendingValue(new TypeError(`nth: can't index into a circular list`), obj);
-              }
-              node = next;
-            }
-            return node.car;
-          }
-          if (obj instanceof ANil) {
-            throw attachOffendingValue(new RangeError(`nth: index ${idx} out of range for an empty list`), obj);
-          }
-          if (Array.isArray(obj) || resolveMethod(obj, tf("vector?")) !== undefined) {
-            const arr = asVector(obj, "nth");
-            if (idx >= arr.length) {
-              throw attachOffendingValue(
-                new RangeError(`nth: index ${idx} out of range for a vector of length ${arr.length}`),
-                obj,
-              );
-            }
-            return arr[idx]!;
-          }
-          throw attachOffendingValue(new TypeError(typeErrorMessage("nth", type(obj), "vector or pair", 2)), obj);
-        },
+        rustStdlibImpl("nth"),
       ),
 
       // get-in — Clojure: read a value nested ks-deep through dicts (or anything
@@ -214,17 +125,13 @@ export default EnvCapability.define("scheme/polyglot-clojure", {
       "get-in":
         symbol.native`get-in: Clojure — read a value nested ks-deep through dicts (or anything @ reads); nil if any step misses`(
           { input: [z.schemeValue, z.list()], output: [z.pipe(z.schemeValue)], effectful: false },
-          function (obj, ks) {
-            return getIn(this, obj, ks);
-          },
+          rustStdlibImpl("get-in"),
         ),
       // Empty path returns v itself — any value — so the output stays z.schemeValue.
       "assoc-in":
         symbol.native`assoc-in: Clojure — a NEW obj with the value at nested path ks set to v, minting missing intermediate dicts on demand`(
           { input: [z.schemeValue, z.list(), z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
-          function (obj, ks, v) {
-            return assocIn(this, obj, ks, v);
-          },
+          rustStdlibImpl("assoc-in"),
         ),
       "update-in":
         symbol.native`update-in: Clojure — assoc-in the result of applying f to the value currently at nested path ks`(
@@ -238,14 +145,7 @@ export default EnvCapability.define("scheme/polyglot-clojure", {
           }
         `,
           },
-          function (obj, ks, f) {
-            if (!is_applyable(f)) {
-              throw new TypeError("update-in: expected a procedure or keyword accessor");
-            }
-            return maybeThen(getIn(this, obj, ks), (cur) =>
-              maybeThen(applyCallback(f, [cur], this), (next) => assocIn(this, obj, ks, next)),
-            );
-          },
+          rustStdlibImpl("update-in"),
         ),
       // zipmap — dict of ks→vs. type: string keys preferred; unknown keys still → string dict face.
       zipmap: symbol.define`zipmap: Clojure — a dict pairing each key in ks with the value at the same position in vs`(
@@ -467,9 +367,7 @@ export default EnvCapability.define("scheme/polyglot-clojure", {
           // k: keyword/symbol/string (dict's own normalization is the semantics);
           // v: anything. Output IS unconditionally a dict.
           { input: [z.schemeValue, z.schemeValue, z.schemeValue], output: [z.pipe(z.dict())], effectful: false },
-          function (d, k, v) {
-            return dictSet(this, asReceiver(d), k, v);
-          },
+          rustStdlibImpl("%dict-set"),
         ),
     };
   },

@@ -28,110 +28,10 @@
 // Wiring-only → pause-trivial. cut/cute ship as SRFI-26. Sole definition site.
 
 import { EnvCapability } from "../../common/capability.js";
-import { attachOffendingValue } from "../../errors.js";
-import { printValue } from "../../values/print.js";
-import { maybeThen, settleAll } from "../../utils/promises.js";
-import type { MaybePromise } from "../../types/utility.js";
-import type { CallCtx } from "../../run/CallCtx.js";
 import dedent from "dedent";
-import { schemeBool, stringValue } from "../../values/op-helpers.js";
-import { collapseProvenance, taintString } from "../../provenance/provenance-collapse.js";
-import { AString } from "../../values/primitives/AString.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { ACharacter } from "../../values/primitives/ACharacter.js";
-import { ADict, foldKeyName, type DictKey } from "../../values/primitives/ADict.js";
-import { ANil, nil } from "../../values/primitives/ANil.js";
-import { AVector } from "../../values/primitives/AVector.js";
-import { APair } from "../../values/primitives/APair.js";
-import { type SchemeValue } from "../../values/types.js";
-import { type AValue } from "../../values/primitives/AValue.js";
-import { asReceiver, to_array } from "../pack-helpers.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
 import equality from "../r7rs/equality.js";
 import lists from "../r7rs/lists.js";
-
-// The `@`/`@?`/`@keys` verbs ARE the member-access protocol's face: key
-// normalization + direct dispatch onto the receiver's own
-// `arrival/tagless-final/get|has|keys` terms (ADict structurally, AJSObject/
-// AJSArray through the interop read policy over their borrowed source) — no
-// intermediate membrane face.
-// ABSENCE IS THE SEMANTICS: a term-less receiver (scheme leaf, raw FFI value,
-// function) answers nil/false/() — never a value's internal provenance/kind.
-
-/** The ONE home of member-key normalization (`@`/`@?` + the `:key` accessor's
- *  string route): valueOf-unwrap a boxed key, refuse nil keys, stringify, strip the
- *  leading `:` accessor sigil. Receivers fold the RESULT (ADict's `foldKeyName`
- *  handles the SchemeValue route the keyword accessor takes). */
-function normalizeMemberKey(key: SchemeValue | string): string | null {
-  const rawKey = key.valueOf();
-  if (rawKey == null || rawKey instanceof ANil) return null;
-  let keyStr = String(rawKey);
-  if (keyStr.startsWith(":")) keyStr = keyStr.slice(1);
-  return keyStr;
-}
-
-/** `@` — term dispatch. A term-less receiver, a null key, or a null obj is nil. */
-export function readMember(ctx: CallCtx, obj: AValue | null, key: SchemeValue | string): MaybePromise<SchemeValue> {
-  if (obj == null) return nil;
-  const normalizedKey = normalizeMemberKey(key);
-  if (normalizedKey === null) return nil;
-  return obj["arrival/tagless-final/get"]?.(normalizedKey, ctx.runCtx) ?? nil;
-}
-
-/** `@?` — the raw boolean. Callers box it with `schemeBool`. */
-export function hasMember(ctx: CallCtx, obj: AValue | null, key: SchemeValue | string): boolean {
-  if (obj == null) return false;
-  const normalizedKey = normalizeMemberKey(key);
-  if (normalizedKey === null) return false;
-  return obj["arrival/tagless-final/has"]?.(normalizedKey, ctx.runCtx) ?? false;
-}
-
-/** `@keys` names, unboxed. A term-less receiver has none. */
-export function memberNames(ctx: CallCtx, obj: AValue | null): string[] {
-  return obj?.["arrival/tagless-final/keys"]?.(ctx.runCtx) ?? [];
-}
-
-/** A receiver's own members as `[name, value]`, read through its OWN terms — `keys`,
- *  then `get` per name. Names come from the receiver, so they skip key normalization.
- *  A receiver lacking either term has no entries.
- *
- *  NOT `toJS` + `Object.values` + `jsToScheme`. That round trip unwraps a borrowed
- *  container to its `source` by identity, enumerates whatever the store holds, and re-borrows
- *  the result: if the store was ever populated with already-crossed values, the rebuilt array
- *  carries `AValue`s into a JS-world store and violates §HYGIENE. Reading through the terms
- *  never leaves scheme space, so the hazard cannot arise regardless of what the receiver
- *  borrows.
- *
- *  A Promise-valued member (a lazy pending cell — pending-entry.ts) makes the whole read
- *  async: unlike `@`, which hands its single cell to the dispatch wrapper to await, an entry
- *  list cannot be built until every value has settled. */
-export function memberEntries(ctx: CallCtx, obj: AValue | null): MaybePromise<MemberEntry[]> {
-  const keys = obj?.["arrival/tagless-final/keys"];
-  const get = obj?.["arrival/tagless-final/get"];
-  if (obj == null || keys === undefined || get === undefined) return [];
-  const names = keys.call(obj, ctx.runCtx);
-  const reads = names.map((name) => get.call(obj, name, ctx.runCtx));
-  return maybeThen(settleAll(reads), (values) => names.map((name, i): MemberEntry => [name, values[i]!]));
-}
-
-export type MemberEntry = readonly [name: string, value: SchemeValue];
-
-/** A `dict` argument position: a keyword/symbol/string stays itself; anything else
- *  stringifies with one leading `:` stripped. Fold-name identity is `foldKeyName`. */
-export function asDictKey(raw: SchemeValue): DictKey {
-  return raw instanceof ASymbol || raw instanceof AString || raw instanceof ACharacter
-    ? raw
-    : new AString(String(raw).replace(/^:/, ""));
-}
-
-/** `@values` / `@entries` — an OWNED vector over `memberEntries`; term-less ⇒ empty,
- *  matching `@keys`: absence is the semantics. */
-function collectMembers(
-  ctx: CallCtx,
-  obj: AValue | null,
-  build: (key: string, value: SchemeValue) => SchemeValue,
-): MaybePromise<AVector> {
-  return maybeThen(memberEntries(ctx, obj), (entries) => new AVector(entries.map(([k, v]) => build(k, v))));
-}
 
 // ─── Contract vocabulary local to this pack ─────────────────────────────────────
 //
@@ -173,17 +73,13 @@ export default EnvCapability.define("scheme/polyglot", {
         // `z.schemeValue` is the identity term for "a polymorphic accessor's operand"
         // (common/scheme-zod/index.ts's own worked example).
         { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
-        function (obj, key) {
-          return readMember(this, asReceiver(obj), key);
-        },
+        rustStdlibImpl("@"),
       ),
       "@?": symbol.native`@?: #t iff obj has the member key`(
         // The verdict is the boxed scheme face (schemeBool flyweight — Face split; the
         // raw JS boolean the has term returns is a protocol-layer detail).
         { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.boolean)], effectful: false },
-        function (obj, key) {
-          return schemeBool(hasMember(this, asReceiver(obj), key));
-        },
+        rustStdlibImpl("@?"),
       ),
       "@keys": symbol.native`@keys: the own member keys of obj, as a vector`(
         // A VECTOR of AString, not a raw JS array of them. `symbol.native` applies no output
@@ -193,19 +89,11 @@ export default EnvCapability.define("scheme/polyglot", {
         // teach `fold over (@keys d)` as the iteration idiom. Owned AVector, matching
         // `@values`/`@entries`: one return convention across the trio.
         { input: [z.schemeValue], output: [z.pipe(z.vector(z.string))], effectful: false },
-        function (obj) {
-          // Mint each key string under the live invocation ctx — `this.runCtx`,
-          // carried by `this: CallCtx` (dispatch's `hostImpl.apply(makeCallCtx(runCtx),
-          // args)`, common/capability.ts). Under CONSTANT_CTX the result strings mint
-          // run-invisible: outside the run's cache and effect tracking.
-          return new AVector(memberNames(this, asReceiver(obj)).map((k) => new AString(k)));
-        },
+        rustStdlibImpl("@keys"),
       ),
       "@values": symbol.native`@values: the own member values of obj, as a vector`(
         { input: [z.schemeValue], output: [z.pipe(z.vector(z.schemeValue))], effectful: false },
-        function (obj) {
-          return collectMembers(this, asReceiver(obj), (_key, value) => value);
-        },
+        rustStdlibImpl("@values"),
       ),
       "@entries": symbol.native`@entries: the own members of obj as (key . value) pairs, in a vector`(
         // BOTH carriers, each for its own reason. A member is a 2-product with no tail — ONE
@@ -214,9 +102,7 @@ export default EnvCapability.define("scheme/polyglot", {
         // present, so it is a vector. Reading `(cdr entry)` yields the value itself; a
         // 2-list would yield a one-element list wrapping it.
         { input: [z.schemeValue], output: [z.pipe(z.vector(z.pair))], effectful: false },
-        function (obj) {
-          return collectMembers(this, asReceiver(obj), (key, value) => new APair(new AString(key), value));
-        },
+        rustStdlibImpl("@entries"),
       ),
       // `dict` — the Scheme-side companion to the `:key` accessor and the `@` read:
       // build an open-key map from interleaved `:key value` pairs. A keyword in arg
@@ -235,34 +121,7 @@ export default EnvCapability.define("scheme/polyglot", {
         // The output contract is `dict()` — the open/homogeneous ADict codec — because
         // this op always builds an open-key ADict.
         { input: z.array(z.schemeValue), output: [z.pipe(z.dict())], effectful: false },
-        // Duplicate keys are last-write-wins: a Map re-set on an existing fold-name
-        // updates the value but keeps the FIRST occurrence's iteration position. ADict's
-        // own constructor requires unique fold-names up front (throws otherwise), so
-        // resolving duplicates down to one pair per name is this call site's job.
-        //
-        // A real `function(this: CallCtx, …)`, not an arrow: dispatch delivers the live
-        // ctx via `this: CallCtx` (common/capability.ts's `hostImpl.apply(makeCallCtx(
-        // runCtx), args)`), and an arrow-fn impl structurally cannot read `this` — every
-        // `(dict …)` call would mint its ADict + every key's ASymbol run-invisible,
-        // outside the run's ctx.
-        function (...args) {
-          if (args.length % 2 !== 0) {
-            throw attachOffendingValue(
-              new TypeError(
-                `dict: expected interleaved key/value pairs, got ${args.length} arguments — the last key ` +
-                  `${String(printValue(args.at(-1)!)).slice(0, 40)} has no value (write (dict :a 1 :b 2), ` +
-                  `or give the dangling key a value; a silently dropped trailing key would lose data)`,
-              ),
-              args.at(-1),
-            );
-          }
-          const byName = new Map<string, [DictKey, SchemeValue]>();
-          for (let i = 0; i + 1 < args.length; i += 2) {
-            const key = asDictKey(args[i]!);
-            byName.set(foldKeyName(key), [key, args[i + 1]!]);
-          }
-          return new ADict([...byName.values()]);
-        },
+        rustStdlibImpl("dict"),
       ),
 
       // ═══════════════════════════════════════════════════════════════════════════
@@ -293,12 +152,7 @@ export default EnvCapability.define("scheme/polyglot", {
           effectful: false,
           type: "(...args: unknown[]) => string",
         },
-        function (...args) {
-          const parts = args.map((x) =>
-            typeof x === "string" || x instanceof AString ? stringValue(x) : printValue(x),
-          );
-          return taintString(parts.join(""), collapseProvenance(...args));
-        },
+        rustStdlibImpl("str"),
       ),
       // `join` — (join separator list) → string. Same fold as SRFI-13 `string-join`,
       // but separator FIRST (Clojure `clojure.string/join`, Python `"sep".join`, and
@@ -313,10 +167,7 @@ export default EnvCapability.define("scheme/polyglot", {
           effectful: false,
           type: "(separator: string, list: List<string>) => string",
         },
-        function (separator, list) {
-          const joined = to_array("join")(list).map(stringValue).join(stringValue(separator));
-          return taintString(joined, collapseProvenance(separator, list));
-        },
+        rustStdlibImpl("join"),
       ),
 
       // ═══════════════════════════════════════════════════════════════════════════
@@ -403,11 +254,7 @@ export default EnvCapability.define("scheme/polyglot", {
       "%with-span-of":
         symbol.native`%with-span-of: give a freshly-built form the source span of the user form it was derived from (private helper for threading macros)`(
           { input: [z.schemeValue, z.schemeValue], output: [z.pipe(z.schemeValue)], effectful: false },
-          function (userForm, fresh) {
-            const loc = userForm instanceof APair || userForm instanceof ASymbol ? userForm.location : undefined;
-            if (loc === undefined || !(fresh instanceof APair) || fresh.location !== undefined) return fresh;
-            return fresh.withLocation(loc);
-          },
+          rustStdlibImpl("%with-span-of"),
         ),
       "%interleave":
         symbol.define`%interleave: zip ks and vs into a flat (k v k v …) list — the dict/apply argument shape (private helper)`(

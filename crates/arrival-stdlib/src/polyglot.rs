@@ -169,14 +169,16 @@ const CLOJURE_PRELUDE: &str = r#"
 (define (string-map f . strs)
   (if (null? strs)
       (error "string-map: expected at least one string")
-      (list->string
-       (apply map
-              (cons (lambda chars
-                      (let ((res (apply f chars)))
-                        (if (char? res)
-                            res
-                            (error "string-map: procedure must return a character" res))))
-                    (map string->list strs))))))
+      (%string-map-attach-prov
+       (list->string
+        (apply map
+               (cons (lambda chars
+                       (let ((res (apply f chars)))
+                         (if (char? res)
+                             res
+                             (error "string-map: procedure must return a character" res))))
+                     (map string->list strs))))
+       strs)))
 
 (define (string-for-each f . strs)
   (if (null? strs)
@@ -449,6 +451,17 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
                 }
             }
             Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], cur], cur)))
+        }),
+    );
+
+    b = b.native_pure(
+        "%string-map-attach-prov",
+        2,
+        Some(2),
+        Arc::new(|ctx, args| {
+            let result = args[0];
+            let strs = require_proper_list(ctx.arena, args[1], "string-map")?;
+            Ok(NativeOutcome::Value(ctx.merge_prov(&strs, result)))
         }),
     );
 

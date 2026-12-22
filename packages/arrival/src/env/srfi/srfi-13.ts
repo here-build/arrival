@@ -16,35 +16,9 @@
 // Provenance: derived counts stamp withInputProvenance; join deep-unions via
 // taintString(collapseProvenance); split/tokenize taint each piece from the source.
 
-import invariant from "tiny-invariant";
 import dedent from "dedent";
-import { type } from "../../membrane/typecheck.js";
-import { ACallable, applyCallback } from "../../values/primitives/ACallable.js";
-import type { CallCtx } from "../../run/CallCtx.js";
-import type { MaybePromise } from "../../types/utility.js";
-import type { Impl } from "../../common/symbols/_bake.js";
-import type * as Z from "../../common/scheme-zod/index.js";
-import type { ZodOptional } from "zod";
 import { EnvCapability } from "../../common/capability.js";
-import {
-  assertAllocatable,
-  charValue,
-  schemeBool,
-  stringValue,
-  toIndex,
-  withInputProvenance,
-} from "../../values/op-helpers.js";
-import { collapseProvenance, taintString } from "../../provenance/provenance-collapse.js";
-import { AString } from "../../values/primitives/AString.js";
-import { AExact } from "../../values/primitives/AExact.js";
-import { APair } from "../../values/primitives/APair.js";
-import { nil } from "../../values/primitives/ANil.js";
-import { ACharacter } from "../../values/primitives/ACharacter.js";
-import { is_callable_value, is_false, is_promise } from "../../values/value-guards.js";
-import type { ABool } from "../../values/primitives/ABool.js";
-import { maybeThen, settleAll } from "../../utils/promises.js";
-import { attachOffendingValue } from "../../errors.js";
-import { to_array } from "../pack-helpers.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
 
 // ── implement-or-door inventory (official SRFI-13 names not live in this pack) ─
 // R7RS peers (scheme/strings) cover string?/make-string/string/length/ref/append/
@@ -142,37 +116,6 @@ const DOORS = {
     "build compositionally: (list->string (remove pred (string->list s))) using remove (SRFI-1), string->list and list->string (R7RS)",
 } as const satisfies Record<string, string>;
 
-// ── criterion machinery ──────────────────────────────────────────────────────
-// SRFI-13 criteria: we honestly support a CHAR (equality) or a ONE-ARG PREDICATE
-// (a scheme callable, invoked exactly the way srfi-1's `find` invokes its matcher —
-// truthiness is R7RS: only `#f` is false, so `'()` and `0` count as a match — and an
-// async membrane callback is awaited).
-// SRFI-13 char-sets are NOT supported (no charset type here).
-
-const isWhitespace = (c: string): boolean => /\s/u.test(c);
-
-function validateCriterion(name: string, criterion: unknown): asserts criterion is ACallable {
-  if (!(criterion instanceof ACharacter) && !is_callable_value(criterion)) {
-    throw attachOffendingValue(
-      new TypeError(`${name}: criterion must be a character or a one-argument procedure, got ${type(criterion)}`),
-      criterion,
-    );
-  }
-}
-
-/** Per-character match flags for a criterion; a promise when the predicate is async. */
-function criterionFlags(criterion: ACallable, chars: readonly string[], callCtx: CallCtx) {
-  if (criterion instanceof ACharacter) {
-    const ch = charValue(criterion);
-    return chars.map((c) => c === ch);
-  }
-  // Seam-routed: the criterion predicate is a callable VALUE (membrane-boxed), not a bare fn.
-  const results = chars.map((c) => applyCallback(criterion, [new ACharacter(c)], callCtx));
-  // pred may be an async membrane callback → await before deciding (see string-map).
-  // R7RS: only #f is false.
-  return maybeThen(settleAll(results), (rs) => rs.map((v) => !is_false(v)));
-}
-
 /** Harvest image of the trim trio. Zod `z.lambda.optional()` prints as a required
  *  lambda (`schema-to-ts` paramList does not emit `?`; lambda is not a char). Same
  *  char|pred union as string-index/count; optional because the default is
@@ -183,145 +126,22 @@ const TRIM_TYPE = dedent`
   }
 `;
 
-/** Shared body of the trim trio — `side` picks which end(s) shed matching chars.
- * Typed by the trio's shared contract. A `function` (not an arrow): dispatch delivers
- * the live ctx via `this`, threaded into `criterionFlags` (a user predicate must
- * observe the run's real ctx) and into the result mint below. */
-function trimImpl(
-  name: string,
-  side: "both" | "left" | "right",
-): Impl<[typeof Z.string, ZodOptional<ReturnType<typeof Z.lambda>>], [typeof Z.string], undefined, "scheme"> {
-  return function (str, criterion) {
-    if (criterion !== undefined) {
-      validateCriterion(name, criterion);
-    }
-    const chars = [...stringValue(str)];
-    // Default criterion: whitespace (SRFI-13's char-set:whitespace, sans charsets).
-    const flags = criterion === undefined ? chars.map(isWhitespace) : criterionFlags(criterion, chars, this);
-    return maybeThen(flags, (f) => {
-      let start = 0;
-      let end = chars.length;
-      if (side !== "right") while (start < end && f[start]) start++;
-      if (side !== "left") while (end > start && f[end - 1]) end--;
-      // A trim is a slice — same lineage rule as string-copy (the criterion shapes
-      // the slice, but a char criterion is still a value input; include it).
-      return withInputProvenance(
-        this.runCtx,
-        criterion === undefined ? [str] : [str, criterion],
-        new AString(chars.slice(start, end).join("")),
-      );
-    });
-  };
-}
-
-/** Shared body of take/drop and their -right twins — n out of range is an error (SRFI-13).
- * Typed by their shared contract; a `function` for the dispatch `this`, as `trimImpl`. */
-function sliceImpl(
-  name: string,
-  pick: (chars: string[], k: number) => string[],
-): Impl<[typeof Z.string, typeof Z.schemeNumber], [typeof Z.string], undefined, "scheme"> {
-  return function (str, n) {
-    const chars = [...stringValue(str)];
-    const k = toIndex(n);
-    invariant(
-      Number.isInteger(k) && k >= 0 && k <= chars.length,
-      `${name}: index ${k} out of range for a string of length ${chars.length}`,
-    );
-    // A slice — same lineage rule as string-copy (n shapes the slice, no meaning of its own).
-    return withInputProvenance(this.runCtx, [str], new AString(pick(chars, k).join("")));
-  };
-}
-
-/** The target length of a pad op — a non-negative integer, else a taught error
- *  (`(string-pad "abc" 2.5)` must not silently answer "abc"). */
-function padLength(name: string, len: unknown): number {
-  const k = toIndex(len);
-  if (!Number.isInteger(k) || k < 0) {
-    throw attachOffendingValue(new RangeError(`${name}: length must be a non-negative integer, got ${k}`), len);
-  }
-  return k;
-}
-
-/** A Scheme string (or host string) element, else a taught error — `stringValue`
- *  would silently stringify a number. */
-function requireString(name: string, v: unknown, what: string): string {
-  if (v instanceof AString || typeof v === "string") return stringValue(v);
-  throw attachOffendingValue(new TypeError(`${name}: ${what} must be a string, got ${type(v)}`), v);
-}
-
-/** Resolves SRFI-13 optional `[start1 [end1 [start2 [end2]]]]` code-point bounds for substring search. */
-function searchSubstringIndex(
-  name: string,
-  str: unknown,
-  sub: unknown,
-  rawStart1?: unknown,
-  rawEnd1?: unknown,
-  rawStart2?: unknown,
-  rawEnd2?: unknown,
-): number | false {
-  const chars1 = [...stringValue(str)];
-  const chars2 = [...stringValue(sub)];
-  const start1 = rawStart1 === undefined ? 0 : toIndex(rawStart1);
-  const end1 = rawEnd1 === undefined ? chars1.length : toIndex(rawEnd1);
-  const start2 = rawStart2 === undefined ? 0 : toIndex(rawStart2);
-  const end2 = rawEnd2 === undefined ? chars2.length : toIndex(rawEnd2);
-
-  if (!Number.isInteger(start1) || !Number.isInteger(end1) || start1 < 0 || start1 > end1 || end1 > chars1.length) {
-    throw attachOffendingValue(
-      new RangeError(`${name}: bounds [${start1}, ${end1}] out of range for string of length ${chars1.length}`),
-      rawStart1 !== undefined && (!Number.isInteger(start1) || start1 < 0 || start1 > chars1.length)
-        ? rawStart1
-        : rawEnd1,
-    );
-  }
-  if (!Number.isInteger(start2) || !Number.isInteger(end2) || start2 < 0 || start2 > end2 || end2 > chars2.length) {
-    throw attachOffendingValue(
-      new RangeError(`${name}: pattern bounds [${start2}, ${end2}] out of range for string of length ${chars2.length}`),
-      rawStart2 !== undefined && (!Number.isInteger(start2) || start2 < 0 || start2 > chars2.length)
-        ? rawStart2
-        : rawEnd2,
-    );
-  }
-
-  const haystack = start1 === 0 && end1 === chars1.length ? stringValue(str) : chars1.slice(start1, end1).join("");
-  const needle = start2 === 0 && end2 === chars2.length ? stringValue(sub) : chars2.slice(start2, end2).join("");
-  const i = haystack.indexOf(needle);
-  if (i === -1) return false;
-  // `indexOf` counts UTF-16 units; string-length / string-ref / string-index count
-  // code points — convert so the answer indexes the same way they do.
-  return start1 + [...haystack.slice(0, i)].length;
-}
-
 export default EnvCapability.define("scheme/srfi-13", {
   symbols: (symbol, z) => ({
     "string-null?": symbol.native`string-null?: #t iff the string is empty (SRFI-13)`(
       { input: [z.string], output: [z.pipe(z.boolean)], effectful: false },
-      function (str) {
-        return withInputProvenance(this.runCtx, [str], schemeBool(stringValue(str).length === 0));
-      },
+      rustStdlibImpl("string-null?"),
     ),
 
     // SRFI-13 argument order: the AFFIX comes first — (string-prefix? prefix s).
     "string-prefix?": symbol.native`string-prefix?: #t iff s starts with prefix — (string-prefix? prefix s) (SRFI-13)`(
       { input: [z.string, z.string], output: [z.pipe(z.boolean)], effectful: false },
-      function (prefix, str) {
-        return withInputProvenance(
-          this.runCtx,
-          [prefix, str],
-          schemeBool(stringValue(str).startsWith(stringValue(prefix))),
-        );
-      },
+      rustStdlibImpl("string-prefix?"),
     ),
 
     "string-suffix?": symbol.native`string-suffix?: #t iff s ends with suffix — (string-suffix? suffix s) (SRFI-13)`(
       { input: [z.string, z.string], output: [z.pipe(z.boolean)], effectful: false },
-      function (suffix, str) {
-        return withInputProvenance(
-          this.runCtx,
-          [suffix, str],
-          schemeBool(stringValue(str).endsWith(stringValue(suffix))),
-        );
-      },
+      rustStdlibImpl("string-suffix?"),
     ),
 
     // Index-or-#f, like string-contains (#f is the ONLY false value — index 0 is truthy).
@@ -337,31 +157,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           }
         `,
         },
-        function (str, criterion) {
-          validateCriterion("string-index", criterion);
-          const chars = [...stringValue(str)];
-          if (criterion instanceof ACharacter) {
-            const i = chars.indexOf(charValue(criterion));
-            return withInputProvenance(this.runCtx, [str, criterion], i === -1 ? schemeBool(false) : new AExact(i));
-          }
-          const step = (idx: number): MaybePromise<ABool | AExact> => {
-            while (idx < chars.length) {
-              const i = idx;
-              const res = applyCallback(criterion, [new ACharacter(chars[i])], this);
-              if (is_promise(res)) {
-                return res.then((v) =>
-                  is_false(v) ? step(i + 1) : withInputProvenance(this.runCtx, [str, criterion], new AExact(i)),
-                );
-              }
-              if (!is_false(res)) {
-                return withInputProvenance(this.runCtx, [str, criterion], new AExact(i));
-              }
-              idx++;
-            }
-            return withInputProvenance(this.runCtx, [str, criterion], schemeBool(false));
-          };
-          return step(0);
-        },
+        rustStdlibImpl("string-index"),
       ),
 
     "string-count":
@@ -376,14 +172,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           }
         `,
         },
-        function (str, criterion) {
-          validateCriterion("string-count", criterion);
-          const chars = [...stringValue(str)];
-          return maybeThen(criterionFlags(criterion, chars, this), (f) => {
-            const n = f.reduce((acc, hit) => acc + (hit ? 1 : 0), 0);
-            return withInputProvenance(this.runCtx, [str, criterion], new AExact(n));
-          });
-        },
+        rustStdlibImpl("string-count"),
       ),
 
     "string-take":
@@ -398,7 +187,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           }
         `,
         },
-        sliceImpl("string-take", (chars, k) => chars.slice(0, k)),
+        rustStdlibImpl("string-take"),
       ),
 
     "string-drop":
@@ -413,7 +202,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           }
         `,
         },
-        sliceImpl("string-drop", (chars, k) => chars.slice(k)),
+        rustStdlibImpl("string-drop"),
       ),
 
     "string-take-right":
@@ -428,7 +217,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           }
         `,
         },
-        sliceImpl("string-take-right", (chars, k) => chars.slice(chars.length - k)),
+        rustStdlibImpl("string-take-right"),
       ),
 
     "string-drop-right":
@@ -443,7 +232,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           }
         `,
         },
-        sliceImpl("string-drop-right", (chars, k) => chars.slice(0, chars.length - k)),
+        rustStdlibImpl("string-drop-right"),
       ),
 
     // Official SRFI-13: string-trim = LEFT only; string-trim-both = both ends.
@@ -451,13 +240,13 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-trim":
       symbol.native`string-trim: the left end shed of whitespace, or of chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
         { input: [z.string, z.lambda({}).optional()], output: [z.pipe(z.string)], effectful: false, type: TRIM_TYPE },
-        trimImpl("string-trim", "left"),
+        rustStdlibImpl("string-trim"),
       ),
 
     "string-trim-both":
       symbol.native`string-trim-both: both ends shed of whitespace, or of chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
         { input: [z.string, z.lambda({}).optional()], output: [z.pipe(z.string)], effectful: false, type: TRIM_TYPE },
-        trimImpl("string-trim-both", "both"),
+        rustStdlibImpl("string-trim-both"),
       ),
 
     "string-trim-left": symbol.alias`string-trim`,
@@ -465,7 +254,7 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-trim-right":
       symbol.native`string-trim-right: the right end shed of whitespace, or of chars matching a char/one-arg predicate (SRFI-13; no charsets)`(
         { input: [z.string, z.lambda({}).optional()], output: [z.pipe(z.string)], effectful: false, type: TRIM_TYPE },
-        trimImpl("string-trim-right", "right"),
+        rustStdlibImpl("string-trim-right"),
       ),
 
     // SRFI-13 pads to EXACTLY len: `string-pad` right-justifies (pads on the left,
@@ -474,37 +263,18 @@ export default EnvCapability.define("scheme/srfi-13", {
     "string-pad":
       symbol.native`string-pad: right-justified to exactly len — pads on the left with char (default space), truncates from the left when too long (SRFI-13)`(
         { input: [z.string, z.schemeNumber, z.char.optional()], output: [z.pipe(z.string)], effectful: false },
-        function (str, len, char) {
-          const chars = [...stringValue(str)];
-          const k = padLength("string-pad", len);
-          // O(1) cap check BEFORE `.repeat` allocates — see assertAllocatable.
-          assertAllocatable(k, "string-pad");
-          const fill = char === undefined ? " " : charValue(char);
-          const text =
-            chars.length >= k ? chars.slice(chars.length - k).join("") : fill.repeat(k - chars.length) + chars.join("");
-          // Like make-string: a present fill char contributes lineage; the length shapes only.
-          return withInputProvenance(this.runCtx, char === undefined ? [str] : [str, char], new AString(text));
-        },
+        rustStdlibImpl("string-pad"),
       ),
 
     "string-pad-right":
       symbol.native`string-pad-right: left-justified to exactly len — pads on the right with char (default space), truncates on the right when too long (SRFI-13)`(
         { input: [z.string, z.schemeNumber, z.char.optional()], output: [z.pipe(z.string)], effectful: false },
-        function (str, len, char) {
-          const chars = [...stringValue(str)];
-          const k = padLength("string-pad-right", len);
-          assertAllocatable(k, "string-pad-right");
-          const fill = char === undefined ? " " : charValue(char);
-          const text = chars.length >= k ? chars.slice(0, k).join("") : chars.join("") + fill.repeat(k - chars.length);
-          return withInputProvenance(this.runCtx, char === undefined ? [str] : [str, char], new AString(text));
-        },
+        rustStdlibImpl("string-pad-right"),
       ),
 
     "string-reverse": symbol.native`string-reverse: a reversed copy of the string (SRFI-13)`(
       { input: [z.string], output: [z.pipe(z.string)], effectful: false },
-      function (str) {
-        return withInputProvenance(this.runCtx, [str], new AString([...stringValue(str)].toReversed().join("")));
-      },
+      rustStdlibImpl("string-reverse"),
     ),
 
     // Substring search (SRFI-13). Index-or-#f: #f is the ONLY false value in Scheme,
@@ -526,14 +296,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           output: [z.pipe(z.union([z.exact, z.boolean]))],
           effectful: false,
         },
-        function (str, sub, start1, end1, start2, end2) {
-          const found = searchSubstringIndex("string-contains", str, sub, start1, end1, start2, end2);
-          return withInputProvenance(
-            this.runCtx,
-            [str, sub],
-            found === false ? schemeBool(false) : new AExact(found),
-          );
-        },
+        rustStdlibImpl("string-contains"),
       ),
 
     "string-contains?":
@@ -550,10 +313,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           output: [z.pipe(z.boolean)],
           effectful: false,
         },
-        function (str, sub, start1, end1, start2, end2) {
-          const found = searchSubstringIndex("string-contains?", str, sub, start1, end1, start2, end2);
-          return withInputProvenance(this.runCtx, [str, sub], schemeBool(found !== false));
-        },
+        rustStdlibImpl("string-contains?"),
       ),
 
     "string-join":
@@ -568,14 +328,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           // folds to one string. `List<string>` (carriers.ts vocabulary) is the honest, informative image.
           type: "(list: List<string>, delimiter?: string) => string",
         },
-        function (list, delimiter) {
-          const parts = to_array("string-join")(list);
-          const strs = parts.map((p, i) => requireString("string-join", p, `element ${i}`));
-          const sep = delimiter === undefined ? " " : requireString("string-join", delimiter, "the delimiter");
-          // Collapsing op: fold the list to one string, then re-stamp the DEEP union of
-          // every element's lineage (+ the delimiter's) — see string-append.
-          return taintString(strs.join(sep), collapseProvenance(list, delimiter));
-        },
+        rustStdlibImpl("string-join"),
       ),
 
     // NOTE the inversion vs trim: tokenize's criterion selects TOKEN chars (what to
@@ -593,33 +346,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           // `string | pred`; tokenize keeps unknown so a whole-string argument does not typecheck.
           type: "(str: string, criterion?: unknown) => List<string>",
         },
-        function (str, criterion) {
-          if (criterion !== undefined) {
-            validateCriterion("string-tokenize", criterion);
-          }
-          const chars = [...stringValue(str)];
-          const runCtx = this.runCtx;
-          const flags =
-            criterion === undefined ? chars.map((c) => !isWhitespace(c)) : criterionFlags(criterion, chars, this);
-          return maybeThen(flags, (f) => {
-            // Splitting op: each token is a fresh derived string — taint each with the
-            // source's lineage so list elements stay grounded (cf. string-split below).
-            const prov = collapseProvenance(str, criterion);
-            // Empty-array start needs its element type spelled.
-            const tokens: AString[] = [];
-            let current = "";
-            for (const [i, char] of chars.entries()) {
-              if (f[i]) {
-                current += char;
-              } else if (current !== "") {
-                tokens.push(taintString(current, prov));
-                current = "";
-              }
-            }
-            if (current !== "") tokens.push(taintString(current, prov));
-            return APair.fromArray(runCtx, tokens);
-          });
-        },
+        rustStdlibImpl("string-tokenize"),
       ),
 
     // SRFI-152 (NOT SRFI-13 — string-split is absent there); bound in this pack anyway
@@ -645,22 +372,7 @@ export default EnvCapability.define("scheme/srfi-13", {
           // single `string` delimiter. Both recovered by the author assertion.
           type: "(str: string, delimiter: string) => List<string>",
         },
-        function (str, delimiter) {
-          invariant(
-            delimiter instanceof AString || delimiter instanceof ACharacter,
-            () => `string-split: delimiter must be a string or character, got ${type(delimiter)}`,
-          );
-          const s = stringValue(str);
-          // SRFI-152 refinement over plain JS `.split`: an empty subject is NO fields.
-          if (s === "") return nil;
-          const delimiterStr = delimiter instanceof ACharacter ? charValue(delimiter) : stringValue(delimiter);
-          const prov = collapseProvenance(str, delimiter);
-          return APair.fromArray(
-            this.runCtx,
-            // Empty delimiter splits per CHARACTER (code point), not per UTF-16 unit.
-            (delimiterStr === "" ? [...s] : s.split(delimiterStr)).map((piece) => taintString(piece, prov)),
-          );
-        },
+        rustStdlibImpl("string-split"),
       ),
 
     // Official SRFI-13 names not live above — purity / subset doors (see DOORS).

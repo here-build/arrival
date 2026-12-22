@@ -14,46 +14,9 @@
 
 import { z } from "zod";
 
-import { TypeTagError } from "../../errors.js";
 import { EnvCapability } from "../../common/capability.js";
-import { toJS } from "../../membrane/rosetta.js";
-import { stripOptionalSuffix, tagToJsonSchema } from "../../common/schema-tag.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
+import { rustStdlibImpl } from "../pack-helpers.js";
 import { schemaCapability } from "../schema/schema.js";
-
-/** Lower a `define/overridable` type tag (an evaluated scheme value, already `toJS`'d
- *  into canonical JS tagged-list form) to the zod schema that validates a JS value against it.
- *  Routes through the ONE canonical lowering — `tagToJsonSchema` + `z.fromJSONSchema`, the same
- *  bridge the wire schema and HTTP validator use — so every tag the s/* DSL expresses is accepted,
- *  and a tag that can't become a real validator DOORS with the binding name, not silently. */
-function lowerTag(jsTag: unknown, bindingName: string): z.ZodType {
-  try {
-    const json = tagToJsonSchema(jsTag);
-    // `tagToJsonSchema` is deliberately LENIENT: an unrecognized shape falls through to `{}`
-    // rather than throwing — correct for the wire-schema/HTTP projections, but `{}` lowers to a
-    // permissive validator that would silently accept ANY override. So an empty lowering DOORS here.
-    if (Object.keys(json).length === 0) throw new Error("tag lowered to an empty (unconstrained) schema");
-    return z.fromJSONSchema(json);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new TypeTagError(bindingName, "unrecognized-tag", `${JSON.stringify(jsTag)} (${reason})`);
-  }
-}
-
-function describeTag(jsTag: unknown): string {
-  const stripped = stripOptionalSuffix(jsTag);
-  if (typeof stripped === "string") return stripped;
-  if (Array.isArray(stripped) && stripped[0] === "enum") return `one of ${JSON.stringify(stripped.slice(1))}`;
-  return JSON.stringify(stripped);
-}
-
-function describeValue(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
 
 export const overridableCapability = EnvCapability.define("arrival/overridable", {
   // config-less lower MUST succeed: a consumer assembling without params still gets the
@@ -77,24 +40,7 @@ export const overridableCapability = EnvCapability.define("arrival/overridable",
           effectful: false,
           type: "(name: symbol, type: string|list, default: any): any",
         },
-        function (nameSym, typeTag, defaultVal) {
-          // define/overridable always passes the quoted name; sz.dynamic types it only as SchemeValue.
-          const bindingName = (nameSym as ASymbol).literal();
-          const jsTag = toJS(typeTag);
-          const zodType = lowerTag(jsTag, bindingName);
-
-          const hasOverride = Object.prototype.hasOwnProperty.call(this.configuration.params, bindingName);
-          const raw = hasOverride ? this.configuration.params[bindingName] : toJS(defaultVal);
-          const source = hasOverride ? "an environment override" : "the in-form default";
-
-          const outcome = zodType.safeParse(raw);
-          if (!outcome.success) {
-            throw new TypeTagError(bindingName, "value-mismatch", describeTag(jsTag), describeValue(raw), source);
-          }
-          // Raw JS return — the membrane boxes it (world-flip door forbids pre-boxing here;
-          // it also means the mint runs under the CALL's ctx/provenance, not CONSTANT_CTX).
-          return outcome.data;
-        },
+        rustStdlibImpl("overridable/resolve"),
       ),
     // macroAttribute "binder", not "expression"/"opaque": `name` is a FORMALS position spliced
     // only into `(define ,name …)`, never read as a value — walking it as expression space would

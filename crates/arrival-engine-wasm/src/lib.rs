@@ -739,6 +739,7 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        attested: bool,
         site_id: Option<String>,
     },
     FinishVector {
@@ -750,6 +751,7 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        attested: bool,
         site_id: Option<String>,
     },
     FinishDict {
@@ -760,6 +762,7 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        attested: bool,
         site_id: Option<String>,
     },
     FinishError {
@@ -769,7 +772,67 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        attested: bool,
     },
+}
+
+fn is_attestation_refused(arena: &ValueArena, id: ValueId) -> bool {
+    let slot = arena.slot(id);
+    if matches!(
+        slot.payload,
+        ValuePayload::Nil
+            | ValuePayload::Void
+            | ValuePayload::Eof
+            | ValuePayload::Symbol(_)
+            | ValuePayload::Keyword(_)
+            | ValuePayload::KernelKeyword(_)
+    ) {
+        return true;
+    }
+    slot.origin == arena.slot(ValueArena::TRUE_ID).origin
+        || slot.origin == arena.slot(ValueArena::FALSE_ID).origin
+}
+
+fn mark_attested_deep(arena: &ValueArena, root: ValueId, attested: &mut HashSet<OriginId>) {
+    let mut seen: HashSet<OriginId> = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let slot = arena.slot(id);
+        if !seen.insert(slot.origin) {
+            continue;
+        }
+        if !is_attestation_refused(arena, id) {
+            attested.insert(slot.origin);
+        }
+        match slot.payload {
+            ValuePayload::Pair { car, cdr } => {
+                stack.push(cdr);
+                stack.push(car);
+            }
+            ValuePayload::Vector { .. } => {
+                if let Some(elems) = arena.as_vector(id) {
+                    for &el in elems {
+                        stack.push(el);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_value_attested(
+    arena: &ValueArena,
+    id: ValueId,
+    attested_origins: Option<&HashSet<OriginId>>,
+) -> bool {
+    let Some(set) = attested_origins else {
+        return false;
+    };
+    if set.is_empty() || is_attestation_refused(arena, id) {
+        return false;
+    }
+    set.contains(&arena.slot(id).origin)
 }
 
 fn extract_site_id(
@@ -805,6 +868,7 @@ fn attach_boxed_meta(
     mut val: JsonValue,
     span: Option<[u32; 2]>,
     prov: BoxedProv,
+    attested: bool,
     site_id: Option<String>,
 ) -> JsonValue {
     if let Some(map) = val.as_object_mut() {
@@ -813,6 +877,9 @@ fn attach_boxed_meta(
         }
         if let Some(p) = prov.into_inner() {
             map.insert("prov".to_string(), serde_json::json!(p));
+        }
+        if attested {
+            map.insert("attested".to_string(), JsonValue::Bool(true));
         }
         if let Some(sid) = site_id {
             map.insert("siteId".to_string(), JsonValue::String(sid));
@@ -827,7 +894,7 @@ fn value_to_boxed_wire_json(
     exts: &ExtensionRegistry,
     root: ValueId,
 ) -> JsonValue {
-    value_to_boxed_wire_json_opts(arena, exts, root, false, false, &[])
+    value_to_boxed_wire_json_opts(arena, exts, root, false, false, &[], None)
 }
 
 fn value_to_boxed_wire_json_opts(
@@ -837,6 +904,7 @@ fn value_to_boxed_wire_json_opts(
     include_spans: bool,
     include_prov: bool,
     site_prefix_ranges: &[(u32, u32, String)],
+    attested_origins: Option<&HashSet<OriginId>>,
 ) -> JsonValue {
     let mut active: FastIntMap<OriginId, u32> = HashMap::with_hasher(FastIntBuildHasher);
     let mut used_refs: HashSet<u32> = HashSet::new();
@@ -851,17 +919,25 @@ fn value_to_boxed_wire_json_opts(
                 let ext = arena.extension_of(id);
                 let span = if include_spans { arena.span(id) } else { None };
                 let prov = extract_boxed_prov(arena, id, include_prov);
-                let leaf: Option<(JsonValue, Option<[u32; 2]>, BoxedProv)> = match slot.payload {
-                    ValuePayload::Nil => Some((serde_json::json!({ "__sv": "nil" }), None, prov)),
-                    ValuePayload::Void => Some((serde_json::json!({ "__sv": "void" }), None, prov)),
-                    ValuePayload::Eof => Some((serde_json::json!({ "__sv": "eof" }), None, prov)),
+                let attested = is_value_attested(arena, id, attested_origins);
+                let leaf: Option<(JsonValue, Option<[u32; 2]>, BoxedProv, bool)> = match slot.payload {
+                    ValuePayload::Nil => {
+                        Some((serde_json::json!({ "__sv": "nil" }), None, prov, false))
+                    }
+                    ValuePayload::Void => {
+                        Some((serde_json::json!({ "__sv": "void" }), None, prov, false))
+                    }
+                    ValuePayload::Eof => {
+                        Some((serde_json::json!({ "__sv": "eof" }), None, prov, false))
+                    }
                     ValuePayload::Bool(b) => {
-                        Some((serde_json::json!({ "__sv": "bool", "v": b }), None, prov))
+                        Some((serde_json::json!({ "__sv": "bool", "v": b }), None, prov, attested))
                     }
                     ValuePayload::Exact(e) => Some((
                         serde_json::json!({ "__sv": "exact", "n": e.num(), "d": e.denom() }),
                         span,
                         prov,
+                        attested,
                     )),
                     ValuePayload::Inexact(i) => {
                         let v = if i.0.is_nan() {
@@ -882,16 +958,27 @@ fn value_to_boxed_wire_json_opts(
                                 .map(JsonValue::Number)
                                 .unwrap_or(JsonValue::Null)
                         };
-                        Some((serde_json::json!({ "__sv": "inexact", "v": v }), span, prov))
+                        Some((
+                            serde_json::json!({ "__sv": "inexact", "v": v }),
+                            span,
+                            prov,
+                            attested,
+                        ))
                     }
                     ValuePayload::Char(c) => Some((
                         serde_json::json!({ "__sv": "char", "v": u32::from(c) }),
                         span,
                         prov,
+                        attested,
                     )),
                     ValuePayload::String(_) => {
                         let s = arena.as_string(id).unwrap_or_default();
-                        Some((serde_json::json!({ "__sv": "string", "v": s }), span, prov))
+                        Some((
+                            serde_json::json!({ "__sv": "string", "v": s }),
+                            span,
+                            prov,
+                            attested,
+                        ))
                     }
                     ValuePayload::Symbol(s) => {
                         let name = arena.symbol_name(s);
@@ -899,6 +986,7 @@ fn value_to_boxed_wire_json_opts(
                             serde_json::json!({ "__sv": "symbol", "v": name }),
                             span,
                             prov,
+                            false,
                         ))
                     }
                     ValuePayload::Keyword(s) => {
@@ -907,6 +995,7 @@ fn value_to_boxed_wire_json_opts(
                             serde_json::json!({ "__sv": "keyword", "v": name }),
                             span,
                             prov,
+                            false,
                         ))
                     }
                     ValuePayload::Bytevector { .. } => {
@@ -917,6 +1006,7 @@ fn value_to_boxed_wire_json_opts(
                             serde_json::json!({ "__sv": "bytevector", "v": vals }),
                             span,
                             prov,
+                            attested,
                         ))
                     }
                     ValuePayload::Pair { car, cdr } => {
@@ -926,6 +1016,7 @@ fn value_to_boxed_wire_json_opts(
                                 serde_json::json!({ "__sv": "cycleRef", "id": ref_id }),
                                 None,
                                 prov,
+                                false,
                             ))
                         } else {
                             let cycle_id = next_cycle_id;
@@ -937,6 +1028,7 @@ fn value_to_boxed_wire_json_opts(
                                 ext: ext.cloned(),
                                 span,
                                 prov,
+                                attested,
                                 site_id: extract_site_id(arena, id, site_prefix_ranges),
                             });
                             stack.push(BoxedFrame::Enter(cdr));
@@ -951,6 +1043,7 @@ fn value_to_boxed_wire_json_opts(
                                 serde_json::json!({ "__sv": "cycleRef", "id": ref_id }),
                                 None,
                                 prov,
+                                false,
                             ))
                         } else {
                             let elems = arena.as_vector(id).unwrap_or(&[]);
@@ -968,6 +1061,7 @@ fn value_to_boxed_wire_json_opts(
                                 ext: ext.cloned(),
                                 span,
                                 prov,
+                                attested,
                                 site_id: extract_site_id(arena, id, site_prefix_ranges),
                             });
                             for &el in elems.iter().rev() {
@@ -983,6 +1077,7 @@ fn value_to_boxed_wire_json_opts(
                                 serde_json::json!({ "__sv": "cycleRef", "id": ref_id }),
                                 None,
                                 prov,
+                                false,
                             ))
                         } else {
                             let entries = arena.as_dict(id).unwrap_or(&[]);
@@ -998,6 +1093,7 @@ fn value_to_boxed_wire_json_opts(
                                     ext: ext.cloned(),
                                     span,
                                     prov,
+                                    attested,
                                 });
                                 stack.push(BoxedFrame::Enter(irritants));
                             } else {
@@ -1010,6 +1106,7 @@ fn value_to_boxed_wire_json_opts(
                                     ext: ext.cloned(),
                                     span,
                                     prov,
+                                    attested,
                                     site_id: extract_site_id(arena, id, site_prefix_ranges),
                                 });
                                 for &(k, v) in entries.iter().rev() {
@@ -1021,15 +1118,17 @@ fn value_to_boxed_wire_json_opts(
                         }
                     }
                     ValuePayload::HostObject(h) => {
-                        Some((host_handle_to_json(h, "object"), None, prov))
+                        Some((host_handle_to_json(h, "object"), None, prov, attested))
                     }
                     ValuePayload::HostArray(h) => {
-                        Some((host_handle_to_json(h, "array"), None, prov))
+                        Some((host_handle_to_json(h, "array"), None, prov, attested))
                     }
                     ValuePayload::OpaqueHandle(h) => {
-                        Some((host_handle_to_json(h, "opaque"), None, prov))
+                        Some((host_handle_to_json(h, "opaque"), None, prov, attested))
                     }
-                    ValuePayload::HostProc(h) => Some((host_handle_to_json(h, "proc"), None, prov)),
+                    ValuePayload::HostProc(h) => {
+                        Some((host_handle_to_json(h, "proc"), None, prov, attested))
+                    }
                     ValuePayload::Lambda(_) => {
                         let (name, min_arity, max_arity) = arena
                             .as_lambda(id)
@@ -1051,7 +1150,12 @@ fn value_to_boxed_wire_json_opts(
                         if let Some(n) = name {
                             inner["name"] = JsonValue::String(n.to_owned());
                         }
-                        Some((serde_json::json!({ "__schemeCallable": inner }), None, prov))
+                        Some((
+                            serde_json::json!({ "__schemeCallable": inner }),
+                            None,
+                            prov,
+                            attested,
+                        ))
                     }
                     ValuePayload::NativeProc(_) => {
                         let (name, min_arity, max_arity) = arena
@@ -1075,7 +1179,12 @@ fn value_to_boxed_wire_json_opts(
                         if let Some(n) = name {
                             inner["name"] = JsonValue::String(n.to_owned());
                         }
-                        Some((serde_json::json!({ "__schemeCallable": inner }), None, prov))
+                        Some((
+                            serde_json::json!({ "__schemeCallable": inner }),
+                            None,
+                            prov,
+                            attested,
+                        ))
                     }
                     ValuePayload::KernelKeyword(s) => {
                         let label = arena.symbol_name(s);
@@ -1087,12 +1196,13 @@ fn value_to_boxed_wire_json_opts(
                             }),
                             None,
                             prov,
+                            false,
                         ))
                     }
                 };
-                if let Some((json, leaf_span, leaf_prov)) = leaf {
+                if let Some((json, leaf_span, leaf_prov, leaf_attested)) = leaf {
                     out.push(wrap_boxed_ext(
-                        attach_boxed_meta(json, leaf_span, leaf_prov, None),
+                        attach_boxed_meta(json, leaf_span, leaf_prov, leaf_attested, None),
                         ext.cloned(),
                         exts,
                     ));
@@ -1104,12 +1214,13 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                attested,
                 site_id,
             } => {
                 active.remove(&origin);
                 let cdr = out.pop().unwrap_or(JsonValue::Null);
                 let car = out.pop().unwrap_or(JsonValue::Null);
-                let mut map = JsonMap::with_capacity(6);
+                let mut map = JsonMap::with_capacity(7);
                 map.insert("__sv".to_string(), JsonValue::String("pair".to_string()));
                 map.insert("car".to_string(), car);
                 map.insert("cdr".to_string(), cdr);
@@ -1117,7 +1228,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov, site_id),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, attested, site_id),
                     ext,
                     exts,
                 ));
@@ -1131,12 +1242,13 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                attested,
                 site_id,
             } => {
                 active.remove(&origin);
                 let start = out.len().saturating_sub(len);
                 let elems: Vec<JsonValue> = out.drain(start..).collect();
-                let mut map = JsonMap::with_capacity(7);
+                let mut map = JsonMap::with_capacity(8);
                 map.insert("__sv".to_string(), JsonValue::String("vector".to_string()));
                 map.insert("v".to_string(), JsonValue::Array(elems));
                 if borrowed {
@@ -1149,7 +1261,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov, site_id),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, attested, site_id),
                     ext,
                     exts,
                 ));
@@ -1162,6 +1274,7 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                attested,
                 site_id,
             } => {
                 active.remove(&origin);
@@ -1172,7 +1285,7 @@ fn value_to_boxed_wire_json_opts(
                 while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
                     entries.push(JsonValue::Array(vec![k, v]));
                 }
-                let mut map = JsonMap::with_capacity(6);
+                let mut map = JsonMap::with_capacity(7);
                 map.insert("__sv".to_string(), JsonValue::String("dict".to_string()));
                 map.insert("entries".to_string(), JsonValue::Array(entries));
                 if dict_literal {
@@ -1182,7 +1295,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov, site_id),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, attested, site_id),
                     ext,
                     exts,
                 ));
@@ -1194,12 +1307,13 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                attested,
             } => {
                 active.remove(&origin);
                 let irritants = out
                     .pop()
                     .unwrap_or_else(|| serde_json::json!({ "__sv": "nil" }));
-                let mut map = JsonMap::with_capacity(6);
+                let mut map = JsonMap::with_capacity(7);
                 map.insert("__sv".to_string(), JsonValue::String("error".to_string()));
                 map.insert("message".to_string(), JsonValue::String(message));
                 map.insert("irritants".to_string(), irritants);
@@ -1207,7 +1321,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov, None),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, attested, None),
                     ext,
                     exts,
                 ));
@@ -1419,6 +1533,7 @@ fn decode_resumed_value(
     exts: &ExtensionRegistry,
     value_json: &JsonValue,
     explicit_ext: Option<&JsonValue>,
+    force_fresh_bool: bool,
 ) -> Result<(ValueId, JsonValue, Option<ExtEntry>), ArrivalError> {
     // Check `{ value, ext }` wrapper shape when no separate `ext_json` overrides it.
     let (inner_value, wrapped_ext) = if let Some(obj) = value_json.as_object()
@@ -1437,7 +1552,7 @@ fn decode_resumed_value(
         None => None,
     };
 
-    let needs_fresh = parsed_ext.is_some();
+    let needs_fresh = parsed_ext.is_some() || force_fresh_bool;
     let val_id = js_json_to_value(arena, inner_value, needs_fresh)?;
 
     if let Some(entry) = &parsed_ext {
@@ -1768,6 +1883,7 @@ struct EngineSessionCore {
     prelude_eval_frame: Option<arrival_eval::FrameId>,
     prelude_committed_defines: Vec<(arrival_core::SymbolId, ValueId)>,
     site_prefix_ranges: Vec<(u32, u32, String)>,
+    attested_origins: HashSet<OriginId>,
     eval_stack: Vec<ActiveEval>,
     active_resume: Option<ActiveResume>,
     sigma: SigmaStore,
@@ -1805,6 +1921,7 @@ impl EngineSessionCore {
             prelude_eval_frame: None,
             prelude_committed_defines: Vec::new(),
             site_prefix_ranges: Vec::new(),
+            attested_origins: HashSet::new(),
             eval_stack: Vec::new(),
             active_resume: None,
             sigma: SigmaStore::new(),
@@ -2151,7 +2268,7 @@ impl EngineSessionCore {
 
         let mut arg_ids = Vec::with_capacity(raw_args.len());
         for raw_arg in raw_args {
-            match decode_resumed_value(&mut arena, &self.extensions, raw_arg, None) {
+            match decode_resumed_value(&mut arena, &self.extensions, raw_arg, None, false) {
                 Ok((id, _, _)) => arg_ids.push(id),
                 Err(err) => {
                     self.restore_live_state(arena, envs);
@@ -2208,6 +2325,7 @@ impl EngineSessionCore {
             &self.extensions,
             value_json,
             ext_json,
+            provenance_point.is_some(),
         );
         let (mut val_id, inner_json, parsed_ext) = match decoded {
             Ok(res) => res,
@@ -2220,6 +2338,7 @@ impl EngineSessionCore {
         if let Some(pt) = provenance_point {
             let prov_id = active.evaluator.arena_mut().prov.mint(pt);
             val_id = active.evaluator.arena_mut().merge_provenance(val_id, prov_id);
+            mark_attested_deep(active.evaluator.arena(), val_id, &mut self.attested_origins);
         }
 
         if let Some(rec) = active.recording.as_mut()
@@ -2408,6 +2527,7 @@ impl EngineSessionCore {
                                 false,
                                 active.include_prov,
                                 &self.site_prefix_ranges,
+                                Some(&self.attested_origins),
                             )
                         } else {
                             value_to_wire_json_opts(
@@ -2626,6 +2746,7 @@ impl EngineSessionCore {
                 false,
                 opts.include_prov,
                 &self.site_prefix_ranges,
+                None,
             )
         } else {
             value_to_wire_json(self.slab.arena(), &self.extensions, val_id)
@@ -2740,6 +2861,7 @@ impl EngineSessionCore {
                                 false,
                                 active.include_prov,
                                 &self.site_prefix_ranges,
+                                None,
                             )
                         } else {
                             value_to_wire_json(active.eval.arena(), &self.extensions, v)
@@ -2818,6 +2940,7 @@ impl EngineSessionCore {
             &self.extensions,
             value_json,
             None,
+            false,
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -2957,6 +3080,7 @@ impl EngineSessionCore {
                         false,
                         opts.include_prov,
                         &self.site_prefix_ranges,
+                        None,
                     )
                 } else {
                     value_to_wire_json(eval.arena(), &self.extensions, v)
@@ -3374,7 +3498,7 @@ fn parse_program_boxed_json(source: &str, strict: bool) -> Result<Vec<JsonValue>
         .map_err(|e| WasmErrorJson::from_arrival(&e))?;
     Ok(forms
         .into_iter()
-        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false, &[]))
+        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false, &[], None))
         .collect())
 }
 
@@ -4742,5 +4866,133 @@ mod tests {
             sum_rep.values,
             vec![json!({ "__sv": "exact", "n": 30, "d": 1, "prov": [101, 202] })]
         );
+    }
+
+    #[test]
+    fn boxed_wire_tracks_attestation_drop_on_compute_and_host_handle_prov() {
+        let mut session = EngineSessionCore::new(
+            vec![HostCapabilitySpecJson {
+                name: "test/attest".to_string(),
+                preludes: vec![],
+                macro_preludes: vec![],
+                host_fns: vec![
+                    HostFnSpecJson {
+                        host_fn_id: 1,
+                        name: "src-val".to_string(),
+                        min_arity: 0,
+                        max_arity: Some(0),
+                        is_rosetta: true,
+                        out_of_time: false,
+                        prelude_only: false,
+                        manifest: None,
+                    },
+                    HostFnSpecJson {
+                        host_fn_id: 2,
+                        name: "pipe-val".to_string(),
+                        min_arity: 0,
+                        max_arity: Some(0),
+                        is_rosetta: true,
+                        out_of_time: false,
+                        prelude_only: false,
+                        manifest: None,
+                    },
+                ],
+                doors: vec![],
+                keywords: vec![],
+            }],
+            vec![],
+            None,
+        )
+        .expect("session");
+
+        let opts = ExecOptionsJson {
+            boxed_results: true,
+            include_prov: true,
+            prov_armed: true,
+            ..Default::default()
+        };
+
+        // 1. Source crossing with provenance_point attaches both prov and attested: true.
+        let out = session.start_exec("(src-val)", opts.clone()).expect("start");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let done = session
+            .resume_with_value(&json!(42), None, Some(77))
+            .expect("resume src-val");
+        match done {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(
+                    values[0],
+                    json!({ "__sv": "exact", "n": 42, "d": 1, "prov": [77], "attested": true })
+                );
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // 2. Derived computation preserves prov but drops attested (drop-on-compute).
+        let out = session
+            .start_exec("(+ (src-val) 1)", opts.clone())
+            .expect("start derived");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let done = session
+            .resume_with_value(&json!(42), None, Some(78))
+            .expect("resume derived");
+        match done {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(values[0]["prov"], json!([78]));
+                assert!(values[0].get("attested").is_none(), "derived value must drop attestation");
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // 3. Pipe crossing without provenance_point does NOT mark attested.
+        let out = session.start_exec("(pipe-val)", opts.clone()).expect("start pipe");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 2, .. }));
+        let done = session
+            .resume_with_value(&json!(99), None, None)
+            .expect("resume pipe");
+        match done {
+            StepOutcomeJson::Done { values, .. } => {
+                assert!(values[0].get("attested").is_none());
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // 4. Fresh boolean from source crossing is attested; bare literal #t is NOT leaked.
+        let out = session
+            .start_exec("(list (src-val) #t)", opts.clone())
+            .expect("start bool");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let done = session
+            .resume_with_value(&json!(true), None, Some(79))
+            .expect("resume bool");
+        match done {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(values[0]["car"]["attested"], json!(true));
+                assert_eq!(values[0]["car"]["prov"], json!([79]));
+                assert!(
+                    values[0]["cdr"]["car"].get("attested").is_none(),
+                    "bare #t singleton must never be attested"
+                );
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // 5. __hostHandle carries both prov and attested when include_prov is true.
+        let handle = json!({
+            "__hostHandle": { "realmId": 1, "handleId": 7, "originId": 11, "kind": "object" }
+        });
+        let out = session.start_exec("(src-val)", opts).expect("start handle");
+        assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
+        let done = session
+            .resume_with_value(&handle, None, Some(80))
+            .expect("resume handle");
+        match done {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(values[0]["__hostHandle"], handle["__hostHandle"]);
+                assert_eq!(values[0]["prov"], json!([80]));
+                assert_eq!(values[0]["attested"], json!(true));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
     }
 }
