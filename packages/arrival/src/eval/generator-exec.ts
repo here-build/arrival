@@ -8,7 +8,7 @@ import { buildVocabularyMetadata, type Vocabulary } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import type { EvalTap } from "../eval-types.js";
 import { OutputContractError, R7RSError } from "../errors.js";
-import { LexicalScope } from "./LexicalScope.js";
+import { clearScopeLookupFallback, LexicalScope, registerScopeLookupFallback } from "./LexicalScope.js";
 import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { StaticValidationError, type Diagnostic } from "../static-validation/validate-program.js";
 import { EnvCapability } from "../common/capability.js";
@@ -308,6 +308,7 @@ async function acquireRustSession(
     }
     if (options.scope !== undefined) {
       rustSessionByScope.set(baseScope, existing);
+      registerScopeLookupFallback(baseScope, (name) => existing.lookupBinding(name));
     }
     rustSessionByRunCtx.set(runCtx, existing);
     return { session: existing, baseScope, runCtx, runCtxOwned: needsFreshRunCtx };
@@ -351,6 +352,7 @@ async function acquireRustSession(
   });
   rustSessionByRunCtx.set(runCtx, session);
   rustSessionByScope.set(baseScope, session);
+  registerScopeLookupFallback(baseScope, (name) => session.lookupBinding(name));
   runCtxByRustSession.set(session, runCtx);
   const sessionOwnedByScope = options.scope !== undefined;
   onRunContextDispose(runCtx, async () => {
@@ -361,6 +363,7 @@ async function acquireRustSession(
     if (!sessionOwnedByScope) {
       if (rustSessionByScope.get(baseScope) === session) {
         rustSessionByScope.delete(baseScope);
+        clearScopeLookupFallback(baseScope);
       }
       await session.disposeAsync();
     }
@@ -483,14 +486,25 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
 function collectDeepProvenance(value: unknown, out: Set<number>, seen = new Set<object>()): void {
   if (value === null || typeof value !== "object") return;
   if (seen.has(value)) return;
+  if (value instanceof APair) {
+    let cur: unknown = value;
+    while (cur instanceof APair) {
+      if (seen.has(cur)) return;
+      seen.add(cur);
+      if (cur.provenance.size > 0) {
+        for (const id of cur.provenance) out.add(id);
+      }
+      collectDeepProvenance(cur.car, out, seen);
+      cur = cur.cdr;
+    }
+    collectDeepProvenance(cur, out, seen);
+    return;
+  }
   seen.add(value);
   if (value instanceof AValue && value.provenance.size > 0) {
     for (const id of value.provenance) out.add(id);
   }
-  if (value instanceof APair) {
-    collectDeepProvenance(value.car, out, seen);
-    collectDeepProvenance(value.cdr, out, seen);
-  } else if (value instanceof AVector) {
+  if (value instanceof AVector) {
     for (const item of value.__vector__) collectDeepProvenance(item, out, seen);
   } else if (value instanceof ADict) {
     for (const k of value.keys()) collectDeepProvenance(value.get(k), out, seen);

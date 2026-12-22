@@ -29,6 +29,22 @@ const wrappers = new WeakMap<AmbientRuntime, LexicalScope>();
  * root), plus merge-frame plumbing (`kind`/`ownSymbolEntries`/`parent`/
  * `define`). Each is a pass-through over the env today.
  */
+const scopeLookupFallbacks = new WeakMap<LexicalScope, (name: string) => AmbientValue | undefined>();
+
+/** Attach a read-through lookup fallback (e.g., backed by an attached `RustExecSession`)
+ *  to a `LexicalScope` so `scope.lookup(name)` observes Wasm-committed bindings. */
+export function registerScopeLookupFallback(
+  scope: LexicalScope,
+  lookup: (name: string) => AmbientValue | undefined,
+): void {
+  scopeLookupFallbacks.set(scope, lookup);
+}
+
+/** Clear any registered read-through lookup fallback on `scope`. */
+export function clearScopeLookupFallback(scope: LexicalScope): void {
+  scopeLookupFallbacks.delete(scope);
+}
+
 export class LexicalScope<E extends AmbientRuntime = AmbientRuntime> {
   // Outside AValue/ArrivalError families — own interop stamp.
   static [INTEROP_BOUNDARY] = true;
@@ -108,7 +124,12 @@ export class LexicalScope<E extends AmbientRuntime = AmbientRuntime> {
    * the Resolver's `?? capabilities.lookup` is then never reached on a hit.
    */
   lookup(name: string | symbol, _ctx?: RunContext): AmbientValue | undefined {
-    return this.env.lookup(name);
+    const local = this.env.lookup(name);
+    if (local !== undefined) return local;
+    if (typeof name === "string") {
+      return scopeLookupFallbacks.get(this)?.(name);
+    }
+    return undefined;
   }
 
   ownSymbolEntries(): [symbol, AmbientValue][] {

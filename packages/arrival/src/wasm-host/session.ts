@@ -250,6 +250,7 @@ interface HostFnStampBox {
   site?: string;
   rootSite?: string;
   branchTrack?: readonly number[];
+  parentTraceInv?: Invocation;
 }
 
 interface CompiledHostFn {
@@ -1033,6 +1034,9 @@ function boxWireValue(
     if (schemaName === "instance") {
       return AOpaqueHandle.for(runCtx, value);
     }
+    if (schemaName === "box") {
+      return new AJSObject(value);
+    }
     if (schemaName === "dynamic" && Array.isArray(value) && !slab?.byRef.has(value)) {
       seen.add(value);
       const items = value.map((el) => boxWireValue(runCtx, el, schema, seen, strictMembrane, slab) as SchemeValue);
@@ -1059,6 +1063,9 @@ function boxWireValue(
       const proto = Object.getPrototypeOf(value) as object | null;
       const isPlain = proto === Object.prototype || proto === null;
       if (!isPlain && !Array.isArray(value)) {
+        if (def.options.some((opt) => schemeZod.lookupName(opt) === "box")) {
+          return new AJSObject(value);
+        }
         if (
           def.options.some((opt) => {
             const n = schemeZod.lookupName(opt);
@@ -1377,7 +1384,7 @@ async function invokeRosettaThroughMembrane(
       });
     }
 
-    traceInv = trace?.enterCrossing(name, site);
+    traceInv = trace?.enterCrossing(name, site, stampOut?.parentTraceInv);
     if (traceInv !== undefined && trace !== undefined && !membrane.forwards) {
       trace.markProvenancePoint(traceInv);
     }
@@ -1559,7 +1566,8 @@ async function invokeRosettaThroughMembrane(
     }
     if (traceInv !== undefined && trace !== undefined) {
       if (wasCached) traceInv.cached = true;
-      trace.exitCrossing(traceInv, outValue);
+      const traceVal = outValue instanceof AValue ? outValue : (jsToScheme(runCtx, outValue) as SchemeValue);
+      trace.exitCrossing(traceInv, traceVal);
       traceInv = undefined;
     }
   } catch (error) {
@@ -1677,12 +1685,14 @@ function compileCapabilities(
   hostFns: Map<number, CompiledHostFn>;
   runtimePreludes: RuntimePreludeEntry[];
   preludeOnlyHostFns: Record<string, number>;
+  configsByCapability: Map<object, unknown>;
 } {
   const hostCapsWire: HostCapabilitySpecWire[] = [];
   const hostFns = new Map<number, CompiledHostFn>();
   const preludeSeedDefines: RuntimePreludeEntry[] = [];
   const runtimePreludes: RuntimePreludeEntry[] = [];
   const preludeOnlyHostFnsMap = new Map<string, number>();
+  const configsByCapability = new Map<object, unknown>();
   let nextHostFnId = 1;
 
   const { order, byName } = linearizeDag(capabilities, {
@@ -1712,6 +1722,7 @@ function compileCapabilities(
     const doors: DoorSpecWire[] = [];
     const keywords: string[] = [];
     const cfg = resolveCapConfig(cap, configs, flatConfig);
+    configsByCapability.set(cap, cfg);
 
     if (cap.spec.prelude !== undefined && cap.spec.prelude.length > 0 && !isBaseRosterCapabilityName(cap.name)) {
       runtimePreludes.push({ capName: cap.name, text: cap.spec.prelude, commitDefines: true });
@@ -1839,7 +1850,7 @@ function compileCapabilities(
               }
               const tap = runCtx.observation.tap;
               const trace = tap instanceof EvalTrace ? tap : undefined;
-              const traceInv = trace?.enterCrossing(key, stampOut?.site);
+              const traceInv = trace?.enterCrossing(key, stampOut?.site, stampOut?.parentTraceInv);
               if (traceInv !== undefined && trace !== undefined) {
                 trace.markProvenancePoint(traceInv);
               }
@@ -1861,7 +1872,8 @@ function compileCapabilities(
                   if (stampOut !== undefined && stampOut.stampId === undefined) {
                     stampOut.stampId = traceInv.id;
                   }
-                  trace.exitCrossing(traceInv, rawResult);
+                  const traceVal = rawResult instanceof AValue ? rawResult : (jsToScheme(runCtx, rawResult) as SchemeValue);
+                  trace.exitCrossing(traceInv, traceVal);
                 }
                 return rawResult;
               } catch (error) {
@@ -1910,17 +1922,18 @@ function compileCapabilities(
               const runCtx = getRunCtx();
               const tap = runCtx.observation.tap;
               const trace = tap instanceof EvalTrace ? tap : undefined;
-              const traceInv = trace?.enterCrossing(key, stampOut?.site);
+              const traceInv = trace?.enterCrossing(key, stampOut?.site, stampOut?.parentTraceInv);
               const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack));
               try {
                 const inSchema = contract && "in" in contract ? contract.in : undefined;
                 const argAttested = stampOut?.argAttested;
-                const boxedArgs = args.map((arg, i) =>
-                  applyBoxedAttestation(
-                    boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)) as SchemeValue,
-                    argAttested?.[i] === true,
-                  ),
-                ) as SchemeValue[];
+                const boxedArgs = args.map((arg, i) => {
+                  const boxed =
+                    arg instanceof AValue
+                      ? (arg as SchemeValue)
+                      : (boxWireValue(runCtx, arg, slotSchemaAt(inSchema, i)) as SchemeValue);
+                  return applyBoxedAttestation(boxed, argAttested?.[i] === true);
+                }) as SchemeValue[];
                 const provActive =
                   runCtx.emission !== undefined ||
                   runCtx.playback !== undefined ||
@@ -1938,7 +1951,8 @@ function compileCapabilities(
                   if (traceInv.isProvenancePoint && stampOut !== undefined && stampOut.stampId === undefined) {
                     stampOut.stampId = traceInv.id;
                   }
-                  trace.exitCrossing(traceInv, rawResult);
+                  const traceVal = rawResult instanceof AValue ? rawResult : (jsToScheme(runCtx, rawResult) as SchemeValue);
+                  trace.exitCrossing(traceInv, traceVal);
                 }
                 if (stampOut !== undefined && stampOut.stampId === undefined && rawResult instanceof AValue && rawResult.provenance.size > 0) {
                   stampOut.stampId = rawResult.provenance.values().next().value;
@@ -2045,7 +2059,7 @@ function compileCapabilities(
   // binds deps first and lets dependents override symbols cleanly.
   hostCapsWire.reverse();
 
-  return { hostCapsWire, hostFns, runtimePreludes: allRuntimePreludes, preludeOnlyHostFns };
+  return { hostCapsWire, hostFns, runtimePreludes: allRuntimePreludes, preludeOnlyHostFns, configsByCapability };
 }
 
 /** Encode a JS value (or `ValueExtension` mint/facade) for `WasmEngineSession.resume_with_value`. */
@@ -2805,29 +2819,60 @@ export function decodeBoxedWireValue(
           __tieKnot(pair, "cdr", cdr);
           return applyBoxedAttestation(pair, attestedFlag);
         }
-        const car = decodeBoxedWireValue(
-          obj.car,
-          slab,
-          extensionsByName,
-          runCtx,
-          refs,
-          schemeCallableInvoker,
-          lineIndex,
-        );
-        const cdr = decodeBoxedWireValue(
-          obj.cdr,
-          slab,
-          extensionsByName,
-          runCtx,
-          refs,
-          schemeCallableInvoker,
-          lineIndex,
-        );
-        const pair = new APair(car, cdr, prov, loc);
-        if (typeof obj.siteId === "string") {
-          Object.defineProperty(pair, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+        // Iterative cdr-spine decoding so long lists (e.g. `(iota 3000)`) never overflow V8's call stack.
+        const spine: Array<{
+          readonly car: SchemeValue;
+          readonly prov: ReadonlySet<number>;
+          readonly loc: SourceLocation | undefined;
+          readonly siteId: string | undefined;
+          readonly attested: boolean;
+        }> = [];
+        let curRaw: unknown = obj;
+        while (
+          typeof curRaw === "object" &&
+          curRaw !== null &&
+          (curRaw as Record<string, unknown>).__sv === "pair" &&
+          typeof (curRaw as Record<string, unknown>).refId !== "number"
+        ) {
+          const curObj = curRaw as Record<string, unknown>;
+          const curProv = parseBoxedProv(curObj.prov);
+          const curLoc = lineIndex?.locationAt(curObj.span);
+          const curCar = decodeBoxedWireValue(
+            curObj.car,
+            slab,
+            extensionsByName,
+            runCtx,
+            refs,
+            schemeCallableInvoker,
+            lineIndex,
+          );
+          spine.push({
+            car: curCar,
+            prov: curProv,
+            loc: curLoc,
+            siteId: typeof curObj.siteId === "string" ? curObj.siteId : undefined,
+            attested: curObj.attested === true,
+          });
+          curRaw = curObj.cdr;
         }
-        return applyBoxedAttestation(pair, attestedFlag);
+        let tail = decodeBoxedWireValue(
+          curRaw,
+          slab,
+          extensionsByName,
+          runCtx,
+          refs,
+          schemeCallableInvoker,
+          lineIndex,
+        );
+        for (let i = spine.length - 1; i >= 0; i--) {
+          const node = spine[i]!;
+          const pair = new APair(node.car, tail, node.prov, node.loc);
+          if (node.siteId !== undefined) {
+            Object.defineProperty(pair, SITE_ID, { value: node.siteId, writable: true, configurable: true, enumerable: false });
+          }
+          tail = applyBoxedAttestation(pair, node.attested);
+        }
+        return tail;
       }
       case "vector": {
         const rawElems = Array.isArray(obj.v) ? obj.v : [];
@@ -3231,7 +3276,7 @@ export class RustExecSession {
       options.config,
       options.overridableParams,
     );
-    const { hostCapsWire, hostFns, runtimePreludes, preludeOnlyHostFns } = compileCapabilities(
+    const { hostCapsWire, hostFns, runtimePreludes, preludeOnlyHostFns, configsByCapability } = compileCapabilities(
       options.capabilities ?? [],
       options.remoteCapabilities ?? [],
       options.capabilityConfigs,
@@ -3244,6 +3289,28 @@ export class RustExecSession {
       () => this.inPrelude,
       this.slab,
     );
+    if (configsByCapability.size > 0) {
+      const existingConfigs = this.runCtx.capabilityConfigurations;
+      if (existingConfigs === undefined) {
+        (this.runCtx as { capabilityConfigurations?: ReadonlyMap<object, unknown> }).capabilityConfigurations =
+          configsByCapability;
+      } else {
+        let needsMerge = false;
+        for (const cap of configsByCapability.keys()) {
+          if (!existingConfigs.has(cap)) {
+            needsMerge = true;
+            break;
+          }
+        }
+        if (needsMerge) {
+          const merged = new Map<object, unknown>(existingConfigs);
+          for (const [cap, cfg] of configsByCapability) {
+            if (!merged.has(cap)) merged.set(cap, cfg);
+          }
+          (this.runCtx as { capabilityConfigurations?: ReadonlyMap<object, unknown> }).capabilityConfigurations = merged;
+        }
+      }
+    }
     this.hostFns = hostFns;
     this.runtimePreludes = runtimePreludes;
     this.preludeOnlyHostFns = preludeOnlyHostFns;
@@ -3438,6 +3505,7 @@ export class RustExecSession {
     traceCap?: number,
     sliceSteps?: number,
     isCancelled?: () => boolean,
+    parentTraceInv?: Invocation,
   ): Promise<unknown[]> {
     let outcome = initialOutcome;
     let lastHostError: { readonly error: unknown; readonly message: string } | undefined;
@@ -3538,32 +3606,60 @@ export class RustExecSession {
         const branchRunIds = branchEntries.map((b) => b.runId);
         let fanCancelled = false;
         const branchIsCancelled = (): boolean => fanCancelled || Boolean(isCancelled?.());
+        const tap = this.runCtx.observation.tap;
+        const trace = tap instanceof EvalTrace ? tap : undefined;
+        const fanInv = trace?.enterCrossing("map", undefined, parentTraceInv ?? null);
+        const iterInvs =
+          fanInv !== undefined && trace !== undefined
+            ? branchEntries.map(() => trace.enterCrossing("apply", undefined, fanInv))
+            : undefined;
         try {
           await Promise.all(
-            branchEntries.map(async (b) => {
-              if (b.outcome.kind === "done") {
-                await this.emitHostSchedules(b.outcome.hostSchedules);
-                return;
+            branchEntries.map(async (b, idx) => {
+              const iterInv = iterInvs?.[idx];
+              try {
+                if (b.outcome.kind === "done") {
+                  await this.emitHostSchedules(b.outcome.hostSchedules);
+                  if (iterInv !== undefined && trace !== undefined) {
+                    trace.exitCrossing(iterInv, theVoid);
+                  }
+                  return;
+                }
+                if (b.outcome.kind === "error") {
+                  throw rustErrorToArrivalError(b.outcome.error, sourceCode);
+                }
+                await this.driveOutcome(
+                  b.outcome,
+                  sourceCode,
+                  onCrossing,
+                  signal,
+                  deadline,
+                  budgetMs,
+                  traceCap,
+                  sliceSteps,
+                  branchIsCancelled,
+                  iterInv,
+                );
+                if (iterInv !== undefined && trace !== undefined) {
+                  trace.exitCrossing(iterInv, theVoid);
+                }
+              } catch (branchError) {
+                if (iterInv !== undefined && trace !== undefined) {
+                  trace.failCrossing(iterInv, branchError);
+                }
+                throw branchError;
               }
-              if (b.outcome.kind === "error") {
-                throw rustErrorToArrivalError(b.outcome.error, sourceCode);
-              }
-              await this.driveOutcome(
-                b.outcome,
-                sourceCode,
-                onCrossing,
-                signal,
-                deadline,
-                budgetMs,
-                traceCap,
-                sliceSteps,
-                branchIsCancelled,
-              );
             }),
           );
+          if (fanInv !== undefined && trace !== undefined) {
+            trace.exitCrossing(fanInv, theVoid);
+          }
           if (isCancelled?.()) return [];
           outcome = this.wasmSession.resumeParallelMap(runId, branchRunIds) as StepOutcome;
         } catch (error) {
+          if (fanInv !== undefined && trace !== undefined) {
+            trace.failCrossing(fanInv, error);
+          }
           fanCancelled = true;
           if (isCancelled?.()) return [];
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
@@ -3604,21 +3700,33 @@ export class RustExecSession {
           ...(outcome.argAttested === undefined || outcome.argAttested.length === 0
             ? {}
             : { argAttested: outcome.argAttested }),
+          ...(parentTraceInv === undefined ? {} : { parentTraceInv }),
         };
         let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
         try {
           const decodedArgs = fnEntry.isRemote
             ? outcome.args.map(unwrapKeywordWireDeep)
-            : outcome.args.map((arg) =>
-                decodeValueFromWasm(
-                  arg,
-                  this.slab,
-                  this.extensionsByName,
-                  true,
-                  this.callableInvoker,
-                  this.strictMembrane && fnEntry.isRosetta,
-                ),
-              );
+            : !fnEntry.isRosetta
+              ? outcome.args.map((arg) =>
+                  decodeBoxedWireValue(
+                    arg,
+                    this.slab,
+                    this.extensionsByName,
+                    this.runCtx,
+                    new Map(),
+                    this.callableInvoker,
+                  ),
+                )
+              : outcome.args.map((arg) =>
+                  decodeValueFromWasm(
+                    arg,
+                    this.slab,
+                    this.extensionsByName,
+                    true,
+                    this.callableInvoker,
+                    this.strictMembrane && fnEntry.isRosetta,
+                  ),
+                );
           const rawResult = await raceExecBound(
             fnEntry.invoke(decodedArgs, stampBox),
             signal,
@@ -4273,6 +4381,14 @@ export class RustExecSession {
     this.wasmSession.free();
     this.slab.dispose();
     await Promise.allSettled(tasks);
+  }
+
+  /** Look up a lexical binding in the session's live Wasm scope and decode it as a boxed `SchemeValue`. */
+  lookupBinding(name: string): SchemeValue | undefined {
+    if (this.disposed) return undefined;
+    const raw = this.wasmSession.lookupBindingBoxed(name);
+    if (raw === null || raw === undefined) return undefined;
+    return decodeBoxedWireValue(raw, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker);
   }
 
   /** Rebind this session to a new `RunContext` (e.g., when a persistent `LexicalScope`

@@ -203,6 +203,21 @@ export class WasmEngineSession {
         }
     }
     /**
+     * Look up a top-level lexical binding by name in the session's live scope and return
+     * its boxed Scheme wire representation (or `null` if unbound).
+     * @param {string} name
+     * @returns {any}
+     */
+    lookupBindingBoxed(name) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmenginesession_lookupBindingBoxed(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Construct a new session over `base_roster` + optional `overridable`/`schema`
      * + custom TS `HostCapabilitySpec[]` + `ValueExtension[]`.
      * @param {any} host_caps_json

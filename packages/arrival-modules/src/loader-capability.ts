@@ -257,13 +257,14 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
   /** One bag per RunContext (docs/execution.md §HERMETIC): session, config-derived loader,
    *  lazy per-env assembler — dispose tears runtime-applied extensions out. */
   resources: (config): LoaderRunResources => {
-    const { fs, loader } = config as LoaderConfigSlice;
+    const slice = (config ?? {}) as LoaderConfigSlice;
+    const { fs, loader } = slice;
     let assembler: RuntimeAssembler<RunEnv> | undefined;
     let boundEnv: RunEnv | undefined;
     return {
       session: {
         inflight: new Map(),
-        rootDir: (config as LoaderConfigSlice).dirname ?? "",
+        rootDir: slice.dirname ?? "",
         frameStack: [],
         branchStore: createBranchStore(),
       },
@@ -390,7 +391,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
                   await runWithFrame({ dir: dirOf(path), chain: [...frame.chain, path] }, () =>
                     execInFrameFn(source, { sitePrefix: `mod:${path}:` }),
                   );
-                  return undefined;
+                  return theVoid;
                 }
 
                 const result = await handler.resolve(contents, { path });
@@ -419,7 +420,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
                   },
                   async () => {
                     const values = await execInFrameFn(source, { boxedResults: !isLoad });
-                    return isLoad ? undefined : values.at(-1);
+                    return isLoad ? theVoid : values.at(-1);
                   },
                 );
               })();

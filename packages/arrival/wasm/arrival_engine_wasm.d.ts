@@ -58,6 +58,11 @@ export class WasmEngineSession {
      */
     import_sigma_json(json: string): void;
     /**
+     * Look up a top-level lexical binding by name in the session's live scope and return
+     * its boxed Scheme wire representation (or `null` if unbound).
+     */
+    lookupBindingBoxed(name: string): any;
+    /**
      * Construct a new session over `base_roster` + optional `overridable`/`schema`
      * + custom TS `HostCapabilitySpec[]` + `ValueExtension[]`.
      */
@@ -254,6 +259,7 @@ export interface InitOutput {
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
     readonly wasmenginesession_hermeticApplyWire: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];
+    readonly wasmenginesession_lookupBindingBoxed: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmenginesession_new: (a: any, b: any, c: any) => [number, number, number];
     readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_resumeParallelMap: (a: number, b: number, c: any) => [number, number, number];

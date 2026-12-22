@@ -165,7 +165,7 @@ function resolveCapabilityResources(runCtx: RunContext, capability: object): unk
   const store = runCtx.capabilityResources;
   if (store === undefined) return undefined;
   if (!store.has(capability)) {
-    const configuration = runCtx.capabilityConfigurations?.get(capability);
+    const configuration = runCtx.capabilityConfigurations?.get(capability) ?? {};
     const produced = (capability as { ["arrival/get-resources"](runCtx: RunContext, configuration: unknown): unknown })[
       "arrival/get-resources"
     ](runCtx, configuration);

@@ -2722,7 +2722,15 @@ impl EngineSessionCore {
                         if is_rosetta {
                             value_to_wire_json_keywords(arena, &self.extensions, v)
                         } else {
-                            value_to_wire_json(arena, &self.extensions, v)
+                            value_to_boxed_wire_json_opts(
+                                arena,
+                                &self.extensions,
+                                v,
+                                false,
+                                active.include_prov,
+                                &[],
+                                Some(&self.attested_origins),
+                            )
                         }
                     })
                     .collect();
@@ -2731,13 +2739,10 @@ impl EngineSessionCore {
                     && let Some(op) = self.chain.host_fn(host_fn_id).map(|s| s.name.clone())
                 {
                     let coord = rec.next_coordinate()?;
-                    let hash_args: Vec<JsonValue> = if is_rosetta {
-                        args.iter()
-                            .map(|&v| value_to_wire_json(arena, &self.extensions, v))
-                            .collect()
-                    } else {
-                        js_args.clone()
-                    };
+                    let hash_args: Vec<JsonValue> = args
+                        .iter()
+                        .map(|&v| value_to_wire_json(arena, &self.extensions, v))
+                        .collect();
                     let args_hash = hash_host_args(&op, &hash_args);
                     rec.pending = Some(PendingRecordingCall {
                         op,
@@ -3013,6 +3018,29 @@ impl EngineSessionCore {
                 res
             }
         }
+    }
+
+    fn lookup_binding_boxed(&self, name: &str) -> Result<Option<JsonValue>, ArrivalError> {
+        self.ensure_alive()?;
+        let arena = self.slab.arena();
+        let Some(sym) = arena.lookup_symbol(name) else {
+            return Ok(None);
+        };
+        let val = self
+            .envs
+            .lookup(self.scope.current_frame(), sym)
+            .or_else(|| self.chain.lookup(sym));
+        Ok(val.map(|v| {
+            value_to_boxed_wire_json_opts(
+                arena,
+                &self.extensions,
+                v,
+                false,
+                true,
+                &[],
+                Some(&self.attested_origins),
+            )
+        }))
     }
 
     fn export_sigma_json(&self) -> Result<String, ArrivalError> {
@@ -3650,6 +3678,20 @@ impl WasmEngineSession {
     /// Release `SessionSlab`, mark active regions disposed, and close the session.
     pub fn dispose(&mut self) {
         self.inner.dispose();
+    }
+
+    /// Look up a top-level lexical binding by name in the session's live scope and return
+    /// its boxed Scheme wire representation (or `null` if unbound).
+    #[wasm_bindgen(js_name = lookupBindingBoxed)]
+    pub fn lookup_binding_boxed(&self, name: &str) -> Result<JsValue, JsValue> {
+        let found = self
+            .inner
+            .lookup_binding_boxed(name)
+            .map_err(|e| arrival_err_to_js(&e))?;
+        match found {
+            Some(v) => to_js(&v),
+            None => Ok(JsValue::NULL),
+        }
     }
 
     /// Export the durable `SigmaStore` snapshot as JSON for Durable Object hibernation.
@@ -5513,7 +5555,7 @@ mod tests {
                 name: "fetch".to_string(),
                 min_arity: 1,
                 max_arity: Some(1),
-                is_rosetta: false,
+                is_rosetta: true,
                 out_of_time: false,
                 prelude_only: false,
                 manifest: None,
@@ -5595,7 +5637,7 @@ mod tests {
                 name: "read_file".to_string(),
                 min_arity: 1,
                 max_arity: Some(1),
-                is_rosetta: false,
+                is_rosetta: true,
                 out_of_time: false,
                 prelude_only: false,
                 manifest: None,

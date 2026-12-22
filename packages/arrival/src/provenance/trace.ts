@@ -430,10 +430,10 @@ export class EvalTrace implements EvalTap {
    * (e.g. `"op@line:col"` or `"op@source:line:col"`) so `headNameOf` and
    * `toolNameFor` return `op` while sharing the exact bookkeeping of `enter`.
    */
-  enterCrossing(op: string, site?: string): Invocation {
+  enterCrossing(op: string, site?: string, parent?: Invocation | null): Invocation {
     const loc = parseSiteLocation(site);
     const node = new APair<SchemeValue, SchemeValue>(new ASymbol(op), nil, EMPTY_PROVENANCE, loc);
-    return this.enter(node, null);
+    return this.enter(node, parent ?? null);
   }
 
   /** Crossing-level resolve twin of {@link enterCrossing}. */
