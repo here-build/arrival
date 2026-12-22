@@ -20,7 +20,6 @@ export { validateSource, type ValidateSourceOptions } from "../eval/generator-ex
 
 // Rosetta-type registry side-table harvest seam — an editor derives its lens roster
 // from `[...rosettaTypesOf(env)]`.
-export { rosettaTypesOf } from "../env/env-registries.js";
 
 // Capability-introspection reads: contract-view projection (`contractOf`) and the
 // prelude/symbol-define serializers a type-lens's ambient scheme vocabulary walks —

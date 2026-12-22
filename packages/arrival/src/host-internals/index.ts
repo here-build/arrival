@@ -22,9 +22,8 @@ export { originalBoxOf } from "../membrane/egress-proxy.js";
 export { applyCallback, type ACallable } from "../values/primitives/ACallable.js";
 export { is_callable_value, is_applyable } from "../values/value-guards.js";
 
-// Run-neutral evaluation context + the evaluator's per-frame contract.
+// Run-neutral evaluation context.
 export { CONSTANT_CTX, applyMembraneClosure, type MembraneClosure } from "../run/RunContext.js";
-export { type EvalContext, type StackFrame } from "../eval-types.js";
 
 // RUN-READER DOOR — cross-cutting prerequisite for MCP DI: discovery takes run context,
 // extracts each symbol whose owning capability is an mcp capability, renders it in
@@ -96,16 +95,12 @@ export {
   type LexicalScopeInternals,
   type ResolvingAmbient,
 } from "../env/AmbientRuntime.js";
-export { HYGIENE_BINDINGS_KEY } from "../eval/Resolver.js";
-export { type ExpandedProgram, type ExpandProgramOptions } from "../eval-types.js";
 export { type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 // Per-run prelude-define frame + capability resource bag — `require/extension`
 // copies pack prelude defines here; `require/register-extension` reads the
 // loader's per-run registry off the same bag.
 export { ensurePreludeDefineFrame } from "../env/assemble-run.js";
 export { getCapabilityResources } from "../run/CallCtx.js";
-// Bake/prelude eval into a concrete frame — mid-run packs and their tests.
-export { execInFrame } from "../eval/generator-exec.js";
 export { rustExecInFrameOf, type RustExecInFrameFn } from "../wasm-host/session.js";
 
 // Mid-run assembly kernel: `createRuntimeAssembler` applies host-registered `EnvPack`s
@@ -114,7 +109,5 @@ export { rustExecInFrameOf, type RustExecInFrameFn } from "../wasm-host/session.
 export {
   createRuntimeAssembler,
   type EnvPack,
-  type PackContext,
-  type PreludeBindTarget,
   type RuntimeAssembler,
 } from "../common/kernel.js";

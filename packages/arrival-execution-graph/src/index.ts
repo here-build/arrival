@@ -3,7 +3,6 @@
  * what it has done / is doing (actual) — one component, one graph vocabulary.
  */
 export { ExecutionGraph, type ExecutionGraphProps } from "./ExecutionGraph.js";
-export { createExecutionCapture, ExecutionCapture } from "./capture.js";
 export { loadVocabulary } from "./vocabulary.js";
 export { DefaultStepContent, GraphView, type GraphViewProps, type StepContentProps } from "./GraphView.js";
 export { createWorkerEngine, defaultEngine, type ElkEngine } from "./elk-engine.js";
@@ -19,7 +18,6 @@ export {
   type InstanceLike,
   type Progress,
   type ProgressLike,
-  ProgressProjector,
   type StepInstanceLike,
 } from "./progress.js";
 export {

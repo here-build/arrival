@@ -6,8 +6,6 @@
  *      Binder/fan/transparent/opaque are teaching doors, not silent approximations.
  *   2. `replayProgramWithPlayback` — whole program on a silent hermetic run; membrane
  *      penetrations answered only from the recorded payload stream.
- *   3. `replayBetweenRecords` — effect tracks: pure stretches γ'd, mint events
- *      interleaved verbatim in seq order (fold requires completed region).
  *
  * D1 — Frozen ingress keyed (op, TRACK) with a per-key FIFO. A TRACK is the closure/fan-lambda
  *      call a crossing ran under — `[r_C, k, …]` relative to the run's root (§3: `r_C` = the
@@ -84,7 +82,6 @@ import { EnvCapability } from "../common/capability.js";
 import { applyWireInEnv } from "./gamma.js";
 import { hermeticEnv, leaseNestedEnv, type HermeticEnv, type IngressBindings } from "./hermetic-env.js";
 import { seedResumeEmission } from "./store/emit.js";
-import { foldRegionStream } from "./store/fold.js";
 import type { Payload, PayloadStore, ProvenanceStore } from "./store/interfaces.js";
 import type { SigmaStore } from "./store/sigma.js";
 import { parseProgram } from "../eval/exec-phases.js";
@@ -101,9 +98,16 @@ import {
   type RegionId,
   type TemplateHash,
 } from "./store/ids.js";
-import { revolvePlan } from "./revolve.js";
-import type { ReplayWalkStep } from "./replay-walk.js";
 import type { EmittedWire, Wire, WireframeGraph, WireframeNode, WireframeProgram } from "./wireframe/types.js";
+
+/** One γ step: a wire's application, its consumer coordinate, and boxed/peeled faces. */
+export interface ReplayWalkStep {
+  readonly node: number;
+  readonly slot: string;
+  readonly span: string;
+  readonly boxed: SchemeValue;
+  readonly value: unknown;
+}
 
 /** Sentinel stamp base — outside eager/recorded ranges so cone∩sentinels is meaningful. */
 export const SENTINEL_BASE = 1 << 30;
@@ -851,7 +855,7 @@ function sourceOutputPlan(env: HermeticEnv, op: string): OutputProvenanceAnalysi
   return undefined;
 }
 
-/** Shared step-yielding / whole-graph replay engine consumed by both `replayGraphIn` and `walkGraphReplay`. */
+/** Shared step-yielding / whole-graph replay engine. */
 export async function* walkGraphIn(
   base: HermeticEnv,
   program: WireframeProgram,
@@ -1515,107 +1519,4 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     liveCount,
     switchedToLive: liveCount > 0,
   };
-}
-
-// ── Face 3 — effect-track replay-between-records ────────────────────────────
-
-/** Port event verbatim, or pure-stretch γ value — order is the law subject. */
-export type ReplayStep =
-  | { readonly kind: "port-event"; readonly record: MintRecord; readonly payload: Payload }
-  | { readonly kind: "pure"; readonly value: unknown };
-
-/** Pure stretch between events: acc = egress(Tᵢ)→ingress(Tᵢ₊₁); event = recorded payload. */
-export interface EffectStretch {
-  readonly wire: EmittedWire;
-  readonly accParam: string;
-  readonly eventParam: string;
-}
-
-interface ReplayBetweenRecordsOptions {
-  readonly store: ProvenanceStore;
-  readonly payloads: PayloadStore;
-  readonly regionId: RegionId;
-  readonly stretch: EffectStretch;
-  /** The chain's initial accumulator (boxed) — the fold's seed. */
-  readonly initial: SchemeValue;
-  readonly prelude?: string;
-  readonly basePacks?: readonly EnvCapability[];
-  readonly config?: object;
-  readonly checkpoints?: SigmaStore;
-  /** Maximum checkpoint slots along `[0..mints.length - 1]` under Griewank–Walther scheduling. */
-  readonly revolveBudget?: number;
-  /** Inclusive 0-based mint index to fold up to (defaults to `mints.length - 1`). */
-  readonly targetStep?: number;
-}
-
-/**
- * Effect tracks: pure stretches γ'd, mint events interleaved in seq order.
- *   1. fold first — region must complete (`pending === 0`)
- *   2. mints in stream order are the events (never re-sorted)
- *   3. between events, γ stretch(acc, recorded payload) — middle of pure-only
- *      and record-only (resuming from nearest stored Revolve checkpoint when available)
- */
-export async function replayBetweenRecords(opts: ReplayBetweenRecordsOptions): Promise<{
-  readonly steps: readonly ReplayStep[];
-  readonly egress: unknown;
-  readonly egressBoxed: SchemeValue;
-}> {
-  const { store, payloads, regionId, stretch, initial, prelude = "", basePacks = [], config } = opts;
-  const stream = await store.readStream(regionId);
-  const fold = foldRegionStream(stream);
-  if (fold.pending !== 0) {
-    throw new ReplayScopeError(
-      "track",
-      regionId,
-      `region has ${fold.pending} pending track(s) (started ${fold.started}, completed ${fold.completed}) — replay-between-records only replays COMPLETED regions; close the region (or accept the incomplete door) first`,
-    );
-  }
-  const mints = stream.filter((r): r is MintRecord => r.kind === "mint");
-  const effectiveTarget =
-    opts.targetStep === undefined ? mints.length - 1 : Math.max(-1, Math.min(mints.length - 1, opts.targetStep));
-
-  const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], prelude, {}, config);
-  const steps: ReplayStep[] = [];
-  let startIndex = 0;
-  let acc: SchemeValue = initial;
-
-  try {
-    if (opts.checkpoints !== undefined && effectiveTarget >= 0) {
-      const existing = await opts.checkpoints.listCheckpoints(regionId);
-      for (const ckpt of existing) {
-        const idx = ckpt.key.stepIndex;
-        if (idx !== undefined && idx <= effectiveTarget && idx + 1 > startIndex) {
-          startIndex = idx + 1;
-          acc = boxPayload(ckpt.payload, base.runCtx);
-        }
-      }
-    }
-
-    const scheduled =
-      opts.checkpoints !== undefined && opts.revolveBudget !== undefined
-        ? new Set(revolvePlan(mints.length, opts.revolveBudget).indices)
-        : undefined;
-
-    for (let i = startIndex; i <= effectiveTarget; i++) {
-      const record = mints[i]!;
-      const payload = await payloads.get(record.payloadHash);
-      const frozen: Payload = { value: payload.value, stampIds: payload.stampIds };
-      steps.push({ kind: "port-event", record, payload: frozen });
-      acc = await applyWireInEnv(base, stretch.wire, {
-        [stretch.accParam]: acc,
-        [stretch.eventParam]: boxPayload(frozen, base.runCtx),
-      });
-      steps.push({ kind: "pure", value: toJS(acc) });
-      if (scheduled?.has(i) && opts.checkpoints !== undefined) {
-        await opts.checkpoints.putCheckpoint(
-          regionId,
-          { ordinalPath: record.id.ordinalPath, stepIndex: i },
-          { value: toJS(acc), stampIds: [...collapseProvenance(acc)] },
-        );
-      }
-    }
-    return { steps, egress: toJS(acc), egressBoxed: acc };
-  } finally {
-    await base.dispose();
-  }
 }

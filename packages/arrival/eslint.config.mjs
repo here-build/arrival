@@ -88,22 +88,6 @@ export default [
         ignores: [...TEST_FILES, ...MODULE_LET_ALLOWLIST],
         rules: { "no-restricted-syntax": ["error", arrowFnTrap, noModuleLet, noNewEvalTrace] },
       },
-      {
-        files: ["src/provenance/replay-walk.ts"],
-        rules: {
-          "no-restricted-imports": [
-            "error",
-            {
-              patterns: [
-                {
-                  group: ["./replay-memo", "./replay-memo.*", "**/replay-memo", "**/replay-memo.*"],
-                  message: "replay-walk.ts must stay decoupled from replay-memo.ts.",
-                },
-              ],
-            },
-          ],
-        },
-      },
     ],
   }),
 ];

@@ -633,16 +633,6 @@ export async function parse(code: string, source?: string): Promise<SchemeValue[
   return readerParse(code, source);
 }
 
-/**
- * Retired legacy single-form TS entry point. Kept as a clear door error until
- * remaining references are removed.
- */
-export async function execExpr(_expr: SchemeValue, _options: ExecOptions = {}): Promise<SchemeValue> {
-  throw new Error(
-    "execExpr: the legacy TS evaluator has been removed; use exec/execState or RustExecSession.execInFrame.",
-  );
-}
-
 // ── INTERNAL LIVE-FRAME SEAM ────────────────────────────────────────────────
 
 export type ExecOptionsOverFrame = ExecOptions & { readonly env: SchemeEnv };
@@ -701,10 +691,4 @@ export async function execOverFrame(
   } finally {
     if (runCtxOwned) await disposeRunContext(state.runCtx);
   }
-}
-
-export async function execExprOverFrame(_expr: SchemeValue, _options: ExecOptionsOverFrame): Promise<SchemeValue> {
-  throw new Error(
-    "execExprOverFrame: the legacy TS evaluator has been removed; use exec/execState on Rust/Wasm.",
-  );
 }

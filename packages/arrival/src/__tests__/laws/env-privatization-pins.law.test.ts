@@ -81,7 +81,6 @@ describe("V0 pin — barrel surface", () => {
         "deepProvenance",
         "disposeRunContext",
         "exec",
-        "execExpr",
         "execState",
         // Rust/Wasm engine initialization helpers (see index.ts).
         "initArrivalWasm",

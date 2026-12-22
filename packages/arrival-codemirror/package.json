@@ -22,10 +22,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./language": {
-      "types": "./dist/scheme-sugarcoat.d.ts",
-      "import": "./dist/scheme-sugarcoat.js"
-    },
     "./react": {
       "types": "./dist/react/index.d.ts",
       "import": "./dist/react/index.js"

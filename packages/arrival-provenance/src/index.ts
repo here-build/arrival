@@ -14,13 +14,6 @@
 export { EvalTrace, Invocation, NodeRecord, type InvocationState } from "./trace.js";
 export { scopeId, type SourceLocation } from "@here.build/arrival/provenance";
 export {
-  traceToForest,
-  type ForestOptions,
-  type CandidateBox,
-  type BoxType,
-  type Decision,
-} from "./analysis/trace-to-forest.js";
-export {
   traceToRegions,
   type Region,
   type RegionEdge,
@@ -36,6 +29,3 @@ export {
   TraceArtifactVersionError,
   type TraceArtifact,
 } from "./analysis/trace-artifact.js";
-// Plain (serializable) trace snapshot + structural clone — consumed by trace
-// tooling and tests that round-trip a trace.
-export { snapshotTrace, type PlainTrace, type PlainInv } from "@here.build/arrival/provenance";
