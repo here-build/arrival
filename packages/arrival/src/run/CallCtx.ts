@@ -6,8 +6,6 @@
 
 import { CONSTANT_CTX, type RunContext } from "./RunContext.js";
 import { type InvocationLike } from "../membrane/rosetta.js";
-// TYPE-ONLY: Resolver lives in eval/, above this leaf. Runtime stays run → (nothing in eval).
-import type { Resolver } from "../eval/Resolver.js";
 import type { ClosureCallWindow } from "../eval/provenance-hooks.js";
 import type { OrdinalPath } from "../provenance/store/ids.js";
 
@@ -19,11 +17,8 @@ import type { OrdinalPath } from "../provenance/store/ids.js";
  * `invocation` is call-varying (unlike run-constant `runCtx`) — never lives on RunContext.
  * `argProvenance` aligns to scheme args; absent when the dispatch path doesn't request it.
  *
- * `resolver` is the composed name-resolution + frame object of the apply that minted this
- * CallCtx. Call-varying (a new lexical frame is a new `Resolver.child`), so it cannot live
- * on RunContext. Evaluator dispatch passes it; HOF / host-projection / `testCallCtx()`
- * sites omit it. `(require …)` reads it off `this` — a missing field is
- * `RunResolverUnreachableError`.
+ * `resolver` is the optional scope/env carrier of the apply that minted this CallCtx
+ * (call-varying; absent on HOF / host-projection / `testCallCtx()` sites).
  *
  * `configuration`/`resources` (docs/execution.md §CALLCTX): the same per-env Activation a
  * builder-form `symbols` closes over is reachable off `this` at real dispatch — a PARALLEL
@@ -36,7 +31,7 @@ export interface CallCtx {
   readonly runCtx: RunContext;
   readonly invocation: { currentInvocation: InvocationLike | undefined };
   readonly argProvenance?: readonly ReadonlySet<number>[];
-  readonly resolver?: Resolver;
+  readonly resolver?: { readonly env: unknown };
   /** The closure-call window (track) the apply site lives in, when the run windows closure calls
    *  (`RunEmission.closureSites`). Lets a recording or playback host address its crossing by
    *  TRACK coordinate instead of call order (P18: order among a fan's tracks is not observable). */
@@ -117,14 +112,13 @@ export function symbolsOwnedBy(runCtx: RunContext, capability: object): Readonly
  *
  * Other call sites (HOF seams, membrane) omit `resolvedValue` and pay only the undefined check.
  *
- * `resolver` (optional): the apply's composed Resolver. Passed ONLY by evaluator
- * dispatch (`evaluatePair`, `applyArrowProc`), which already holds `ctx.resolver`. */
+ * `resolver` (optional): structural `{ env }` carrier when supplied by dispatch. */
 export function makeCallCtx(
   runCtx: RunContext,
   currentInvocation: InvocationLike | undefined = runCtx.ambient.dynSite as InvocationLike | undefined,
   argProvenance?: readonly ReadonlySet<number>[],
   resolvedValue?: unknown,
-  resolver?: Resolver,
+  resolver?: { readonly env: unknown },
   closureCall: ClosureCallWindow | undefined = runCtx.ambient.closureCall,
   exceptionHandlers: readonly unknown[] | undefined = runCtx.ambient.exceptionHandlers,
   branchSignal?: () => AbortSignal,
@@ -216,7 +210,7 @@ export function testCallCtx(overrides?: {
   runCtx?: RunContext;
   currentInvocation?: InvocationLike;
   argProvenance?: readonly ReadonlySet<number>[];
-  resolver?: Resolver;
+  resolver?: { readonly env: unknown };
 }): CallCtx {
   return makeCallCtx(
     overrides?.runCtx ?? CONSTANT_CTX,

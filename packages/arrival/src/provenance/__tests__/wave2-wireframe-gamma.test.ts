@@ -4,7 +4,7 @@ import { AExact } from "../../values/primitives/AExact.js";
 import { nil } from "../../values/primitives/ANil.js";
 import { APair } from "../../values/primitives/APair.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { gensym } from "../../values/values-repr.js";
+import { hidden_prop } from "../../values/values-repr.js";
 import { hermeticApply } from "../gamma.js";
 import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import type { Classifier } from "../lineage.js";
@@ -446,8 +446,10 @@ describe("Wave 2.2 Group 9 — free-vars.ts & quasiquote cdr parity", () => {
     );
     expect([...freeVars(dag)]).toContain("x");
 
+    const hygLetSym = new ASymbol(Symbol("#:let"));
+    hidden_prop(hygLetSym, "__literal__", "let");
     const hygLet = new APair(
-      gensym("let"),
+      hygLetSym,
       new APair(
         new APair(new APair(new ASymbol("z"), new APair(new AExact(1), nil)), nil),
         new APair(new ASymbol("z"), nil),

@@ -11,7 +11,6 @@ import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { nil } from "../../values/primitives/ANil.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { Macro } from "../../eval/Macro.js";
-import type { Syntax } from "../../eval/Syntax.js";
 import type { SchemeValue } from "../../values/types.js";
 import type { EvalSchemeInto, SchemeEnv } from "../scheme-env.js";
 import type { PreludeBindTarget } from "../kernel.js";
@@ -127,7 +126,7 @@ function synthesizeDefine(name: string, body: SchemeValue): SchemeValue {
   return new APair(new ASymbol("define"), new APair(nameSym, new APair(body, nil)));
 }
 
-function stampSyntaxContract(target: Macro | Syntax, def: DefineSyntaxSymbolDef): void {
+function stampSyntaxContract(target: Macro, def: DefineSyntaxSymbolDef): void {
   if ("contract" in target) return;
   Object.defineProperty(target, "contract", {
     value: def,

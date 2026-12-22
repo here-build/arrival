@@ -176,19 +176,6 @@ export abstract class ArrivalError extends Error {
   }
 }
 
-// RAW HOST-runtime error — V8/engine throw from a native impl that skipped its contract.
-// Message is the only discriminant (engine-authored phrases; arrival never writes them).
-// Host bug is an INTERNAL defect — keeps scheme stack. Matching is conservative.
-const HOST_RUNTIME_BUG_RE =
-  /Cannot read propert|reading '|can't access property|undefined is not an object|null is not an object|is not a function|is not iterable|is not a constructor|Spread syntax requires|Maximum call stack|is not defined/;
-// Returns boolean, not `e is Error` — a predicate would make else-branch `never`.
-export function isHostRuntimeBug(e: unknown): boolean {
-  return (
-    (e instanceof TypeError || e instanceof RangeError || e instanceof ReferenceError) &&
-    HOST_RUNTIME_BUG_RE.test(e.message)
-  );
-}
-
 /** Render a thrown error into a display-ready message for a host's run-error surface. A
  *  non-empty `schemeStack` contributes form-by-form frames (`toString()` — form +
  *  file:line + procedure); a `requireChain` (annotated by `@here.build/arrival-modules`
@@ -454,7 +441,7 @@ export class ForeignProxyFreezeError extends Error {
 export class R7RSError extends Error {
   /** Interop boundary: covered by the `instanceof R7RSError` arm in
    *  interop-access.ts's `isInteropBoundary` (see the note on Unterminated above) —
-   *  R7RSReadError/R7RSFileError inherit the boundary through it too. */
+   *  R7RSReadError inherits the boundary through it too. */
 
   readonly irritants: unknown[];
   readonly name: string = "R7RSError";
@@ -476,10 +463,6 @@ export class R7RSError extends Error {
 
 export class R7RSReadError extends R7RSError {
   readonly name = "R7RSReadError";
-}
-
-export class R7RSFileError extends R7RSError {
-  readonly name = "R7RSFileError";
 }
 
 // -------------------------------------------------------------------------
@@ -1010,25 +993,6 @@ export class LetrecUnassignedError extends ArrivalError {
   }
 }
 
-/** A resolved binding is a structural non-value the evaluator cannot carry (a
- *  scope, or the internal-only RegExp face number-parsing/syntax-rules patterns
- *  use) — `eval/evaluator.ts#resolvedBindingOrThrow`. */
-export class ResolvedNonValueError extends ArrivalError {
-  public readonly name = "ResolvedNonValueError";
-  readonly "arrival/error-category": ErrorClass = "other";
-
-  constructor(
-    public readonly variable: string,
-    public readonly kind: "environment" | "regexp",
-  ) {
-    super(
-      kind === "environment"
-        ? `\`${variable}' is an environment — neither a value nor applicable`
-        : `\`${variable}' resolved to a regular expression — neither a value nor applicable`,
-    );
-  }
-}
-
 // -------------------------------------------------------------------------
 // :: SpecialFormShapeError — a special form's own shape guard failed.
 //
@@ -1211,27 +1175,6 @@ export class SymbolKeyMismatchError extends ArrivalError {
   }
 }
 
-/** A seam expected a concrete `AmbientRuntime` (or an `assembleAmbient()`
- *  product) and got a hand-rolled/structural stand-in instead — `eval/
- *  generator-exec.ts` (`exec`/`execExpr`/the prelude evalScheme),
- *  `eval/exec-phases.ts` (`ambientBase`), `common/capability.ts` (a pack's
- *  `apply`). Every one of these messages decomposes as `${site}: ${detail}` —
- *  kept as free text (not further split into facts) because the four sites'
- *  phrasing genuinely differs in shape, not just in filled-in values. */
-export class AmbientShapeError extends ArrivalError {
-  public readonly name = "AmbientShapeError";
-  readonly "arrival/error-category": ErrorClass = "other";
-
-  constructor(
-    /** The call site's own name (`"exec"`, `"execExpr"`, `"prelude evalScheme"`,
-     *  `capability "${name}"`, …). */
-    public readonly site: string,
-    public readonly detail: string,
-  ) {
-    super(`${site}: ${detail}`);
-  }
-}
-
 // -------------------------------------------------------------------------
 // :: Provenance/wire doors — joins ReplayScopeError/WireLocalityError family
 // (those colocated with their mechanism; this one lives in the shared home).
@@ -1343,78 +1286,6 @@ export class TaglessProtocolError extends ArrivalError {
 }
 
 // -------------------------------------------------------------------------
-// :: TypeTagError — `define/overridable`'s s/* type-tag validation door.
-//
-// Two distinct failures under one class (they share the same authoring context —
-// the binding's declared type — but neither is the other's fact variant of a THIRD
-// thing): a type tag `lowerTag` cannot turn into a real validator at all
-// ("unrecognized-tag"), or a value (an override or the in-form default) failing
-// its own declared type at `overridable/resolve` ("value-mismatch"). `env/overridable/overridable.ts`.
-// -------------------------------------------------------------------------
-export class TypeTagError extends ArrivalError {
-  public readonly name = "TypeTagError";
-  readonly "arrival/error-category": ErrorClass = "other";
-
-  constructor(
-    /** The `define/overridable` binding name — routing/telemetry key. */
-    public readonly bindingName: string,
-    public readonly kind: "unrecognized-tag" | "value-mismatch",
-    /** unrecognized-tag: `JSON.stringify(jsTag)` + the lowering failure reason, already joined.
-     *  value-mismatch: `describeTag(jsTag)` — what the declared type expects. */
-    public readonly expectedOrReason: string,
-    /** value-mismatch only: `describeValue(raw)` — what actually arrived. */
-    public readonly got?: string,
-    /** value-mismatch only: which source supplied the value. */
-    public readonly source?: "an environment override" | "the in-form default",
-  ) {
-    super(
-      kind === "unrecognized-tag"
-        ? `define/overridable ${bindingName}: unrecognized type tag ${expectedOrReason} — expected an s/* ` +
-            `expression: (s/string)/(s/number)/(s/integer)/(s/boolean), (s/enum value...), ` +
-            `(s/object (s/field ...)...) or (s/array tag) (see @here.build/arrival/capabilities/schema), optionally ` +
-            `wrapped in (s/optional ...)`
-        : `define/overridable ${bindingName}: expected ${expectedOrReason}, got ${got} (from ${source}) — ` +
-            `${
-              source === "an environment override"
-                ? "the environment that supplied this value should validate at its own boundary too"
-                : "a default must satisfy its own declared type — that's the plain-define-plus-validation floor"
-            }`,
-    );
-  }
-}
-
-// -------------------------------------------------------------------------
-// :: CarrierMismatchError — `append`'s non-last-operand door (R7RS §6.4).
-//
-// A non-last operand must be a proper list (append walks its car-spine to splice
-// each element) — a vector/string/bytevector/other carrier there can't silently
-// contribute "nothing" or become the whole result. Names the carrier and, when one
-// exists, the sibling verb that actually concatenates it (`env/r7rs/lists.ts`).
-// -------------------------------------------------------------------------
-export class CarrierMismatchError extends ArrivalError {
-  public readonly name = "CarrierMismatchError";
-  readonly "arrival/error-category": ErrorClass = "other";
-
-  constructor(
-    /** The spine-walking verb that refused (currently always "append"). */
-    public readonly verb: string,
-    /** The operand's own scheme-visible type name (`type(item)`). */
-    public readonly carrier: string,
-    /** The sibling verb that concatenates this carrier, when one exists
-     *  ("vector-append"/"string-append"/"bytevector-append"). */
-    public readonly alternative?: string,
-  ) {
-    super(
-      alternative
-        ? `${verb}: every argument but the last must be a proper list, got a ${carrier} — use ` +
-            `\`${alternative}\` to concatenate ${carrier}s`
-        : `${verb}: every argument but the last must be a proper list, got a ${carrier} — ${verb} only ` +
-            `splices list spines, not this carrier`,
-    );
-  }
-}
-
-// -------------------------------------------------------------------------
 // :: OFFENDING_VALUE — symbol-keyed metadata on a collection-type-error: the
 // value a collection op refused. SYMBOL-KEYED metadata rides the error OBJECT;
 // `error.message` is NEVER touched. Consumers read ONLY through offendingValueOf
@@ -1447,48 +1318,6 @@ export function offendingValueOf(error: unknown): unknown | undefined {
     node = (node as { cause?: unknown }).cause;
   }
   return undefined;
-}
-
-/**
- * Control-flow signal raised by R7RS `guard` when one of its clauses matches.
- * Unwinds through nested trampolines and inner `try/catch` without entering
- * `try`'s `catch` handler, running `finally` blocks cleanly along the way.
- */
-export class GuardEscapeSignal extends Error {
-  readonly token: symbol;
-  readonly value: SchemeValue;
-
-  constructor(token: symbol, value: SchemeValue) {
-    super("guard escape");
-    this.name = "GuardEscapeSignal";
-    this.token = token;
-    this.value = value;
-    delete (this as { stack?: unknown }).stack;
-  }
-}
-
-/** Containment faults, host-runtime faults, and active guard escapes must skip
- *  user `try/catch` handlers (`finally` still runs). */
-export function isUncatchable(error: Error, signal: AbortSignal | undefined): boolean {
-  if (error instanceof GuardEscapeSignal) return true;
-  for (
-    let e: unknown = error, depth = 0;
-    e instanceof Error && depth < 4;
-    e = (e as { cause?: unknown }).cause, depth++
-  ) {
-    if (
-      e instanceof BudgetExceededError ||
-      e instanceof TraceBudgetError ||
-      e instanceof ReplayDivergenceError ||
-      isHostRuntimeBug(e)
-    ) {
-      return true;
-    }
-    // Only THIS call's signal makes an abort uncatchable: a host-raised AbortError from an
-    // unrelated controller is an ordinary, catchable failure.
-    if (signal?.aborted && (e === signal.reason || e.name === "AbortError")) return true;
-  }
-  return false;
 }
 
 // KwargsRejectionError lives in common/kwargs-rejection.ts (mechanism-local).
@@ -1547,17 +1376,6 @@ export class ReplayDivergenceError extends ArrivalError {
     this.expectedArgsHash = opts.expectedArgsHash;
     this.actualArgsHash = opts.actualArgsHash;
     this.expectedOp = opts.expectedOp;
-  }
-}
-
-/** Raised when capturing or restoring a cross-isolate `SessionScope` snapshot fails. */
-export class SnapshotError extends Error {
-  constructor(
-    readonly bindingPath: string,
-    readonly detail: string,
-  ) {
-    super(`session-snapshot (${bindingPath}): ${detail}`);
-    this.name = "SnapshotError";
   }
 }
 

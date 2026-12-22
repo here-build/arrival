@@ -9,7 +9,6 @@ import {
   ResolvingAmbient,
 } from "../env/AmbientRuntime.js";
 import { LexicalScope, type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
-import type { Resolver } from "../eval/Resolver.js";
 
 describe("privileged bind face", () => {
   test("AmbientRuntime.bind is not public", () => {
@@ -24,7 +23,6 @@ describe("privileged bind face", () => {
 
   test("LexicalScopeWithInternals.env.bind is callable", () => {
     expectTypeOf<LexicalScopeWithInternals["env"]["bind"]>().toBeFunction();
-    expectTypeOf<LexicalScopeWithInternals<Resolver>["env"]["bind"]>().toBeFunction();
   });
 
   test("EnvWithInternals.bind is callable", () => {

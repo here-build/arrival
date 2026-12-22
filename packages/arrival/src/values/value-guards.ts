@@ -1,9 +1,7 @@
 // Leaf value-kernel predicates.
 //
 // Depend ONLY on the value kernel (Pair, Nil, native scalar wrappers) — never on
-// AmbientRuntime / Macro / Syntax. Carved out of guards.ts so Pair.ts can import
-// without dragging the evaluator world into the value kernel. Import leaf predicates
-// from here, not via guards.ts.
+// AmbientRuntime / Macro. Import leaf predicates directly from here.
 //
 // The residual Pair ↔ value-guards 2-cycle is intentional and harmless: both live
 // inside the values package; ESM resolves it because instanceof is call-time only.
@@ -14,7 +12,6 @@ import { ARosettaProcedure } from "./primitives/ARosettaProcedure.js";
 import { tf } from "./tagless-final.js";
 // Type-only — erases at compile; no value→eval runtime edge.
 import type { Macro } from "../eval/Macro.js";
-import type { Syntax } from "../eval/Syntax.js";
 
 
 /**
@@ -27,13 +24,13 @@ export function is_false(o: unknown): o is false | null | ABool {
 }
 
 /**
- * Macro/Syntax detection without an import edge into the evaluator. Macro and
- * Syntax each carry `readonly ["arrival/is-macro"] = true` (declared on
- * AValue for the protocol's typing home; none of the three extends AValue). Duck test,
- * not `instanceof`: a forged object would pass — acceptable for the shadow-cone skip
- * (false positive only records a form as macro-headed; never a soundness break).
+ * Macro detection without an import edge into the evaluator. Macro carries
+ * `readonly ["arrival/is-macro"] = true` (declared on AValue for the protocol's
+ * typing home). Duck test, not `instanceof`: a forged object would pass —
+ * acceptable for the shadow-cone skip (false positive only records a form as
+ * macro-headed; never a soundness break).
  */
-export function is_macro_value(o: unknown): o is Macro | Syntax {
+export function is_macro_value(o: unknown): o is Macro {
   if (o === null || (typeof o !== "object" && typeof o !== "function")) return false;
   return (o as { ["arrival/is-macro"]?: unknown })["arrival/is-macro"] === true;
 }
@@ -43,7 +40,7 @@ export function is_function(o: unknown): o is Function {
   return typeof o === "function";
 }
 
-/** Thenable test stays in the value kernel; eval/guards only re-exports. */
+/** Thenable test stays in the value kernel. */
 export function is_promise(o: unknown): o is Promise<unknown> {
   if (o instanceof Promise) {
     return true;

@@ -14,8 +14,8 @@
 //     `define-macro` heads falling out of the modeled walk must never report unbound on
 //     a pure program.
 //   • RESOLVER-SYNTH family — `c[ad]+r` names are synthesized structurally by the
-//     Resolver ABOVE the chain (eval/Resolver.ts cxrUnfold), absent from every
-//     enumerable vocabulary by construction; recognized by the same regex.
+//     engine above the chain, absent from every enumerable vocabulary by
+//     construction; recognized by the same regex.
 //   • `hasImpureResolver` is always `false` here: the sealed chain is unconditionally
 //     the flat-map form (no resolver-interleaving representation). The field stays on
 //     `ProgramVocabulary` for the diagnostic-severity contract
@@ -26,7 +26,6 @@ import type { CompiledResolutionChain } from "../eval/CompiledResolutionChain.js
 import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { Macro } from "../eval/Macro.js";
-import { Syntax } from "../eval/Syntax.js";
 import { is_macro_value } from "../values/value-guards.js";
 import { KEYWORD_SYNTAX_BASELINE } from "../common/symbols/define-bake.js";
 import type { DoorSymbolDef } from "../common/symbols/_bake.js";
@@ -53,14 +52,13 @@ export interface ProgramVocabulary {
   readonly degraded: readonly DegradedCapability[];
 }
 
-/** The Resolver's structural cxr synth family (eval/Resolver.ts CXR_RE — the same
- *  kernel-structural fact, re-stated per the local-copy convention). */
+/** The structural cxr synth family (kernel-structural fact, local-copy convention). */
 const CXR_RE = /^c[ad]+r$/;
 
 function classifyBoundValue(value: unknown): VocabularyEntry {
   if (value instanceof DoorProcedure) return { kind: "door", door: value.door };
   if (value instanceof AKernelKeyword) return { kind: "keyword" };
-  if (value instanceof Macro || value instanceof Syntax) {
+  if (value instanceof Macro) {
     return { kind: "macro", macroAttribute: value.macroAttribute ?? "opaque" };
   }
   // Brand-recognized macro shapes without declared attribute channel — safe under-report.

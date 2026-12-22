@@ -6,7 +6,6 @@
 import type { SourceLocation } from "./errors.js";
 import type { Invocation } from "./eval/dynamic-call-site.js";
 import type { ClosureCallWindow } from "./eval/provenance-hooks.js";
-import type { Resolver } from "./eval/Resolver.js";
 import type { RunContext } from "./run/RunContext.js";
 import type { ASymbol } from "./values/primitives/ASymbol.js";
 import type { AListAlike, SchemeValue } from "./values/types.js";
@@ -54,12 +53,12 @@ export interface EvalTap {
 export interface TurnDefineTracker {
   readonly defined: Set<string | symbol>;
   hasPriorForm: boolean;
-  currentResolver: Resolver;
+  currentResolver: unknown;
   didBind: boolean;
 }
 
 export interface EvalContext {
-  resolver?: Resolver;
+  resolver?: unknown;
   tap?: EvalTap;
   nodeFilter?: (node: AListAlike) => boolean;
   currentInvocation?: Invocation;

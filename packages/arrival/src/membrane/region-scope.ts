@@ -58,7 +58,6 @@ import {
 } from "../provenance/store/ids.js";
 import type { ProvenanceStore } from "../provenance/store/interfaces.js";
 import type { HostScheduleTriple } from "../provenance/store/records.js";
-import { foldRegionStream, nextTrackOrdinal } from "../provenance/store/fold.js";
 
 /** Designated-node coordinate for track-open/close/host-schedule emission — same
  *  three-field address shape as eval/provenance-hooks RecordCoordinate; independent
@@ -198,52 +197,6 @@ export function openRegionScope(opts: { runCtx: RunContext; dynSite: unknown; ou
     trackCoordinate: opts.runCtx.emission?.coordinate,
     trackSink: opts.runCtx.emission,
     trackOrdinal: 0,
-    hostSchedule: [],
-  };
-}
-
-/**
- * Recovery half of openRegionScope: mint a scope for a track coordinate that ALREADY
- * has durable history (DO wake after eviction/hibernation). openRegionScope always
- * starts pending:0, trackOrdinal:0; a RESUMED scope must not:
- *   (a) report pending:0 when the durable stream shows track-open with no matching
- *       track-close (crash — in-flight promise gone with the heap; incomplete door is
- *       the honest answer), or
- *   (b) re-mint track ids from ordinal 0, COLLIDING with durable ones (id-only upsert).
- *
- * Both numbers from ONE fold over ONE readStream — foldRegionStream for pending,
- * nextTrackOrdinal for trackOrdinal. Everything else fresh (WeakMap of closures and
- * in-flight comparator triples are not stream-derivable — fold.ts).
- *
- * coordinate/sink are explicit parameters, not read off `runCtx.emission` — recovery is a
- * DO wake path that names the durable coordinate it is resuming.
- */
-export async function reconstructRegionScope(opts: {
-  runCtx: RunContext;
-  dynSite: unknown;
-  coordinate: TrackCoordinate;
-  sink: TrackEmissionSink;
-  outOfTime?: boolean;
-}): Promise<RegionScope> {
-  const { runCtx, dynSite, coordinate, sink } = opts;
-  const records = await sink.store.readStream(sink.regionId);
-  const fold = foldRegionStream(records);
-  const parentSignal = runCtx.signal;
-  return {
-    open: true,
-    // Crash that left track-open without track-close → pending > 0; close throws incomplete.
-    pending: fold.pending,
-    scopedPending: opts.outOfTime === true ? 0 : fold.pending,
-    ...(opts.outOfTime === true ? { outOfTime: true as const } : {}),
-    signal: parentSignal === undefined ? neverAborts() : AbortSignal.any([parentSignal]),
-    runCtx,
-    dynSite,
-    cache: new WeakMap(),
-    egressProxies: new WeakMap(),
-    trackCoordinate: coordinate,
-    trackSink: sink,
-    // Seeded past every ordinal this coordinate already used.
-    trackOrdinal: nextTrackOrdinal(records, coordinate),
     hostSchedule: [],
   };
 }

@@ -7,7 +7,7 @@
  * without a cycle. Dependency: clusters → op-helpers → value-type classes.
  */
 
-import { CONSTANT_CTX, type RunContext } from "../run/RunContext.js";
+import { type RunContext } from "../run/RunContext.js";
 import { makeCallCtx } from "../run/CallCtx.js";
 import { ACallable, applyCallback } from "./primitives/ACallable.js";
 import {
@@ -27,7 +27,6 @@ import { fromJs } from "../membrane/boxing.js";
 import { AExact } from "./primitives/AExact.js";
 import { AInexact } from "./primitives/AInexact.js";
 import { is_false, is_promise } from "../values/value-guards.js";
-import { type ANumeric } from "./numbers.js";
 import { type SchemeValue } from "./types.js";
 import { ACharacter } from "./primitives/ACharacter.js";
 import { ANil } from "./primitives/ANil.js";
@@ -230,46 +229,6 @@ export function sortValues(
       }
     }
     throw error;
-  }
-}
-
-// Numeric coercion into AExact/AInexact tower
-
-/**
- * Coerce to scheme numeric. Safe ints exact; non-safe + floats inexact.
- * Host bigint doors (NoLensError at membrane) — never mint an out-of-range exact.
- * `ctx` defaults to CONSTANT_CTX; live call sites may thread their own runCtx.
- * The default is safe: minting a numeric wrapper reads no run-varying state
- * (no env, no clock, no counters) — it is run-neutral, so CONSTANT_CTX and a
- * threaded live ctx are indistinguishable at this call.
- */
-export function coerceNumeric(value: unknown, _ctx: RunContext = CONSTANT_CTX): ANumeric {
-  switch (true) {
-    case value instanceof AExact:
-    case value instanceof AInexact:
-      return value;
-    case typeof value === "bigint":
-      throw new TypeError(
-        "host bigint is not a scheme number — convert with Number/bigintToNumber in the safe range before crossing",
-      );
-    case typeof value === "number":
-      return Number.isSafeInteger(value) ? new AExact(value) : new AInexact(value);
-    case value && typeof value === "object" && "valueOf" in value && typeof value.valueOf === "function": {
-      const val = value.valueOf();
-      switch (true) {
-        case typeof val === "bigint":
-          throw new TypeError(
-            "host bigint is not a scheme number — convert with Number/bigintToNumber in the safe range before crossing",
-          );
-        case typeof val === "number":
-          return Number.isSafeInteger(val) ? new AExact(val) : new AInexact(val);
-        default:
-          throw new TypeError(`Cannot convert to SchemeNumeric: ${val}`);
-      }
-      break;
-    }
-    default:
-      throw new TypeError(`Cannot convert to SchemeNumeric: ${value}`);
   }
 }
 

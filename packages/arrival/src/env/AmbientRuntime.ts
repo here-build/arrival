@@ -3,7 +3,6 @@ import { AString } from "../values/primitives/AString.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import type { Macro } from "../eval/Macro.js";
 import type { SchemeValue } from "../values/types.js";
-import type { Syntax } from "../eval/Syntax.js";
 import invariant from "tiny-invariant";
 import { isSchemeValue } from "../membrane/membrane.js";
 import { quote } from "../values/values-repr.js";
@@ -15,10 +14,10 @@ import { INTEROP_BOUNDARY } from "../well-known/symbols.js";
 
 export type BindingName = string | symbol | ASymbol | AString;
 
-/** Anything storable in an environment: SchemeValues plus runtime types (Macro, Syntax, etc).
+/** Anything storable in an environment: SchemeValues plus runtime types (Macro, etc).
  *  Bare host functions are NOT ambient — callables are ACallable AValues already inside
  *  SchemeValue. EOF is a reader-internal sentinel, not a binding. */
-export type AmbientValue = SchemeValue | Macro | Syntax | AmbientRuntime | RegExp;
+export type AmbientValue = SchemeValue | Macro | AmbientRuntime | RegExp;
 
 function ownProps(obj: object): (string | symbol)[] {
   return [...Object.keys(obj), ...Object.getOwnPropertySymbols(obj)];
@@ -60,12 +59,7 @@ let mintResolvingFrame!: (
 
 /**
  * Lexical FRAME STORAGE: `__name__` / `__env__` / `__parent__`. One parent-linked chain
- * is a scope. Storage the evaluator's resolution model wraps — NOT the model itself:
- *
- *   - {@link LexicalScope} — let/lambda/letrec frames a program introduces
- *   - {@link Capabilities} — assembled base (builtins / preludes / host resolvers)
- *   - {@link Resolver} — `scope.lookup ?? capabilities.lookup`; the evaluator threads
- *     `EvalContext.resolver`; `resolver.env` is the underlying lexical frame
+ * is a scope. Storage the resolution model wraps — NOT the model itself (e.g. {@link LexicalScope}).
  *
  * Fallback resolvers live ONLY on {@link ResolvingAmbient}. A plain frame is
  * own-bindings → parent. Production resolvers sit on baked capability roots, so
@@ -87,7 +81,7 @@ let mintResolvingFrame!: (
  */
 
 /**
- * Privileged write face of a handle that has `.env` (`LexicalScope`, `Resolver`).
+ * Privileged write face of a handle that has `.env` (e.g. `LexicalScope`).
  * Extends that handle with {@link EnvWithInternals} on `.env`. Fuse at the
  * definition that intends to write — see {@link LexicalScopeWithInternals}.
  */

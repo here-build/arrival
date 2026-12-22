@@ -9,12 +9,13 @@
 // Per `.claude/rules/tests.md` this is a `__tests__/` verdict (boolean pass/fail).
 //
 // `onmessage` assignment is the LsPort contract (it auto-starts MessagePorts —
-// addEventListener would need port.start(); see ls-protocol.ts).
+// addEventListener would need port.start()).
 /* eslint-disable unicorn/prefer-add-event-listener */
 
 import { describe, expect, it } from "vitest";
 
-import { connectSchemeLs, peekSharedService, serveSchemeLs, type LsPort } from "../ls-protocol.js";
+import { connectSchemeLs, type LsPort } from "../ls-client.js";
+import { peekSharedService, serveSchemeLs } from "../ls-server.js";
 
 function pair(): { server: LsPort; client: LsPort } {
   const ch = new MessageChannel();

@@ -7,11 +7,11 @@
 //
 // AExact.ts's own arithmetic methods (add/sub/mul/div) are the one place that must go
 // FURTHER than the final mint: they pre-check every cross-multiplied INTERMEDIATE
-// (`a*d`, `b*c`, `ad+bc`, `b*d`) via `checkedMul`/`checkedAdd`/`checkedSub` before the
+// (`a*d`, `b*c`, `ad+bc`, `b*d`) via `checkedMul`/`checkedAdd` before the
 // gcd-normalizing constructor ever runs, because a silently-overflowed float product can
 // round to a value that LOOKS like a safe integer after the fact — the invariant (§0.2)
 // is sound only when EVERY operand feeding an intermediate was itself checked. Those
-// three helpers live here so any op file shares one overflow law instead of
+// two helpers live here so any op file shares one overflow law instead of
 // reinventing it per cluster.
 //
 // Benign runtime cycle with AExact.ts (same shape as the AExact↔AInexact/numbers.ts
@@ -75,11 +75,6 @@ export function checkedMul(a: number, b: number, op?: string): number {
 /** `a+b`, safe-int-checked (the `ad+bc` numerator sum of rational add). */
 export function checkedAdd(a: number, b: number, op?: string): number {
   return checked(a + b, op);
-}
-
-/** `a-b`, safe-int-checked (the `ad-bc` numerator difference of rational sub). */
-export function checkedSub(a: number, b: number, op?: string): number {
-  return checked(a - b, op);
 }
 
 // ============================================================================
@@ -173,7 +168,7 @@ export function debugCrossCheckRational(
 /**
  * The ONE mint choke-point for a checked exact rational (§2.1). `num`/`denom` should
  * already be individually safe-int (callers producing them via arithmetic pre-check
- * cross-multiplied intermediates with `checkedMul`/`checkedAdd`/`checkedSub` above) —
+ * cross-multiplied intermediates with `checkedMul`/`checkedAdd` above) —
  * this is the FINAL gate, re-verified here too since a caller may reach this directly
  * from an already-safe value (a literal, a parsed token) that never went through the
  * checked helpers. Throws {@link ExactOverflowError} — crash-on-overflow, never a

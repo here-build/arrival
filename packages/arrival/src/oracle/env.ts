@@ -7,14 +7,13 @@
 // an env-bound name is exactly a name production code can call.
 //
 // `isCallable(id)` decides operator-position filtering: a bound value is applicable iff it is
-// a JS function (every arrival primitive + lambda is) or a Macro/Syntax (a special-form head).
+// a JS function (every arrival primitive + lambda is) or a Macro (a special-form head).
 // Detected structurally (typeof + constructor-name walk) rather than importing the Macro class,
 // keeping the oracle free of a runtime dependency on the evaluator.
 //
 // `signatureOf` is T — not modelled here; returns null (graceful per the contract).
 import type { AmbientRuntime } from "../env/AmbientRuntime.js";
 import type { Macro } from "../eval/Macro.js";
-import type { Syntax } from "../eval/Syntax.js";
 import { is_applyable } from "../values/value-guards.js";
 import type { OracleEnv } from "./contract.js";
 import type { OracleEnvΣ } from "./sigma.js";
@@ -27,21 +26,21 @@ import type { OracleEnvΣ } from "./sigma.js";
  *       Grant envs are never executed; they only answer Σ's "is this name an admissible
  *       operator?" bit. Production AmbientRuntime frames do not host bare fns (the membrane
  *       only admits is_applyable), so this arm is grant-only.
- *    3. a Macro / Syntax special-form head (`if`, `let`, `quote`, syntax-rules macros),
+ *    3. a Macro special-form head (`if`, `let`, `quote`, syntax-rules macros),
  *       matched by walking the prototype chain's constructor NAMES (not by importing the
- *       class — a Syntax-extends-Macro subclass is caught too).
- *  Macro/Syntax imports are `import type`, erased at compile; `is_applyable` is a value-kernel
+ *       class).
+ *  Macro import is `import type`, erased at compile; `is_applyable` is a value-kernel
  *  leaf — zero runtime edge into the evaluator. */
-function isCallableValue(value: unknown): value is Function | Macro | Syntax {
+function isCallableValue(value: unknown): value is Function | Macro {
   if (value === undefined || value === null) return false;
   if (is_applyable(value)) return true;
   // Flat-grant callability bit — see arm (2) above. Must precede the proto walk: a bare fn's
-  // prototype is `Function.prototype`, whose constructor name is "Function", not Macro/Syntax.
+  // prototype is `Function.prototype`, whose constructor name is "Function", not Macro.
   if (typeof value === "function") return true;
   let proto: object | null = Object.getPrototypeOf(value as object);
   while (proto) {
     const name = (proto.constructor as { name?: string } | undefined)?.name;
-    if (name === "Macro" || name === "Syntax") return true;
+    if (name === "Macro") return true;
     proto = Object.getPrototypeOf(proto);
   }
   return false;

@@ -11,12 +11,19 @@ import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { structuralEqual } from "../../values/structural-equal.js";
 import type { SchemeValue } from "../../values/types.js";
-import { gensym } from "../../values/values-repr.js";
+import { hidden_prop } from "../../values/values-repr.js";
 import { headOf } from "../scope-id.js";
 import { referencedSymbols, writeForm } from "../slice.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../store/fakes.js";
 import { walkQuasi } from "../surface.js";
 import { EvalTrace } from "../trace.js";
+
+let gensymCount = 0;
+function makeGensym(name?: string): ASymbol {
+  const sym = new ASymbol(Symbol(name !== undefined ? `#:${name}` : `#:g${++gensymCount}`));
+  hidden_prop(sym, "__literal__", name ?? gensymCount);
+  return sym;
+}
 
 describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", () => {
   beforeAll(async () => {});
@@ -63,8 +70,8 @@ describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", 
   });
 
   it("serializes gensyms as bar-quoted symbols so parse yields plain ASymbol (not AKeywordSymbol)", async () => {
-    const g1 = gensym("tmp");
-    const g2 = gensym();
+    const g1 = makeGensym("tmp");
+    const g2 = makeGensym();
     for (const g of [g1, g2]) {
       const serialized = writeForm(g);
       expect(serialized).toMatch(/^\|#:.*\|$/);
@@ -106,7 +113,7 @@ describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", 
 describe("Wave 1 — surface.ts & scope-id.ts", () => {
   it("headOf excludes ACharacter.__name__ and reads hygiene gensym literal names", () => {
     expect(headOf(new APair(new ACharacter(" "), nil))).toBe("?");
-    expect(headOf(new APair(gensym("cond"), nil))).toBe("cond");
+    expect(headOf(new APair(makeGensym("cond"), nil))).toBe("cond");
   });
 
   it("walkQuasi handles unquote/quasiquote in non-dotted cdr, dotted unquote, and cdr cycles", async () => {

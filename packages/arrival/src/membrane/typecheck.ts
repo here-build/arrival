@@ -1,4 +1,3 @@
-import { is_function } from "../values/value-guards.js";
 import { AJSArray } from "./AJSArray.js";
 import { AJSObject } from "./AJSObject.js";
 
@@ -76,26 +75,4 @@ export function type(obj: unknown): string {
   const name = ctor?.name;
   if (!name || name === "Object") return "object";
   return `foreign:${name}`;
-}
-
-export function typeErrorMessage(fn: unknown, got: string, expected: unknown, position: number | null = null) {
-  let postfix = fn ? ` in expression \`${fn}\`` : "";
-  if (position !== null) {
-    postfix += ` (argument ${position})`;
-  }
-  if (is_function(expected)) {
-    return `Invalid type: got ${got}${postfix}`;
-  }
-  if (Array.isArray(expected)) {
-    if (expected.length === 1) {
-      const first = expected[0]?.charAt(0).toLowerCase() ?? "";
-      expected = `a${first !== "" && "aeiou".includes(first) ? "n " : " "}${expected[0]}`;
-    } else {
-      expected = new Intl.ListFormat("en", {
-        style: "long",
-        type: "disjunction",
-      }).format(expected);
-    }
-  }
-  return `Expecting ${expected} got ${got}${postfix}`;
 }

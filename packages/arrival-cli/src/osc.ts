@@ -50,7 +50,6 @@ export function fileUrl(absPath: string, line?: number): string {
 // turn a foldable / navigable / re-runnable BLOCK. A=prompt start, B=prompt end (command
 // input start), C=command executed (output start), D[;exit]=command finished.
 export const PROMPT_START = `${OSC}133;A${ST}`;
-export const PROMPT_END = `${OSC}133;B${ST}`;
 export const COMMAND_START = `${OSC}133;C${ST}`;
 export function commandDone(exitCode = 0): string {
   return `${OSC}133;D;${exitCode}${ST}`;

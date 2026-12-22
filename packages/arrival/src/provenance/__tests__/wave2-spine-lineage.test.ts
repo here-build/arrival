@@ -15,8 +15,9 @@ import { ResourcePathShapeError } from "../../run/resource-paths.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { APair } from "../../values/primitives/APair.js";
 import { AString } from "../../values/primitives/AString.js";
+import { ASymbol } from "../../values/primitives/ASymbol.js";
 import type { SchemeValue } from "../../values/types.js";
-import { gensym } from "../../values/values-repr.js";
+import { hidden_prop } from "../../values/values-repr.js";
 import { CLASSIFIED_SPECIAL_FORMS, classify, fullCone, type Classifier, type LineageNode } from "../lineage.js";
 import { slotsOf } from "../lineage-auto-bindings.js";
 import { EvalTrace } from "../trace.js";
@@ -42,7 +43,8 @@ describe("Wave 2.1 — trace.ts spine, field isolation, R2 length, HOFs, straggl
     expect(() => trace.clear()).not.toThrow();
 
     const trace2 = new EvalTrace();
-    const gHead = gensym("src-a");
+    const gHead = new ASymbol(Symbol("#:src-a"));
+    hidden_prop(gHead, "__literal__", "src-a");
     const invG = trace2.enter(new APair(gHead, new APair(new AString("x"), undefined as never)), null);
     trace2.markProvenancePoint(invG);
     trace2.exit(invG, { value: new AString("ok") });

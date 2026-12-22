@@ -128,9 +128,6 @@ export function usesRequire(source: string): boolean {
   }
 }
 
-export const REQUIRE_SKIP_NOTE =
-  "note: static validation skipped — (require …) bindings are invisible to the pass; runtime doors remain the backstop.";
-
 /** Output budget: enough to see, never a flood (the serializer shrink-to-fit machinery). */
 const PRINT_OPTS = { maxItems: 64, maxStringChars: 1024, maxTotalChars: 16_384 };
 

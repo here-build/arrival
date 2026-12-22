@@ -9,20 +9,14 @@ import {
   getHygienePlaceholders,
   markHygienePlaceholders,
 } from "../env/AmbientRuntime.js";
-import type { LexicalScopeWithInternals } from "./LexicalScope.js";
-import type { Resolver } from "./Resolver.js";
-// Type-only: `Syntax` is a sibling transformer class; importing its type here
-// (it imports types from this file) does not create a runtime cycle.
-import type { Syntax } from "./Syntax.js";
+import type { LexicalScope, LexicalScopeWithInternals } from "./LexicalScope.js";
 import type { ExpandLexicalBinding } from "../eval-types.js";
 
 /**
  * Uniform result of the `TF_EXPAND` term — a transcribed FORM plus, for a
- * hygienic transformer, the scope it must evaluate in. `Syntax.expand` always
- * supplies `scope` (its MacroExpansion); a Macro fexpr never does (evaluates
- * in the use-site resolver). `expr` may be a promise at runtime — a
- * define-macro `__fn__` can be async — which the evaluator awaits before
- * evaluating (thin sync wrapper; trampoline owns the await).
+ * hygienic transformer, the scope it must evaluate in. A Macro fexpr never
+ * supplies `scope` (evaluates in the use-site scope). `expr` may be a promise
+ * at runtime — a define-macro `__fn__` can be async.
  */
 export interface Expansion {
   expr: SchemeValue | Promise<SchemeValue>;
@@ -30,19 +24,14 @@ export interface Expansion {
 }
 
 export interface MacroInvokeContext {
-  /** Use-site env (REQUIRED at invoke — both `Macro.invoke` and `Syntax.expand`
-   *  bind it as `this` on the transformer). NOT on the bag a transformer RECEIVES:
-   *  `MacroTransformer`'s ctx param is `Omit<MacroInvokeContext, "env">` so env
-   *  travels as `this`, never duplicated on the args object. */
+  /** Use-site env (REQUIRED at invoke — `Macro.invoke` binds it as `this` on
+   *  the transformer). NOT on the bag a transformer RECEIVES: `MacroTransformer`'s
+   *  ctx param is `TransformerArgs` so env travels as `this`, never duplicated. */
   env: unknown;
-  /** Per-run context, threaded to the macro engine's mint door
-   *  (eval/syntax-rules.ts) so expander-minted values charge the allocation
-   *  meter. REQUIRED: is_macro dispatch always holds a live EvalContext.runCtx;
-   *  optional would reopen a `?? CONSTANT_CTX` silent-unmeter fallback. */
+  /** Per-run context so expander-minted values charge the allocation meter. */
   runCtx: RunContext;
-  /** Use-site resolver (synced to `env`). The expander uses the def-time
-   *  Resolver a Syntax captures instead. Optional — define-macro fexprs ignore it. */
-  resolver?: Resolver;
+  /** Optional use-site scope wrapper (synced to `env`). */
+  resolver?: { readonly scope: LexicalScope };
   /** Optional collector for outer lexical bindings captured during pre-execution expansion. */
   capturedLexicals?: Set<ExpandLexicalBinding>;
   [key: string]: unknown;
@@ -55,7 +44,7 @@ export interface MacroInvokeContext {
  *  signature would otherwise widen every field to `unknown` under `Omit`. */
 export interface TransformerArgs {
   runCtx: RunContext;
-  resolver?: Resolver;
+  resolver?: { readonly scope: LexicalScope };
   capturedLexicals?: Set<ExpandLexicalBinding>;
   [key: string]: unknown;
 }
@@ -88,7 +77,7 @@ export type MacroTransformer = (
   code: SchemeValue,
   ctx: TransformerArgs,
   name: string | symbol,
-) => SchemeValue | Promise<SchemeValue> | MacroExpansion | Macro | Syntax;
+) => SchemeValue | Promise<SchemeValue> | MacroExpansion | Macro;
 
 /**
  * A define-macro fexpr: receives UNEVALUATED code and returns a replacement
