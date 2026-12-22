@@ -281,6 +281,7 @@ async function acquireRustSession(
     new RunContext({
       strict: options.strict ?? false,
       signal: options.signal,
+      ...(vocabulary !== undefined && vocabulary.degraded.length > 0 ? { degraded: vocabulary.degraded } : {}),
       ...(options.notes === undefined ? {} : { notes: options.notes }),
       ...(options.display === undefined ? {} : { display: options.display }),
       ...(options.cache === undefined ? {} : { cache: options.cache }),
@@ -293,7 +294,9 @@ async function acquireRustSession(
       ...(options.playback === undefined ? {} : { playback: options.playback }),
       ...(options.silent === undefined ? {} : { silent: options.silent }),
       ...(options.eagerStamps === undefined ? {} : { eagerStamps: options.eagerStamps }),
-      ...(vocabulary === undefined ? {} : { vocabulary: vocabulary.map }),
+      ...(vocabulary === undefined
+        ? {}
+        : { vocabulary: vocabulary.map, capabilityConfigurations: vocabulary.configsByCapability }),
     });
   const session = await RustExecSession.create({
     capabilities: options.capabilities,
@@ -313,7 +316,7 @@ async function acquireRustSession(
   return { session, baseScope, runCtx, runCtxOwned };
 }
 
-function datumToSchemeSource(value: unknown): string {
+export function datumToSchemeSource(value: unknown): string {
   if (value instanceof AString) return JSON.stringify(value.valueOf());
   if (value instanceof ACharacter) return value.toString();
   if (value instanceof ASymbol) return value.toString(true);

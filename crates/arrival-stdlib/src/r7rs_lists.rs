@@ -98,7 +98,15 @@ pub fn lists_capability() -> RustCapability {
         1,
         Some(1),
         SymbolContractManifest::pure_fn("car", true).with_ref_policy(RefPolicy::Eta),
-        Arc::new(|ctx, args| apply_cxr(ctx, args, &['a'], "car")),
+        Arc::new(|ctx, args| {
+            if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
+                ctx.arena.slot(args[0]).payload
+            {
+                let key = ctx.arena.intern_symbol("\0__car__");
+                return Ok(NativeOutcome::YieldReadField { handle, key });
+            }
+            apply_cxr(ctx, args, &['a'], "car")
+        }),
     );
 
     b = b.native(
@@ -106,7 +114,15 @@ pub fn lists_capability() -> RustCapability {
         1,
         Some(1),
         SymbolContractManifest::pure_fn("cdr", true).with_ref_policy(RefPolicy::Eta),
-        Arc::new(|ctx, args| apply_cxr(ctx, args, &['d'], "cdr")),
+        Arc::new(|ctx, args| {
+            if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
+                ctx.arena.slot(args[0]).payload
+            {
+                let key = ctx.arena.intern_symbol("\0__cdr__");
+                return Ok(NativeOutcome::YieldReadField { handle, key });
+            }
+            apply_cxr(ctx, args, &['d'], "cdr")
+        }),
     );
 
     for &(name, ops) in CXR_28 {
@@ -201,12 +217,14 @@ pub fn lists_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let slot = ctx.arena.slot(args[0]);
-            if let ValuePayload::HostArray(handle) = slot.payload {
+            if let ValuePayload::HostArray(handle) | ValuePayload::OpaqueHandle(handle) =
+                slot.payload
+            {
                 let key = ctx.arena.intern_symbol("\0__length__");
                 return Ok(NativeOutcome::YieldReadField { handle, key });
             }
             if let ValuePayload::Vector { len, .. } = slot.payload
-                && (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0
+                && (!ctx.strict || (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
             {
                 let res = ctx.alloc_exact_i64(require_len_i64(len as usize, "length")?)?;
                 return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));

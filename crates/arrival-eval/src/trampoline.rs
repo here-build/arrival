@@ -396,6 +396,12 @@ enum Frame {
         origin: OriginId,
         key: SymbolId,
     },
+    AwaitCollectionElements {
+        name: SymbolId,
+        args: Vec<ValueId>,
+        replace_idx: usize,
+        as_vector: bool,
+    },
     MapStep {
         proc: ValueId,
         inputs: Vec<ValueId>,
@@ -417,6 +423,7 @@ enum Frame {
         acc: Vec<ValueId>,
         current_item: ValueId,
         input_prov: ProvSetId,
+        as_vector: bool,
     },
     FoldStep {
         proc: ValueId,
@@ -1442,6 +1449,33 @@ impl Evaluator {
                 self.control = Control::Return(value);
                 Ok(())
             }
+            Frame::AwaitCollectionElements {
+                name,
+                mut args,
+                replace_idx,
+                as_vector,
+            } => {
+                let orig = args[replace_idx];
+                let converted = if as_vector {
+                    let (elems, _) = self.arena.split_list(value);
+                    self.arena.alloc_vector(&elems, ValueFlags::NONE)
+                } else {
+                    value
+                };
+                let next_val = if self.prov_armed {
+                    let orig_prov = self.arena.prov(orig);
+                    self.arena.merge_provenance(converted, orig_prov)
+                } else {
+                    converted
+                };
+                args[replace_idx] = next_val;
+                if let Some(ctrl) = self.try_dispatch_trampoline_builtin(name, &args, false) {
+                    self.control = ctrl;
+                } else {
+                    self.control = Control::Return(next_val);
+                }
+                Ok(())
+            }
             other => {
                 self.frames.push(other);
                 Err(ArrivalError::door_with_code(
@@ -1468,7 +1502,9 @@ impl Evaluator {
                 self.control = Control::Raise(RaisedValue::Host(err));
                 Ok(())
             }
-            Frame::AwaitReadField { .. } | Frame::AwaitParallelMap { .. } => {
+            Frame::AwaitReadField { .. }
+            | Frame::AwaitCollectionElements { .. }
+            | Frame::AwaitParallelMap { .. } => {
                 self.control = Control::Raise(RaisedValue::Host(err));
                 Ok(())
             }
@@ -3642,7 +3678,7 @@ impl Evaluator {
                 };
                 Control::Return(out)
             }
-            ValuePayload::HostObject(handle) => {
+            ValuePayload::HostObject(handle) | ValuePayload::OpaqueHandle(handle) => {
                 let origin = self.arena.origin(target);
                 if let Some(cached) = self.arena.get_cached_origin_field(origin, key_sym) {
                     return Control::Return(cached);
@@ -3874,6 +3910,18 @@ impl Evaluator {
                     })));
                 }
                 let (items, output_kind) = match self.arena.slot(args[1]).payload {
+                    ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) => {
+                        self.frames.push(Frame::AwaitCollectionElements {
+                            name,
+                            args: args.to_vec(),
+                            replace_idx: 1,
+                            as_vector: true,
+                        });
+                        return Some(Control::Idle(StepOutcome::YieldReadField {
+                            handle,
+                            key: "\0__elements__:map".to_owned(),
+                        }));
+                    }
                     ValuePayload::Vector { .. } => {
                         let elems = self.arena.as_vector(args[1]).unwrap_or(&[]).to_vec();
                         (elems, MapOutputKind::Vector)
@@ -3945,24 +3993,51 @@ impl Evaluator {
                 }
             }
             TrampolineBuiltin::Filter => {
-                let (items, t) = self.arena.split_list(args[1]);
-                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                        "proper list",
-                        self.arena.kind(t).as_str(),
-                        "filter: expected proper list",
-                    ))));
+                if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
+                    self.arena.slot(args[1]).payload
+                {
+                    self.frames.push(Frame::AwaitCollectionElements {
+                        name,
+                        args: args.to_vec(),
+                        replace_idx: 1,
+                        as_vector: true,
+                    });
+                    return Some(Control::Idle(StepOutcome::YieldReadField {
+                        handle,
+                        key: "\0__elements__:filter".to_owned(),
+                    }));
                 }
+                let (items, as_vector) = match self.arena.slot(args[1]).payload {
+                    ValuePayload::Vector { .. } if !self.strict => {
+                        (self.arena.as_vector(args[1]).unwrap_or(&[]).to_vec(), true)
+                    }
+                    _ => {
+                        let (items, t) = self.arena.split_list(args[1]);
+                        if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                            return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                                "proper list",
+                                self.arena.kind(t).as_str(),
+                                "filter: expected proper list",
+                            ))));
+                        }
+                        (items, false)
+                    }
+                };
                 let input_prov = if self.prov_armed {
                     self.arena.prov(args[1])
                 } else {
                     arrival_core::EMPTY_PROVENANCE
                 };
                 if items.is_empty() {
-                    let out = if self.prov_armed {
-                        self.arena.merge_provenance(ValueArena::NIL_ID, input_prov)
+                    let empty = if as_vector {
+                        self.arena.alloc_vector(&[], ValueFlags::NONE)
                     } else {
                         ValueArena::NIL_ID
+                    };
+                    let out = if self.prov_armed {
+                        self.arena.merge_provenance(empty, input_prov)
+                    } else {
+                        empty
                     };
                     return Some(Control::Return(out));
                 }
@@ -3976,6 +4051,7 @@ impl Evaluator {
                     acc: Vec::with_capacity(cap),
                     current_item: first,
                     input_prov,
+                    as_vector,
                 });
                 Control::Apply {
                     callee: proc,
@@ -3984,14 +4060,36 @@ impl Evaluator {
                 }
             }
             TrampolineBuiltin::Fold => {
-                let (items, t) = self.arena.split_list(args[2]);
-                if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                    return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                        "proper list",
-                        self.arena.kind(t).as_str(),
-                        "fold: expected proper list",
-                    ))));
+                if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
+                    self.arena.slot(args[2]).payload
+                {
+                    self.frames.push(Frame::AwaitCollectionElements {
+                        name,
+                        args: args.to_vec(),
+                        replace_idx: 2,
+                        as_vector: false,
+                    });
+                    return Some(Control::Idle(StepOutcome::YieldReadField {
+                        handle,
+                        key: "\0__elements__:fold".to_owned(),
+                    }));
                 }
+                let items = match self.arena.slot(args[2]).payload {
+                    ValuePayload::Vector { .. } if !self.strict => {
+                        self.arena.as_vector(args[2]).unwrap_or(&[]).to_vec()
+                    }
+                    _ => {
+                        let (items, t) = self.arena.split_list(args[2]);
+                        if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                            return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                                "proper list",
+                                self.arena.kind(t).as_str(),
+                                "fold: expected proper list",
+                            ))));
+                        }
+                        items
+                    }
+                };
                 let input_prov = if self.prov_armed {
                     self.arena.prov(args[2])
                 } else {
@@ -4021,17 +4119,41 @@ impl Evaluator {
                 }
             }
             TrampolineBuiltin::ForEach => {
+                for (i, &list_val) in args.iter().enumerate().skip(1) {
+                    if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
+                        self.arena.slot(list_val).payload
+                    {
+                        self.frames.push(Frame::AwaitCollectionElements {
+                            name,
+                            args: args.to_vec(),
+                            replace_idx: i,
+                            as_vector: false,
+                        });
+                        return Some(Control::Idle(StepOutcome::YieldReadField {
+                            handle,
+                            key: "\0__elements__:for-each".to_owned(),
+                        }));
+                    }
+                }
                 let mut lists = Vec::with_capacity(args.len() - 1);
                 let mut min_len = usize::MAX;
                 for &list_val in &args[1..] {
-                    let (items, t) = self.arena.split_list(list_val);
-                    if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
-                        return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
-                            "proper list",
-                            self.arena.kind(t).as_str(),
-                            "for-each: expected proper list",
-                        ))));
-                    }
+                    let items = match self.arena.slot(list_val).payload {
+                        ValuePayload::Vector { .. } if !self.strict => {
+                            self.arena.as_vector(list_val).unwrap_or(&[]).to_vec()
+                        }
+                        _ => {
+                            let (items, t) = self.arena.split_list(list_val);
+                            if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                                return Some(Control::Raise(RaisedValue::Host(ArrivalError::type_error(
+                                    "proper list",
+                                    self.arena.kind(t).as_str(),
+                                    "for-each: expected proper list",
+                                ))));
+                            }
+                            items
+                        }
+                    };
                     if items.len() < min_len {
                         min_len = items.len();
                     }
@@ -5053,6 +5175,7 @@ impl Evaluator {
             )),
             Frame::AwaitHostCall { .. }
             | Frame::AwaitReadField { .. }
+            | Frame::AwaitCollectionElements { .. }
             | Frame::AwaitParallelMap { .. } => {
                 Control::Raise(RaisedValue::Host(ArrivalError::door_with_code(
                     "E-INTERNAL-YIELD",
@@ -5095,6 +5218,7 @@ impl Evaluator {
                 mut acc,
                 current_item,
                 input_prov,
+                as_vector,
             } => {
                 if self.is_truthy(val) {
                     acc.push(current_item);
@@ -5108,6 +5232,7 @@ impl Evaluator {
                         acc,
                         current_item: next,
                         input_prov,
+                        as_vector,
                     });
                     return Control::Apply {
                         callee: proc,
@@ -5115,11 +5240,15 @@ impl Evaluator {
                         tail: false,
                     };
                 }
-                let list = self.arena.alloc_list(&acc);
-                let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
-                    self.arena.merge_provenance(list, input_prov)
+                let seq = if as_vector {
+                    self.arena.alloc_vector(&acc, ValueFlags::NONE)
                 } else {
-                    list
+                    self.arena.alloc_list(&acc)
+                };
+                let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
+                    self.arena.merge_provenance(seq, input_prov)
+                } else {
+                    seq
                 };
                 Control::Return(out)
             }

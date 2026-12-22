@@ -1038,8 +1038,16 @@ function boxWireValue(
       const items = value.map((el) => boxWireValue(runCtx, el, schema, seen, strictMembrane, slab) as SchemeValue);
       return APair.fromArray(runCtx, items, false);
     }
-    if (schemaName === "dynamic" && (!strictMembrane || (!Array.isArray(value) && !isPlainObject(value)))) {
-      return AOpaqueHandle.for(runCtx, value);
+    if (schemaName === "dynamic") {
+      if (!strictMembrane) {
+        return AOpaqueHandle.for(runCtx, value);
+      }
+      if (isPlainObject(value) && slab?.byRef.has(value)) {
+        return new AJSObject(value);
+      }
+      if (!Array.isArray(value) && !isPlainObject(value)) {
+        return AOpaqueHandle.for(runCtx, value);
+      }
     }
     if (schemaName === "error" && value instanceof Error) {
       return new R7RSError(value.message);
@@ -3551,9 +3559,7 @@ export class RustExecSession {
           fanCancelled = true;
           if (isCancelled?.()) return [];
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          if (errCode === "E-HOST-ERROR") {
-            lastHostError = { error, message };
-          }
+          lastHostError = { error, message };
           outcome = this.wasmSession.abortParallelMap(runId, branchRunIds, errCode, message) as StepOutcome;
         }
         continue;
@@ -3650,9 +3656,7 @@ export class RustExecSession {
             });
           }
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          if (errCode === "E-HOST-ERROR") {
-            lastHostError = { error, message };
-          }
+          lastHostError = { error, message };
           outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
           continue;
         }
@@ -3718,9 +3722,7 @@ export class RustExecSession {
             continue;
           }
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          if (errCode === "E-HOST-ERROR") {
-            lastHostError = { error, message };
-          }
+          lastHostError = { error, message };
           outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
         }
       } else {
@@ -3730,8 +3732,31 @@ export class RustExecSession {
           if (handle.realmId === this.slab.realmId) {
             const target = this.slab.resolve(handle.handleId);
             if (typeof target === "object" && target !== null && isMarkedInteropPrivate(target)) {
-              const label = target.constructor?.name ?? "opaque";
-              throw new TypeError(`:${key}: cannot access field on opaque handle #<${label}>`);
+              const targetRec = target as Record<PropertyKey, unknown>;
+              const hasLookup =
+                typeof targetRec[Symbol.for("arrival/opaque-lookup")] === "object" &&
+                targetRec[Symbol.for("arrival/opaque-lookup")] !== null;
+              const hasElements = typeof targetRec[Symbol.for("arrival/opaque-elements")] === "function";
+              const isElementKey =
+                key === "\0__length__" ||
+                key === "\0__car__" ||
+                key === "\0__cdr__" ||
+                key.startsWith("\0__elements__:") ||
+                key.startsWith("\0__elem__:") ||
+                key.startsWith("\0__vref__:");
+              const isLookupKey = key === "\0__keys__" || key.startsWith("\0__has__:") || !key.startsWith("\0__");
+              const allowedByProtocol =
+                (isElementKey && hasElements) ||
+                (key.startsWith("\0__has__:") && (hasLookup || hasElements)) ||
+                (isLookupKey && hasLookup);
+              if (!allowedByProtocol) {
+                const label = target.constructor?.name ?? "opaque";
+                if (key.startsWith("\0__elements__:")) {
+                  const op = key.slice("\0__elements__:".length);
+                  throw new TypeError(`${op}: cannot iterate over opaque handle #<${label}>`);
+                }
+                throw new TypeError(`:${key}: cannot access field on opaque handle #<${label}>`);
+              }
             }
             if (target instanceof Error && key === "stack") {
               fieldValue = null;
@@ -3763,7 +3788,17 @@ export class RustExecSession {
             );
           }
           if (isCancelled?.()) return [];
-          const encoded = encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
+          const encoded =
+            (key === "\0__cdr__" || key.startsWith("\0__elements__:")) && Array.isArray(fieldValue)
+              ? {
+                  value: {
+                    __list: fieldValue.map((el) =>
+                      encodePlainOrHandle(el, this.slab, this.extensionsByName, true, this),
+                    ),
+                  },
+                  ext: null,
+                }
+              : encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
           outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
         } catch (error) {
           if (isCancelled?.()) return [];
@@ -3774,9 +3809,7 @@ export class RustExecSession {
             continue;
           }
           const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          if (errCode === "E-HOST-ERROR") {
-            lastHostError = { error, message };
-          }
+          lastHostError = { error, message };
           outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
         }
       }
@@ -3787,12 +3820,13 @@ export class RustExecSession {
     }
 
     if (outcome.kind === "error") {
-      if (
-        lastHostError !== undefined &&
-        outcome.error.code === "E-HOST-ERROR" &&
-        outcome.error.message === lastHostError.message
-      ) {
-        throw lastHostError.error;
+      if (lastHostError !== undefined && outcome.error.message === lastHostError.message) {
+        if (outcome.error.code === "E-HOST-ERROR") {
+          throw lastHostError.error;
+        }
+        const wrapped = rustErrorToArrivalError(outcome.error, sourceCode);
+        (wrapped as { cause?: unknown }).cause = lastHostError.error;
+        throw wrapped;
       }
       throw rustErrorToArrivalError(outcome.error, sourceCode);
     }

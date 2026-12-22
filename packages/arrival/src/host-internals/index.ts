@@ -102,6 +102,7 @@ export { type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 export { ensurePreludeDefineFrame } from "../env/assemble-run.js";
 export { getCapabilityResources } from "../run/CallCtx.js";
 export { rustExecInFrameOf, type RustExecInFrameFn } from "../wasm-host/session.js";
+export { datumToSchemeSource } from "../eval/generator-exec.js";
 
 // Mid-run assembly kernel: `createRuntimeAssembler` applies host-registered `EnvPack`s
 // onto an already-live env (backing a host-armed `configuration.extensionRegistry` —

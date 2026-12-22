@@ -22,6 +22,7 @@ import {
   AmbientRuntime,
   type AmbientValue,
   createRuntimeAssembler,
+  datumToSchemeSource,
   ensurePreludeDefineFrame,
   type EnvPack,
   type EnvWithInternals,
@@ -157,18 +158,32 @@ interface RequireBranchFrame {
   readonly chain: readonly string[];
 }
 
+interface BranchStore {
+  getStore(): RequireBranchFrame | undefined;
+  run<T>(store: RequireBranchFrame, fn: () => Promise<T>): Promise<T>;
+}
+
+function createBranchStore(): BranchStore | undefined {
+  const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  const mod = proc?.getBuiltinModule?.("node:async_hooks") as
+    | { AsyncLocalStorage?: new () => BranchStore }
+    | undefined;
+  return mod?.AsyncLocalStorage ? new mod.AsyncLocalStorage() : undefined;
+}
+
 /** Single-flight module cache for a RunContext. Branch-specific `dir` and `chain`
- *  ride immutably on `Resolver.meta` so concurrent requires across different directories
- *  never overwrite each other or trigger false cycles. */
+ *  ride immutably on `AsyncLocalStorage` (when available) or `frameStack` fallback so
+ *  concurrent requires across different directories never overwrite each other or trigger false cycles. */
 interface RequireSession {
   /** Each resolved path loads EXACTLY ONCE; sequential repeats and concurrent siblings
    *  await that one promise. */
   readonly inflight: Map<string, Promise<unknown>>;
   /** Initial directory from capability configuration (`dirname ?? ""`). */
   readonly rootDir: string;
-  /** LIFO branch frame stack for re-entrant `RustExecSession.execInFrame` module loads
-   *  (where `this.resolver` is absent and nested requires suspend sequentially on the VM stack). */
+  /** LIFO branch frame stack fallback for environments without `AsyncLocalStorage`. */
   readonly frameStack: RequireBranchFrame[];
+  /** Per-async-branch frame store when running in Node/Workers with `node:async_hooks`. */
+  readonly branchStore: BranchStore | undefined;
 }
 
 /** Per-RunContext resources bag for every loader verb. Built once per run;
@@ -253,6 +268,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
         inflight: new Map(),
         rootDir: (config as LoaderConfigSlice).dirname ?? "",
         frameStack: [],
+        branchStore: createBranchStore(),
       },
       loader: loader ?? (fs ? makeFsLoader(fs) : undefined),
       extensionResolvers: new Map(),
@@ -332,8 +348,20 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               rustExecInFrameOf(this.runCtx);
 
             if (execInFrameFn !== undefined && this.resolver === undefined) {
-              const { inflight, rootDir, frameStack } = session;
-              const frame: RequireBranchFrame = frameStack.at(-1) ?? { dir: rootDir, chain: [] };
+              const { inflight, rootDir, frameStack, branchStore } = session;
+              const frame: RequireBranchFrame =
+                branchStore?.getStore() ?? frameStack.at(-1) ?? { dir: rootDir, chain: [] };
+              const runWithFrame = async <T>(nextFrame: RequireBranchFrame, fn: () => Promise<T>): Promise<T> => {
+                if (branchStore !== undefined) {
+                  return branchStore.run(nextFrame, fn);
+                }
+                frameStack.push(nextFrame);
+                try {
+                  return await fn();
+                } finally {
+                  frameStack.pop();
+                }
+              };
               const path = await loader.resolve(String(args[0]), frame.dir);
 
               // Real cycle iff `path` is already an active ancestor on this branch's require chain.
@@ -362,12 +390,9 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
 
                 if (isBuiltinScmHandler(handler)) {
                   const source = contentsToText(contents);
-                  frameStack.push({ dir: dirOf(path), chain: [...frame.chain, path] });
-                  try {
-                    await execInFrameFn(source, { sitePrefix: `mod:${path}:` });
-                  } finally {
-                    frameStack.pop();
-                  }
+                  await runWithFrame({ dir: dirOf(path), chain: [...frame.chain, path] }, () =>
+                    execInFrameFn(source, { sitePrefix: `mod:${path}:` }),
+                  );
                   return undefined;
                 }
 
@@ -379,22 +404,27 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
                     ? dataToScheme(result.value)
                     : result.value;
                 }
-                if (result.source === undefined) {
+                const source =
+                  result.source ??
+                  (Array.isArray(result.forms) && result.forms.length > 0
+                    ? result.forms.map((form) => datumToSchemeSource(form)).join("\n")
+                    : undefined);
+                if (source === undefined) {
                   throw new Error(
                     `require: custom ${result.kind} handler for "${path}" must include \`source\` when running inside RustExecSession.`,
                   );
                 }
                 const isLoad = result.kind === "load";
-                frameStack.push({
-                  dir: dirOf(path),
-                  chain: isLoad ? [...frame.chain, path] : frame.chain,
-                });
-                try {
-                  const values = await execInFrameFn(result.source);
-                  return isLoad ? undefined : values.at(-1);
-                } finally {
-                  frameStack.pop();
-                }
+                return runWithFrame(
+                  {
+                    dir: dirOf(path),
+                    chain: isLoad ? [...frame.chain, path] : frame.chain,
+                  },
+                  async () => {
+                    const values = await execInFrameFn(source, { boxedResults: !isLoad });
+                    return isLoad ? undefined : values.at(-1);
+                  },
+                );
               })();
 
               inflight.set(path, load);

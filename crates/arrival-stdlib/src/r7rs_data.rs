@@ -852,7 +852,9 @@ pub fn vectors_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            if let ValuePayload::HostArray(handle) = ctx.arena.slot(args[0]).payload {
+            if let ValuePayload::HostArray(handle) | ValuePayload::OpaqueHandle(handle) =
+                ctx.arena.slot(args[0]).payload
+            {
                 let key = ctx.arena.intern_symbol("\0__length__");
                 return Ok(NativeOutcome::YieldReadField { handle, key });
             }
@@ -875,7 +877,9 @@ pub fn vectors_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let idx = as_exact_index(ctx.arena, args[1], "vector-ref")?;
-            if let ValuePayload::HostArray(handle) = ctx.arena.slot(args[0]).payload {
+            if let ValuePayload::HostArray(handle) | ValuePayload::OpaqueHandle(handle) =
+                ctx.arena.slot(args[0]).payload
+            {
                 let key = ctx.arena.intern_symbol(&format!("\0__vref__:{idx}"));
                 return Ok(NativeOutcome::YieldReadField { handle, key });
             }
@@ -1600,6 +1604,17 @@ pub fn equality_capability() -> RustCapability {
                     }
                     ctx.arena.nil()
                 }
+                ValuePayload::OpaqueHandle(handle) => {
+                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                        let sym = ctx.arena.intern_symbol(&name);
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@") {
+                        let sym = ctx.arena.intern_symbol(&format!("\0__elem__:{idx}"));
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    ctx.arena.nil()
+                }
                 ValuePayload::HostArray(handle) => {
                     if let Ok(idx) = as_exact_index(ctx.arena, key, "@") {
                         let sym = ctx.arena.intern_symbol(&format!("\0__elem__:{idx}"));
@@ -1630,6 +1645,17 @@ pub fn equality_capability() -> RustCapability {
                 ValuePayload::HostObject(handle) => {
                     if let Some(name) = dict_key_name(ctx.arena, key) {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    false
+                }
+                ValuePayload::OpaqueHandle(handle) => {
+                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                        let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@?") {
+                        let sym = ctx.arena.intern_symbol(&format!("\0__has__:{idx}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
                     false
@@ -1666,7 +1692,7 @@ pub fn equality_capability() -> RustCapability {
                             .collect()
                     })
                     .unwrap_or_default(),
-                ValuePayload::HostObject(handle) => {
+                ValuePayload::HostObject(handle) | ValuePayload::OpaqueHandle(handle) => {
                     let key = ctx.arena.intern_symbol("\0__keys__");
                     return Ok(NativeOutcome::YieldReadField { handle, key });
                 }

@@ -1,5 +1,28 @@
 import { accessHas, accessKeys, accessMember, NOT_FOUND } from "../membrane/interop-access.js";
 
+const ARRIVAL_OPAQUE_LOOKUP = Symbol.for("arrival/opaque-lookup");
+const ARRIVAL_OPAQUE_ELEMENTS = Symbol.for("arrival/opaque-elements");
+
+interface OpaqueLookupProto {
+  readonly get?: (key: string) => unknown;
+  readonly has?: (key: string) => boolean;
+  readonly keys?: () => readonly string[];
+}
+
+function opaqueLookupOf(target: unknown): OpaqueLookupProto | undefined {
+  if (target === null || typeof target !== "object") return undefined;
+  const proto = (target as Record<symbol, unknown>)[ARRIVAL_OPAQUE_LOOKUP];
+  return proto !== null && typeof proto === "object" ? (proto as OpaqueLookupProto) : undefined;
+}
+
+function opaqueElementsOf(target: unknown): readonly unknown[] | undefined {
+  if (target === null || typeof target !== "object") return undefined;
+  const fn = (target as Record<symbol, unknown>)[ARRIVAL_OPAQUE_ELEMENTS];
+  if (typeof fn !== "function") return undefined;
+  const elems = (fn as () => unknown).call(target);
+  return Array.isArray(elems) ? elems : undefined;
+}
+
 export type HostHandleKind = "object" | "array" | "opaque" | "proc";
 
 export interface HostHandlePayload {
@@ -105,19 +128,46 @@ export class HostSlab {
 
   readField(handleId: number, key: string): unknown {
     const target = this.resolve(handleId);
+    const lookup = opaqueLookupOf(target);
     if (key === "\0__keys__") {
+      if (lookup?.keys) return [...lookup.keys()];
       const keys = accessKeys(target);
       return target instanceof Error ? keys.filter((k) => k !== "stack") : keys;
     }
     if (key === "\0__length__") {
-      return Array.isArray(target) ? target.length : 0;
+      if (Array.isArray(target)) return target.length;
+      const elems = opaqueElementsOf(target);
+      if (elems !== undefined) return elems.length;
+      throw new TypeError("length: expected proper list or collection");
+    }
+    if (key === "\0__car__") {
+      const elems = Array.isArray(target) ? target : opaqueElementsOf(target);
+      if (elems === undefined) throw new TypeError("car: expected pair or collection");
+      if (elems.length === 0) throw new TypeError("car: cannot take car of empty collection");
+      return elems[0];
+    }
+    if (key === "\0__cdr__") {
+      const elems = Array.isArray(target) ? target : opaqueElementsOf(target);
+      if (elems === undefined) throw new TypeError("cdr: expected pair or collection");
+      if (elems.length === 0) throw new TypeError("cdr: cannot take cdr of empty collection");
+      return elems.slice(1);
+    }
+    if (key.startsWith("\0__elements__:")) {
+      const op = key.slice("\0__elements__:".length);
+      const elems = Array.isArray(target) ? target : opaqueElementsOf(target);
+      if (elems === undefined) throw new TypeError(`${op}: expected proper list or collection`);
+      return elems;
     }
     if (key.startsWith("\0__has__:")) {
       const prop = key.slice("\0__has__:".length);
-      if (Array.isArray(target)) {
-        if (!/^\d+$/.test(prop)) return false;
+      if (lookup?.has) return Boolean(lookup.has(prop));
+      const elems = Array.isArray(target) ? target : opaqueElementsOf(target);
+      if (elems !== undefined && /^\d+$/.test(prop)) {
         const idx = Number(prop);
-        return Number.isSafeInteger(idx) && idx >= 0 && idx < target.length;
+        return Number.isSafeInteger(idx) && idx >= 0 && idx < elems.length;
+      }
+      if (Array.isArray(target)) {
+        return false;
       }
       if (target instanceof Error && prop === "stack") {
         return false;
@@ -126,18 +176,23 @@ export class HostSlab {
     }
     if (key.startsWith("\0__elem__:")) {
       const rawIdx = key.slice("\0__elem__:".length);
-      if (!Array.isArray(target) || !/^\d+$/.test(rawIdx)) return undefined;
+      const arr = Array.isArray(target) ? target : opaqueElementsOf(target);
+      if (!arr || !/^\d+$/.test(rawIdx)) return undefined;
       const idx = Number(rawIdx);
-      return Number.isSafeInteger(idx) && idx >= 0 && idx < target.length ? target[idx] : undefined;
+      return Number.isSafeInteger(idx) && idx >= 0 && idx < arr.length ? arr[idx] : undefined;
     }
     if (key.startsWith("\0__vref__:")) {
       const rawIdx = key.slice("\0__vref__:".length);
-      const len = Array.isArray(target) ? target.length : 0;
+      const arr = Array.isArray(target) ? target : opaqueElementsOf(target);
+      const len = arr ? arr.length : 0;
       const idx = /^\d+$/.test(rawIdx) ? Number(rawIdx) : -1;
-      if (!Array.isArray(target) || !Number.isSafeInteger(idx) || idx < 0 || idx >= target.length) {
+      if (!arr || !Number.isSafeInteger(idx) || idx < 0 || idx >= arr.length) {
         throw new RangeError(`vector-ref: index ${rawIdx} out of range for a vector of length ${len}`);
       }
-      return target[idx];
+      return arr[idx];
+    }
+    if (lookup?.get) {
+      return lookup.get(key);
     }
     const result = accessMember(target, key);
     return result === NOT_FOUND ? undefined : result;

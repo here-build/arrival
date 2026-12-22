@@ -262,14 +262,16 @@ const SRFI_1_PRELUDE: &str = r#"
   (span (lambda (x) (not (pred x))) xs))
 
 (define (reduce f ridentity xs)
-  (let loop ((items (cond ((null? xs) '())
+  (let ((init-items (cond ((null? xs) '())
                           ((pair? xs) xs)
                           ((vector? xs) (vector->list xs))
-                          (else (error "reduce: value does not support reduce" xs))))
-             (acc ridentity))
-    (if (null? items)
-        acc
-        (loop (cdr items) (f (car items) acc)))))
+                          (else #f))))
+    (if (not init-items)
+        (fold f ridentity xs)
+        (let loop ((items init-items) (acc ridentity))
+          (if (null? items)
+              acc
+              (loop (cdr items) (f (car items) acc)))))))
 
 (define (reduce-right f ridentity xs)
   (if (null? xs)
