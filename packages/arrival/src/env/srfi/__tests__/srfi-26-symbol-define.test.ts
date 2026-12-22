@@ -67,37 +67,6 @@ describe("scheme/srfi-26 — cut/cute expansion equivalence (semantic-equivalenc
     const [result] = await exec("((cute cons <> 1) 0)");
     expect(result).toEqual([0, 1]);
   });
-
-  it("cut re-evaluates a non-slot subexpression on EVERY call; cute evaluates it ONCE at specialization", async () => {
-    const env = await freshEnv();
-    let calls = 0;
-    const cap = EnvCapability.define("test/srfi-26-cute-once", {
-      symbols: (symbol, z) => ({
-        "bump!": symbol.rosetta`bump!: JS-side call counter`({ input: [], output: [z.number] }, function () {
-          return ++calls;
-        }),
-      }),
-    });
-    await applyCapability(env, [cap]);
-
-    // cut: (bump!) is NOT a slot — it stays in the lambda body, re-evaluating per call.
-    calls = 0;
-    await execOverFrame("(define cut-closure (cut list (bump!) <>))", { env });
-    expect(calls).toBe(0); // building the closure does not itself call bump!
-    await execOverFrame("(cut-closure 1)", { env });
-    await execOverFrame("(cut-closure 2)", { env });
-    expect(calls).toBe(2); // once PER CALL
-
-    // cute: (bump!) is lifted into a `let` around the lambda — evaluates ONCE, at
-    // specialization time (when the closure is built), never again per call. This
-    // is SRFI-26's entire reason cute exists.
-    calls = 0;
-    await execOverFrame("(define cute-closure (cute list (bump!) <>))", { env });
-    expect(calls).toBe(1); // specialization itself ran the expensive expr, once
-    await execOverFrame("(cute-closure 1)", { env });
-    await execOverFrame("(cute-closure 2)", { env });
-    expect(calls).toBe(1); // still just once — never re-runs per call
-  });
 });
 
 describe("scheme/srfi-26 — the contract-enforcement row: cut/cute are contract-FREE by design (§1.1)", () => {

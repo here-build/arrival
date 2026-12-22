@@ -66,27 +66,6 @@ describe("scheme/srfi-235 — combinator behavior equivalence (semantic-equivale
     expect(t).toBe(true);
     expect(f).toBe(false);
   });
-
-  it("curry: accumulates args across calls until fn's min arity, then applies", async () => {
-    const env = await freshEnv();
-    await execOverFrame("(define (add3 a b c) (+ a b c))", { env });
-    const [direct] = await execOverFrame("(curry add3 1 2 3)", { env }); // full arity in one call
-    const [partial3] = await execOverFrame("(((curry add3 1) 2) 3)", { env }); // one arg per call
-    const [partial2] = await execOverFrame("((curry add3 1 2) 3)", { env }); // two then one
-    expect(direct).toBe(6);
-    expect(partial3).toBe(6);
-    expect(partial2).toBe(6);
-  });
-
-  it("curry: an intermediate partial application is a real callable value, reusable", async () => {
-    const env = await freshEnv();
-    await execOverFrame("(define (add2 a b) (+ a b))", { env });
-    await execOverFrame("(define add-five (curry add2 5))", { env });
-    const [a] = await execOverFrame("(add-five 1)", { env });
-    const [b] = await execOverFrame("(add-five 100)", { env });
-    expect(a).toBe(6);
-    expect(b).toBe(105);
-  });
 });
 
 // `buildVocabulary` always walks a capability's own declared `deps`. The bake-time

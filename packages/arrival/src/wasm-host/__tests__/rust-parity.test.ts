@@ -292,7 +292,7 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
     }
   });
 
-  it("exec() defaults to Rust/Wasm with per-form results and ARRIVAL_ENGINE=ts opt-out", async () => {
+  it("exec() defaults to Rust/Wasm with per-form results", async () => {
     const prev = process.env.ARRIVAL_ENGINE;
     delete process.env.ARRIVAL_ENGINE;
     try {
@@ -305,9 +305,6 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
       await expect(exec("(nonexistent-rust-var)")).rejects.toBeInstanceOf(UnboundVariableError);
       await expect(exec("((lambda (a b) a) 1)")).rejects.toBeInstanceOf(ArityMismatchError);
       await expect(exec("(call/cc (lambda (k) (k 1)))")).rejects.toBeInstanceOf(PurityError);
-
-      process.env.ARRIVAL_ENGINE = "ts";
-      expect(await exec("(define x 10) (+ x 5)")).toEqual([undefined, 15]);
     } finally {
       if (prev === undefined) {
         delete process.env.ARRIVAL_ENGINE;

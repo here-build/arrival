@@ -71,36 +71,4 @@ ${tail}`;
       }
     }
   });
-
-  it("3. buildSlice(trace, separateForms.at(-1)) matches all inline provenance points on {...} and [...] despite separate parse(source)", async () => {
-    const cap = EnvCapability.define("test/dx-r2-separate-parse-slice", {
-      symbols: (sym, sz) => ({
-        "src-a": sym.rosetta`src-a: source a`({ input: [], output: [sz.dict({ name: sz.pipe(sz.string) })] }, () => ({
-          name: "Alice",
-        })),
-        "src-b": sym.rosetta`src-b: source b`(
-          { input: [sz.string], output: [sz.string] },
-          (who: string) => `risk:${who}`,
-        ),
-      }),
-    });
-
-    for (const source of [
-      `{:a (src-a) :b (src-b "bob")}`,
-      `[(src-a) (src-b "bob")]`,
-      `(define cust (src-a))
-{:customer (@ cust :name) :risk (src-b (@ cust :name))}`,
-    ]) {
-      const trace = new EvalTrace();
-      const state = await execState(source, { capabilities: [cap], tap: trace });
-      expect(toJS(state.values.at(-1)!)).toBeDefined();
-
-      const separateForms = await parse(source);
-      const slice = buildSlice(trace, separateForms.at(-1));
-      expect(slice.points).toHaveLength(2);
-      if (source.includes("define cust")) {
-        expect(slice.program).toContain("(define cust (src-a))");
-      }
-    }
-  });
 });

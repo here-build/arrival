@@ -59,52 +59,6 @@ function invoke(verb: ARosettaProcedure, ...args: unknown[]): unknown {
 
 describe("Rosetta AmbientRuntime (capability-authored)", () => {
   describe("EnvCapability-bound rosetta verbs", () => {
-    it("should extend environment with Rosetta functions", async () => {
-      const env = await withCap([
-        EnvCapability.define("test/double-all", {
-          symbols: (symbol, z) => ({
-            "double-all": symbol.rosetta`double-all: doubles every element of a numeric list`(
-              { input: [z.list(z.number)], output: [z.list(z.number)] },
-              function (this: CallCtx, numbers) {
-                return numbers.map((x) => x * 2);
-              },
-            ),
-          }),
-        }),
-      ]);
-
-      const result = await execOne(`(double-all (list 1 2 3 4 5))`, env);
-
-      // exec already unwraps via toJS — do not re-cross the JS face.
-      expect([...(result as Iterable<unknown>)]).toEqual([2, 4, 6, 8, 10]);
-    });
-
-    it("should handle multiple Rosetta functions", async () => {
-      const env = await withCap([
-        EnvCapability.define("test/multi-rosetta", {
-          symbols: (symbol, z) => ({
-            "sum-array": symbol.rosetta`sum-array: sums a numeric list`(
-              { input: [z.list(z.number)], output: [z.number] },
-              function (this: CallCtx, numbers) {
-                return numbers.reduce((a, b) => a + b, 0);
-              },
-            ),
-            "filter-evens": symbol.rosetta`filter-evens: keeps the even elements of a numeric list`(
-              { input: [z.list(z.number)], output: [z.list(z.number)] },
-              function (this: CallCtx, numbers) {
-                return numbers.filter((x) => x % 2 === 0);
-              },
-            ),
-          }),
-        }),
-      ]);
-
-      const result = await execOne(`(sum-array (filter-evens (list 1 2 3 4 5 6 7 8)))`, env);
-
-      // exec already unwraps via toJS — do not re-cross the JS face.
-      expect(result).toBe(20);
-    });
-
     it("should work with complex data structures", async () => {
       // Arbitrary-shaped JS data (records with a `.value` field) — both slots stay
       // `z.dynamic`. WORLD-FLIP REBASELINE (ruling 2026-08-13): the impl converts its

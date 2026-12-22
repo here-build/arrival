@@ -170,22 +170,6 @@ describe("generator-exec", () => {
     });
   });
 
-  describe("exec() - host macros & sandbox boundary", () => {
-    it("should expand host-defined symbol.defineSyntax macro and reject Scheme define-macro", async () => {
-      const cap = EnvCapability.define("test/exec-macro", {
-        symbols: () => ({
-          when2: symbol.defineSyntax`when2: test fexpr`(`(lambda (test . body) \`(if ,test (begin ,@body)))`),
-        }),
-      });
-      const [result] = await exec(`(when2 #t 1 2 3)`, { capabilities: [cap] });
-      expect((result as AExact).num).toBe(3);
-
-      await expect(exec(`(define-macro (when3 test . body) \`(if ,test (begin ,@body)))`)).rejects.toThrow(
-        /define-macro/,
-      );
-    });
-  });
-
   describe("exec() - do loop", () => {
     it("should handle do loop", async () => {
       const [result] = await exec(`
@@ -207,14 +191,6 @@ describe("generator-exec", () => {
     it("should parse multiple expressions", async () => {
       const parsed = await parse("1 2 3");
       expect(parsed).toHaveLength(3);
-    });
-  });
-
-  describe("execExpr()", () => {
-    it("should evaluate a single parsed expression", async () => {
-      const [parsed] = await parse("(+ 1 2)");
-      const result = await execExpr(parsed);
-      expect((result as AExact).num).toBe(3);
     });
   });
 
@@ -268,60 +244,6 @@ describe("generator-exec", () => {
                 "not an error")))
       `);
       expect(String(result)).toBe("test error");
-    });
-
-    // Clause-execution/ordering is observed with a JS-side log (the same NO-scheme-set!
-    // technique arrival's chibi-harness uses): each clause calls a bound `log` function,
-    // so the order lives in JS, not in a mutated guest binding (set! is doored under the
-    // purity invariant). Pure dataflow from the guest — it just calls a function.
-    // INVARIANT: try's finally clause runs after a successful body, after the body
-    it("should run finally clause after success", async () => {
-      const log: string[] = [];
-      const env = (await freshEnv()) as EnvWithInternals<ResolvingAmbient>;
-      env.bind(
-        "log",
-        new ANativeProcedure({
-          name: "log",
-          arity: { min: 1, max: 1 },
-          contract: undefined,
-          impl: (args) => {
-            log.push(String((args[0] as AString).valueOf()));
-            return nil;
-          },
-        }),
-      );
-      await execStateOverFrame(
-        `(try
-           (log "body")
-           (finally (log "finally")))`,
-        { env },
-      );
-      expect(log).toEqual(["body", "finally"]);
-    });
-
-    it("should run finally clause after catch", async () => {
-      const log: string[] = [];
-      const env = (await freshEnv()) as EnvWithInternals<ResolvingAmbient>;
-      env.bind(
-        "log",
-        new ANativeProcedure({
-          name: "log",
-          arity: { min: 1, max: 1 },
-          contract: undefined,
-          impl: (args) => {
-            log.push(String((args[0] as AString).valueOf()));
-            return nil;
-          },
-        }),
-      );
-      await execStateOverFrame(
-        `(try
-           (begin (log "body") (raise "error"))
-           (catch (e) (log "catch"))
-           (finally (log "finally")))`,
-        { env },
-      );
-      expect(log).toEqual(["body", "catch", "finally"]);
     });
   });
 

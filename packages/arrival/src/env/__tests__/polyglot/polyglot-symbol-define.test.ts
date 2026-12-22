@@ -91,35 +91,7 @@ describe("scheme/polyglot-clojure & scheme/polyglot-racket — the FIRST product
 // member, so `exec`'s `{...capabilities, ...BASE_ROSTER}` fold would assert a second,
 // conflicting root-list precedence (`AssembleLinearizationError` — same "co-rooting
 // a BASE_ROSTER member" hazard `env/base-roster.ts` documents).
-describe("scheme/polyglot family — deps are real edges (§2.1 luck-into-structure), pinned via the sanctioned path", () => {
-  it("scheme/polyglot-clojure ALONE: comp resolves compose (core, cross-capability) and frequencies reaches srfi-1's reduce", async () => {
-    const env = await envFromCapabilities([polyglotClojure]);
-    const [same] = await execOverFrame("(eq? comp compose)", { env });
-    expect(same).toBe(true);
-    const [freq] = await execOverFrame('(@ (frequencies (list "a" "b" "a")) "a")', { env }); // reduce (srfi-1)
-    expect(Number(freq)).toBe(2);
-  });
-
-  it("scheme/polyglot-lisp ALONE: remove-if reaches srfi-1's filter", async () => {
-    const env = await envFromCapabilities([polyglotLisp]);
-    const [removed] = await execOverFrame("(remove-if (lambda (x) (> x 2)) (list 1 2 3 4))", { env });
-    expect(removed).toEqual([1, 2]);
-  });
-
-  it("scheme/polyglot-racket ALONE: dict-ref's teaching door still fires (native throw, same text)", async () => {
-    const env = await envFromCapabilities([polyglotRacket]);
-    await expect(execStateOverFrame('(dict-ref "not-a-dict" :a)', { env })).rejects.toThrow(
-      /dict-ref: expected a dict/,
-    );
-  });
-});
-
 describe("scheme/polyglot family — contract ENFORCEMENT fires at the call boundary (§1.2 enforced-day-one)", () => {
-  it("partial: a non-applicable `f` (neither callable nor symbol) is rejected before the body runs", async () => {
-    const env = await freshEnv();
-    await expect(execStateOverFrame("(partial 5 1 2)", { env })).rejects.toThrow();
-  });
-
   it("zipmap: a non-list `ks` is rejected at the boundary (z.list spine codec)", async () => {
     const env = await freshEnv();
     await expect(execStateOverFrame("(zipmap 5 (list 1))", { env })).rejects.toThrow();

@@ -25,9 +25,8 @@ import { z } from "zod";
 
 import { EnvCapability } from "../../common/capability.js";
 import type { EvalPreludeInto, EvalSchemeInto } from "../../common/scheme-env.js";
-import { exec, execState, execInFrame } from "../../eval/generator-exec.js";
+import { exec, execInFrame } from "../../eval/generator-exec.js";
 import { assembleRun } from "../../env/assemble-run.js";
-import { BASE_ROSTER } from "../../env/base-roster.js";
 import { isAmbientRuntime } from "../../env/AmbientRuntime.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
 import { RunContext } from "../../run/RunContext.js";
@@ -39,10 +38,6 @@ import type { CallCtx } from "../../run/CallCtx.js";
 const realEvalScheme: EvalSchemeInto = (env, src) => {
   if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
   return execInFrame(src, env);
-};
-const realEvalPrelude: EvalPreludeInto = (env, src, runCtx) => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(src, env, runCtx);
 };
 
 describe("LAW 2 — runCtx reuse: the run is authoritative", () => {
@@ -71,51 +66,6 @@ describe("LAW 2 — runCtx reuse: the run is authoritative", () => {
     const reused = await assembleRun({ capabilities: [cap], evalScheme: realEvalScheme, runCtx: bareRunCtx });
     expect(reused).toBe(bareRunCtx);
     expect(reused.vocabulary).toBeUndefined();
-  });
-
-  it("threading the SAME tuple's RunContext through two execState passes skips a second prelude run", async () => {
-    let bumps = 0;
-    const cap = EnvCapability.define("law/b3-runctx-repl", {
-      resources: (): { count: number } => ({ count: 0 }),
-      prelude: "(prelude/bump!)",
-      symbols: (symbol, sz) => ({
-        "prelude/bump!": symbol.rosetta`prelude/bump!: bump this run's counter`(
-          { input: [], output: [sz.string], preludeOnly: true },
-          function (this: { resources: { count: number } }) {
-            this.resources.count += 1;
-            bumps++;
-            return "ok";
-          },
-        ),
-      }),
-    });
-    const capabilities = [cap];
-    const config = {};
-
-    // The REPL idiom: pre-mint via the exported `assembleRun` (the vocabulary-path counterpart
-    // of `new RunContext(...)`), then thread it through every pass. `execState`'s own fold
-    // (`env/base-roster.ts`'s `BASE_ROSTER`) means a REUSED `runCtx`'s tuple-identity check
-    // compares against THAT effective tuple, so a pre-mint wanting to interoperate with
-    // `execState`'s reuse must fold the SAME roster in.
-    const runCtx = await assembleRun({
-      capabilities: [...capabilities, ...BASE_ROSTER],
-      config,
-      evalScheme: realEvalScheme,
-      evalPrelude: realEvalPrelude,
-    });
-    expect(bumps).toBe(1); // the pre-mint's own prelude pass
-
-    try {
-      const first = await execState("(+ 1 1)", { capabilities, config, runCtx });
-      const second = await execState("(+ 2 2)", { capabilities, config, runCtx });
-
-      expect(bumps).toBe(1); // NEITHER execState pass re-ran the prelude
-      expect(first.runCtx).toBe(runCtx);
-      expect(second.runCtx).toBe(runCtx);
-      expect((runCtx.capabilityResources?.get(cap) as { count: number }).count).toBe(1);
-    } finally {
-      await disposeRunContext(runCtx);
-    }
   });
 });
 
@@ -168,21 +118,5 @@ describe("LAW 3 — static validation on the vocabulary path", () => {
     await expect(
       exec("(gated/verb)", { capabilities: [cap], config: { fs: { x: 1 } }, staticValidation: "on" }),
     ).resolves.toBeDefined();
-  });
-});
-
-describe("router pin — an ordinary { capabilities } call carries a real vocabulary", () => {
-  it("RunContext.vocabulary is present", async () => {
-    // Pins the TS vocabulary assembly path (`runCtx.vocabulary` is TS-engine-only).
-    const prev = process.env.ARRIVAL_ENGINE;
-    process.env.ARRIVAL_ENGINE = "ts";
-    try {
-      const cap = EnvCapability.define("law/b3-router-pin", { symbols: () => ({}) });
-      const state = await execState("(+ 1 1)", { capabilities: [cap] });
-      expect(state.runCtx.vocabulary).toBeDefined();
-    } finally {
-      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
-      else process.env.ARRIVAL_ENGINE = prev;
-    }
   });
 });

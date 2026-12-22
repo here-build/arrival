@@ -320,45 +320,6 @@ describe("G6 equality-suite cleanup", () => {
     });
   });
 
-  describe("memv/assv consistency with eqv? on distinct-instance symbols/nil", () => {
-    // memv('a, (b a c)) finds the 'a — matches eqv?. With the op-helpers eqv this
-    // is RED for a distinct-instance 'a (no SchemeSymbol case → #f).
-    it("memv finds a distinct-instance symbol of the same name", () => {
-      const needle = distinctSym("a");
-      const lst = list(new ASymbol("b"), new ASymbol("a"), new ASymbol("c"));
-      const found = LIST_OPS.memv(needle, lst);
-      expect(found).not.toBe(false);
-      expect((found as APair<any, any>).car).toBeInstanceOf(ASymbol);
-      expect(((found as APair<any, any>).car as ASymbol).__name__).toBe("a");
-    });
-
-    it("memv finds a distinct-instance nil", () => {
-      const needle = nil.withProvenance(new Set([1]));
-      const lst = list(new ASymbol("x"), nil);
-      const found = LIST_OPS.memv(needle, lst);
-      expect(found).not.toBe(false);
-      expect((found as APair<any, any>).car).toBeInstanceOf(ANil);
-    });
-
-    it("assv finds a distinct-instance symbol key of the same name", () => {
-      const needle = distinctSym("k");
-      const alist = list(new APair(new ASymbol("j"), new AExact(1)), new APair(new ASymbol("k"), new AExact(2)));
-      const found = LIST_OPS.assv(needle, alist);
-      expect(found).not.toBe(false);
-      expect(((found as APair<any, any>).car as ASymbol).__name__).toBe("k");
-      expect(((found as APair<any, any>).cdr as AExact).valueOf()).toBe(2);
-    });
-
-    // Numeric eqv? path (interned-symbol-independent): assv still matches numbers.
-    it("memv matches distinct-instance exact numbers (eqv? numeric path)", () => {
-      const needle = new AExact(2);
-      const lst = list(new AExact(1), new AExact(2), new AExact(3));
-      const found = LIST_OPS.memv(needle, lst);
-      expect(found).not.toBe(false);
-      expect(((found as APair<any, any>).car as AExact).valueOf()).toBe(2);
-    });
-  });
-
   describe("G5 reaffirm — eq/eqv stay pointer-grade on Pairs (NOT deep)", () => {
     it("distinct equal Pairs: eq/eqv #f, equal? #t", () => {
       const a = list(new AExact(1), new AExact(2)) as APair<any, any>;

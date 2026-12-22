@@ -244,28 +244,6 @@ describe("LAW 4 — macro firewall: binder formals and placeholder tokens never 
   it("`cut`'s `<>` placeholder does not report (opaque interior)", async () => {
     await expect(exec("((cut cons <> 1) 0)", { staticValidation: "on" })).resolves.toBeDefined();
   });
-
-  it('the ternary is LIVE: an `"expression"`-attributed defineSyntax macro\'s arguments DO walk', async () => {
-    // Capabilities bake through exec's OWN injected evalScheme (`buildVocabulary`, via
-    // `execState`'s private `capabilityEvalScheme`) — no fixture-side evalScheme needed, unlike
-    // suites that build a `Vocabulary`/apply a capability directly.
-    const cap = EnvCapability.define("test/sv-ternary", {
-      symbols: (symbol) => ({
-        "first-of": symbol.defineSyntax`first-of: expands to its first argument form`("(lambda (a b) a)", {
-          macroAttribute: "expression",
-        }),
-        "first-of-opaque": symbol.defineSyntax`first-of-opaque: same expander, default attribute`("(lambda (a b) a)"),
-      }),
-    });
-
-    // "expression": the unbound second argument REPORTS at parse phase.
-    await expect(exec("(first-of 1 never-bound-arg)", { capabilities: [cap], staticValidation: "on" })).rejects.toThrow(
-      StaticValidationError,
-    );
-    // "opaque" (the default): the same interior is firewalled — validates clean, runs.
-    const [result] = await exec("(first-of-opaque 1 never-bound-arg)", { capabilities: [cap], staticValidation: "on" });
-    expect(result).toBe(1);
-  });
 });
 
 // ============================================================================

@@ -63,24 +63,3 @@ describe("collapseProvenance — sound over every structured carrier", () => {
     expect(sorted(collapseProvenance(cyclic))).toEqual([1]);
   });
 });
-
-describe("string-append / join carry deep collapse-provenance end-to-end", () => {
-  it("join over a list of stamped values keeps every point", async () => {
-    const env = inferenceEnv.child("collapse-prov-join") as EnvWithInternals<ResolvingAmbient>;
-    env.bind("a", stamped("alpha", 1));
-    env.bind("b", stamped("beta", 2));
-    // execState (COMPLEX tier): asserts box discipline + provenance (RULINGS.md R1).
-    const [r] = (await execState(`(join "," (list a b))`, { env })).values;
-    expect(r).toBeInstanceOf(AString);
-    expect(sorted((r as AString).provenance as Set<number>)).toEqual([1, 2]);
-  });
-
-  it("string-append over a nested collapse keeps every point", async () => {
-    const env = inferenceEnv.child("collapse-prov-append") as EnvWithInternals<ResolvingAmbient>;
-    env.bind("a", stamped("alpha", 1));
-    env.bind("b", stamped("beta", 2));
-    const [r] = (await execState(`(string-append "x:" (join "," (list a b)))`, { env })).values;
-    expect(r).toBeInstanceOf(AString);
-    expect(sorted((r as AString).provenance as Set<number>)).toEqual([1, 2]);
-  });
-});

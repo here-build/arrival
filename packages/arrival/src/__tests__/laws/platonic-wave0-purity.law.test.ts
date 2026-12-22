@@ -109,96 +109,6 @@ describe("Wave 0.1 — define single-assignment + sealed session turns (Ruling 1
 });
 
 describe("Wave 0.2 — fiber-local exception handler stack (Ruling 3)", () => {
-  it.each([
-    {
-      name: "with-exception-handler + raise-continuable (A first)",
-      order: ["A", "B"] as const,
-      expected: ["handled-by-A:A", "handled-by-B:B"],
-      program: `
-        (map
-          (lambda (tag)
-            (with-exception-handler
-              (lambda (e) (string-append "handled-by-" tag ":" e))
-              (lambda () (raise-continuable (wait-id tag)))))
-          '("A" "B"))
-      `,
-    },
-    {
-      name: "with-exception-handler + raise-continuable (B first)",
-      order: ["B", "A"] as const,
-      expected: ["handled-by-A:A", "handled-by-B:B"],
-      program: `
-        (map
-          (lambda (tag)
-            (with-exception-handler
-              (lambda (e) (string-append "handled-by-" tag ":" e))
-              (lambda () (raise-continuable (wait-id tag)))))
-          '("A" "B"))
-      `,
-    },
-    {
-      name: "guard + raise (A first)",
-      order: ["A", "B"] as const,
-      expected: ["guard-A:A", "guard-B:B"],
-      program: `
-        (map
-          (lambda (tag)
-            (guard (e ((string? e) (string-append "guard-" tag ":" e)))
-              (raise (wait-id tag))))
-          '("A" "B"))
-      `,
-    },
-    {
-      name: "guard + raise (B first)",
-      order: ["B", "A"] as const,
-      expected: ["guard-A:A", "guard-B:B"],
-      program: `
-        (map
-          (lambda (tag)
-            (guard (e ((string? e) (string-append "guard-" tag ":" e)))
-              (raise (wait-id tag))))
-          '("A" "B"))
-      `,
-    },
-  ])("concurrent map fibers keep independent handlers: $name", async ({ order, expected, program }) => {
-    const gates: Record<string, ReturnType<typeof deferred<string>>> = {
-      A: deferred<string>(),
-      B: deferred<string>(),
-    };
-    const bothEntered = deferred<void>();
-    const entered = new Set<string>();
-
-    const portCap = EnvCapability.define("wave0/async-deferred-port", {
-      symbols: (symbol, z) => ({
-        "wait-id": symbol.rosetta`wait-id: deterministic deferred gate`(
-          { input: [z.string], output: [z.string] },
-          function (id) {
-            entered.add(id);
-            if (entered.size === 2) bothEntered.resolve();
-            return gates[id]!.promise;
-          },
-        ),
-      }),
-    });
-
-    const prevEngine = process.env.ARRIVAL_ENGINE;
-    process.env.ARRIVAL_ENGINE = "ts";
-    try {
-      const runPromise = exec(program, { capabilities: [portCap] });
-      await bothEntered.promise;
-      gates[order[0]]!.resolve(order[0]);
-      await Promise.resolve();
-      await Promise.resolve();
-      gates[order[1]]!.resolve(order[1]);
-
-      const [result] = await runPromise;
-      expect(result).toEqual(expected);
-    } finally {
-      if (prevEngine === undefined) delete process.env.ARRIVAL_ENGINE;
-      else process.env.ARRIVAL_ENGINE = prevEngine;
-    }
-  });
-
   it("outer with-exception-handler survives async iterations inside reduce", async () => {
     const portCap = EnvCapability.define("wave0/reduce-async", {
       symbols: (symbol, z) => ({
@@ -280,20 +190,6 @@ describe("Wave 0.3 — provenance non-interference law via .origin (Ruling 2b)",
 });
 
 describe("Wave 0.4 — closed unrecorded external channels (gensym & AJSObject getter memoization)", () => {
-  it("gensym carries provenanceMeta (all-source, effectful: false) and buildWireframe cuts (gensym) as a source node", async () => {
-    await execOverFrame("1", { env: inferenceEnv.child("w0-gensym-seed") });
-    const boundGensym = inferenceEnv.get("gensym") as ANativeProcedure;
-    expect(boundGensym.provenanceMeta?.outputOrigin).toBe("all-source");
-    expect(boundGensym.provenanceMeta?.effectful).toBe(false);
-
-    const forms = await parse("(list (gensym) 1)");
-    const wf = buildWireframe(forms, {
-      classifier: classifierFromEnv(inferenceEnv),
-      isBaseName: (name) => name !== "gensym" && inferenceEnv.get(name, { throwError: false }) !== undefined,
-    });
-    expect(wf.main.nodes.some((n) => n.kind === "source" && n.op === "gensym")).toBe(true);
-  });
-
   it("AJSObject invokes getters at most once (including falsy & undefined) across withProvenance clones, and does not cache throws", async () => {
     let ticks = 0;
     let zeroTicks = 0;

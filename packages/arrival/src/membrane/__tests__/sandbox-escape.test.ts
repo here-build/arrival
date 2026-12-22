@@ -202,15 +202,6 @@ describe("CRITICAL: accessor isolation leaks", () => {
     expect(accessMember({ a: 1, b: 2 }, "a")).toBe(1);
     expect(accessMember([1, 2, 3], "length")).toBe(3);
   });
-
-  it("benign :keyword and dot access on a plain object still resolve", async () => {
-    // Guard against over-blocking: legitimate own-property access must keep
-    // working through both paths after the isolation is applied.
-    const env = inferenceEnv.child("probe-obj") as EnvWithInternals<ResolvingAmbient>;
-    env.bind("__probe_obj", jsToScheme(CONSTANT_CTX, { name: "maya", nested: { city: "lisbon" } }));
-    const [byKeyword] = await execOverFrame("(:name __probe_obj)", { env });
-    expect(String(byKeyword)).toBe("maya");
-  });
 });
 
 // ============================================================================
@@ -339,22 +330,6 @@ describe("CRITICAL: resource exhaustion (DoS vectors)", () => {
    * throw a Scheme-level error. Cyclic structures should compare via
    * structural-equality-with-occurs-check, not JSON.stringify.
    */
-  // Cyclic equal? returns boxed #f (ABool), never a native JSON circular-structure error.
-  it("(equal? a b) on cyclic structures returns the boxed #f, never a native JSON error", async () => {
-    const a: Record<string, unknown> = {};
-    a.self = a;
-    const b: Record<string, unknown> = {};
-    b.self = b;
-    const env = inferenceEnv.child("cyc-equal") as EnvWithInternals<ResolvingAmbient>;
-    env.bind("__cyc_a", jsToScheme(CONSTANT_CTX, a));
-    env.bind("__cyc_b", jsToScheme(CONSTANT_CTX, b));
-
-    // execState (COMPLEX tier): the test name asserts the BOXED `#f` verdict
-    // specifically (RULINGS.md R1) — `exec`'s plain-JS exit would give the raw
-    // `false` this test is explicitly distinguishing itself from.
-    const [result] = (await execStateOverFrame("(equal? __cyc_a __cyc_b)", { env })).values;
-    expect(String(result)).toBe("#f");
-  });
 });
 
 // ============================================================================

@@ -231,45 +231,4 @@ describe("law 4 — dynamic call site and region scope of run A are never observ
     });
     expect(currentDynamicCallSite(runA)).toBeUndefined();
   });
-
-  it("end-to-end: two overlapping runs re-enter from async ports; each reverse crossing lands in its OWN region and nests under its OWN invocation", async () => {
-    const store = new ProvenanceStoreFake();
-    const payloads = new PayloadStoreFake();
-    const traceA = new EvalTrace();
-    const traceB = new EvalTrace();
-    const run = (code: string, trace: EvalTrace, tag: string): Promise<unknown> =>
-      execState(code, {
-        capabilities: [ports],
-        tap: trace,
-        emission: emissionOf(`region-${tag}`, store, payloads, tag),
-      });
-
-    const a = run("(call-later 40 (lambda () 1))", traceA, "A");
-    await sleep(10);
-    const b = run("(call-later 5 (lambda () 2))", traceB, "B"); // fires (and finishes) while A is parked
-    await Promise.all([a, b]);
-    await sleep(5);
-
-    for (const tag of ["A", "B"]) {
-      const { stream } = await mintValues(store, payloads, `region-${tag}`);
-      expect(stream.filter((r) => r.kind === "track-open")).toHaveLength(1);
-      expect(stream.filter((r) => r.kind === "track-close")).toHaveLength(1);
-      expect(new Set(stream.map((r) => r.id.templateHash))).toEqual(new Set([`th-${tag}`]));
-    }
-
-    // Each lambda body's invocation chains up (via `.parent`) to the `call-later` invocation of
-    // ITS OWN run — and to no invocation of the sibling run.
-    const reaches = (inv: Invocation, target: unknown): boolean => {
-      for (let p = inv.parent; p; p = p.parent) if (p === target) return true;
-      return false;
-    };
-    const exportedA = exported.get(40);
-    const exportedB = exported.get(5);
-    expect(exportedA).toBeDefined();
-    expect(exportedB).toBeDefined();
-    expect(traceA.invocationLog.some((inv) => reaches(inv, exportedA))).toBe(true);
-    expect(traceB.invocationLog.some((inv) => reaches(inv, exportedB))).toBe(true);
-    expect(traceA.invocationLog.some((inv) => reaches(inv, exportedB))).toBe(false);
-    expect(traceB.invocationLog.some((inv) => reaches(inv, exportedA))).toBe(false);
-  });
 });

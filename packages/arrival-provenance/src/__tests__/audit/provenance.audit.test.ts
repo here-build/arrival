@@ -1,10 +1,8 @@
-import { EnvCapability, exec, execState, jsToScheme, LexicalScope, parse } from "@here.build/arrival";
+import { EnvCapability, exec, execState, jsToScheme, LexicalScope } from "@here.build/arrival";
 import { CONSTANT_CTX } from "@here.build/arrival/host-internals";
 import { AString } from "@here.build/arrival/reflect-internals";
 import { describe, expect, it, vi } from "vitest";
 
-import { lastTopLevelForm } from "../../analysis.js";
-import { buildUneval } from "../../analysis/uneval.js";
 import { EvalTrace } from "../../index.js";
 import { arrivalReflectCapability } from "../../reflect/capability.js";
 import { circuitOf } from "../../reflect/handle-provenance.js";
@@ -97,33 +95,4 @@ describe("Audit 10.3: groundingVerdict regex scanner & AJSArray blind spot", () 
       expect(v.verdict).toBe("signable");
     },
   );
-});
-
-describe("Audit 10.4: buildUneval scope & trace isolation", () => {
-  it("positive: buildUneval builds a slice for an evaluated program", async () => {
-    const scope = LexicalScope.fresh("audit-uneval-pos");
-    const trace = new EvalTrace();
-    const src = `(define x (evidence-read "k")) x`;
-    const forms = await parse(src);
-    const { values } = await execState(src, { scope, tap: trace, capabilities: [evidenceCap] });
-    const u = buildUneval({ scope, result: values.at(-1), trace, source: src, forms });
-    const res = await u.uneval("result");
-    expect(res.value).toBe("SRC:k");
-  });
-
-  it("negative: buildUneval selector evaluation must NOT mutate caller's scope or trace", async () => {
-    const scope = LexicalScope.fresh("audit-uneval-iso");
-    const trace = new EvalTrace();
-    const src = `(define x (evidence-read "k")) x`;
-    const forms = await parse(src);
-    const { values } = await execState(src, { scope, tap: trace, capabilities: [evidenceCap] });
-    const beforeTraceLen = trace.invocationLog.length;
-    const beforeForm = lastTopLevelForm(trace);
-    const u = buildUneval({ scope, result: values.at(-1), trace, source: src, forms });
-    await u.uneval(`(string-append result "!")`);
-    expect(trace.invocationLog.length).toBe(beforeTraceLen);
-    expect(lastTopLevelForm(trace)).toBe(beforeForm);
-    // 'result' should remain unbound in caller's post-run scope.
-    await expect(execState(`result`, { scope })).rejects.toThrow(/Unbound/i);
-  });
 });

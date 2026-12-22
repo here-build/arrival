@@ -555,21 +555,45 @@ describe("Wave 4 — 4. ResultHandle sealing, single-flight, and AbortSignal", (
 
 describe("Wave 4 — 5. howOf, whereOf, blastOf, groundedOf(:at), and S-expr formatting", () => {
   it("howOf includes terminal expression with and without define so re-execution reproduces output", async () => {
-    const single = await runTraced(`(evidence-read "who")`);
-    const singleHandle = new ResultHandle(single.peeled, async () => ({
-      trace: single.trace,
-      outputNode: single.outputNode,
-    }));
+    const singleSource = `(evidence-read "who")`;
+    const singleSigma = new SigmaStore();
+    const singleRegion = `wave4-how-single-${seq++}`;
+    const single = await resumeExec({
+      source: singleSource,
+      sigma: singleSigma,
+      regionId: singleRegion,
+      capabilities: [evidenceCap],
+    });
+    const singleHandle = ResultHandle.fromSigma({
+      value: single.value,
+      sigma: singleSigma,
+      regionId: singleRegion,
+      source: singleSource,
+      basePacks: [evidenceCap],
+      capabilities: { boxedValue: single.boxed },
+    });
     const singleHow = await howOf(singleHandle);
     expect(singleHow).toContain(`(evidence-read "who")`);
     const [singleRe] = await exec(singleHow, { capabilities: [evidenceCap] });
     expect(singleRe).toBe("SRC:who");
 
-    const multi = await runTraced(`(define x (evidence-read "a")) (string-append x "!")`);
-    const multiHandle = new ResultHandle(multi.peeled, async () => ({
-      trace: multi.trace,
-      outputNode: multi.outputNode,
-    }));
+    const multiSource = `(define x (evidence-read "a")) (string-append x "!")`;
+    const multiSigma = new SigmaStore();
+    const multiRegion = `wave4-how-multi-${seq++}`;
+    const multi = await resumeExec({
+      source: multiSource,
+      sigma: multiSigma,
+      regionId: multiRegion,
+      capabilities: [evidenceCap],
+    });
+    const multiHandle = ResultHandle.fromSigma({
+      value: multi.value,
+      sigma: multiSigma,
+      regionId: multiRegion,
+      source: multiSource,
+      basePacks: [evidenceCap],
+      capabilities: { boxedValue: multi.boxed },
+    });
     const multiHow = await howOf(multiHandle);
     expect(multiHow).toContain(`(define x (evidence-read "a"))`);
     expect(multiHow).toContain(`(string-append x "!")`);
@@ -592,18 +616,42 @@ describe("Wave 4 — 5. howOf, whereOf, blastOf, groundedOf(:at), and S-expr for
   });
 
   it("whereOf aligns with dagOf / blastOf, and blastOf works on region nodes", async () => {
-    const single = await runTraced(`(evidence-read "who")`);
-    const singleH = new ResultHandle(single.peeled, async () => ({
-      trace: single.trace,
-      outputNode: single.outputNode,
-    }));
+    const singleSource = `(evidence-read "who")`;
+    const singleSigma = new SigmaStore();
+    const singleRegion = `wave4-where-single-${seq++}`;
+    const single = await resumeExec({
+      source: singleSource,
+      sigma: singleSigma,
+      regionId: singleRegion,
+      capabilities: [evidenceCap],
+    });
+    const singleH = ResultHandle.fromSigma({
+      value: single.value,
+      sigma: singleSigma,
+      regionId: singleRegion,
+      source: singleSource,
+      basePacks: [evidenceCap],
+      capabilities: { boxedValue: single.boxed },
+    });
     expect(await whereOf(singleH)).toEqual(["evidence-read@1:0"]);
 
-    const pipe = await runTraced(`(define a (evidence-read "x")) (define b (evidence-read a)) b`);
-    const pipeH = new ResultHandle(pipe.peeled, async () => ({
-      trace: pipe.trace,
-      outputNode: pipe.outputNode,
-    }));
+    const pipeSource = `(define a (evidence-read "x")) (define b (evidence-read a)) b`;
+    const pipeSigma = new SigmaStore();
+    const pipeRegion = `wave4-where-pipe-${seq++}`;
+    const pipe = await resumeExec({
+      source: pipeSource,
+      sigma: pipeSigma,
+      regionId: pipeRegion,
+      capabilities: [evidenceCap],
+    });
+    const pipeH = ResultHandle.fromSigma({
+      value: pipe.value,
+      sigma: pipeSigma,
+      regionId: pipeRegion,
+      source: pipeSource,
+      basePacks: [evidenceCap],
+      capabilities: { boxedValue: pipe.boxed },
+    });
     const locs = await whereOf(pipeH);
     expect(locs.length).toBeGreaterThanOrEqual(2);
     expect(locs[0]).toMatch(/^evidence-read@/);
@@ -611,13 +659,23 @@ describe("Wave 4 — 5. howOf, whereOf, blastOf, groundedOf(:at), and S-expr for
     expect(cone).toContain(locs[1]!);
 
     // Region node blast: unfold (map) node in flow graph (kind "region") producing into downstream evidence-read.
-    const containerRun = await runTraced(
-      `(define xs (map (lambda (k) (evidence-read k)) (list "a" "b"))) (evidence-read (car xs))`,
-    );
-    const containerH = new ResultHandle(containerRun.peeled, async () => ({
-      trace: containerRun.trace,
-      outputNode: containerRun.outputNode,
-    }));
+    const containerSource = `(define xs (map (lambda (k) (evidence-read k)) (list "a" "b"))) (evidence-read (car xs))`;
+    const containerSigma = new SigmaStore();
+    const containerRegion = `wave4-where-region-${seq++}`;
+    const containerRun = await resumeExec({
+      source: containerSource,
+      sigma: containerSigma,
+      regionId: containerRegion,
+      capabilities: [evidenceCap],
+    });
+    const containerH = ResultHandle.fromSigma({
+      value: containerRun.value,
+      sigma: containerSigma,
+      regionId: containerRegion,
+      source: containerSource,
+      basePacks: [evidenceCap],
+      capabilities: { boxedValue: containerRun.boxed },
+    });
     const containerDag = await dagOf(containerH);
     const containerMatch = /\(node "([^"]+)"[^)]*:box (?:unfold|fold|dnf|loop|region)\b/.exec(containerDag);
     expect(containerMatch, `expected a region-kind container node in dag:\n${containerDag}`).not.toBeNull();
@@ -735,7 +793,7 @@ describe("Wave 4 — 5. howOf, whereOf, blastOf, groundedOf(:at), and S-expr for
     expect(schemeWhereCode).toEqual(whereCode);
     expect(schemeWhyCode).toEqual(whyCode);
 
-    // Rejected crossing inside parallel map (caught by guard) stays visible in traceToRegions
+    // Rejected crossing inside parallel map (caught by guard) stays visible in SigmaStore with P18 fan track coordinates
     const errCap = EnvCapability.define("test/wave4-fan-reject", {
       symbols: (sym, schema) => ({
         "read-one": sym.rosetta`read-one: throws on b`(
@@ -747,18 +805,18 @@ describe("Wave 4 — 5. howOf, whereOf, blastOf, groundedOf(:at), and S-expr for
         ),
       }),
     });
-    const fanTrace = new EvalTrace();
-    await execState(`(map (lambda (k) (guard (e (else -1)) (read-one k))) '("a" "b" "c"))`, {
+    const fanSigma = new SigmaStore();
+    const fanRegion = "test-wave4-fan-reject";
+    await resumeExec({
+      source: `(map (lambda (k) (guard (e (else -1)) (read-one k))) '("a" "b" "c"))`,
+      sigma: fanSigma,
+      regionId: fanRegion,
       capabilities: [errCap],
-      tap: fanTrace,
     });
-    const rg = traceToRegions(fanTrace);
-    const fanout = rg.roots.find((r) => r.kind === "fanout");
-    expect(fanout).toBeDefined();
-    if (fanout && fanout.kind === "fanout") {
-      expect(fanout.iterations).toHaveLength(3);
-      const states = fanout.iterations.flatMap((it) => it.filter((n) => n.kind === "leaf").map((n) => n.state));
-      expect(states.filter((s) => s === "rejected")).toHaveLength(1);
-    }
+    const fanMints = await fanSigma.readMintsByCoordinate(fanRegion);
+    expect(fanMints).toHaveLength(3);
+    expect(fanMints.filter((m) => m.payload.raised === true)).toHaveLength(1);
+    const fanTracks = new Set(fanMints.map((m) => m.record.id.ordinalPath.join(".")));
+    expect(fanTracks.size).toBe(3);
   });
 });

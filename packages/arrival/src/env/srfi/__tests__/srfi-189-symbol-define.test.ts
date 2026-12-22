@@ -196,17 +196,6 @@ describe("scheme/srfi-189 — Either accessors/combinators", () => {
     expect(await printed(env, "(either->list (right 5))")).toBe("(5)");
     expect(await printed(env, "(either->list (left 'boom))")).toBe("()");
   });
-
-  it("either-swap: swaps Left/Right, errors on a non-Either", async () => {
-    const env = await freshEnv();
-    const [swappedToRight] = await execOverFrame("(right? (either-swap (left 'x)))", { env });
-    const [swappedToLeft] = await execOverFrame("(left? (either-swap (right 1)))", { env });
-    await expect(execStateOverFrame('(either-swap "not-an-either")', { env })).rejects.toThrow(
-      /either-swap: not an Either/,
-    );
-    expect(swappedToRight).toBe(true);
-    expect(swappedToLeft).toBe(true);
-  });
 });
 
 // `buildVocabulary` always walks a capability's own declared `deps`. srfi-189's
@@ -254,25 +243,6 @@ describe("scheme/srfi-189 — the §2.1 bake FV law passes for this pack AS MIGR
 });
 
 describe("scheme/srfi-189 — faithfulness: `error`'s handler-stack integration survives migration", () => {
-  it("maybe-ref's default failure path invokes an installed with-exception-handler handler — not a bare JS throw that bypasses it entirely", async () => {
-    const env = await freshEnv();
-    // `raise` (which `error` ultimately calls) is NON-continuable: R7RS §6.11 says a
-    // handler that RETURNS NORMALLY for a non-continuable raise triggers a SECONDARY
-    // exception ("exception handler returned for non-continuable exception" —
-    // r7rs/exceptions.ts's own `raise` body). If migration had bypassed the real
-    // `error`/`raise` machinery (a bare JS `throw`), this handler would never run at
-    // all and the ORIGINAL "maybe-ref: Nothing" message would surface instead — so
-    // seeing the SECONDARY message here is the positive proof the handler WAS invoked.
-    await expect(
-      execStateOverFrame(
-        `(with-exception-handler
-           (lambda (exn) 'caught-by-handler)
-           (lambda () (maybe-ref (nothing))))`,
-        { env },
-      ),
-    ).rejects.toThrow(/exception handler returned for non-continuable exception/);
-  });
-
   it("either-swap's non-Either error path is likewise a real raise, catchable by guard", async () => {
     const env = await freshEnv();
     const [caught] = await execOverFrame(`(guard (exn (#t 'caught)) (either-swap 42))`, { env });

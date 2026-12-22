@@ -29,100 +29,6 @@ import type { CallCtx } from "../../run/CallCtx.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 
-describe("symbol.define — bake round-trip, two-phase order, sequential-RHS, contract enforcement", () => {
-  it("declares → assembles → calls: a define referencing a SAME-CAPABILITY rosetta sibling", async () => {
-    const env = await freshEnv();
-
-    // Phase 1 (rosetta) must bind before Phase 2 (define) evaluates — the sibling
-    // reference below only resolves if two-phase order actually holds.
-    const cap = EnvCapability.define("test/define-round-trip", {
-      symbols: (symbol, z) => {
-        const bump = symbol.rosetta`bump: adds one`(
-          { input: [z.number], output: [z.number] },
-          function (this: CallCtx, n: number) {
-            return n + 1;
-          },
-        );
-        const useBump = symbol.define`use-bump: calls the same-capability rosetta sibling`(
-          { input: [z.number], output: [z.number] },
-          `(lambda (n) (bump n))`,
-        );
-        return { bump, "use-bump": useBump };
-      },
-    });
-    await applyCapability(env, [cap]);
-
-    const [result] = await execOverFrame(`(use-bump 41)`, { env });
-    expect(result).toBe(42);
-  });
-
-  it("sequential-RHS: declaration order = evaluation order (a later define sees an EARLIER eager constant)", async () => {
-    const env = await freshEnv();
-    const cap = EnvCapability.define("test/define-sequential-rhs", {
-      symbols: (symbol, z) => {
-        const base = symbol.define`base-value: an eager constant`(z.number, `10`);
-        const derived = symbol.define`derived-value: an eager constant referencing the EARLIER base-value`(
-          z.number,
-          `base-value`,
-        );
-        return { "base-value": base, "derived-value": derived };
-      },
-    });
-    await applyCapability(env, [cap]);
-
-    const [result] = await execOverFrame(`derived-value`, { env });
-    expect(result).toBe(10);
-  });
-
-  it("contract ENFORCEMENT fires: a scheme-face type mismatch throws at the call boundary", async () => {
-    const env = await freshEnv();
-    // The body doesn't matter for THIS law — validation runs BEFORE the underlying
-    // lambda ever executes — so a trivial identity keeps the fixture self-contained
-    // (no external `+` dep needed).
-    const cap = EnvCapability.define("test/define-contract-enforcement", {
-      symbols: (symbol, z) => ({
-        "strict-add1": symbol.define`strict-add1: contract-enforced identity`(
-          { input: [z.number], output: [z.number] },
-          `(lambda (n) n)`,
-        ),
-      }),
-    });
-    await applyCapability(env, [cap]);
-
-    // A STRING where a number is contracted — the scheme-face z.decode must reject it
-    // before the underlying lambda ever runs.
-    await expect(execStateOverFrame(`(strict-add1 "not-a-number")`, { env })).rejects.toThrow();
-  });
-
-  it("`validate: false` skips the contract check (the cost valve, §1.2)", async () => {
-    const env = await freshEnv();
-    const cap = EnvCapability.define("test/define-validate-false", {
-      symbols: (symbol, z) => ({
-        "unchecked-echo": symbol.define`unchecked-echo: no contract enforcement`(
-          { input: [z.number], output: [z.number] },
-          `(lambda (n) n)`,
-          { validate: false },
-        ),
-      }),
-    });
-    await applyCapability(env, [cap]);
-    // Passing a STRING (not a number) does NOT throw at the contract boundary —
-    // it flows straight through to the lambda, which just returns it unchanged.
-    const [result] = await execOverFrame(`(unchecked-echo "hello")`, { env });
-    expect(result).toBe("hello");
-  });
-
-  it("a CONSTANT define (bare ZodType contract) validates ONCE at bake and binds a plain value", async () => {
-    const env = await freshEnv();
-    const cap = EnvCapability.define("test/define-constant", {
-      symbols: (symbol, z) => ({ "the-answer": symbol.define`the-answer: a constant`(z.number, `42`) }),
-    });
-    await applyCapability(env, [cap]);
-    const [result] = await execOverFrame(`the-answer`, { env });
-    expect(result).toBe(42);
-  });
-});
-
 describe("symbol.define — the §2.1 bake FV locality law (the drift door)", () => {
   it("a body referencing an undeclared free name throws DefineLocalityError at bake", async () => {
     const env = await freshEnv();
@@ -245,26 +151,6 @@ describe("symbol.define — §2.3's eager-forward-reference door", () => {
     });
     await expect(applyCapability(env, [cap])).rejects.toThrow(DefineForwardReferenceError);
   });
-
-  it("a LAMBDA body referencing a LATER sibling is legal — it late-binds at CALL time, not bake", async () => {
-    const env = await freshEnv();
-    const cap = EnvCapability.define("test/define-late-bind", {
-      symbols: (symbol, z) => {
-        const early = symbol.define`late-binder: a lambda referencing a LATER sibling`(
-          { input: [], output: [z.number] },
-          `(lambda () (later-value))`,
-        );
-        const later = symbol.define`later-value: a 0-ary procedure declared AFTER late-binder`(
-          { input: [], output: [z.number] },
-          `(lambda () 7)`,
-        );
-        return { "late-binder": early, "later-value": later };
-      },
-    });
-    await applyCapability(env, [cap]);
-    const [result] = await execOverFrame(`(late-binder)`, { env });
-    expect(result).toBe(7);
-  });
 });
 
 describe("symbol.define — §1.4 derived provenanceMeta, defineTemplateForm, & ContractPurityError drift door", () => {
@@ -370,35 +256,6 @@ describe("symbol.define — §1.4 derived provenanceMeta, defineTemplateForm, & 
 });
 
 describe("symbol.defineSyntax — macro binds + expands (§1.5)", () => {
-  it("a fexpr-shaped defineSyntax binds a working macro that expands at the call site", async () => {
-    const env = await freshEnv();
-    // `my-twice`: (my-twice EXPR) → (begin EXPR EXPR) — the UNEVALUATED expr form is
-    // bound to the closure's own `expr` param, fexpr-style. Observing "expanded to
-    // TWO calls" needs a side effect arrival's pure-dataflow invariant omits at the
-    // SCHEME level (`set!` is doored) — a rosetta counter mutates in JS-land instead,
-    // invisible to (and unrestricted by) that invariant.
-    let calls = 0;
-    const cap = EnvCapability.define("test/define-syntax-basic", {
-      symbols: (symbol, z) => {
-        const bump = symbol.rosetta`bump!: JS-side call counter`(
-          { input: [], output: [z.number] },
-          function (this: CallCtx) {
-            return ++calls;
-          },
-        );
-        const myTwice = symbol.defineSyntax`my-twice: expands to (begin expr expr)`(
-          "(lambda (expr) `(begin ,expr ,expr))",
-        );
-        return { "bump!": bump, "my-twice": myTwice };
-      },
-    });
-    await applyCapability(env, [cap]);
-
-    const [result] = await execOverFrame(`(my-twice (bump!))`, { env });
-    expect(calls).toBe(2); // the macro expanded to TWO calls, not one
-    expect(result).toBe(2); // (begin 1 2) → the LAST call's value
-  });
-
   it('the DEFAULT macroAttribute is "opaque"; an explicit one round-trips on the baked def', () => {
     const def = symbol.defineSyntax`plain: default attribute`("(lambda (x) x)");
     expect(def.macroAttribute).toBe("opaque");

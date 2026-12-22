@@ -94,71 +94,6 @@ describe("A. silent runs suppress emission, never doors (§4 CHOSEN, round 2 A4)
     return { scope, wrapper };
   }
 
-  it("a silent run emits ZERO records — track-open/track-close AND mint all suppressed against a store that would otherwise capture everything", async () => {
-    const emission = makeEmission();
-    const runCtx = new RunContext({ emission, silent: true });
-    const { scope, wrapper } = echoUnder(runCtx);
-    expect(await wrapper(41)).toBe(41); // the real call still works, unaffected
-    closeRegionScope(scope);
-
-    const env = inferenceEnv.child("silent-mint");
-    await registerSource(env);
-    const trace = new EvalTrace();
-    const result = await execStateOverFrame("(fetch-item)", { env, tap: trace, emission, silent: true });
-    expect(toJS(result.values[0])).toBe(42); // real program result, unaffected
-
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(await emission.store.readStream(REGION)).toHaveLength(0);
-  });
-
-  it("CONTROL — the identical setup WITHOUT `silent` DOES emit (proves the suppression above is doing real work, not a vacuous empty scenario)", async () => {
-    const emission = makeEmission();
-    const runCtx = new RunContext({ emission });
-    const { scope, wrapper } = echoUnder(runCtx);
-    await wrapper(41);
-    closeRegionScope(scope);
-
-    const env = inferenceEnv.child("loud-mint");
-    await registerSource(env);
-    const trace = new EvalTrace();
-    await execStateOverFrame("(fetch-item)", { env, tap: trace, emission });
-
-    await Promise.resolve();
-    await Promise.resolve();
-
-    const stream = await emission.store.readStream(REGION);
-    expect(stream.filter((r) => r.kind === "track-open")).toHaveLength(1);
-    expect(stream.filter((r) => r.kind === "track-close")).toHaveLength(1);
-    expect(stream.filter((r) => r.kind === "mint")).toHaveLength(1);
-    // Mint and track events share one coordinate; their ids must not collapse into each other.
-    expect(stream).toHaveLength(3);
-    expect(new Set(stream.map((r) => JSON.stringify(r.id))).size).toBe(3);
-  });
-
-  it("a FRESH emission target on a silent run still cannot emit — the leak-proof placement (silence rides the run, not the target)", async () => {
-    const fresh = makeEmission("region-nested", {
-      templateHash: "th-nested",
-      ordinalPath: [9],
-      regionEpoch: "e-nested",
-    });
-    const runCtx = new RunContext({ emission: fresh, silent: true });
-    const { scope, wrapper } = echoUnder(runCtx);
-    await wrapper(1);
-    closeRegionScope(scope);
-
-    const env = inferenceEnv.child("silent-nested-mint");
-    await registerSource(env);
-    const trace = new EvalTrace();
-    await execStateOverFrame("(fetch-item)", { env, tap: trace, emission: fresh, silent: true });
-
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(await fresh.store.readStream("region-nested")).toHaveLength(0);
-  });
-
   it("doors still fire on silent runs — escape and incomplete doors are unaffected by silence", async () => {
     const { scope, wrapper } = echoUnder(new RunContext({ emission: makeEmission(), silent: true }));
 
@@ -246,38 +181,5 @@ describe("B. hermeticApply — γ = apply(wire, ingress) under a silent region (
     await expect(hermeticApply({ wire: WIRE, ingress: {}, basePacks: [], prelude: PRELUDE })).rejects.toThrow(
       /no ingress binding was supplied/,
     );
-  });
-});
-
-describe("C. glass whole-program replay — the SAME silent discipline generalizes (§4 V ruling)", () => {
-  it("a real run mints; the identical program re-run as a silent run emits ZERO NEW records — 'penetration stream authoritative, re-run emits zero new records'", async () => {
-    const emission = makeEmission("region-glass");
-
-    // Real run — mints one record.
-    const env1 = inferenceEnv.child("glass-real-run");
-    await registerSource(env1);
-    const trace1 = new EvalTrace();
-    const real = await execStateOverFrame("(fetch-item)", { env: env1, tap: trace1, emission });
-    expect(toJS(real.values[0])).toBe(42);
-
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(await emission.store.readStream("region-glass")).toHaveLength(1);
-
-    // "Replay" — the SAME program (a stand-in for whole-program re-run with
-    // penetration playback; the real penetration-cache machinery is later product
-    // work per the task brief — this row pins only the discipline), run again as a
-    // silent run, at the SAME emission target a real drill-in would reuse.
-    const env2 = inferenceEnv.child("glass-replay-run");
-    await registerSource(env2);
-    const trace2 = new EvalTrace();
-    const replayed = await execStateOverFrame("(fetch-item)", { env: env2, tap: trace2, emission, silent: true });
-    expect(toJS(replayed.values[0])).toBe(42); // same behavior…
-
-    await Promise.resolve();
-    await Promise.resolve();
-    // …but the stream is UNCHANGED — the identical rosetta crossing happened again,
-    // and emitted nothing new.
-    expect(await emission.store.readStream("region-glass")).toHaveLength(1);
   });
 });

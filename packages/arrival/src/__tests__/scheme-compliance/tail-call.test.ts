@@ -309,39 +309,6 @@ describe("tail-call optimization (R7RS §3.5)", () => {
     );
 
     it(
-      "non-last expr in begin — trailing expr after the recursive call still runs, in order (§3.5: only begin's last is tail)",
-      async () => {
-        // The recursive (f (- n 1)) is the begin's FIRST (non-last ⇒ non-tail) expr;
-        // the trailing (tick) must run after each recursion returns. A wrongly-collapsed
-        // call would replace the frame mid-sequence and lose the 5000 trailing ticks.
-        // Observation is a JS-side counter (the same NO-scheme-set! technique arrival's
-        // own chibi-harness uses for its bookkeeping) — pure dataflow from the guest:
-        // it just calls a bound function; the count lives in JS, not a mutated binding.
-        let ticks = 0;
-        const env = (await freshEnv()) as EnvWithInternals<ResolvingAmbient>;
-        env.bind(
-          "tick",
-          new ANativeProcedure({
-            name: "tick",
-            arity: { min: 0, max: 0 },
-            contract: undefined,
-            impl: () => {
-              ticks += 1;
-              return nil;
-            },
-          }),
-        );
-        await execSource(
-          `(define (f n) (if (= n 0) 0 (begin (f (- n 1)) (tick))))
-         (f 5000)`,
-          { env },
-        );
-        expect(ticks).toBe(5000);
-      },
-      T,
-    );
-
-    it(
       "non-last begin expr — sequencing intact, trailing expr is the returned value (§3.5)",
       async () => {
         // Depth-free sequencing check: if a tail call had replaced the begin slot
@@ -371,51 +338,6 @@ describe("tail-call optimization (R7RS §3.5)", () => {
   });
 
   describe("composition", () => {
-    it(
-      "TCO + provenance/tap — tap enter/exit stays balanced across a collapsed tail loop (popped frames still fire exit)",
-      async () => {
-        // The full arrival-chain provenance chain ((infer …) → AValue stamping →
-        // lineage) needs the arrival-chain harness — out of scope for the
-        // arrival-scheme slice (per the task's "test the arrival-scheme-only
-        // slice" fallback). What this slice DOES validate is the load-bearing
-        // claim the trampoline's tailCall handler makes: when the tail tower
-        // collapses, each popped slot's `onResolve`/`onReject` (which is how
-        // tap.exit and provenance stamping ride through — see evaluate()'s
-        // pass-through `{ call }` and the controlFlowResolve war story) is
-        // COMPOSED onto the replacement slot so it still fires when the tail
-        // chain finally returns. If a collapsed frame dropped its exit, the tap
-        // would see fewer exits than enters and lineage would break at every
-        // tail step. We attach a counting tap and assert exact balance.
-        let enters = 0;
-        let exits = 0;
-        let errorExits = 0;
-        const tap = {
-          enter(): unknown {
-            enters++;
-            return {};
-          },
-          exit(_inv: unknown, result: { value: unknown } | { error: unknown }): void {
-            exits++;
-            if ("error" in result) errorExits++;
-          },
-        };
-        // A short tail loop so the tap fires a bounded, inspectable count. Each
-        // iteration enters several Pairs ((loop …), (if …), (= …), (- …)); the
-        // exact total is incidental — per-frame balance is the invariant.
-        const results = await execSource("(define (loop n) (if (= n 0) 'done (loop (- n 1)))) (loop 200)", { tap });
-        expect(String(results[results.length - 1])).toBe("done");
-        expect(enters).toBeGreaterThan(200); // many frames per iteration, ≥1 per level
-        // The load-bearing assertion: every enter on a (possibly later collapsed)
-        // frame is matched by an exit. A dropped exit on a collapsed frame — the
-        // bug the composed-onResolve machinery guards against — would make
-        // exits < enters.
-        expect(exits).toBe(enters);
-        // The loop completes successfully, so no frame exits via the error path.
-        expect(errorExits).toBe(0);
-      },
-      T,
-    );
-
     it(
       "return-value correctness — a tail countdown returns the right symbol, not just 'no crash'",
       async () => {

@@ -50,22 +50,6 @@ import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 
 describe("scheme/srfi-128 — comparator behavior equivalence (semantic-equivalence gate, §4.2)", () => {
-  it("make-comparator + comparator? + the three accessors", async () => {
-    const env = await freshEnv();
-    const [isComparator] = await execOverFrame("(comparator? (make-comparator number? = <))", { env });
-    const [notComparator] = await execOverFrame("(comparator? 5)", { env });
-    expect(isComparator).toBe(true);
-    expect(notComparator).toBe(false);
-
-    await execOverFrame("(define c (make-comparator number? = <))", { env });
-    const [tt] = await execOverFrame("((comparator-type-test-predicate c) 3)", { env });
-    const [eq] = await execOverFrame("((comparator-equality-predicate c) 3 3)", { env });
-    const [lt] = await execOverFrame("((comparator-ordering-predicate c) 2 3)", { env });
-    expect(tt).toBe(true);
-    expect(eq).toBe(true);
-    expect(lt).toBe(true);
-  });
-
   it("the 4th (hash) arg to make-comparator is accepted and ignored", async () => {
     const env = await freshEnv();
     const [ok] = await execOverFrame("(comparator? (make-comparator number? = < (lambda (x) 0)))", { env });

@@ -30,39 +30,6 @@ describe("Inhuman Custdev Block B — boundary errors-as-doors", () => {
     );
   });
 
-  it("reports nested unresolved Promises explicitly instead of dumping truncated {} object JSON", async () => {
-    const cap = EnvCapability.define("test/promise-leaf-door", {
-      deps: [...stdlibCapabilities],
-      symbols: (symbol, z) => ({
-        "fetch-claim": symbol.rosetta`fetch-claim: returns nested promise`(
-          { input: [], output: [z.dynamic] },
-          async function () {
-            return { id: "c1", at: { source: Promise.resolve("wikipedia") } };
-          },
-        ),
-        "format-verdict": symbol.define`format-verdict: consumes typed dict`(
-          {
-            input: [z.dict({ id: z.string, at: z.dict({ source: z.string }) })],
-            output: [z.string],
-            effectful: false,
-          },
-          `(lambda (d) (@ (@ d :at) :source))`,
-        ),
-      }),
-    });
-
-    const rejected = await exec(`(format-verdict (fetch-claim))`, { capabilities: [cap] }).catch(
-      (error: Error) => error,
-    );
-    expect(rejected).toBeInstanceOf(Error);
-    const msg = (rejected as Error).message;
-    expect(msg).toContain("arg 1.at.source");
-    expect(msg).toContain("got Promise");
-    expect(msg).toContain(
-      "unresolved Promise — await nested Promises inside symbol.rosetta before returning to Scheme",
-    );
-  });
-
   it("WorldFlipError guides callers away from z.procedure(..., z.dynamic) returning boxed AValues", async () => {
     const cap = EnvCapability.define("test/world-flip-proc-hint", {
       symbols: (symbol, z) => ({

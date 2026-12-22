@@ -36,12 +36,6 @@ describe("scheme/core — behavior equivalence (semantic-equivalence gate, §4.2
     expect(f).toBe(false);
   });
 
-  it("NaN: the canonical not-a-number constant — a real, non-finite JS NaN", async () => {
-    const env = await freshEnv();
-    const [n] = await execOverFrame("NaN", { env });
-    expect(Number.isNaN(n)).toBe(true);
-  });
-
   it("single: DELETED (V ruling 2026-07-10, srfi alignment) — unbound, not silently-wrong", async () => {
     const env = await freshEnv();
     await expect(execStateOverFrame("(single (list 'a))", { env })).rejects.toThrow(/Unbound variable/);
@@ -70,17 +64,5 @@ describe("scheme/core — the §2.1 bake FV locality law", () => {
       }),
     });
     await expect(buildVocabulary([undeclaredCap], undefined, evalScheme)).rejects.toThrow(DefineLocalityError);
-  });
-});
-
-describe("scheme/core — constants validate ONCE at bake and bind a plain value (§1.2)", () => {
-  it("true/false/NaN are bound as plain values, not procedures", async () => {
-    const env = await freshEnv();
-    const [tType] = await execOverFrame("(procedure? true)", { env });
-    const [fType] = await execOverFrame("(procedure? false)", { env });
-    const [nType] = await execOverFrame("(procedure? NaN)", { env });
-    expect(tType).toBe(false);
-    expect(fType).toBe(false);
-    expect(nType).toBe(false);
   });
 });

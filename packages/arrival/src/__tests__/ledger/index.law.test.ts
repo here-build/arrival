@@ -52,12 +52,7 @@ const GAPS: readonly LedgerRow[] = [
   // through `fromJS`, which deliberately drops provenance (CONSTANT_CTX / EMPTY_PROVENANCE), so the
   // test was building a container production never builds and then ticketing the absence as a code
   // gap. With the fixture crossing its args honestly (V's hygiene law), AJSArray's cells pass on
-  // their own merits. ADict's gap is real and stays open.
-  {
-    id: "ADict container carries no grouping-fact provenance",
-    gate: "R2 container-provenance ruling",
-    replacedBy: "laws/term-carrier equals cells (ADict)",
-  },
+  // their own merits. ADict's gap row retired with `laws/term-carrier.law.test.ts` (Wave 3B-2).
   // ── Q9 W1 agreement corpus findings (docs/PROVENANCE.md §7 W1 agreement; provenance/
   // wireframe-agreement.law.test.ts's "FINDINGS" section) — surfaced running the
   // extended generator corpus against BOTH the eager oracle and the wireframe

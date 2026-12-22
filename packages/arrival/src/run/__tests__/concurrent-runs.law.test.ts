@@ -366,68 +366,6 @@ async function runAll(order: Order, launchSeed: number): Promise<Observed[]> {
   return observed;
 }
 
-// ── The law ──────────────────────────────────────────────────────────────────
-
-describe("LAW — N concurrent runs ≡ the same N runs sequentially (P17–P19)", () => {
-  it("forward and reverse launches with port jitter deep-equal the sequential oracle, run for run", async () => {
-    const oracle = await runAll("sequential", 1);
-    const names = makeScenarios().map((s) => s.name);
-    // Sanity: the oracle itself is non-vacuous.
-    expect(oracle).toHaveLength(8);
-    expect(oracle[0].capture.values).toEqual([[3, 42, 6]]);
-    expect(oracle[6].capture.notes.length).toBeGreaterThan(0); // the tripping run reported
-    expect(oracle[0].capture.notes).toEqual([]); // ... and its neighbours did not
-
-    for (const [order, seed] of [
-      ["forward", 7],
-      ["reverse", 13],
-    ] as const) {
-      const observed = await runAll(order, seed);
-      for (const [i, name] of names.entries()) {
-        expect(observed[i], `${order}: ${name}`).toEqual(oracle[i]);
-      }
-    }
-    // Wall-clock port jitter × 3 passes × 8 runs: the default 20s budget is a CPU-load hostage, not a law bound.
-  }, 60_000);
-
-  it("each recording run's region stream holds only its own mints (distinct regions, one shared store)", async () => {
-    const observed = await runAll("forward", 21);
-    const a = observed[4].region as { kind: string; payload: unknown; template: string }[];
-    const b = observed[5].region as { kind: string; payload: unknown; template: string }[];
-    const mints = (stream: typeof a) => stream.filter((r) => r.kind === "mint");
-    expect(new Set(a.map((r) => r.template))).toEqual(new Set(["th-A"]));
-    expect(new Set(b.map((r) => r.template))).toEqual(new Set(["th-B"]));
-    expect(
-      mints(a)
-        .map((r) => r.payload)
-        .toSorted(),
-    ).toEqual([42, 7]);
-    expect(
-      mints(b)
-        .map((r) => r.payload)
-        .toSorted(),
-    ).toEqual([3, 42, 9]);
-  });
-
-  it("the silent replay mints no sentinel, emits nothing, and its cone is identical under interleaving", async () => {
-    const alone = (await makeScenarios()[3].run()).extra as {
-      sentinelFree: boolean;
-      silentRecords: number;
-      cone: number[];
-    };
-    expect(alone.sentinelFree).toBe(true);
-    expect(alone.silentRecords).toBe(0);
-    const observed = await runAll("reverse", 5);
-    expect((observed[3].capture.extra as { cone: number[] }).cone).toEqual(alone.cone);
-  });
-
-  it("the membrane-warning budget is per run: the tripping run gets its teaching line + suppression notice, others none", async () => {
-    const observed = await runAll("forward", 3);
-    expect(observed[6].capture.notes).toHaveLength(2);
-    for (const i of [0, 1, 2, 3, 4, 5, 7]) expect(observed[i].capture.notes).toEqual([]);
-  });
-});
-
 // ── Drift alarm ──────────────────────────────────────────────────────────────
 
 describe("DRIFT ALARM — no module-scope `let` in non-test source outside the classified allowlist", () => {

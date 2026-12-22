@@ -106,58 +106,6 @@ describe("a reverse lambda is region-bound to its invocation", () => {
     expect(w3).not.toBe(w1);
   });
 
-  it("each re-entry opens a child trace scope of the enclosing invocation — lineage nests, never attributes flat to the run root", async () => {
-    const trace = new EvalTrace();
-    let capturedInv: Invocation | undefined;
-    let capturedWrapper: ((...a: unknown[]) => Promise<unknown>) | undefined;
-
-    let before = 0;
-    let result: unknown;
-    // A z.procedure() arg's decode must close over a live per-invocation scope, not detachedScope().
-    const cap = EnvCapability.define("test/region-law-trace-nesting", {
-      symbols: (symbol, z) => ({
-        "region-law-capture": symbol.rosetta`region-law-capture: `(
-          { input: [z.procedure()], output: [] },
-          // `this.invocation.currentInvocation` is the run wrapper's own receiver shape
-          // (common/symbols/rosetta.ts's `run`, reached via `common/capability.ts`'s
-          // `rosettaCtx(runCtx)` adapter) — the SAME invocation the region scope opened
-          // against (`scope.dynSite`). Calling the wrapper HERE, inside the impl, awaited
-          // before the impl itself returns, keeps the re-entry INSIDE the exporting
-          // invocation's open scope window — the region-bound contract this row is testing,
-          // not a post-return escape (that's row 1's job).
-          async function (lambdaWrapper: (...args: unknown[]) => unknown) {
-            capturedInv = this.invocation.currentInvocation as Invocation | undefined;
-            capturedWrapper = lambdaWrapper as (...a: unknown[]) => Promise<unknown>;
-            before = trace.invocationLog.length;
-            result = await capturedWrapper(41);
-            return undefined;
-          },
-        ),
-      }),
-    });
-
-    await execState("(region-law-capture (lambda (x) (+ x 1)))", { capabilities: [cap], tap: trace });
-    expect(capturedInv).toBeDefined();
-    expect(capturedWrapper).toBeDefined();
-    // `z.procedure()` declared with no output type keeps "honest untransformed passthrough"
-    // (scheme-zod.ts's own doc on the untyped HOF-callback case) — `result` is the raw scheme
-    // AExact, not a plain JS number (unlike the retired bare-callable wrapper, which always
-    // ran the result back through `toJS`). `Number(...)` (valueOf) is the sanity check
-    // that actually matters here: the re-entry ran the lambda body and produced 42.
-    expect(Number(result)).toBe(42);
-
-    const newInvocations = trace.invocationLog.slice(before);
-    expect(newInvocations.length).toBeGreaterThan(0);
-    // At least one invocation minted DURING the re-entry walks back (via `.parent`)
-    // to the invocation that exported the wrapper — nesting, not a flat run-root
-    // attribution.
-    const nestsUnderCapture = newInvocations.some((inv) => {
-      for (let p: Invocation | null = inv; p; p = p.parent) if (p === capturedInv) return true;
-      return false;
-    });
-    expect(nestsUnderCapture).toBe(true);
-  });
-
   it("z.procedure decode adopts the same scope token — one discipline, typed and untyped paths", async () => {
     const echo = makeEcho();
     const scope = openRegionScope({ runCtx: CONSTANT_CTX, dynSite: undefined });

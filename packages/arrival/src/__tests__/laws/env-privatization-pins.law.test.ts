@@ -35,13 +35,8 @@
 import { describe, expect, it } from "vitest";
 import * as arrival from "../../index.js";
 import * as errorsSurface from "../../errors-surface/index.js";
-import { exec, execState } from "../../eval/generator-exec.js";
-import { LexicalScope, type LexicalScopeWithInternals, type SessionScope } from "../../eval/LexicalScope.js";
+import { LexicalScope } from "../../eval/LexicalScope.js";
 import { inferenceEnv as sandboxedEnv } from "../../env/inference-env.js";
-import { jsToScheme } from "../../membrane/rosetta.js";
-import { CONSTANT_CTX } from "../../run/RunContext.js";
-import { AValue } from "../../values/primitives/AValue.js";
-import { overridableCapability } from "../../env/overridable/overridable.js";
 // In-package test: internal-module access (AmbientRuntime is not barrel-exported).
 import { AmbientRuntime } from "../../env/AmbientRuntime.js";
 
@@ -126,69 +121,6 @@ describe("V0 pin — barrel surface", () => {
   });
 });
 
-describe("write-into-scope + override VALUE-INJECTION parity", () => {
-  it("the internal write (env.bind + jsToScheme) and define/overridable + a capability config produce IDENTICAL values", async () => {
-    const users = [
-      { id: "alice", priority: 15 },
-      { id: "bob", priority: 5 },
-    ];
-
-    // The manual membrane path — reachable only through `AmbientRuntime.bind` (V7:
-    // the public `env.set` is hard-deleted) onto a plain `LexicalScope.fresh()` root — no glass
-    // needed at all, since `.bind` writes onto ANY concrete frame the vocabulary path's
-    // `scope` option accepts.
-    const manualScope = LexicalScope.fresh("parity-manual") as LexicalScopeWithInternals<SessionScope>;
-    manualScope.env.bind("users", jsToScheme(CONSTANT_CTX, users, {}));
-    const { values: manualValues } = await execState(`(map (lambda (u) (:id u)) users)`, { scope: manualScope });
-
-    // The declared-parameter path — `define/overridable` + the overridable capability's OWN
-    // config bag (the `ExecOptions.override` sugar's underlying mechanism, unaffected by that
-    // sugar's retirement).
-    // Compares TS env.bind(AJSArray) map return shape (AVector) against define/overridable.
-    const prev = process.env.ARRIVAL_ENGINE;
-    process.env.ARRIVAL_ENGINE = "ts";
-    try {
-      const { values: declaredValues } = await execState(
-        `(define/overridable users (s/array (s/object (s/field/string "id") (s/field/number "priority"))) '())
-         (map (lambda (u) (:id u)) users)`,
-        { capabilities: [overridableCapability], config: { params: { users } } },
-      );
-      const declaredResult = declaredValues.at(-1);
-      const manualResult = manualValues.at(-1);
-      expect(declaredResult).toBeDefined();
-      expect(manualResult).toBeDefined();
-
-      // Same shape, same order — the map result over the same source list.
-      expect(JSON.stringify(declaredResult)).toBe(JSON.stringify(manualResult));
-    } finally {
-      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
-      else process.env.ARRIVAL_ENGINE = prev;
-    }
-  });
-
-  it("...and IDENTICAL provenance — both paths mint through jsToScheme(CONSTANT_CTX, …), so both are provenance-empty (run-neutral)", async () => {
-    const priority = 15;
-
-    const manualScope = LexicalScope.fresh("parity-provenance-manual") as LexicalScopeWithInternals<SessionScope>;
-    manualScope.env.bind("priority", jsToScheme(CONSTANT_CTX, priority, {}));
-    const { values: manualValues } = await execState(`(* priority 2)`, { scope: manualScope });
-
-    const { values: declaredValues } = await execState(
-      `(define/overridable priority (s/number) 0)
-       (* priority 2)`,
-      { capabilities: [overridableCapability], config: { params: { priority } } },
-    );
-
-    const manualResult = manualValues.at(-1);
-    const declaredResult = declaredValues.at(-1);
-    expect(manualResult).toBeInstanceOf(AValue);
-    expect(declaredResult).toBeInstanceOf(AValue);
-    expect([...(declaredResult as AValue).provenance].sort()).toEqual([...(manualResult as AValue).provenance].sort());
-    // Both empty — neither path mints a fresh point (CONSTANT_CTX, both sides).
-    expect((manualResult as AValue).provenance.size).toBe(0);
-  });
-});
-
 describe("V6 pin — no public host-fn registration method on AmbientRuntime / SchemeEnv", () => {
   // Public defineRosetta is gone on the class and the SchemeEnv contract (compile error
   // everywhere). Playback-frame registration binds an ARosettaProcedure through
@@ -230,24 +162,6 @@ describe("V7 pin — the MONADIC contract (hermetic-Environment ruling, 2026-07-
     env.__env__["smuggled"] = 42 as never;
     expect(() => env.get("smuggled")).toThrowError(/bypassed the storage membrane/);
   });
-
-  it("a resolver answering a raw JS scalar doors at the probe (box at the resolver's own boundary)", async () => {
-    const root = LexicalScope.fresh("pin-resolver-door");
-    root.env.registerResolver({ id: "raw-answerer", resolve: (n) => (n === "leaky" ? ("raw" as never) : undefined) });
-    expect(() => root.env.get("leaky")).toThrowError(/resolver "raw-answerer"/);
-    // And through a real run's composed resolution (the evaluator path, ctx threaded).
-    await expect(exec("leaky", { scope: root })).rejects.toThrowError(/resolver "raw-answerer"/);
-  });
-
-  it("a resolver answering a BOXED value flows through, ctx-threaded read included", async () => {
-    const root = LexicalScope.fresh("pin-resolver-boxed");
-    root.env.registerResolver({
-      id: "boxed-answerer",
-      resolve: (n, ctx) => (n === "greeting" ? jsToScheme(ctx ?? CONSTANT_CTX, "hello", {}) : undefined),
-    });
-    const [v] = await exec('(string-append greeting "!")', { scope: root });
-    expect(v).toBe("hello!");
-  });
 });
 
 describe("V8 pin — MONADIC BIRTH (public inheritance dissolved, 2026-07-11)", () => {
@@ -276,31 +190,5 @@ describe("V8 pin — MONADIC BIRTH (public inheritance dissolved, 2026-07-11)", 
   it("LexicalScope no longer answers `define` (ruling A — no convenience carve-out)", () => {
     expect("define" in LexicalScope.fresh("pin-no-define")).toBe(false);
     expect("define" in LexicalScope.prototype).toBe(false);
-  });
-
-  it("LexicalScope.child is the one public frame-birth door — empty child, subtype-preserving (SchemeEnv contract kept)", async () => {
-    // Exercises TS LexicalScope.child() chaining onto a parent frame populated by exec().
-    const prev = process.env.ARRIVAL_ENGINE;
-    process.env.ARRIVAL_ENGINE = "ts";
-    try {
-      const session = LexicalScope.fresh("pin-child-session");
-      await exec("(define session-bound 41)", { scope: session });
-      const run = session.child("pin-child-run");
-      // Born EMPTY: no bindings-record parameter exists; the child frame owns nothing yet.
-      expect(run.env.list()).toEqual([]);
-      // Subtype-preserving: a SessionScope's child keeps the structural pack-write contract
-      // (the per-run capability re-lower consumer, inhuman run-traced, targets child.env).
-      expect(typeof (run.env as { registerResolver?: unknown }).registerResolver).toBe("function");
-      // And it chains: a define already settled in the SESSION frame resolves from the child scope.
-      const [v] = await exec("(+ session-bound 1)", { scope: run });
-      expect(v).toBe(42);
-      // Ruling 1a snapshot isolation: later session turns seal into newer child frames and never
-      // mutate an already-forked child scope.
-      await exec("(define later-bound 99)", { scope: session });
-      await expect(exec("later-bound", { scope: run })).rejects.toThrow();
-    } finally {
-      if (prev === undefined) delete process.env.ARRIVAL_ENGINE;
-      else process.env.ARRIVAL_ENGINE = prev;
-    }
   });
 });

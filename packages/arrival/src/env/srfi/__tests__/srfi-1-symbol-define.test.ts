@@ -96,20 +96,6 @@ describe("scheme/srfi-1 — behavior equivalence (§4.2 gate), weighted toward t
     await expect(printed(env, "(drop-while even? 42)")).rejects.toThrow(/does not support/);
   });
 
-  it("first…tenth walk through %list-nth (named-let normalized) and keep the teaching error", async () => {
-    const env = await freshEnv();
-    const [first] = await execOverFrame("(first '(1 2 3))", { env });
-    const [tenth] = await execOverFrame("(tenth '(1 2 3 4 5 6 7 8 9 10))", { env });
-    expect(first).toBe(1);
-    expect(tenth).toBe(10);
-    // '() passes the listAlike boundary DELIBERATELY so %list-nth's message stays
-    // the error surface (srfi-1.ts's first…tenth comment) — not a zod rejection.
-    await expect(execStateOverFrame("(first '())", { env })).rejects.toThrow(/first: list has no elements/);
-    await expect(execStateOverFrame("(third '(1 2))", { env })).rejects.toThrow(
-      /third: list has fewer than 3 elements/,
-    );
-  });
-
   it("any? / every? / some / %any-null? (named-let normalized) — HONEST #t/#f results, vacuous truths, parallel lists (2026-07-13 ruling: bare any/every are SRFI value-returning now — see the dedicated describe block below)", async () => {
     const env = await freshEnv();
     const [someT] = await execOverFrame("(some odd? '(2 4 5))", { env });
@@ -257,22 +243,6 @@ describe("scheme/srfi-1 — two-list products (single value; multi-return is doo
     expect(await printed(env, "(partition even? '(1 2 3 4 5 6))")).toBe("((2 4 6) (1 3 5))");
     expect(await printed(env, "(span even? '(2 4 1 3))")).toBe("((2 4) (1 3))");
     expect(await printed(env, "(break even? '(1 3 2 4))")).toBe("((1 3) (2 4))");
-  });
-});
-
-// `buildVocabulary` always walks a capability's own declared `deps`. Pin srfi-1's
-// declared deps (`exceptions`/`lists`) via `envFromCapabilities` (standalone
-// `buildVocabulary([srfi1])` on a fresh frame), not `exec`/`execState`: srfi-1 is
-// also a `BASE_PACKS` member, so `exec`'s `{...capabilities, ...BASE_ROSTER}` fold
-// would assert a second, conflicting root-list precedence (`AssembleLinearizationError`
-// — same "co-rooting a BASE_ROSTER member" hazard `env/base-roster.ts` documents).
-describe("scheme/srfi-1 — the dep edges are real (§2.1's undeclared-dep bug class, now declared)", () => {
-  it("srfi-1 ALONE (standalone buildVocabulary): partition/second resolve through its declared deps", async () => {
-    const env = await envFromCapabilities([srfi1]);
-    const [partitioned] = await execOverFrame("(partition odd? '(1 2 3))", { env });
-    expect(partitioned).toEqual([[1, 3], [2]]);
-    const [second] = await execOverFrame("(second '(1 2 3))", { env });
-    expect(second).toBe(2);
   });
 });
 

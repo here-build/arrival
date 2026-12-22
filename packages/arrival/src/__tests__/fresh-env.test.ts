@@ -22,13 +22,4 @@ describe("freshEnv (capability-assembled test env)", () => {
     expect(await run("(dict :a 1 :b 2)")).toEqual({ a: 1, b: 2 });
     expect(await run("(find odd? (list 2 4 5))")).toBe(5);
   });
-
-  it("isolates definitions per call (fresh layer each time)", async () => {
-    const a = await freshEnv();
-    await exec("(define probe 42)", { env: a });
-    expect(toJS((await execState("probe", { env: a })).values[0], {})).toBe(42);
-
-    const b = await freshEnv();
-    await expect(exec("probe", { env: b })).rejects.toThrow();
-  });
 });

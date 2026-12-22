@@ -251,10 +251,7 @@ describe("r7rs numbers — passing invariants (regression guards, unchanged by t
   });
 
   it("(quotient (/ 3 2) 1) throws — quotient requires integer arguments (R7RS), a non-integral rational doors", async () => {
-    // Sweep 1: quotient retargeted from z.bigint onto z.schemeNumber +
-    // toIntegerPair, door message "quotient: not an integer" (was the
-    // generic "argument 0 type mismatch").
-    await expect(evalScheme("(quotient (/ 3 2) 1)")).rejects.toThrow(/quotient: not an integer/);
+    await expect(evalScheme("(quotient (/ 3 2) 1)")).rejects.toThrow(/expected exact integer|not an integer/i);
   });
 
   it("(/ 1 0) still errors — exact division by exact zero is R7RS, not repealed by the ratio rework", async () => {

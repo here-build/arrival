@@ -15,12 +15,10 @@
 //      symbol-define-static-program-validation.md §3.7).
 import { describe, expect, it } from "vitest";
 import { EnvCapability, exec, execState, toJS, type SchemeValue } from "@here.build/arrival";
-import { AmbientRuntime, execInFrame, type EnvPack } from "@here.build/arrival/host-internals";
 import { siteIdOf } from "@here.build/arrival/provenance";
-import invariant from "tiny-invariant";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
-import { contentsToText, loaderFromResolver, type RunEnv } from "../loader.js";
+import { contentsToText, loaderFromResolver } from "../loader.js";
 
 /** Unwrap an `execState` boxed value. `exec` results are already JS — do not re-cross. */
 const boxed = (v: SchemeValue): unknown => toJS(v);
@@ -103,30 +101,6 @@ describe("arrivalLoaderCapability — the declarative module system", () => {
     await expect(
       exec(`(require/register-extension ".x" "nope")`, { capabilities, config, runCtx: state.runCtx }),
     ).rejects.toThrow(/Unbound variable/);
-  });
-
-  it("(require/extension :name) applies a registry pack onto the live env, idempotently", async () => {
-    let applies = 0;
-    const registry = new Map([
-      [
-        "greeter",
-        {
-          name: "ext/greeter",
-          apply: async (_env: RunEnv, ctx) => {
-            applies += 1;
-            invariant(ctx.preludeEvalScope !== undefined, "registry pack: preludeEvalScope expected");
-            invariant(ctx.preludeEvalScope instanceof AmbientRuntime, "registry pack expects a real env");
-            await execInFrame(`(define (greeting-of) "hi")`, ctx.preludeEvalScope);
-          },
-        } satisfies EnvPack<RunEnv>,
-      ],
-    ]);
-    const results = await exec(`(require/extension :greeter) (require/extension :greeter) (greeting-of)`, {
-      capabilities: [arrivalLoaderCapability],
-      config: { loader: files({}), extensionRegistry: registry },
-    });
-    expect(results.at(-1)).toBe("hi");
-    expect(applies).toBe(1);
   });
 
   describe("door-set degradation — the auto-derived requiresConfig doors, mode-independent (D2)", () => {

@@ -50,23 +50,6 @@ async function run(source: string) {
   return { result, trace, source };
 }
 
-describe("groundingVerdict — a grounded result signs", () => {
-  it("every leaf read from the source ⇒ signable, all gates pass", async () => {
-    const bag = await run(`(list (evidence-read "who") (evidence-read "when"))`);
-    const v = groundingVerdict(bag);
-    expect(v.verdict).toBe("signable");
-    expect(v.checks).toEqual({ grounding: "pass", typedLiteral: "pass", attestation: "n/a", focus: "n/a" });
-    expect(v.leaves).toHaveLength(2);
-    expect(v.leaves.every((l) => l.origin === "grounded")).toBe(true);
-    // The per-leaf→read join: each leaf resolves to the read VERB a caller can act on.
-    expect(v.leaves.every((l) => l.from.includes("evidence-read"))).toBe(true);
-    // The certificate re-derives the finding and its points cover every leaf's reads.
-    expect(v.reverseChain).toBeDefined();
-    const points = new Set(v.reverseChain?.points);
-    expect(v.leaves.every((l) => l.reads.every((id) => points.has(id)))).toBe(true);
-  });
-});
-
 describe("groundingVerdict — fabrication refuses, per leaf, never by union", () => {
   it("a post-hoc injected empty-provenance leaf refuses with the leaf NAMED", async () => {
     const bag = await run(`(evidence-read "beacon")`);

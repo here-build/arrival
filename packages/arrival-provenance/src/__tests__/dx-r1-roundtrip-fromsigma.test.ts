@@ -63,7 +63,7 @@ describe("dx-r1 — TraceArtifact JSON roundtrip & ResultHandle.fromSigma source
     });
     const run = await execState(source, {
       scope: LexicalScope.fresh(`dx-r1-fromsigma-run-${seq++}`),
-      program: { forms: explicitForms, source: "main.scm", strict: false },
+      program: { forms: explicitForms, source, strict: false },
       emission,
       capabilities: [cap],
     });

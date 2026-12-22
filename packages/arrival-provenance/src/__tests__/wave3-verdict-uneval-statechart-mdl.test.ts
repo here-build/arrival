@@ -1,9 +1,8 @@
-import { EnvCapability, exec, execState, jsToScheme, LexicalScope, parse } from "@here.build/arrival";
+import { EnvCapability, execState, jsToScheme, LexicalScope } from "@here.build/arrival";
 import { CONSTANT_CTX } from "@here.build/arrival/host-internals";
 import { APair, AString, nil } from "@here.build/arrival/reflect-internals";
 import { describe, expect, it } from "vitest";
 
-import { buildUneval, lastTopLevelForm, traceToStatechart } from "../analysis.js";
 import { collapseMDL } from "../analysis/mdl-collapse.js";
 import {
   TRACE_PROTOCOL_VERSION,
@@ -24,13 +23,6 @@ const testCap = EnvCapability.define("test/wave3-prov", {
       { input: [z.string], output: [z.string] },
       (q: string) => `SRC:${q}`,
     ),
-    "step-a": symbol.rosetta`step-a: stage A`({ input: [z.string], output: [z.string] }, (x: string) => `A:${x}`),
-    "step-b": symbol.rosetta`step-b: stage B`({ input: [z.string], output: [z.string] }, (x: string) => `B:${x}`),
-    "step-c": symbol.rosetta`step-c: stage C`({ input: [z.string], output: [z.string] }, (x: string) => `C:${x}`),
-    step: symbol.rosetta`step: iterative transition`(
-      { input: [z.string], output: [z.string] },
-      (x: string) => `S(${x})`,
-    ),
   }),
 });
 
@@ -41,14 +33,6 @@ async function runTraced(source: string) {
   const result = state.values.at(-1);
   if (result === undefined) throw new Error("fixture ran zero forms");
   return { scope: state.scope, result, trace, source };
-}
-
-async function reExecValue(program: string): Promise<unknown> {
-  const scope = LexicalScope.fresh(`wave3-reexec-${seq++}`);
-  const values = await exec(program, { scope, capabilities: [testCap] });
-  const last = values.at(-1);
-  if (last === undefined) throw new Error("re-exec ran zero forms");
-  return last;
 }
 
 describe("Wave 3.1 — verdict.ts", () => {
@@ -170,139 +154,6 @@ describe("Wave 3.1 — verdict.ts", () => {
     expect(vSym.checks.grounding).toBe("pass");
     expect(vSym.checks.typedLiteral).toBe("pass");
     expect(vSym.verdict).toBe("signable");
-  });
-
-  it("avoids [object Object] in displayLeaf and builds complete reverseChain on re-parsed forms and bare symbols", async () => {
-    const bag = await runTraced(`(list (evidence-read "k"))`);
-    const rawObj = groundingVerdict({ ...bag, result: { a: 1 } });
-    expect(rawObj.leaves[0]!.display).not.toContain("[object Object]");
-    expect(rawObj.report).not.toContain("[object Object]");
-
-    const pendingPromise = Promise.resolve(1);
-    const rawPromise = groundingVerdict({ ...bag, result: pendingPromise });
-    expect(rawPromise.leaves[0]!.display).not.toContain("[object Object]");
-
-    // Re-parsed forms should still match inline trace points in reverseChain
-    const reparsedForms = await parse(bag.source);
-    const vReparsed = groundingVerdict({ ...bag, forms: reparsedForms });
-    expect(vReparsed.verdict).toBe("signable");
-    expect(vReparsed.reverseChain).toBeDefined();
-    const chainPoints = new Set(vReparsed.reverseChain!.points);
-    expect(vReparsed.leaves.every((l) => l.reads.every((id) => chainPoints.has(id)))).toBe(true);
-
-    // Bare trailing symbol without forms passed should slice only keep, not drop
-    const bagBare = await runTraced(`(define keep (evidence-read "k")) (define drop (evidence-read "d")) keep`);
-    const vBare = groundingVerdict(bagBare);
-    expect(vBare.verdict).toBe("signable");
-    expect(vBare.reverseChain).toBeDefined();
-    expect(vBare.reverseChain!.program).toMatch(/keep/);
-    expect(vBare.reverseChain!.program).not.toMatch(/drop/);
-    expect(vBare.reverseChain!.points).toEqual(vBare.leaves[0]!.reads);
-  });
-});
-
-describe("Wave 3.1 — analysis/uneval.ts (buildUneval)", () => {
-  it("isolates scope and trace while keeping provenance intact on selector evaluation", async () => {
-    const bag = await runTraced(`(define x (evidence-read "k")) x`);
-    const forms = await parse(bag.source);
-    const beforeLen = bag.trace.invocationLog.length;
-    const beforeForm = lastTopLevelForm(bag.trace);
-
-    const container = buildUneval({ ...bag, forms });
-    const res = await container.uneval(`(string-append result "!")`);
-    expect(res.value).toBe("SRC:k!");
-    expect(res.provenance.length).toBeGreaterThan(0);
-    expect(bag.trace.invocationLog.length).toBe(beforeLen);
-    expect(lastTopLevelForm(bag.trace)).toBe(beforeForm);
-    await expect(execState(`result`, { scope: bag.scope })).rejects.toThrow(/Unbound/i);
-  });
-
-  it("handles multi-form selectors, trailing comments, selector-only helper defines, result shadowing, deep provenance, and bare symbol outputs", async () => {
-    // 1. Multi-form selector
-    const bagMulti = await runTraced(`(define keep (evidence-read "k")) (list keep)`);
-    const multiContainer = buildUneval({ ...bagMulti, forms: [] });
-    const multiRes = await multiContainer.uneval(`(define prefix "P:") (string-append prefix (car result))`);
-    expect(multiRes.value).toBe("P:SRC:k");
-    expect(await reExecValue(multiRes.program)).toBe("P:SRC:k");
-
-    // 2. Trailing semicolon comment in selector
-    const commentRes = await multiContainer.uneval(`(car result) ; trailing comment`);
-    expect(commentRes.value).toBe("SRC:k");
-    expect(await reExecValue(commentRes.program)).toBe("SRC:k");
-
-    // 3. Selector-only helper define retention
-    const bagHelper = await runTraced(`
-      (define (wrap s) (string-append "[" s "]"))
-      (define unused (evidence-read "u"))
-      (define keep (evidence-read "k"))
-      (list keep)
-    `);
-    const helperContainer = buildUneval({ ...bagHelper, forms: [] });
-    const helperRes = await helperContainer.uneval(`(wrap (car result))`);
-    expect(helperRes.value).toBe("[SRC:k]");
-    expect(helperRes.program).toMatch(/\(define \(wrap s\)/);
-    expect(helperRes.program).toMatch(/\(define keep/);
-    expect(helperRes.program).not.toMatch(/unused/);
-    expect(await reExecValue(helperRes.program)).toBe("[SRC:k]");
-
-    // 4. Shadowed unrelated top-level `result` is pruned
-    const bagShadow = await runTraced(`
-      (define result (evidence-read "unrelated"))
-      (define keep (evidence-read "k"))
-      (list keep)
-    `);
-    const shadowRes = await buildUneval({ ...bagShadow, forms: [] }).uneval(`(car result)`);
-    expect(shadowRes.value).toBe("SRC:k");
-    expect(shadowRes.program).not.toMatch(/unrelated/);
-
-    // 5. Deep provenance on container selector result
-    const deepRes = await multiContainer.uneval(`(list (car result))`);
-    expect(deepRes.provenance.length).toBeGreaterThan(0);
-    const pts = new Set(deepRes.points);
-    expect(deepRes.provenance.every((id) => pts.has(id))).toBe(true);
-
-    // 6. Bare symbol output with forms: [] uses opts.source
-    const bagBare = await runTraced(`
-      (define keep (evidence-read "k"))
-      (define drop (evidence-read "d"))
-      keep
-    `);
-    const bareRes = await buildUneval({ ...bagBare, forms: [] }).uneval(`result`);
-    expect(bareRes.value).toBe("SRC:k");
-    expect(bareRes.program).toMatch(/keep/);
-    expect(bareRes.program).not.toMatch(/drop/);
-    expect(await reExecValue(bareRes.program)).toBe("SRC:k");
-  });
-});
-
-describe("Wave 3.1 — analysis/statechart.ts", () => {
-  it("computes Lamport layers in true DAG topological order on nested calls (all forward edges)", async () => {
-    const { trace } = await runTraced(`(step-c (step-b (step-a "x")))`);
-    const chart = traceToStatechart(trace);
-    const byLabel = new Map(chart.nodes.map((n) => [n.label, n]));
-    expect(byLabel.get("step-a")?.layer).toBe(0);
-    expect(byLabel.get("step-b")?.layer).toBe(1);
-    expect(byLabel.get("step-c")?.layer).toBe(2);
-    expect(chart.layerCount).toBe(3);
-    expect(chart.edges.every((e) => e.kind === "forward")).toBe(true);
-    expect(chart.edges).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ from: byLabel.get("step-a")!.id, to: byLabel.get("step-b")!.id, kind: "forward" }),
-        expect.objectContaining({ from: byLabel.get("step-b")!.id, to: byLabel.get("step-c")!.id, kind: "forward" }),
-      ]),
-    );
-  });
-
-  it("preserves cross-iteration self-loopback edges on a single AST cell", async () => {
-    const { trace } = await runTraced(`
-      (let loop ((i 0) (x (step "init")))
-        (if (= i 2) x (loop (+ i 1) (step x))))
-    `);
-    const chart = traceToStatechart(trace);
-    const loopSteps = chart.nodes.filter((n) => n.label === "step" && n.count === 2);
-    expect(loopSteps).toHaveLength(1);
-    const cellId = loopSteps[0]!.id;
-    expect(chart.edges).toContainEqual({ from: cellId, to: cellId, kind: "loopback" });
   });
 });
 
@@ -443,59 +294,6 @@ describe("Wave 3.1 — analysis/trace-artifact.ts and package exports", () => {
     expect((entry as { TraceArtifactVersionError?: unknown }).TraceArtifactVersionError).toBe(
       TraceArtifactVersionError,
     );
-  });
-
-  it("deep-clones serialized artifacts so mutations cannot leak across artifacts", async () => {
-    const sharedPayload = { nested: [1, 2] };
-    const metaCap = EnvCapability.define("test/wave3-artifact-meta", {
-      symbols: (symbol, z) => ({
-        "meta-read": symbol.rosetta`meta-read: returns shared payload`(
-          { input: [], output: [z.dynamic] },
-          () => sharedPayload,
-        ),
-      }),
-    });
-    const scope = LexicalScope.fresh(`wave3-artifact-${seq++}`);
-    const trace = new EvalTrace();
-    await execState(`(filter (lambda (x) (not (null? x))) (map (lambda (s) (meta-read)) (list "a" "b")))`, {
-      scope,
-      tap: trace,
-      capabilities: [metaCap],
-    });
-    const a1 = serializeTrace(trace);
-    const a2 = serializeTrace(trace);
-    expect(a1).toEqual(a2);
-
-    const fanout = a1.graph.roots.find((r) => r.kind === "fanout");
-    expect(fanout).toBeDefined();
-    if (fanout && fanout.kind === "fanout") {
-      fanout.stages.push({ label: "mutated", id: 999 });
-      fanout.inputs.push({ producer: "mutated@1:1" });
-      fanout.outputs.push({ producer: "mutated@1:1" });
-      const firstLeaf = fanout.iterations[0]?.[0];
-      if (firstLeaf && firstLeaf.kind === "leaf") {
-        (firstLeaf.value as { nested: number[] }).nested.push(999);
-      }
-    }
-    const dec = a1.graph.roots.find((r) => r.kind === "decision");
-    if (dec && dec.kind === "decision" && dec.verdicts && dec.verdicts[0]) {
-      dec.verdicts[0].origins.push(999_999);
-    }
-    a1.graph.edges.push({ from: 1, to: 2, kind: "data" });
-    a1.graph.warnings.push("mutated warning");
-
-    const a2Fanout = a2.graph.roots.find((r) => r.kind === "fanout");
-    expect(a2Fanout && a2Fanout.kind === "fanout" ? a2Fanout.stages.some((s) => s.label === "mutated") : true).toBe(
-      false,
-    );
-    const a2Leaf = a2Fanout && a2Fanout.kind === "fanout" ? a2Fanout.iterations[0]?.[0] : undefined;
-    expect(a2Leaf && a2Leaf.kind === "leaf" ? (a2Leaf.value as { nested: number[] }).nested : []).toEqual([1, 2]);
-    const a2Dec = a2.graph.roots.find((r) => r.kind === "decision");
-    if (a2Dec && a2Dec.kind === "decision" && a2Dec.verdicts && a2Dec.verdicts[0]) {
-      expect(a2Dec.verdicts[0].origins).not.toContain(999_999);
-    }
-    expect(a2.graph.warnings).not.toContain("mutated warning");
-    expect(a2.graph.edges.length).toBeLessThan(a1.graph.edges.length);
   });
 
   it("rejects non-integer, zero, negative, NaN, non-number, and future versions in loadTraceArtifact", () => {

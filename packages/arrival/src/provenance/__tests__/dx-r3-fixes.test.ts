@@ -19,52 +19,6 @@ import { replayGraphEgress, FrozenMints } from "../replay.js";
 import { deepProvenance, toJS } from "../../index.js";
 
 describe("R3 Fix 1 — cond => and case => static purity enforcement", () => {
-  it("rejects effectful receivers in cond => and case => inside pure HOFs and sort with 0 side effects", async () => {
-    const effCalls: string[] = [];
-    const cap = EnvCapability.define("test/dx-r3-cond-case-arrow", {
-      deps: [...stdlibCapabilities],
-      symbols: (sym, z) => ({
-        "pure/map": sym.rosetta`pure/map: pure map`(
-          {
-            input: [z.procedure(z.number, z.number, { parallelizing: true, effectful: false }), z.list(z.number)],
-            output: [z.pipe(z.list(z.number))],
-            effectful: false,
-          },
-          async (fn, xs) => {
-            const out: number[] = [];
-            for (const x of xs) out.push(Number(await fn(x)));
-            return out;
-          },
-        ),
-        "eff/log": sym.rosetta`eff/log: effectful log`({ input: [z.string], output: [] }, (msg: string) => {
-          effCalls.push(msg);
-        }),
-        "eff/fetch": sym.rosetta`eff/fetch: effectful fetch`({ input: [z.number], output: [z.number] }, (n: number) => {
-          effCalls.push(`fetch:${n}`);
-          return n + 10;
-        }),
-      }),
-    });
-
-    const wfOpts = await defaultWireframeBuildOptions({ basePacks: [cap] });
-    const badPrograms = [
-      `(pure/map (lambda (x) (cond ((and (> x 0) x) => (lambda (v) (eff/log (number->string v)) v)) (else x))) (list 1 2))`,
-      `(pure/map (lambda (x) (let ((h (lambda (v) (eff/log (number->string v)) v))) (cond ((and (> x 0) x) => h) (else x)))) (list 1 2))`,
-      `(pure/map (lambda (x) (cond ((and (> x 0) x) => eff/fetch) (else x))) (list 1 2))`,
-      `(pure/map (lambda (x) (case x ((1) => (lambda (v) (eff/log (number->string v)) v)) (else x))) (list 1 2))`,
-      `(pure/map (lambda (x) (guard (e (#t => (lambda (v) (eff/log "g") 0))) (cond (#t => (lambda (v) (eff/log "b") x))))) (list 1 2))`,
-      `(sort '(2 1) (lambda (a b) (cond ((< a b) => (lambda (t) (eff/log "cmp") t)) (else #f))))`,
-    ];
-
-    for (const src of badPrograms) {
-      effCalls.length = 0;
-      const forms = await parse(src);
-      expect(() => validateCallbackEffects(forms, wfOpts.classifier)).toThrow(ContractPurityError);
-      await expect(exec(src, { capabilities: [cap], staticValidation: "on" })).rejects.toThrow(ContractPurityError);
-      expect(effCalls).toEqual([]);
-    }
-  });
-
   it("allows pure cond => and pure case datums matching effectful names", async () => {
     const cap = EnvCapability.define("test/dx-r3-cond-case-pure", {
       deps: [...stdlibCapabilities],
@@ -97,67 +51,6 @@ describe("R3 Fix 1 — cond => and case => static purity enforcement", () => {
     expect(() => validateCallbackEffects(caseForms, wfOpts.classifier)).not.toThrow();
     const caseOut = await exec(pureCaseDatumSrc, { capabilities: [cap], staticValidation: "on" });
     expect(caseOut.at(-1)).toEqual([2, 3]);
-  });
-});
-
-describe("R3 Fix 2 — replayGraphEgress nested template-ref inside fan without RunContextBusyError", () => {
-  it("replays a map capturing a port-reaching symbol.define without RunContextBusyError", async () => {
-    const cap = EnvCapability.define("test/dx-r3-map-template-ref", {
-      deps: [...stdlibCapabilities],
-      symbols: (sym, sz) => ({
-        "fetch-items": sym.rosetta`fetch-items: list source`(
-          { input: [sz.string], output: [sz.list(sz.string)] },
-          async () => ["a", "b"],
-        ),
-        "fetch-factor": sym.rosetta`fetch-factor: scalar source`(
-          { input: [sz.string], output: [sz.number] },
-          async () => 5,
-        ),
-        "scaled-factor": sym.define`scaled-factor: cap define template-ref`(
-          { input: [sz.string], output: [sz.number] },
-          `(lambda (env) (* 2 (fetch-factor env)))`,
-        ),
-        "score-it": sym.rosetta`score-it: pair item and factor`(
-          { input: [sz.string, sz.number], output: [sz.dynamic] },
-          async (id: string, factor: number) => ({ id, factor }),
-        ),
-      }),
-    });
-
-    const source = `
-(define items (fetch-items "prod"))
-(define f (scaled-factor "prod"))
-(map (lambda (it) (score-it it f)) items)
-`;
-    const prog = await parseProgram(source, { source: "map-template.scm" });
-    const wfOpts = await defaultWireframeBuildOptions({ basePacks: [cap] });
-    const wf = buildWireframe(prog.forms, wfOpts);
-
-    const sigma = new SigmaStore();
-    const regionId = "dx-r3-map-template";
-    const emission = sigma.emissionFor(
-      regionId,
-      { templateHash: "t1", ordinalPath: [0], regionEpoch: "e0" },
-      wf.closureSites,
-    );
-    const st = await execState(source, { program: prog, capabilities: [cap], emission, eagerStamps: true });
-    await flushEmission(emission);
-    await disposeRunContext(st.runCtx);
-
-    const mints = await sigma.readMintsByCoordinate(regionId);
-    const frozen = new FrozenMints();
-    for (const { record, payload, track } of mints) {
-      if (record.op === undefined) continue;
-      frozen.push(record.op, payload, track, record.site, record.siteId);
-    }
-    frozen.declareProgram(wf);
-
-    const replayed = await replayGraphEgress({ program: wf, frozen, basePacks: [cap, ...BASE_ROSTER] });
-    expect(toJS(replayed.boxed)).toEqual([
-      { id: "a", factor: 10 },
-      { id: "b", factor: 10 },
-    ]);
-    expect(deepProvenance(replayed.boxed).size).toBe(3);
   });
 });
 

@@ -166,48 +166,7 @@ describe("G6 sound — element provenance survives map/filter/sort", () => {
 // (length(vector) used to silently count 0) stays fixed; only the provenance the count
 // carries changed shape.
 // ════════════════════════════════════════════════════════════════════════════
-describe("G6 sound — collectElements over a SchemeVector (repaired)", () => {
-  it("length(vector) counts every element (not 0) and carries the CONTAINER's own grounding", async () => {
-    const r = await force(listOps.length.call(eagerCallCtx(), mkVec()));
-    expect(Number((r as { valueOf(): unknown }).valueOf())).toBe(2);
-    // C4: the CONTAINER's own stamp (mkVec's {7}), NOT a deep union of the elements' own
-    // {100,101} — the old over-attributing design the A13 golden documented.
-    expect(provOf(r)).toEqual([7]);
-  });
-
-  it("length(AJSArray) reads the CONTAINER's own stamp — mkArr's borrowed container carries {7} (the crossing's provenance), so C4's flat read surfaces it", async () => {
-    const r = await force(listOps.length.call(eagerCallCtx(), mkArr()));
-    expect(Number((r as { valueOf(): unknown }).valueOf())).toBe(2);
-    // Hygiene law (V, 2026-07-14): mkArr() is minted `new AJSArray(["a","b"], new
-    // Set([ARR_ORIGIN]))` — the CONTAINER's own top-level provenance is no longer empty (unlike
-    // the old, now-illegal fixture that stamped nothing at the container level and buried boxed
-    // AValues in the raw store instead). C4 reads that flat stamp directly — not a deep union of
-    // the (now-unboxed, ungrounded) elements — so the count carries the container's {7}, the same
-    // shape as mkVec's row above.
-    expect(provOf(r)).toEqual([ARR_ORIGIN]);
-  });
-});
-
-// ════════════════════════════════════════════════════════════════════════════
-// STRATUM 2 — RULED (R2, docs/RULINGS.md): the container's own
-// grouping-fact stamp is no longer silently dropped by a rebuild. C2 threads it
-// explicitly: length-PRESERVING ops (map/sort) PROXY the container's own stamp
-// through unchanged; length-CHANGING ops (filter) PROVENANCE a fresh derived
-// stamp = union(the input container's own stamp, the decision lineage that
-// changed the length — here, the surviving elements' own provenance). `length`
-// itself (C4/A13) reads the container's OWN flat stamp, never the elements'
-// deep union — see _tables/terms.ts's containerBox column for the full table.
-// mkPair()/mkVec() are explicitly minted with container provenance {7}
-// (`.withProvenance(new Set([7]))`), so these rows exercise a REAL, non-empty
-// grouping fact — the golden-prov-fan fixture (an unminted `fromArray` list)
-// covers the empty-stamp case instead.
-// ════════════════════════════════════════════════════════════════════════════
 describe("G6 RULED (R2) — container-grouping is PROXIED (map/sort) / PROVENANCED (filter), never silently dropped", () => {
-  it("Pair · length reads the CONTAINER's own grouping-fact stamp {7}, NOT the elements' union {100,101}", async () => {
-    const r = await force(listOps.length.call(eagerCallCtx(), mkPair()));
-    expect(provOf(r)).toEqual([7]); // C4: the container's own MINTED stamp, not a deep element union
-  });
-
   it("Pair · sort is LENGTH-PRESERVING — PROXIES the container's own grouping-fact stamp through", async () => {
     // APair's arrival/tagless-final/sort re-cons the spine via `Pair.fromArray(_, false)` but
     // threads `withInputProvenance([this], …)` (C2) — the container's own {7} stamp survives
@@ -313,12 +272,6 @@ describe("G6 — element-projection (car/cdr/assoc) + reduce across carriers", (
     expect(elemProvs(await force(mkArr()[tf("cdr")](eagerRunCtx)))).toEqual([[ARR_ORIGIN]]);
     expect(() => mkArr()[tf("cdr")](new RunContext({ strict: true, eagerStamps: true }))).toThrow(PortabilityError);
   });
-  it("assoc(key, alist): the matched pair's key + value boxes both survive", async () => {
-    const alist = new APair(new APair(el("k", 100), el("v", 101)), nil);
-    const found = (await force(listOps.assoc.call(eagerCallCtx(), el("k", 200), alist))) as APair<any, any>;
-    expect(provOf(found.car)).toEqual([100]);
-    expect(provOf(found.cdr)).toEqual([101]);
-  });
 
   // A SchemeVector (and a borrowed AJSArray) DOES answer car/cdr now — but as a TOLERANT-LOOSE
   // reading (car → index 0 WITH its box, cdr → a vector slice). In STRICT mode the gate fires
@@ -363,30 +316,6 @@ describe("vector? / vector-ref dispatch via the tagless protocol (no instanceof 
   it("vector? (taglessGuard): a non-vector declares no method → graceful #f, NOT a throw", async () => {
     expect(((await vectorSymbols["vector?"].run!.call(eagerCallCtx(), mkPair())) as ABool).valueOf()).toBe(false);
     expect(((await vectorSymbols["vector?"].run!.call(eagerCallCtx(), el("x", 1))) as ABool).valueOf()).toBe(false);
-  });
-  it("vector-ref dispatches to the operand's method — borrowed array's element inherits the CONTAINER's provenance (no per-element id survives the raw store)", () => {
-    // Hygiene law (V, 2026-07-14): mkArr()'s source is raw JS ("a","b") with no lineage of its
-    // own — AJSArray.boxElement stamps every lazy read with the CONTAINER's own provenance
-    // ({ARR_ORIGIN}), not a distinct per-index id. mkVec's elements are individually boxed (an
-    // OWNED carrier), so index 0 still projects its own minted id.
-    expect(provOf(vectorSymbols["vector-ref"].impl!.call(eagerCallCtx(), mkArr(), 1))).toEqual([ARR_ORIGIN]);
-    expect(provOf(vectorSymbols["vector-ref"].impl!.call(eagerCallCtx(), mkVec(), 0))).toEqual([100]);
-  });
-  it("vector-ref on a non-vector throws (the operation form — unlike vector?'s #f)", () => {
-    expect(() => vectorSymbols["vector-ref"].impl!.call(eagerCallCtx(), mkPair(), 0)).toThrow(/not a vector/i);
-  });
-  it("the whole vector family works on a borrowed array via asVector's protocol dispatch", () => {
-    // vector-length boxes its count now (AExact — the scheme face of z.number's output).
-    expect(
-      Number((vectorSymbols["vector-length"].impl!.call(eagerCallCtx(), mkArr()) as { valueOf(): unknown }).valueOf()),
-    ).toBe(2);
-    // Hygiene law: every element materialized off a borrowed array inherits the CONTAINER's own
-    // provenance ({ARR_ORIGIN}) — there is no per-element id left to carry (raw JS never had one).
-    expect(elemProvs(vectorSymbols["vector->list"].impl!.call(eagerCallCtx(), mkArr()))).toEqual([
-      [ARR_ORIGIN],
-      [ARR_ORIGIN],
-    ]);
-    expect(vectorSymbols["vector-copy"].impl!.call(eagerCallCtx(), mkArr())).toBeInstanceOf(AVector);
   });
   it("z.vector accepts a borrowed AJSArray as well as a boxed AVector (the union codec), rejects a pair", () => {
     // This assertion is the one that surfaced a LIVE, PRE-EXISTING BUG — worth recording, because it

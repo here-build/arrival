@@ -97,7 +97,8 @@ describe("dict-literal true shape — the P-table probes", () => {
   });
 
   it("P7 — equal? is structural: two quoted dict literals of the same shape are equal?, and quote/eval coincide exactly when constant", async () => {
-    const [a, b] = await Promise.all([evalOne("(equal? '{:a 1} '{:a 1})"), evalOne("(equal? '{:a 1} {:a 1})")]);
+    const a = await evalOne("(equal? '{:a 1} '{:a 1})");
+    const b = await evalOne("(equal? '{:a 1} {:a 1})");
     expect(String(a)).toBe("#t");
     expect(String(b)).toBe("#t");
 

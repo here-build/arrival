@@ -55,59 +55,6 @@ async function expectPurityDoor(src: string): Promise<Error> {
 }
 
 describe("Wave 0 — Sandbox Boundary: unhygienic macros host-only, never in Scheme", () => {
-  it("positive: host EnvCapability can define an unhygienic procedural macro via symbol.defineSyntax", async () => {
-    const hostCap = EnvCapability.define("audit/host-macro", {
-      symbols: (sym) => ({
-        "host-anaphoric-if": sym.defineSyntax`host-anaphoric-if: binds 'it unhygienically for test`(
-          "(lambda (test then else-arm) `(let ((it ,test)) (if it ,then ,else-arm)))",
-        ),
-        "host-vec-macro": sym.defineSyntax`host-vec-macro: returns quasiquoted [1 ,,x]`("(lambda (x) `[1 ,,x])"),
-      }),
-    });
-
-    const [anaphoric, vecVal] = await exec(`(list (host-anaphoric-if (+ 20 22) it 0) (host-vec-macro (+ 3 4)))`, {
-      capabilities: [hostCap],
-    }).then((rs) => rs.at(-1) as [number, unknown]);
-
-    expect(anaphoric).toBe(42);
-    expect(vecVal).toEqual([1, 7]);
-  });
-
-  it("negative: host Macro quasiquoted {:a ,,x} evaluates inner forms and stamps spans for EvalTap", async () => {
-    const hostCap = EnvCapability.define("audit/host-span-macro", {
-      symbols: (sym) => ({
-        "host-wrap": sym.defineSyntax`host-wrap: builds {:v (+ x 1)}`("(lambda (x) `{:v (+ ,x 1)})"),
-      }),
-    });
-    const trace = new EvalTrace();
-    const { values } = await execState(`(host-wrap (+ 40 1))`, { capabilities: [hostCap], tap: trace });
-    expect(values.at(-1)?.["arrival/toJS"]?.()).toEqual({ v: 42 });
-    const plusInvocations = trace.invocationLog.filter(
-      (i) => i.node instanceof APair && i.node.car instanceof ASymbol && i.node.car.literal() === "+",
-    );
-    expect(plusInvocations.length).toBeGreaterThanOrEqual(2);
-    expect(plusInvocations.every((i) => i.node instanceof APair && i.node.location !== undefined)).toBe(true);
-  });
-
-  it("negative: define-macro in Scheme throws PurityError door (no define-macro allowed or recommended)", async () => {
-    const err = await expectPurityDoor(`(define-macro (m x) x)`);
-    expect(err.message).toMatch(/define-syntax|syntax-rules/i);
-    expect(err.message).not.toMatch(/use\s+`?\(define-macro/i);
-
-    // Even in a minimal bare frame without stdlib packs, define-macro is not a kernel form.
-    const bare = ResolvingAmbient.root("audit-bare-no-defmacro");
-    const form = APair.fromArray(
-      CONSTANT_CTX,
-      [
-        new ASymbol("define-macro"),
-        APair.fromArray(CONSTANT_CTX, [new ASymbol("m"), new ASymbol("x")], false),
-        new ASymbol("x"),
-      ],
-      false,
-    );
-    await expect(execExprOverFrame(form, { env: bare })).rejects.toThrow(UnboundVariableError);
-  });
-
   it("negative: defmacro / syntax-case / syntax-parse / datum->syntax / syntax->datum throw PurityError and never suggest define-macro", async () => {
     const forms = [
       `(defmacro m (x) x)`,

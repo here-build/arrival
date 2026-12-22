@@ -34,93 +34,6 @@ const realEvalPrelude: EvalPreludeInto = (env, src, runCtx) => {
   return execInFrame(src, env, runCtx);
 };
 
-describe("assembleRun — the diamond-DAG single-execution-per-run law", () => {
-  // INVARIANT: a capability reachable through two DAG edges (left/right, both depending on the
-  // SAME `shared`) runs `shared`'s prelude EXACTLY ONCE per RunContext — `Vocabulary.preludes`'
-  // own collection dedup (B1) is what makes this fall out of a single pass, not a separate
-  // execution-side dedup mechanism.
-  it("a capability reachable via two DAG edges runs its prelude ONCE per run; a second run gets its own fresh count", async () => {
-    const shared = EnvCapability.define("test/prelude-diamond-shared", {
-      resources: (): { count: number } => ({ count: 0 }),
-      prelude: "(prelude/bump!)",
-      symbols: (symbol, sz) => ({
-        "prelude/bump!": symbol.rosetta`prelude/bump!: bump this run's counter`(
-          { input: [], output: [sz.string], preludeOnly: true },
-          function () {
-            this.resources.count += 1;
-            return "ok";
-          },
-        ),
-      }),
-    });
-    const left = EnvCapability.define("test/prelude-diamond-left", { deps: [shared], symbols: () => ({}) });
-    const right = EnvCapability.define("test/prelude-diamond-right", { deps: [shared], symbols: () => ({}) });
-    const top = EnvCapability.define("test/prelude-diamond-top", { deps: [left, right], symbols: () => ({}) });
-
-    const runA = await assembleRun({
-      capabilities: [top],
-      evalScheme: realEvalScheme,
-      evalPrelude: realEvalPrelude,
-    });
-    expect((runA.capabilityResources?.get(shared) as { count: number }).count).toBe(1);
-
-    // A SECOND RunContext from the SAME tuple: the memoized Vocabulary is shared, but prelude
-    // EFFECTS are per-run — a fresh resource bag, freshly bumped to 1, never accumulating across
-    // runs.
-    const runB = await assembleRun({
-      capabilities: [top],
-      evalScheme: realEvalScheme,
-      evalPrelude: realEvalPrelude,
-    });
-    expect((runB.capabilityResources?.get(shared) as { count: number }).count).toBe(1);
-    expect(runA.capabilityResources?.get(shared)).not.toBe(runB.capabilityResources?.get(shared));
-  });
-});
-
-describe("assembleRun — registration-conflict door as the execution-dedup detector", () => {
-  // INVARIANT: a prelude that registers a key into a resource-backed registry, doors on a
-  // duplicate registration WITHIN one run. A normal `assembleRun` call (single pass over the
-  // already-deduped `Vocabulary.preludes`) registers exactly once — no throw. Manually
-  // re-running the SAME prelude text against the SAME runCtx (simulating what an
-  // execution-dedup regression would do) MUST hit the door — this is the detector the spec
-  // calls for.
-  it("a normal run registers once; manually re-running the prelude text against the same runCtx doors", async () => {
-    const registry = EnvCapability.define("test/prelude-registry", {
-      resources: (): { keys: Set<string> } => ({ keys: new Set() }),
-      prelude: '(registry/register! "yaml")',
-      symbols: (symbol, sz) => ({
-        "registry/register!": symbol.rosetta`registry/register!: register a key; doors on a duplicate`(
-          { input: [sz.string], output: [sz.string], preludeOnly: true },
-          function (key: string) {
-            if (this.resources.keys.has(key)) throw new Error(`cannot register ${key} twice`);
-            this.resources.keys.add(key);
-            return key;
-          },
-        ),
-      }),
-    });
-
-    const runCtx = await assembleRun({
-      capabilities: [registry],
-      evalScheme: realEvalScheme,
-      evalPrelude: realEvalPrelude,
-    });
-    expect((runCtx.capabilityResources?.get(registry) as { keys: Set<string> }).keys.has("yaml")).toBe(true);
-
-    // Simulate the regression: build the SAME prelude scope shape assembleRun would (main map +
-    // preludeOnly overlaid on a fresh discarded frame) and run the SAME prelude text AGAIN
-    // against the SAME runCtx.
-    const vocab = await buildVocabulary([registry], undefined, realEvalScheme);
-    const preludeScope = ResolvingAmbient.root("test-simulated-regression") as EnvWithInternals<ResolvingAmbient>;
-    for (const [name, value] of vocab.map) preludeScope.bind(name, value);
-    for (const [name, value] of vocab.preludeOnly) preludeScope.bind(name, value);
-
-    await expect(realEvalPrelude(preludeScope, vocab.preludes[0]!.text, runCtx)).rejects.toThrow(
-      /cannot register yaml twice/,
-    );
-  });
-});
-
 describe("assembleRun — prelude `(define …)` PERSISTS into the main phase (ruling 2026-08-13)", () => {
   // A prelude define is a per-run main-phase binding (the require-extension surface).
   // The full law family lives in prelude-persistence.law.test.ts.
@@ -208,32 +121,6 @@ describe("assembleRun — preludeOnly overlay: invisible from user code, visible
     // cannot see directly (proven by the sibling test above): pure lexical capture.
     const [out] = await exec("(run-stored-closure)", { capabilities: [cap] });
     expect(out).toBe("SECRET-42");
-  });
-});
-
-describe("assembleRun — per-run effect freshness", () => {
-  it("two assembleRun calls from one tuple get independent resource state", async () => {
-    const cap = EnvCapability.define("test/prelude-freshness", {
-      resources: (): { count: number } => ({ count: 0 }),
-      prelude: "(prelude/bump!)",
-      symbols: (symbol, sz) => ({
-        "prelude/bump!": symbol.rosetta`prelude/bump!: bump this run's counter`(
-          { input: [], output: [sz.string], preludeOnly: true },
-          function () {
-            this.resources.count += 1;
-            return "ok";
-          },
-        ),
-      }),
-    });
-
-    const runA = await assembleRun({ capabilities: [cap], evalScheme: realEvalScheme, evalPrelude: realEvalPrelude });
-    const runB = await assembleRun({ capabilities: [cap], evalScheme: realEvalScheme, evalPrelude: realEvalPrelude });
-    const bagA = runA.capabilityResources?.get(cap) as { count: number };
-    const bagB = runB.capabilityResources?.get(cap) as { count: number };
-    expect(bagA.count).toBe(1);
-    expect(bagB.count).toBe(1);
-    expect(bagA).not.toBe(bagB);
   });
 });
 

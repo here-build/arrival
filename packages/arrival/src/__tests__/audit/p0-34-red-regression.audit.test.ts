@@ -64,54 +64,6 @@ describe("Audit P0-4 Red: _bake, define, sequence, value, vocabulary, z.lambda, 
     expect(dynFixedWithStringRest).toBeDefined();
   });
 
-  it("symbol.define attaches defineTemplateForm onto non-pure procs, compiles to DefineTemplate, and humanizes output ZodErrors", async () => {
-    const cap = EnvCapability.define("audit/define-derived", {
-      symbols: (sym, zod) => ({
-        "audit/src": sym.rosetta`audit/src: source`({ input: [], output: [zod.string] }, () => "secret"),
-        "audit/wraps-src": sym.define`audit/wraps-src: wraps source`(
-          { input: [], output: [zod.string] },
-          `(lambda () (audit/src))`,
-        ),
-        "audit/bad-out": sym.define`audit/bad-out: mismatched output`(
-          { input: [], output: [zod.number] },
-          `(lambda () "not-a-number")`,
-        ),
-      }),
-    });
-    const vocab = await buildVocabulary([cap, ...BASE_ROSTER], undefined, evalScheme);
-    const proc = vocab.map.get("audit/wraps-src") as {
-      provenanceMeta?: SymbolProvenanceMeta;
-      defineTemplateForm?: unknown;
-    };
-    expect(proc.defineTemplateForm).toBeDefined();
-    expect(proc.provenanceMeta?.effectful).toBe(true);
-    expect((contractOf(proc as never) as { provenanceMeta?: SymbolProvenanceMeta }).provenanceMeta?.effectful).toBe(
-      true,
-    );
-
-    const wfForms = await parse(`(audit/wraps-src)`);
-    const wfProg = buildWireframe(wfForms, {
-      classifier: {
-        metaOf: (op) => (vocab.map.get(op) as { provenanceMeta?: SymbolProvenanceMeta } | undefined)?.provenanceMeta,
-      },
-      defineFormOf: (op) =>
-        (vocab.map.get(op) as { defineTemplateForm?: unknown } | undefined)?.defineTemplateForm as never,
-      isBaseName: () => false,
-    });
-    expect(wfProg.templates.has("audit/wraps-src")).toBe(true);
-    expect(wfProg.main.nodes.some((n) => n.kind === "template-ref" && n.name === "audit/wraps-src")).toBe(true);
-    expect(wfProg.main.nodes.some((n) => n.kind === "opaque")).toBe(false);
-
-    await expect(exec(`(audit/bad-out)`, { capabilities: [cap] })).rejects.toThrow(/bad-out|expected|rejected/i);
-    try {
-      await exec(`(audit/bad-out)`, { capabilities: [cap] });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      // Should be humanized positional error, never raw Zod v4 JSON array
-      expect(msg).not.toContain('"code": "invalid_type"');
-    }
-  });
-
   it("symbol.defineSyntax preserves preludeOnly and metadata; symbol.sequence preserves preludeOnly/requiresConfig/adopt", async () => {
     const cap = EnvCapability.define("audit/seq-syntax", {
       configuration: { token: rawZod.string().optional() },
@@ -376,42 +328,6 @@ describe("Audit P0-3 Stdlib Red: lists, chars, bytevectors, vectors, AJSArray, e
       await expect(exec(`(vector-ref (audit/borrowed-arr) 999)`, { capabilities: [taintedCap] })).rejects.toThrow();
     },
   );
-
-  it("eagerStamps provenance is preserved across chars, strings, vectors, bytevectors, lists, equality, and numeric inline ops", async () => {
-    const trace = new EvalTrace();
-    const { scope } = await execState(`(define s (audit/tainted-str)) (define n (audit/tainted-num))`, {
-      capabilities: [taintedCap],
-      tap: trace,
-    });
-    const exprs = [
-      `(car (string->list s))`,
-      `(list->string (string->list s))`,
-      `(string-map (lambda (c1 _c2) c1) "x" s)`,
-      `(string->number "42" (if s 10 10))`,
-      `(char-upcase (string-ref s 0))`,
-      `(char->integer (string-ref s 0))`,
-      `(integer->char (+ 65 (- n n)))`,
-      `(vector-ref (string->vector s) 0)`,
-      `(vector->string (vector (string-ref s 0)))`,
-      `(vector-length (make-vector n 1))`,
-      `(make-vector n)`,
-      `(make-bytevector n)`,
-      `(bytevector-length (make-bytevector n 0))`,
-      `(bytevector-u8-ref (make-bytevector n 7) 0)`,
-      `(reverse (list s))`,
-      `(not s)`,
-      `(repr s)`,
-      `(1+ n)`,
-      `(inexact n)`,
-      `(exact (+ n 0.0))`,
-      `(exact-integer-sqrt n)`,
-    ];
-    for (const expr of exprs) {
-      const st = await execState(expr, { scope, eagerStamps: true });
-      const prov = deepProvenance(st.values[0] as AValue);
-      expect(prov.size, `expected non-empty provenance for: ${expr}`).toBeGreaterThan(0);
-    }
-  });
 });
 
 describe("Audit P0-3 SRFI Red: 95, 128, 189, 1, 13, 2, 26, 28", () => {

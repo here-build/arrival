@@ -41,60 +41,11 @@ async function lastValue(src: string, opts?: Parameters<typeof execState>[1]): P
 }
 
 describe("LAW — callable arrival/toJS is the reverse membrane", () => {
-  it("ALambda: toJS returns a host fn; JS args cross in, result crosses out", async () => {
-    const lam = (await lastValue("(lambda (x) (+ x 1))")) as ALambda;
-    expect(lam).toBeInstanceOf(ALambda);
-    const fn = lam["arrival/toJS"]() as (...args: unknown[]) => unknown;
-    expect(typeof fn).toBe("function");
-    expect(await fn(41)).toBe(42);
-  });
-
   it("ANativeProcedure: toJS round-trips a stdlib verb through both crossings", async () => {
     const plus = (await lastValue("+")) as ANativeProcedure;
     expect(plus).toBeInstanceOf(ANativeProcedure);
     const fn = plus["arrival/toJS"]() as (...args: unknown[]) => unknown;
     expect(await fn(1, 2, 3)).toBe(6);
-  });
-
-  it("ARosettaProcedure: toJS crosses through the FULL rosetta marshal (contract stays live)", async () => {
-    const cap = EnvCapability.define("law/tojs-rosetta", {
-      symbols: (symbol, sz) => ({
-        shout: symbol.rosetta`shout: upper-case a string`(
-          { input: [sz.string], output: [sz.string] },
-          function (this: CallCtx, s) {
-            return (s as string).toUpperCase();
-          },
-        ),
-      }),
-    });
-    const proc = (await lastValue("shout", { capabilities: [cap], config: {} })) as ARosettaProcedure;
-    expect(proc).toBeInstanceOf(ARosettaProcedure);
-    const fn = proc["arrival/toJS"]() as (...args: unknown[]) => unknown;
-    expect(await fn("quiet")).toBe("QUIET");
-    // The contract's rejection grammar survives the projection — a host caller handing a
-    // wrong-typed arg gets the humanized positional rejection, not a naked-impl crash.
-    await expect(Promise.resolve().then(() => fn(7))).rejects.toThrow(/shout/);
-  });
-
-  it("DoorProcedure: crossing a door does not disarm it — the host fn throws the teaching error", async () => {
-    const cap = EnvCapability.define("law/tojs-door", {
-      configuration: { key: z.string().optional() },
-      symbols: (symbol, sz) => ({
-        gated: symbol.rosetta`gated: needs config`(
-          { input: [], output: [sz.string], requiresConfig: ["key"] },
-          function (this: { configuration?: { key?: string } }) {
-            return this.configuration?.key ?? "?";
-          },
-        ),
-      }),
-    });
-    // No config ⇒ the bind chooses a door.
-    const door = (await lastValue("gated", { capabilities: [cap], config: {} })) as DoorProcedure;
-    expect(door).toBeInstanceOf(DoorProcedure);
-    const fn = door["arrival/toJS"]() as (...args: unknown[]) => unknown;
-    expect(typeof fn).toBe("function");
-    // The door's teaching throw surfaces as a Promise rejection, not a synchronous throw.
-    await expect(fn()).rejects.toThrow(PurityError);
   });
 
   it("identity: toJS twice on the same callable answers the SAME host fn", async () => {

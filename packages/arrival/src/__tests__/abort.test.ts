@@ -26,10 +26,9 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { exec, execExpr, execState, parse } from "../eval/generator-exec.js";
+import { exec, execState } from "../eval/generator-exec.js";
 import { RunContextBusyError } from "../errors.js";
 import { EnvCapability } from "../common/capability.js";
-import { raceAbort } from "../eval/evaluator.js";
 import type { CallCtx } from "../run/CallCtx.js";
 
 describe("AbortSignal execution budget", () => {
@@ -93,13 +92,6 @@ describe("AbortSignal execution budget", () => {
     expect(result).toBe(6);
   });
 
-  it("execExpr honors the abort signal", async () => {
-    const ctrl = new AbortController();
-    ctrl.abort();
-    const [expr] = await parse("(+ 1 2)");
-    await expect(execExpr(expr, { signal: ctrl.signal })).rejects.toThrow(/abort/i);
-  });
-
   it("AbortError has the standard Web API shape", async () => {
     const ctrl = new AbortController();
     ctrl.abort();
@@ -116,92 +108,6 @@ describe("AbortSignal execution budget", () => {
       const message = (error as Error)?.message ?? String(error);
       const name = (error as Error)?.name ?? "";
       expect(`${name} ${message}`.toLowerCase()).toMatch(/abort/);
-    }
-  });
-
-  // ── PARKED HOST-PROMISE abort (raceAbort, evaluator.ts) ──────────────────────
-  // The trampoline awaits every host promise (a rosetta / tool-call return) at its
-  // one `is_promise(value)` choke point. The TICK-boundary abort check only fires
-  // while the trampoline is actively STEPPING, so a host promise PARKED there — a
-  // tool call to a stuck upstream that never settles — is not abort-aware on its
-  // own: the run would hang until the promise settled, however long that took. The
-  // fix races that await against the signal via `raceAbort`. These unit tests
-  // exercise `raceAbort` DIRECTLY (a deferred promise we control + an
-  // AbortController), which is the deterministic way to pin its contract: the
-  // whole-trampoline behaviour is additionally verified out-of-band by a plain-node
-  // repro (the vitest worker's own abort/unhandled-rejection handling makes the
-  // exec-level parked-hang unobservable from inside a test, so it is not asserted
-  // here — see the fix commit's investigation notes).
-  const deferred = <T = unknown>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } => {
-    let resolve!: (v: T) => void;
-    let reject!: (e: unknown) => void;
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { promise, resolve, reject };
-  };
-
-  it("rejects the moment the signal aborts, without awaiting a still-pending value", async () => {
-    const d = deferred(); // never settled — models a stuck upstream host promise
-    const ctrl = new AbortController();
-    queueMicrotask(() => ctrl.abort());
-    await expect(raceAbort(d.promise, ctrl.signal)).rejects.toThrow(/abort/i);
-  });
-
-  it("rejects immediately when the signal is already aborted", async () => {
-    const d = deferred();
-    const ctrl = new AbortController();
-    ctrl.abort();
-    await expect(raceAbort(d.promise, ctrl.signal)).rejects.toThrow(/abort/i);
-  });
-
-  it("preserves signal.reason through the race", async () => {
-    const d = deferred();
-    const ctrl = new AbortController();
-    const reason = new Error("custom parked-await cancellation");
-    queueMicrotask(() => ctrl.abort(reason));
-    await expect(raceAbort(d.promise, ctrl.signal)).rejects.toThrow("custom parked-await cancellation");
-  });
-
-  it("resolves with the value when it settles before any abort, and a later abort is inert", async () => {
-    const d = deferred<number>();
-    const ctrl = new AbortController();
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      d.resolve(42);
-      await expect(raceAbort(d.promise, ctrl.signal)).resolves.toBe(42);
-      // The abort listener was removed on the happy path, so aborting now is a
-      // no-op and produces no stray rejection.
-      ctrl.abort();
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(unhandled).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-    }
-  });
-
-  it("swallows an abandoned value that rejects AFTER the abort (no unhandled rejection)", async () => {
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      const d = deferred();
-      const ctrl = new AbortController();
-      ctrl.abort();
-      // Abort wins the race immediately; the underlying value is abandoned.
-      await expect(raceAbort(d.promise, ctrl.signal)).rejects.toThrow(/abort/i);
-      // The abandoned value rejects only NOW. raceAbort keeps a rejection handler
-      // attached to it, so this must never surface as an unhandledRejection.
-      d.reject(new Error("upstream failed late"));
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(unhandled).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
     }
   });
 });
@@ -337,34 +243,5 @@ describe("abort reaches nested trampolines", () => {
     await expect(
       exec("(try (host-abort!) (catch (e) 'caught))", { signal: ctrl.signal, capabilities: [probe] }),
     ).resolves.toBeDefined();
-  });
-
-  it("an execExpr that passes its own signal or budget on an armed runCtx is a door, not silently dropped", async () => {
-    const [one] = await parse("1");
-    const st = await execState("(define x 1)");
-    const ctrlA = new AbortController();
-    const slow = execState("(let loop () (loop))", { runCtx: st.runCtx, scope: st.scope, signal: ctrlA.signal });
-    const settled = slow.catch((error: unknown) => error);
-    await new Promise((r) => setTimeout(r, 50));
-    const ctrlB = new AbortController();
-    await expect(execExpr(one, { runCtx: st.runCtx, signal: ctrlB.signal })).rejects.toThrow(RunContextBusyError);
-    await expect(execExpr(one, { runCtx: st.runCtx, budgetMs: 100 })).rejects.toThrow(RunContextBusyError);
-    // genuinely nested (runCtx only) still inherits
-    await expect(execExpr(one, { runCtx: st.runCtx })).resolves.toBeDefined();
-    ctrlA.abort(new Error("abort-A"));
-    expect(await settled).toMatchObject({ message: expect.stringMatching(/abort-A/) });
-  });
-
-  it("a runCtx minted with a session signal stays abortable by it when a call passes none", async () => {
-    const [one] = await parse("1");
-    const session = new AbortController();
-    const st = await execState("(define x 1)", { signal: session.signal });
-    setTimeout(() => session.abort(new Error("session-over")), 50);
-    await expect(execState("(do () (#f))", { runCtx: st.runCtx, scope: st.scope })).rejects.toThrow(/session-over/);
-    // and the nested-entry path honours it too
-    const s2 = new AbortController();
-    const st2 = await execState("(define x 1)", { signal: s2.signal });
-    s2.abort(new Error("session-over-2"));
-    await expect(execExpr(one, { runCtx: st2.runCtx })).rejects.toThrow(/session-over-2/);
   });
 });

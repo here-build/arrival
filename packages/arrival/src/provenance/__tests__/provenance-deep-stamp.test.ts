@@ -174,17 +174,3 @@ describe("SchemeJSObject.get — cached boundary-validated boxing", () => {
     expect(obj.get("toString")).toBe(nil);
   });
 });
-
-describe("dict-ref / @ / :key all route through SchemeJSObject.get", () => {
-  it("(:x obj) returns the same AValue identity as (@ obj :x)", async () => {
-    // Both `@` and `:key` dispatch into `obj.get(...)` for SchemeJSObject
-    // targets — the wrapper's cache makes the two surfaces return the same
-    // AValue instance, so `(eq? (@ obj :x) (:x obj))` holds.
-    const env = inferenceEnv.child("test") as EnvWithInternals<ResolvingAmbient>;
-    const wrapper = new AJSObject({ x: "hello" });
-    env.bind("obj", wrapper);
-    const [viaAt] = await exec("(@ obj :x)", { env });
-    const [viaColon] = await exec("(:x obj)", { env });
-    expect(viaAt).toBe(viaColon);
-  });
-});

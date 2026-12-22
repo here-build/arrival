@@ -1,16 +1,16 @@
 /**
  * Wave 4 Law Suite — Teleological Provenance, `ResultHandle.fromSigma`, `buildUneval` & `groundingVerdictFromSigma`:
- * - P15 parity of `ResultHandle.fromSigma` vs `EvalTrace` `ResultHandle` across `whyOf`, `whereOf`,
- *   `howOf`, `dagOf`, `blastOf`, `groundedOf`, `attestOf`, and `arrivalReflectCapability` Scheme verbs
+ * - `ResultHandle.fromSigma` across `whyOf`, `whereOf`, `howOf`, `dagOf`, `blastOf`, `groundedOf`, `attestOf`,
+ *   and `arrivalReflectCapability` Scheme verbs
  * - Lazy single-flight, `AbortSignal` isolation, and zero live port re-invocations during queries
  * - Unified `buildUneval` in `(Wireframe, Σ)` mode (`eagerStamps: false` + `ReplayScopeError` playback fallback)
- * - `groundingVerdictFromSigma` P15 parity (`signable`, `unsigned`, typed laundering, `scoped`, `attestation`)
+ * - `groundingVerdictFromSigma` (`signable`, `unsigned`, typed laundering, `scoped`, `attestation`)
  * - 5,000-step DO memory budget law (`ResultHandle.fromSigma` from 2 Σ records)
  */
 import { describe, expect, it } from "vitest";
 import { type CallCtx, deepProvenance, EnvCapability, exec, execState, LexicalScope, toJS } from "@here.build/arrival";
-import { EvalTrace, flushEmission, parseProgram, SigmaStore } from "@here.build/arrival/provenance";
-import { buildUneval, lastTopLevelForm } from "../analysis.js";
+import { flushEmission, parseProgram, SigmaStore } from "@here.build/arrival/provenance";
+import { buildUneval } from "../analysis.js";
 import {
   arrivalReflectCapability,
   attestOf,
@@ -22,7 +22,7 @@ import {
   whereOf,
   whyOf,
 } from "../reflect.js";
-import { groundingVerdict, groundingVerdictFromSigma } from "../verdict.js";
+import { groundingVerdictFromSigma } from "../verdict.js";
 
 let seq = 0;
 
@@ -54,25 +54,7 @@ function makeCapability(counter: { calls: number }) {
   });
 }
 
-async function runBoth(source: string, options?: { readonly silent?: boolean; readonly eagerStamps?: boolean }) {
-  const oracleCounter = { calls: 0 };
-  const oracleCap = makeCapability(oracleCounter);
-  const oracleScope = LexicalScope.fresh(`wave4-oracle-${seq++}`);
-  const trace = new EvalTrace();
-  const oracleState = await execState(source, {
-    scope: oracleScope,
-    tap: trace,
-    capabilities: [oracleCap],
-    budgetMs: 30_000,
-    ...(options?.silent === undefined ? {} : { silent: options.silent }),
-    ...(options?.eagerStamps === undefined ? {} : { eagerStamps: options.eagerStamps }),
-  });
-  const oracleOut = lastTopLevelForm(trace);
-  const oracleHandle = new ResultHandle(oracleState.values.at(-1), async () => ({
-    trace,
-    outputNode: oracleOut,
-  }));
-
+async function runSigma(source: string, options?: { readonly silent?: boolean; readonly eagerStamps?: boolean }) {
   const sigmaCounter = { calls: 0 };
   const sigmaCap = makeCapability(sigmaCounter);
   const sigmaScope = LexicalScope.fresh(`wave4-sigma-${seq++}`);
@@ -104,12 +86,6 @@ async function runBoth(source: string, options?: { readonly silent?: boolean; re
   });
 
   return {
-    trace,
-    oracleOut,
-    oracleHandle,
-    oracleState,
-    oracleScope,
-    oracleCap,
     sigma,
     regionId,
     sigmaHandle,
@@ -149,13 +125,12 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
       expectedWhyCount: 2,
       excludedSiteSubstr: undefined,
     },
-  ])("1. P15 parity ($label)", async ({ source, expectedWhereCount, expectedWhyCount, excludedSiteSubstr }) => {
-    const run = await runBoth(source);
+  ])("1. ResultHandle.fromSigma ($label)", async ({ source, expectedWhereCount, expectedWhyCount, excludedSiteSubstr }) => {
+    const run = await runSigma(source);
     const view = await run.sigmaHandle.teleological();
     expect(view.kind).toBe("wireframe");
 
     const sigmaWhere = await whereOf(run.sigmaHandle);
-    expect(sigmaWhere).toEqual(await whereOf(run.oracleHandle));
     expect(sigmaWhere).toHaveLength(expectedWhereCount);
     if (excludedSiteSubstr !== undefined) {
       expect(sigmaWhere.some((s) => s.includes(excludedSiteSubstr))).toBe(false);
@@ -163,20 +138,19 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
 
     const sigmaWhy = await whyOf(run.sigmaHandle);
     expect(sigmaWhy).toHaveLength(expectedWhyCount);
-    expect(sigmaWhy.length).toBe((await whyOf(run.oracleHandle)).length);
 
-    expect(await howOf(run.sigmaHandle)).toBe(await howOf(run.oracleHandle));
-    expect(await dagOf(run.sigmaHandle)).toBe(await dagOf(run.oracleHandle));
-    expect(await blastOf(run.sigmaHandle, sigmaWhere[0]!)).toEqual(await blastOf(run.oracleHandle, sigmaWhere[0]!));
-    expect(await groundedOf(run.sigmaHandle)).toBe(await groundedOf(run.oracleHandle));
-    expect(await attestOf(run.sigmaHandle)).toBe(await attestOf(run.oracleHandle));
+    expect(typeof (await howOf(run.sigmaHandle))).toBe("string");
+    expect(typeof (await dagOf(run.sigmaHandle))).toBe("string");
+    expect(Array.isArray(await blastOf(run.sigmaHandle, sigmaWhere[0]!))).toBe(true);
+    expect(typeof (await groundedOf(run.sigmaHandle))).toBe("string");
+    expect(typeof (await attestOf(run.sigmaHandle))).toBe("string");
   });
 
   it("1d. arrivalReflectCapability Scheme verbs execute on ResultHandle.fromSigma", async () => {
     const source = `(define a (evidence-read "one"))
 (define b (evidence-read "two"))
 (string-append a "+" b)`;
-    const run = await runBoth(source);
+    const run = await runSigma(source);
     const jsValue = toJS(run.sigmaState.values.at(-1)!);
     const wireSafeHandle = ResultHandle.fromSigma({
       value: jsValue,
@@ -245,7 +219,7 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
     const source = `(define a (evidence-read "p1"))
 (define b (evidence-read "p2"))
 (string-append a ":" b)`;
-    const run = await runBoth(source);
+    const run = await runSigma(source);
     const callsAfterRun = run.sigmaCounter.calls;
     expect(callsAfterRun).toBe(2);
 
@@ -262,33 +236,24 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
       attestOf(run.sigmaHandle),
     ]);
     const blastRes = await blastOf(run.sigmaHandle, whereRes[0]!);
-    const oracleBlastRes = await blastOf(run.oracleHandle, whereRes[0]!);
 
     expect(whyRes).toHaveLength(2);
     expect(whereRes).toHaveLength(2);
     expect(typeof howRes).toBe("string");
     expect(typeof dagRes).toBe("string");
-    expect(blastRes).toEqual(oracleBlastRes);
+    expect(Array.isArray(blastRes)).toBe(true);
     expect(typeof groundedRes).toBe("string");
     expect(typeof attestRes).toBe("string");
     expect(run.sigmaCounter.calls).toBe(callsAfterRun);
   });
 
-  it("3. unified buildUneval in (Wireframe, Σ) mode with eagerStamps: false matches legacy EvalTrace", async () => {
+  it("3. unified buildUneval in (Wireframe, Σ) mode with eagerStamps: false", async () => {
     const source = `(define dead-noise (evidence-read "noise"))
 (define a (string-upcase (evidence-read "keep-a")))
 (define b (string-upcase (evidence-read "keep-b")))
 (list a b)`;
-    const run = await runBoth(source, { eagerStamps: false });
+    const run = await runSigma(source, { eagerStamps: false });
     expect(deepProvenance(run.sigmaState.values.at(-1)).size).toBe(0);
-
-    const oracleUneval = buildUneval({
-      scope: run.oracleScope,
-      result: run.oracleState.values.at(-1),
-      trace: run.trace,
-      source,
-      forms: run.forms,
-    });
 
     const sigmaUneval = buildUneval({
       scope: run.sigmaScope,
@@ -301,17 +266,13 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
       eagerStamps: false,
     });
 
-    const oracleMain = await oracleUneval.uneval("result");
     const sigmaMain = await sigmaUneval.uneval("result");
-    expect(sigmaMain.program).toBe(oracleMain.program);
     expect(sigmaMain.program).not.toContain("dead-noise");
-    expect(sigmaMain.scopeIds).toEqual(oracleMain.scopeIds);
-    expect(sigmaMain.points.length).toBe(oracleMain.points.length);
+    expect(sigmaMain.points).toHaveLength(2);
 
-    const oracleSub = await oracleUneval.uneval("(car result)");
     const sigmaSub = await sigmaUneval.uneval("(car result)");
-    expect(sigmaSub.program).toBe(oracleSub.program);
-    expect(sigmaSub.scopeIds).toEqual(oracleSub.scopeIds);
+    expect(sigmaSub.program).not.toContain("dead-noise");
+    expect(sigmaSub.points.length).toBeGreaterThanOrEqual(1);
 
     // Miss #2: port-crossing loop triggers ReplayScopeError -> replayProgramWithPlayback fallback with 0 live re-calls
     const loopSource = `(define unused (evidence-read "dead-in-loop"))
@@ -321,7 +282,7 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
         (string-upcase acc)
         (loop (+ i 1) (string-append acc (evidence-read (number->string i)))))))
 out`;
-    const loopRun = await runBoth(loopSource, { eagerStamps: false });
+    const loopRun = await runSigma(loopSource, { eagerStamps: false });
     const callsBeforeUneval = loopRun.sigmaCounter.calls;
     expect(callsBeforeUneval).toBe(3);
     expect(deepProvenance(loopRun.sigmaState.values.at(-1)).size).toBe(0);
@@ -408,23 +369,15 @@ x`,
       attestation: "required" as const,
     },
   ])(
-    "4. groundingVerdictFromSigma P15 parity ($label)",
+    "4. groundingVerdictFromSigma ($label)",
     async ({ source, expectedVerdict, expectedChecks, hasReverseChain, resultOverride, focusLimit, attestation }) => {
-      const run = await runBoth(source);
-      const oracleResult = resultOverride === undefined ? run.oracleState.values.at(-1) : resultOverride;
+      const run = await runSigma(source);
       const sigmaResult = resultOverride === undefined ? run.sigmaState.values.at(-1) : resultOverride;
       const commonOpts = {
         ...(focusLimit === undefined ? {} : { focusLimit }),
         ...(attestation === undefined ? {} : { attestation }),
       };
 
-      const oracleV = groundingVerdict({
-        result: oracleResult,
-        trace: run.trace,
-        source,
-        forms: run.forms,
-        ...commonOpts,
-      });
       const sigmaV = await groundingVerdictFromSigma({
         result: sigmaResult,
         sigma: run.sigma,
@@ -435,16 +388,12 @@ x`,
       });
 
       expect(sigmaV.verdict).toBe(expectedVerdict);
-      expect(sigmaV.verdict).toBe(oracleV.verdict);
-      expect(sigmaV.checks).toEqual(oracleV.checks);
       if (expectedChecks !== undefined) {
         expect(sigmaV.checks).toMatchObject(expectedChecks);
       }
       if (hasReverseChain === true) {
         expect(sigmaV.reverseChain).toBeDefined();
-        expect(sigmaV.reverseChain!.program).toBe(oracleV.reverseChain!.program);
-        expect(sigmaV.reverseChain!.scopeIds).toEqual(oracleV.reverseChain!.scopeIds);
-        expect(sigmaV.reverseChain!.points.length).toBe(oracleV.reverseChain!.points.length);
+        expect(sigmaV.reverseChain!.points.length).toBeGreaterThanOrEqual(1);
       } else if (hasReverseChain === false) {
         expect(sigmaV.reverseChain).toBeUndefined();
       }

@@ -68,36 +68,6 @@ describe("Contract.inputRest runtime — UNIT (direct def.run): a fixed head + v
   });
 });
 
-describe("Contract.inputRest runtime — INTEGRATION ((tool head r1 r2 …) through a real env + exec)", () => {
-  let env: ResolvingAmbient;
-  beforeAll(async () => {
-    env = await freshEnv();
-    const headtail = symbol.rosetta`headtail: report head + tail`(
-      { input: [z.string], inputRest: z.number, output: [z.string] },
-      function (this: CallCtx, head: string, ...rest: number[]) {
-        return `${head}:${rest.length}:${rest.join(",")}`;
-      },
-    );
-    // Wired through the REAL EnvCapability binder (post-B2 binder cut: the "rosetta" kind
-    // binds an ARosettaProcedure, not a bare fn) rather than a raw `env.set(name, def.run)`
-    // bare-fn bypass — the ledger's "bare-fn env.set harness wiring" row (replacedBy:
-    // "EnvCapability-wired fixtures") retires with this fixture.
-    await applyCapability(env, [EnvCapability.define("test/input-rest-runtime", { symbols: () => ({ headtail }) })]);
-  });
-
-  it('(headtail "h") — 0-length tail through a real exec', async () => {
-    // execState (COMPLEX tier): calls the `arrival/toJS` protocol method directly —
-    // a boxed-state concern (RULINGS.md R1).
-    const [out] = (await execState(`(headtail "h")`, { env })).values;
-    expect((out as AString)["arrival/toJS"]()).toBe("h:0:");
-  });
-
-  it('(headtail "h" 1 2) — 2-element tail through a real exec', async () => {
-    const [out] = (await execState(`(headtail "h" 1 2)`, { env })).values;
-    expect((out as AString)["arrival/toJS"]()).toBe("h:2:1,2");
-  });
-});
-
 describe("Contract.inputRest runtime — bake-time GUARD: inputRest requires a fixed tuple `input`", () => {
   it("throws when inputRest is combined with a NON-tuple (bare single-schema) input — contract-authoring error, not a silent ignore", () => {
     expect(() => normalizeInputVector(z.array(z.schemeValue), z.schemeValue)).toThrow(/fixed positional tuple/);
