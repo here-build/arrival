@@ -825,6 +825,10 @@ pub fn vectors_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
+            if let ValuePayload::HostArray(handle) = ctx.arena.slot(args[0]).payload {
+                let key = ctx.arena.intern_symbol("\0__length__");
+                return Ok(NativeOutcome::YieldReadField { handle, key });
+            }
             let elems = ctx.arena.as_vector(args[0]).ok_or_else(|| {
                 ArrivalError::type_error(
                     "vector",
@@ -844,6 +848,10 @@ pub fn vectors_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let idx = as_exact_index(ctx.arena, args[1], "vector-ref")?;
+            if let ValuePayload::HostArray(handle) = ctx.arena.slot(args[0]).payload {
+                let key = ctx.arena.intern_symbol(&format!("\0__vref__:{idx}"));
+                return Ok(NativeOutcome::YieldReadField { handle, key });
+            }
             let elems = ctx.arena.as_vector(args[0]).ok_or_else(|| {
                 ArrivalError::type_error(
                     "vector",
@@ -1565,6 +1573,13 @@ pub fn equality_capability() -> RustCapability {
                     }
                     ctx.arena.nil()
                 }
+                ValuePayload::HostArray(handle) => {
+                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@") {
+                        let sym = ctx.arena.intern_symbol(&format!("\0__elem__:{idx}"));
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    ctx.arena.nil()
+                }
                 _ => ctx.arena.nil(),
             };
             Ok(NativeOutcome::Value(ctx.merge_prov(&[target, val], val)))
@@ -1585,6 +1600,20 @@ pub fn equality_capability() -> RustCapability {
                     .is_some_and(|entries| entries.iter().any(|(k, _)| dict_key_matches(ctx.arena, *k, key))),
                 ValuePayload::Vector { len, .. } => as_exact_index(ctx.arena, key, "@?")
                     .is_ok_and(|idx| idx < len as usize),
+                ValuePayload::HostObject(handle) => {
+                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                        let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    false
+                }
+                ValuePayload::HostArray(handle) => {
+                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@?") {
+                        let sym = ctx.arena.intern_symbol(&format!("\0__has__:{idx}"));
+                        return Ok(NativeOutcome::YieldReadField { handle, key: sym });
+                    }
+                    false
+                }
                 _ => false,
             };
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
@@ -1610,6 +1639,10 @@ pub fn equality_capability() -> RustCapability {
                             .collect()
                     })
                     .unwrap_or_default(),
+                ValuePayload::HostObject(handle) => {
+                    let key = ctx.arena.intern_symbol("\0__keys__");
+                    return Ok(NativeOutcome::YieldReadField { handle, key });
+                }
                 _ => Vec::new(),
             };
             let ids: Vec<ValueId> = key_names

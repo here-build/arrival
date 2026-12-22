@@ -200,6 +200,17 @@ pub fn lists_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
+            let slot = ctx.arena.slot(args[0]);
+            if let ValuePayload::HostArray(handle) = slot.payload {
+                let key = ctx.arena.intern_symbol("\0__length__");
+                return Ok(NativeOutcome::YieldReadField { handle, key });
+            }
+            if let ValuePayload::Vector { len, .. } = slot.payload
+                && (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0
+            {
+                let res = ctx.alloc_exact_i64(require_len_i64(len as usize, "length")?)?;
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+            }
             let items = require_proper_list(ctx.arena, args[0], "length")?;
             let len = require_len_i64(items.len(), "length")?;
             let res = ctx.alloc_exact_i64(len)?;

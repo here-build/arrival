@@ -45,6 +45,10 @@ import {
 import { applyMembraneClosure, RunContext } from "../run/RunContext.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";
+import type { ResourcePath } from "../run/path-algebra.js";
+import { penetrateThroughCache } from "../run/penetration.js";
+import { checkReadWriteGuard } from "../run/read-guard.js";
+import type { CacheClass } from "../common/symbols/_bake.js";
 import { closeRegionScope, openRegionScope, withRegionScope, withRegionScopeCall } from "../membrane/region-scope.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { ABool, schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
@@ -196,6 +200,7 @@ interface CompiledHostFn {
   readonly capName: string;
   readonly name: string;
   readonly isRosetta: boolean;
+  readonly voidOut?: boolean;
   readonly isRemote?: boolean;
   readonly invoke: (args: unknown[]) => unknown;
 }
@@ -928,6 +933,7 @@ function boxWireValue(
 async function invokeRosettaThroughMembrane(
   name: string,
   membrane: RosettaMembrane,
+  cacheClass: CacheClass | undefined,
   rawArgs: readonly unknown[],
   runCtx: RunContext,
   configuration: Record<string, unknown>,
@@ -939,6 +945,7 @@ async function invokeRosettaThroughMembrane(
     : undefined;
   let result: unknown;
   try {
+    let boxedForLog: readonly unknown[] = rawArgs;
     const decode = (): readonly unknown[] => {
       if (membrane.kwargsShape) {
         const kwargsShape = membrane.kwargsShape;
@@ -947,6 +954,7 @@ async function invokeRosettaThroughMembrane(
           const key = String(rawArgs[i - 1]).replace(/^:/, "");
           return boxWireValue(runCtx, arg, kwargsShape[key], undefined, strictMembrane);
         });
+        boxedForLog = boxedArgs;
         const decoded = decodeKwargsStrict(name, kwargsShape, collectKwargsObject(boxedArgs));
         const dropped = drainDroppedKwargNotes(decoded);
         if (dropped !== undefined) {
@@ -958,6 +966,7 @@ async function invokeRosettaThroughMembrane(
       const boxedArgs = rawArgs.map((arg, i) =>
         boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i), undefined, strictMembrane),
       );
+      boxedForLog = boxedArgs;
       try {
         return schemeZod.decode(membrane.inSchema, boxedArgs) as readonly unknown[];
       } catch (error) {
@@ -980,8 +989,10 @@ async function invokeRosettaThroughMembrane(
       membrane.checkDynamicSlots(checkArgs);
     }
 
+    let producedQueries: readonly ResourcePath[] = [];
+    let producedEffects: readonly ResourcePath[] = [];
     if (membrane.queries !== undefined || membrane.effects !== undefined) {
-      applyResourcePathCqs({
+      const produced = applyResourcePathCqs({
         verbName: name,
         decodedArgs,
         queries: membrane.queries,
@@ -989,14 +1000,40 @@ async function invokeRosettaThroughMembrane(
         log: runCtx.resourcePaths,
         strictCQSstrings: runCtx.strictCQSstrings,
       });
+      producedQueries = produced.queries;
+      producedEffects = produced.effects;
     }
 
     const callCtx = makeHostCallCtx(runCtx, configuration, resources);
-    result = await applyMembraneClosure(runCtx, () =>
-      scope
-        ? withRegionScopeCall(scope, () => membrane.hostImpl.call(callCtx as never, ...decodedArgs))
-        : membrane.hostImpl.call(callCtx as never, ...decodedArgs),
-    );
+    const runCache = runCtx.cache;
+    const burstLog = runCtx.effects;
+    const runReads = runCtx.reads;
+    const fire = async (): Promise<unknown> =>
+      applyMembraneClosure(runCtx, () =>
+        scope
+          ? withRegionScopeCall(scope, () => membrane.hostImpl.call(callCtx as never, ...decodedArgs))
+          : membrane.hostImpl.call(callCtx as never, ...decodedArgs),
+      );
+    const needsPathStorage =
+      (producedEffects.length > 0 && burstLog !== undefined) || (producedQueries.length > 0 && runCache !== undefined);
+    result =
+      runCache === undefined && burstLog === undefined && !needsPathStorage
+        ? await fire()
+        : await penetrateThroughCache(
+            runCache,
+            {
+              symbolName: name,
+              cacheClass,
+              sink: membrane.sink,
+              rawArgs: boxedForLog,
+              pathQueries: producedQueries,
+              pathEffects: producedEffects,
+            },
+            decodedArgs,
+            fire,
+            burstLog,
+            runReads?.tracker,
+          );
   } finally {
     if (scope) closeRegionScope(scope);
   }
@@ -1194,12 +1231,22 @@ function compileCapabilities(
             capName: cap.name,
             name: key,
             isRosetta: true,
+            voidOut: Boolean(membrane?.voidOut),
             invoke: async (args) => {
               const maybeResources = getCapResources(cap, cfg);
               const resources = maybeResources instanceof Promise ? await maybeResources : maybeResources;
               const runCtx = getRunCtx();
               if (membrane) {
-                return invokeRosettaThroughMembrane(key, membrane, args, runCtx, cfg, resources, strictMembrane);
+                return invokeRosettaThroughMembrane(
+                  key,
+                  membrane,
+                  def.cacheClass,
+                  args,
+                  runCtx,
+                  cfg,
+                  resources,
+                  strictMembrane,
+                );
               }
               return def["arrival/tagless-final/apply"](
                 args as never,
@@ -2243,6 +2290,30 @@ function splitExecWireOpts(opts: ExecOptions): {
   return { wireOpts, onCrossing, signal, budgetMs };
 }
 
+function splitTopLevelFormSources(code: string, strict: boolean): string[] | undefined {
+  const api = getArrivalWasmSync();
+  if (!api) return undefined;
+  try {
+    const rawForms = api.parseProgramBoxed(code, strict) as unknown[];
+    if (!Array.isArray(rawForms) || rawForms.length <= 1) return undefined;
+    const slices: string[] = [];
+    for (const form of rawForms) {
+      if (typeof form !== "object" || form === null || !("span" in form)) return undefined;
+      const span = (form as { readonly span?: unknown }).span;
+      if (!Array.isArray(span) || span.length < 2) return undefined;
+      const start = span[0];
+      const end = span[1];
+      if (typeof start !== "number" || typeof end !== "number" || start < 0 || end < start || end > code.length) {
+        return undefined;
+      }
+      slices.push(code.slice(start, end));
+    }
+    return slices;
+  } catch {
+    return undefined;
+  }
+}
+
 function checkPreflightBound(signal: AbortSignal | undefined, budgetMs: number | undefined): number | undefined {
   if (signal?.aborted) {
     throw abortReasonOf(signal);
@@ -2497,7 +2568,10 @@ export class RustExecSession {
             budgetMs,
             unwinding,
           );
-          encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
+          encoded =
+            fnEntry.voidOut && rawResult === undefined
+              ? { value: { __void: true }, ext: null }
+              : encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
         } catch (error) {
           if (error instanceof ExecBoundRejected) {
             if (hasObserver) {
@@ -2667,8 +2741,41 @@ export class RustExecSession {
     this.assertAlive();
     const { wireOpts, onCrossing, signal, budgetMs } = splitExecWireOpts(opts);
     const deadline = checkPreflightBound(signal, budgetMs);
-    const outcome = this.wasmSession.start_exec(code, wireOpts) as StepOutcome;
-    return this.driveOutcome(outcome, code, onCrossing, signal, deadline, budgetMs);
+    const runReads = this.runCtx.reads;
+    const checkReadsAfterForm = (): void => {
+      if (
+        runReads !== undefined &&
+        this.runCtx.effects !== undefined &&
+        this.runCtx.cache?.mode !== "replay"
+      ) {
+        checkReadWriteGuard(this.runCtx.effects.entries, runReads.tracker.log, runReads.writeSetOf);
+      }
+    };
+    const runOnce = async (source: string): Promise<unknown[]> => {
+      const outcome = this.wasmSession.start_exec(source, wireOpts) as StepOutcome;
+      return this.driveOutcome(outcome, source, onCrossing, signal, deadline, budgetMs);
+    };
+    if (runReads === undefined) {
+      return runOnce(code);
+    }
+    const formSources = splitTopLevelFormSources(code, Boolean(opts.strict));
+    if (formSources === undefined) {
+      const values = await runReads.tracker.region(() => runOnce(code));
+      checkReadsAfterForm();
+      return values;
+    }
+    const results: unknown[] = [];
+    for (const formSource of formSources) {
+      const formValues = await runReads.tracker.region(() => runOnce(formSource));
+      if (opts.perFormResults) {
+        results.push(...formValues);
+      } else {
+        results.length = 0;
+        results.push(...formValues);
+      }
+      checkReadsAfterForm();
+    }
+    return results;
   }
 
   /** Evaluate Scheme source directly inside the session's active turn frame (standalone or re-entrant inside a suspended host call) so top-level defines and macros spill into the caller. */
@@ -2839,7 +2946,10 @@ export class RustExecSession {
         if (rawResult instanceof AValue && rawResult.provenance.size > 0) {
           stampIds = Uint32Array.from(rawResult.provenance);
         }
-        encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
+        encoded =
+          fnEntry.voidOut && rawResult === undefined
+            ? { value: { __void: true }, ext: null }
+            : encodeValueForWasm(rawResult, this.slab, this.extensionsByName, fnEntry.isRosetta, this);
       } catch (error) {
         if (hasObserver) {
           onCrossing({

@@ -1,4 +1,4 @@
-import { accessMember, NOT_FOUND } from "../membrane/interop-access.js";
+import { accessHas, accessKeys, accessMember, NOT_FOUND } from "../membrane/interop-access.js";
 
 export type HostHandleKind = "object" | "array" | "opaque" | "proc";
 
@@ -105,6 +105,40 @@ export class HostSlab {
 
   readField(handleId: number, key: string): unknown {
     const target = this.resolve(handleId);
+    if (key === "\0__keys__") {
+      const keys = accessKeys(target);
+      return target instanceof Error ? keys.filter((k) => k !== "stack") : keys;
+    }
+    if (key === "\0__length__") {
+      return Array.isArray(target) ? target.length : 0;
+    }
+    if (key.startsWith("\0__has__:")) {
+      const prop = key.slice("\0__has__:".length);
+      if (Array.isArray(target)) {
+        if (!/^\d+$/.test(prop)) return false;
+        const idx = Number(prop);
+        return Number.isSafeInteger(idx) && idx >= 0 && idx < target.length;
+      }
+      if (target instanceof Error && prop === "stack") {
+        return false;
+      }
+      return accessHas(target, prop);
+    }
+    if (key.startsWith("\0__elem__:")) {
+      const rawIdx = key.slice("\0__elem__:".length);
+      if (!Array.isArray(target) || !/^\d+$/.test(rawIdx)) return undefined;
+      const idx = Number(rawIdx);
+      return Number.isSafeInteger(idx) && idx >= 0 && idx < target.length ? target[idx] : undefined;
+    }
+    if (key.startsWith("\0__vref__:")) {
+      const rawIdx = key.slice("\0__vref__:".length);
+      const len = Array.isArray(target) ? target.length : 0;
+      const idx = /^\d+$/.test(rawIdx) ? Number(rawIdx) : -1;
+      if (!Array.isArray(target) || !Number.isSafeInteger(idx) || idx < 0 || idx >= target.length) {
+        throw new RangeError(`vector-ref: index ${rawIdx} out of range for a vector of length ${len}`);
+      }
+      return target[idx];
+    }
     const result = accessMember(target, key);
     return result === NOT_FOUND ? undefined : result;
   }

@@ -1207,6 +1207,13 @@ fn parse_ext_entry(exts: &ExtensionRegistry, ext_json: &JsonValue) -> Result<Ext
     Ok(ExtEntry { tag, payload })
 }
 
+fn try_parse_void_wire(value: &JsonValue) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.len() == 1 && obj.get("__void").and_then(JsonValue::as_bool) == Some(true)
+}
+
 fn try_parse_list_wire(value: &JsonValue) -> Option<&[JsonValue]> {
     let obj = value.as_object()?;
     if obj.len() != 1 {
@@ -1249,6 +1256,9 @@ fn js_json_to_value(
     value: &JsonValue,
     fresh_bool: bool,
 ) -> Result<ValueId, ArrivalError> {
+    if try_parse_void_wire(value) {
+        return Ok(arena.void());
+    }
     if let Some(items) = try_parse_list_wire(value) {
         let mut elems = Vec::with_capacity(items.len());
         for item in items {

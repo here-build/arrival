@@ -573,6 +573,9 @@ async function acquireRustSession(
       signal: options.signal,
       ...(options.notes === undefined ? {} : { notes: options.notes }),
       ...(options.display === undefined ? {} : { display: options.display }),
+      ...(options.cache === undefined ? {} : { cache: options.cache }),
+      ...(options.effects === undefined ? {} : { effects: options.effects }),
+      ...(options.reads === undefined ? {} : { reads: options.reads }),
       ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
       ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
       ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
@@ -953,18 +956,42 @@ function hasCallbackPurityConstraint(capabilities: readonly EnvCapability[] | un
   return capabilities.some((c) => visit(c));
 }
 
+function hasCqsEffectsCapability(capabilities: readonly EnvCapability[] | undefined): boolean {
+  if (!capabilities || capabilities.length === 0) return false;
+  const seen = new Set<EnvCapability>();
+  const visit = (cap: EnvCapability): boolean => {
+    if (seen.has(cap)) return false;
+    seen.add(cap);
+    if (
+      cap.name.startsWith("scheme/") ||
+      cap.name.startsWith("srfi/") ||
+      cap.name === "arrival/core" ||
+      cap.name === "arrival/overridable" ||
+      cap.name === "arrival/schema"
+    ) {
+      return false;
+    }
+    if (cap.spec.deps?.some((d) => visit(d))) return true;
+    const symbols = cap.spec.symbols;
+    if (typeof symbols === "function" || !symbols) return false;
+    for (const def of Object.values(symbols)) {
+      if (def instanceof ARosettaProcedure && def.membrane?.effects !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return capabilities.some((c) => visit(c));
+}
+
 function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
   if (runCtx === undefined) return true;
   if (runCtx.bound.armed) return false;
   if (rustSessionByRunCtx.has(runCtx)) return true;
   if (vocabularyOf(runCtx) !== undefined) return false;
   if (
-    runCtx.cache !== undefined ||
-    runCtx.effects !== undefined ||
-    runCtx.reads !== undefined ||
     runCtx.emission !== undefined ||
     runCtx.playback !== undefined ||
-    runCtx.membraneClosure !== undefined ||
     runCtx.silent ||
     runCtx.eagerStamps ||
     runCtx.signal !== undefined
@@ -986,15 +1013,12 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boo
     isScopeRustCompatible(options.scope) &&
     isRunCtxRustCompatible(options.runCtx) &&
     options.resolver === undefined &&
-    options.effects === undefined &&
-    options.reads === undefined &&
-    options.cache === undefined &&
     options.emission === undefined &&
     options.playback === undefined &&
-    options.membraneClosure === undefined &&
     options.resourcePaths === undefined &&
     options.silent === undefined &&
     options.eagerStamps === undefined &&
+    !((options.effects !== undefined || options.runCtx?.effects !== undefined) && hasCqsEffectsCapability(options.capabilities)) &&
     !(options.staticValidation === "on" && hasCallbackPurityConstraint(options.capabilities)) &&
     !hasRustIncompatibleCapability(options.capabilities)
   );
@@ -1095,6 +1119,9 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
     const needsRunCtx =
       options.notes !== undefined ||
       options.display !== undefined ||
+      options.cache !== undefined ||
+      options.effects !== undefined ||
+      options.reads !== undefined ||
       options.strictCQSstrings !== undefined ||
       options.resourcePaths !== undefined ||
       options.membraneClosure !== undefined;
@@ -1104,6 +1131,9 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(options.notes === undefined ? {} : { notes: options.notes }),
           ...(options.display === undefined ? {} : { display: options.display }),
+          ...(options.cache === undefined ? {} : { cache: options.cache }),
+          ...(options.effects === undefined ? {} : { effects: options.effects }),
+          ...(options.reads === undefined ? {} : { reads: options.reads }),
           ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
           ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
           ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
