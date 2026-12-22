@@ -244,7 +244,7 @@ export class ALambda extends AValue {
     return this;
   }
 
-  ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
+  override ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
     return this.#runner(args, callCtx);
   }
 
@@ -289,7 +289,7 @@ export class DoorProcedure extends AValue {
   ["arrival/tagless-final/equals"](other: unknown): boolean {
     return callableEquals(this, other);
   }
-  ["arrival/tagless-final/apply"](): never {
+  override ["arrival/tagless-final/apply"](): never {
     const owner = this.door.cause?.owner;
     const message = owner
       ? `${this.door.name} @ ${owner} is not available.\n  Why: ${this.door.reason}`

@@ -2,7 +2,7 @@
 // Per-tag factory; shared types in ./_bake.js. docs/environments.md §SYMBOL-KINDS.
 
 import * as z from "../scheme-zod/index.js";
-import { CallCtx } from "../../run/CallCtx.js";
+import type { CallCtx } from "../../run/CallCtx.js";
 import { parseNameDoc, PURE_PIPE_META, resolveMethod, type TaglessGuardSymbolDef } from "./_bake.js";
 import { tf, type TaglessOp } from "../../values/tagless-final.js";
 import { mintVerdict } from "../../values/op-helpers.js";

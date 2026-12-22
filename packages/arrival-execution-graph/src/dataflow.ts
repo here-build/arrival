@@ -543,8 +543,10 @@ async function readWires(program: WireframeProgram): Promise<Map<string, unknown
   const batch = await read(misses.map((s) => `${s}\n`).join(""));
   if (batch?.length === misses.length) {
     for (let i = 0; i < misses.length; i++) {
-      setCachedWireSource(misses[i], batch[i]);
-      result.set(misses[i], batch[i]);
+      const src = misses[i]!;
+      const value = batch[i];
+      setCachedWireSource(src, value);
+      result.set(src, value);
     }
     return result;
   }
@@ -555,8 +557,10 @@ async function readWires(program: WireframeProgram): Promise<Map<string, unknown
     }),
   );
   for (let i = 0; i < misses.length; i++) {
-    setCachedWireSource(misses[i], forms[i]);
-    result.set(misses[i], forms[i]);
+    const src = misses[i]!;
+    const value = forms[i];
+    setCachedWireSource(src, value);
+    result.set(src, value);
   }
   return result;
 }

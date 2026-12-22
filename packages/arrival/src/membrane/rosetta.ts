@@ -381,7 +381,7 @@ export const FOREIGN_LENS_CLAIMS: readonly InboundClaim[] = [
     // null → nil: list-end bottom, provenance-stamped when supplied.
     name: "null → nil",
     claims: (v) => v === null,
-    box: (ctx, _v, p) => (p === EMPTY_PROVENANCE ? nil : new ANil(p)),
+    box: (_ctx, _v, p) => (p === EMPTY_PROVENANCE ? nil : new ANil(p)),
   },
   {
     // undefined: familiar host absence → #void lens, no warn. Never collapses with null→nil.
@@ -398,7 +398,7 @@ export const FOREIGN_LENS_CLAIMS: readonly InboundClaim[] = [
       typeof v === "object" &&
       v !== null &&
       (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null),
-    box: (ctx, v, p) => {
+    box: (_ctx, v, p) => {
       invariant(typeof v === "object" && v !== null, "inbound claim 'object ladder': box called off its predicate");
       return Array.isArray(v) ? new AJSArray(v, p) : new AJSObject(v, p);
     },
@@ -409,7 +409,7 @@ export const FOREIGN_LENS_CLAIMS: readonly InboundClaim[] = [
     // Separate from object ladder: Error.prototype ≠ Object.prototype.
     name: "host Error → borrowed AJSObject (declared lens)",
     claims: (v) => v instanceof Error,
-    box: (ctx, v, p) => {
+    box: (_ctx, v, p) => {
       invariant(v instanceof Error, "inbound claim 'host Error': box called off its predicate");
       return new AJSObject(v, p);
     },
@@ -443,7 +443,7 @@ export const FOREIGN_LENS_CLAIMS: readonly InboundClaim[] = [
     // Symbol.for('x') → keyword `:x`. Unique symbol → phase 3 (no portable identity).
     name: "symbol → :keyword (registered)",
     claims: (v) => typeof v === "symbol" && Symbol.keyFor(v) !== undefined,
-    box: (ctx, v, p) => {
+    box: (_ctx, v, p) => {
       invariant(typeof v === "symbol", "inbound claim 'registered symbol': box called off its predicate");
       const key = Symbol.keyFor(v);
       invariant(key !== undefined, "inbound claim 'registered symbol': box called off its predicate (unregistered)");

@@ -396,7 +396,7 @@ function classifyRustErrorCategory(err: StepOutcomeError["error"]): ErrorClass {
 }
 
 export class RustEngineError extends ArrivalError {
-  public readonly name = "RustEngineError";
+  public override readonly name = "RustEngineError";
   readonly "arrival/error-category": ErrorClass;
   readonly code: string;
   readonly kind: string;
@@ -1141,12 +1141,15 @@ function isOpaqueSnapshotScalar(value: object): boolean {
 }
 
 function snapshotRawOf(value: unknown): unknown {
-  if (value instanceof AValue || value instanceof R7RSError) {
+  if (value instanceof AValue) {
     try {
       return value["arrival/toJS"]();
     } catch {
       return value;
     }
+  }
+  if (value instanceof R7RSError) {
+    return value;
   }
   if (Array.isArray(value)) {
     return value.map((el) => snapshotRawOf(el));
@@ -2863,7 +2866,7 @@ export function decodeBoxedWireValue(
             lineIndex,
           ),
         );
-        if (obj.borrowed === true) {
+        if (obj.borrowed === true && elems.every((el): el is Exclude<SchemeValue, R7RSError> => el instanceof AValue)) {
           const unboxed = elems.map((el) => el["arrival/toJS"]());
           if (isPlainJsWorldValue(unboxed)) {
             const arr = new AJSArray(unboxed);

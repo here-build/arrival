@@ -213,19 +213,19 @@ export class AJSObject extends AValue {
 
   // @ / dict-ref / :key are one protocol over the same .get. :-strip is the receiver's
   // own fold. Promise-valued entry surfaces as its pending cell.
-  ["arrival/tagless-final/get"](key: SchemeValue | string, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
+  override ["arrival/tagless-final/get"](key: SchemeValue | string, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
     return applyMembraneClosure(runCtx, () => this.get(foldMemberName(key), runCtx));
   }
 
-  ["arrival/tagless-final/has"](key: SchemeValue | string, runCtx?: RunContext): boolean {
+  override ["arrival/tagless-final/has"](key: SchemeValue | string, runCtx?: RunContext): boolean {
     return applyMembraneClosure(runCtx, () => this.has(foldMemberName(key)));
   }
 
-  ["arrival/tagless-final/keys"](runCtx?: RunContext): string[] {
+  override ["arrival/tagless-final/keys"](runCtx?: RunContext): string[] {
     return applyMembraneClosure(runCtx, () => this.keys());
   }
 
-  toString(): string {
+  override toString(): string {
     return "#<js-object>";
   }
 
@@ -234,7 +234,7 @@ export class AJSObject extends AValue {
     return this.toString();
   }
 
-  valueOf(): object {
+  override valueOf(): object {
     return this.source;
   }
 

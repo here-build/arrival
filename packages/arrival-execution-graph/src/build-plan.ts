@@ -808,7 +808,7 @@ class Walker {
 
   // ── binding forms ──
 
-  private walkLet(form: DuckPair, ctx: Ctx, kind: "let" | "let*" | "letrec"): void {
+  walkLet(form: DuckPair, ctx: Ctx, kind: "let" | "let*" | "letrec"): void {
     const rest = elements(form.cdr);
     if (kind === "let" && isSymbol(rest[0])) {
       this.walkNamedLet(form, symName(rest[0]), rest[1], rest.slice(2), ctx);
@@ -881,7 +881,7 @@ class Walker {
     if (hasSteps(frame)) ctx.out.children.push(frame);
   }
 
-  private walkDo(form: DuckPair, ctx: Ctx): void {
+  walkDo(form: DuckPair, ctx: Ctx): void {
     const [specs, exit, ...body] = elements(form.cdr);
     const vars = elements(specs).map((s) => elements(s));
     for (const v of vars) if (v.length > 1) this.walk(v[1], nonTail(ctx));
@@ -903,7 +903,7 @@ class Walker {
     this.walkSeq(results, { ...ctx, env });
   }
 
-  private walkWhile(form: DuckPair, ctx: Ctx): void {
+  walkWhile(form: DuckPair, ctx: Ctx): void {
     const [test, ...body] = elements(form.cdr);
     const span = scopeId(form);
     const frame = newFrame("loop", ctx.path, span, "while", {
@@ -933,7 +933,7 @@ class Walker {
     if (frame.children.some(hasSteps)) ctx.out.children.push(frame);
   }
 
-  private walkIf(form: DuckPair, ctx: Ctx): void {
+  walkIf(form: DuckPair, ctx: Ctx): void {
     const [test, then, ...otherwise] = elements(form.cdr);
     this.walk(test, nonTail(ctx));
     const alt = otherwise.slice(0, 1);
@@ -943,7 +943,7 @@ class Walker {
     ]);
   }
 
-  private walkWhen(form: DuckPair, ctx: Ctx, unless: boolean): void {
+  walkWhen(form: DuckPair, ctx: Ctx, unless: boolean): void {
     const [test, ...body] = elements(form.cdr);
     this.walk(test, nonTail(ctx));
     const bodyArm: Arm = {
@@ -1016,11 +1016,11 @@ class Walker {
     }
   }
 
-  private walkCond(form: DuckPair, ctx: Ctx): void {
+  walkCond(form: DuckPair, ctx: Ctx): void {
     this.walkClauses(elements(form.cdr).map(clauseList), ctx, scopeId(form), "cond");
   }
 
-  private walkCase(form: DuckPair, ctx: Ctx): void {
+  walkCase(form: DuckPair, ctx: Ctx): void {
     const [key, ...clauses] = elements(form.cdr);
     const span = scopeId(form);
     this.walk(key, nonTail(ctx));
@@ -1043,7 +1043,7 @@ class Walker {
   /** `(and …)` / `(or …)`: a `seq` frame of every operand's steps, in order — each operand runs
    *  only while no earlier one short-circuited. The frame exists only when an operand after the
    *  first reaches a step; otherwise the first operand's steps stay in the enclosing frame. */
-  private walkAndOr(form: DuckPair, ctx: Ctx, op: "and" | "or"): void {
+  walkAndOr(form: DuckPair, ctx: Ctx, op: "and" | "or"): void {
     const ops = elements(form.cdr);
     const span = scopeId(form);
     const seq = newFrame("seq", ctx.path, span, op, { bodyRoots: rootsOf(ops) });
@@ -1082,7 +1082,7 @@ class Walker {
 
   /** `(guard (e clause…) body…)`; the clauses are cond-shaped, a leading `else`/`#t` clause is
    *  the handler itself. */
-  private walkGuard(form: DuckPair, ctx: Ctx): void {
+  walkGuard(form: DuckPair, ctx: Ctx): void {
     const [spec, ...body] = elements(form.cdr);
     const [variable, ...clauses] = elements(spec).map(clauseList);
     const span = scopeId(form);
@@ -1103,7 +1103,7 @@ class Walker {
   }
 
   /** `(try body… (catch (e) handler…) (finally expr…))`. */
-  private walkTry(form: DuckPair, ctx: Ctx): void {
+  walkTry(form: DuckPair, ctx: Ctx): void {
     const items = elements(form.cdr);
     const isClause = (x: unknown, name: string): x is DuckPair =>
       isPair(x) && nameIs(x.car, name) && ctx.env.lookup(name) === undefined;
@@ -1129,7 +1129,7 @@ class Walker {
     );
   }
 
-  private walkQuasi(template: unknown, ctx: Ctx, depth: number): void {
+  walkQuasi(template: unknown, ctx: Ctx, depth: number): void {
     const items =
       bracketItems(template) ??
       (kindOf(template) === "vector" ? (template as { __vector__: unknown[] }).__vector__ : undefined) ??
@@ -1315,7 +1315,7 @@ const SPECIAL: Readonly<Partial<Record<string, Special>>> = {
   quote: () => {},
   lambda: () => {},
   quasiquote(this: Walker, form, ctx) {
-    callPrivate(this, "walkQuasi", isPair(form.cdr) ? form.cdr.car : undefined, ctx, 1);
+    this.walkQuasi(isPair(form.cdr) ? form.cdr.car : undefined, ctx, 1);
   },
   define(this: Walker, form, ctx) {
     if (!isPair(form.cdr) || !isSymbol(form.cdr.car)) return;
@@ -1352,55 +1352,51 @@ const SPECIAL: Readonly<Partial<Record<string, Special>>> = {
     this.walkSeq(elements(form.cdr), ctx);
   },
   let(this: Walker, form, ctx) {
-    callPrivate(this, "walkLet", form, ctx, "let");
+    this.walkLet(form, ctx, "let");
   },
   "let*"(this: Walker, form, ctx) {
-    callPrivate(this, "walkLet", form, ctx, "let*");
+    this.walkLet(form, ctx, "let*");
   },
   letrec(this: Walker, form, ctx) {
-    callPrivate(this, "walkLet", form, ctx, "letrec");
+    this.walkLet(form, ctx, "letrec");
   },
   "letrec*"(this: Walker, form, ctx) {
-    callPrivate(this, "walkLet", form, ctx, "letrec");
+    this.walkLet(form, ctx, "letrec");
   },
   do(this: Walker, form, ctx) {
-    callPrivate(this, "walkDo", form, ctx);
+    this.walkDo(form, ctx);
   },
   while(this: Walker, form, ctx) {
-    callPrivate(this, "walkWhile", form, ctx);
+    this.walkWhile(form, ctx);
   },
   if(this: Walker, form, ctx) {
-    callPrivate(this, "walkIf", form, ctx);
+    this.walkIf(form, ctx);
   },
   when(this: Walker, form, ctx) {
-    callPrivate(this, "walkWhen", form, ctx, false);
+    this.walkWhen(form, ctx, false);
   },
   unless(this: Walker, form, ctx) {
-    callPrivate(this, "walkWhen", form, ctx, true);
+    this.walkWhen(form, ctx, true);
   },
   cond(this: Walker, form, ctx) {
-    callPrivate(this, "walkCond", form, ctx);
+    this.walkCond(form, ctx);
   },
   case(this: Walker, form, ctx) {
-    callPrivate(this, "walkCase", form, ctx);
+    this.walkCase(form, ctx);
   },
   and(this: Walker, form, ctx) {
-    callPrivate(this, "walkAndOr", form, ctx, "and");
+    this.walkAndOr(form, ctx, "and");
   },
   or(this: Walker, form, ctx) {
-    callPrivate(this, "walkAndOr", form, ctx, "or");
+    this.walkAndOr(form, ctx, "or");
   },
   guard(this: Walker, form, ctx) {
-    callPrivate(this, "walkGuard", form, ctx);
+    this.walkGuard(form, ctx);
   },
   try(this: Walker, form, ctx) {
-    callPrivate(this, "walkTry", form, ctx);
+    this.walkTry(form, ctx);
   },
 };
-
-function callPrivate(w: Walker, method: string, ...args: unknown[]): void {
-  (w as unknown as Record<string, (...a: unknown[]) => void>)[method]!.apply(w, args);
-}
 
 // ── assembly ─────────────────────────────────────────────────────────────────────────────
 

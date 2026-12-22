@@ -28,7 +28,7 @@ export class AVoid extends AValue {
   /** Non-readable external representation, mirroring `#<eof>`. The readable `#void`
    *  is a loose-mode reader tolerance, not a round-trip form — unspecified is not
    *  meant to round-trip. */
-  toString(): string {
+  override toString(): string {
     return "#<void>";
   }
 

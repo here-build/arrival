@@ -105,7 +105,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
     return this.source;
   }
 
-  valueOf(): readonly unknown[] {
+  override valueOf(): readonly unknown[] {
     return this.source;
   }
 
@@ -120,21 +120,21 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // Return types MIRROR AVector's concrete returns (honest + precise, never abstract
   // AValue). map is box-preserving ("one algebra, every carrier") — returns a FRESH
   // AVector, same as AVector's own map.
-  ["arrival/tagless-final/map"](
+  override ["arrival/tagless-final/map"](
     fn: Parameters<AVector["arrival/tagless-final/map"]>[0],
     runCtx: RunContext,
   ): AVector | Promise<AVector> {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("map")](fn, runCtx));
   }
 
-  ["arrival/tagless-final/filter"](
+  override ["arrival/tagless-final/filter"](
     pred: Parameters<AVector["arrival/tagless-final/filter"]>[0],
     runCtx: RunContext,
   ): Promise<AVector> {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("filter")](pred, runCtx));
   }
 
-  ["arrival/tagless-final/reduce"]<Acc extends SchemeValue>(
+  override ["arrival/tagless-final/reduce"]<Acc extends SchemeValue>(
     fn: Parameters<AVector["arrival/tagless-final/reduce"]>[0],
     initial: Acc,
     runCtx: RunContext,
@@ -142,26 +142,26 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("reduce")](fn, initial, runCtx));
   }
 
-  ["arrival/tagless-final/sort"](
+  override ["arrival/tagless-final/sort"](
     comparator: Parameters<AVector["arrival/tagless-final/sort"]>[0],
     runCtx: RunContext,
   ): MaybePromise<AVector> {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("sort")](comparator, runCtx));
   }
 
-  ["arrival/tagless-final/take"](n: number, runCtx: RunContext): AVector {
+  override ["arrival/tagless-final/take"](n: number, runCtx: RunContext): AVector {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("take")](n, runCtx));
   }
 
-  ["arrival/tagless-final/drop"](n: number, runCtx: RunContext): AVector {
+  override ["arrival/tagless-final/drop"](n: number, runCtx: RunContext): AVector {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("drop")](n, runCtx));
   }
 
-  ["arrival/tagless-final/take-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
+  override ["arrival/tagless-final/take-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("take-while")](pred, runCtx));
   }
 
-  ["arrival/tagless-final/drop-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
+  override ["arrival/tagless-final/drop-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
     return applyMembraneClosure(runCtx, () => this.vec(runCtx)[tf("drop-while")](pred, runCtx));
   }
 
@@ -172,7 +172,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // is never gated. Rejected alternative: delegate into vec() — (car (some-tool …))
   // would box the ENTIRE array just to read element 0, and (cdr …) would hand back a
   // vector slice that no null? could terminate on.
-  ["arrival/tagless-final/car"](runCtx?: RunContext): SchemeValue {
+  override ["arrival/tagless-final/car"](runCtx?: RunContext): SchemeValue {
     return applyMembraneClosure(runCtx, () => {
       strictGate(runCtx, {
         op: "car",
@@ -184,7 +184,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
     });
   }
 
-  ["arrival/tagless-final/cdr"](runCtx?: RunContext): AJSArrayList | ANil {
+  override ["arrival/tagless-final/cdr"](runCtx?: RunContext): AJSArrayList | ANil {
     return applyMembraneClosure(runCtx, () => {
       strictGate(runCtx, {
         op: "cdr",
@@ -214,14 +214,14 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   }
 
   // Length stamps the container grouping-fact, never the elements' union (R2).
-  ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
+  override ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
       return withInputProvenance(runCtx, [this], this.source.length);
     });
   }
 
-  ["arrival/tagless-final/vector?"](): boolean {
+  override ["arrival/tagless-final/vector?"](): boolean {
     return true;
   }
 
@@ -231,7 +231,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // (so car/cdr work on it); other members box via jsToScheme with EMPTY provenance
   // (historical face choice — element reads via vector-ref carry this container's
   // provenance instead; asymmetry pinned by identity/lineage suites).
-  ["arrival/tagless-final/get"](key: SchemeValue | string, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
+  override ["arrival/tagless-final/get"](key: SchemeValue | string, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
       const name = foldMemberName(key);
@@ -255,14 +255,14 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
     });
   }
 
-  ["arrival/tagless-final/has"](key: SchemeValue | string, runCtx?: RunContext): boolean {
+  override ["arrival/tagless-final/has"](key: SchemeValue | string, runCtx?: RunContext): boolean {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
       return accessHas(this.source, foldMemberName(key));
     });
   }
 
-  ["arrival/tagless-final/keys"](runCtx?: RunContext): string[] {
+  override ["arrival/tagless-final/keys"](runCtx?: RunContext): string[] {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
       return accessKeys(this.source);
@@ -273,7 +273,7 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // THIS container's provenance so (vector-ref borrowed k) stamps identically to
   // (vector->list borrowed). Mints under the reading run's ctx; CONSTANT_CTX only where no
   // ctx is reachable (`vec()` materialization, a direct `elementAt` without a run).
-  ["arrival/tagless-final/vector-ref"](k: number, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
+  override ["arrival/tagless-final/vector-ref"](k: number, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
       if (!Number.isInteger(k) || k < 0 || k >= this.source.length) {

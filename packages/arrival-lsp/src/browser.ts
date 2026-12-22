@@ -26,9 +26,10 @@ import { TS_DEFAULT_LIB, TS_LIB_FILE_NAMES } from "./ts-libs.generated.js";
 function getRawForLib(name: string): string {
   // The manifest and the barrel are two generated artifacts — guard their
   // drift at runtime.
-  if (!(name in TS_LIB_RAW))
+  const raw = TS_LIB_RAW[name];
+  if (!(name in TS_LIB_RAW) || raw === undefined)
     throw new Error(`[arrival-lsp] missing bundled ?raw for ${name} (fix: pnpm generate:bundles)`);
-  return TS_LIB_RAW[name];
+  return raw;
 }
 
 const TS_LIB_FILES = stripLibFiles(TS_LIB_FILE_NAMES, getRawForLib);

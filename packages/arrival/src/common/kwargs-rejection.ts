@@ -135,7 +135,7 @@ export function formatKwargsRejection(qualifiedName: string, problems: readonly 
 export class KwargsRejectionError extends ArrivalError {
   // Interop boundary: covered by the nominal `instanceof ArrivalError` family rule
   // in interop-access.ts — no per-class stamp needed.
-  public readonly name = "KwargsRejectionError";
+  public override readonly name = "KwargsRejectionError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(

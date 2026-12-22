@@ -50,7 +50,7 @@ export class AKernelKeyword extends AValue {
     return other instanceof AKernelKeyword && other.name === this.name;
   }
 
-  toString(): string {
+  override toString(): string {
     return `#<keyword:${this.name}>`;
   }
 

@@ -143,7 +143,7 @@ function emitTopLevelDefine(items: Node[]): string | undefined {
     .join(", ");
   const body = items.slice(2);
   const bodyTs =
-    body.length === 0 ? "undefined" : body.length === 1 ? emitNode(body[0]) : `(${emitSeq(body).join(", ")})`;
+    body.length === 0 ? "undefined" : body.length === 1 ? emitNode(body[0]!) : `(${emitSeq(body).join(", ")})`;
   return `const ${escapeName(nameNode.atom)} = (${params}) => ${bodyTs}`;
 }
 
@@ -185,7 +185,7 @@ function emitSeq(nodes: Node[]): string[] {
       i++;
       continue;
     }
-    out.push(emitNode(nodes[i]));
+    out.push(emitNode(nodes[i]!));
   }
   return out;
 }
@@ -230,6 +230,7 @@ function emitCallArgs(items: Node[]): string {
 /** One value node at `items[i]`, fusing a `#(…)` vector (which the parser splits into `#` + list). */
 function emitValueAt(items: Node[], i: number): { ts: string; consumed: number } {
   const item = items[i];
+  if (item === undefined) return { ts: "undefined", consumed: 1 };
   const next = items[i + 1];
   if (isVectorMark(item) && isList(next)) return { ts: emitVector(next), consumed: 2 };
   return { ts: emitNode(item), consumed: 1 };
@@ -259,7 +260,7 @@ function emitList(node: ListNode): string {
   }
   const items = node.list;
   if (items.length === 0) return "list()"; // bare () as a value = the empty list
-  const head = items[0];
+  const head = items[0]!;
 
   // (:key obj) → obj["key"]  — keyword in head position is a field read.
   if (isKeyword(head)) {
@@ -385,7 +386,7 @@ function emitLambda(items: Node[]): string {
   const params = lambdaParams(items[1]);
   const body = items.slice(2);
   const bodyTs =
-    body.length === 0 ? "undefined" : body.length === 1 ? emitNode(body[0]) : `(${emitSeq(body).join(", ")})`;
+    body.length === 0 ? "undefined" : body.length === 1 ? emitNode(body[0]!) : `(${emitSeq(body).join(", ")})`;
   return `((${params}) => ${bodyTs})`;
 }
 
@@ -405,7 +406,8 @@ function emitDict(items: Node[]): string {
   for (let i = 1; i < items.length; i += 2) {
     const keyNode = items[i];
     const key = isKeyword(keyNode) ? keywordName(keyNode) : isAtom(keyNode) ? keyNode.atom : "";
-    const value = items[i + 1] === undefined ? "undefined" : emitNode(items[i + 1]);
+    const valueNode = items[i + 1];
+    const value = valueNode === undefined ? "undefined" : emitNode(valueNode);
     pairs.push(`${propKey(key)}: ${value}`);
   }
   return pairs.length === 0 ? "{}" : `{ ${pairs.join(", ")} }`;
@@ -438,7 +440,7 @@ function readBindings(bindingsNode: Node | undefined): { names: string[]; values
 }
 
 function letBodyTs(body: Node[]): string {
-  return body.length === 0 ? "undefined" : body.length === 1 ? emitNode(body[0]) : `(${emitSeq(body).join(", ")})`;
+  return body.length === 0 ? "undefined" : body.length === 1 ? emitNode(body[0]!) : `(${emitSeq(body).join(", ")})`;
 }
 
 /** `(let ((a v1) (b v2)) body…)` → `s.let(v1, v2, (a, b) => body)` — a single flat call.

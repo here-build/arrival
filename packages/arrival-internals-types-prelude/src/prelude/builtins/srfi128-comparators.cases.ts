@@ -22,15 +22,15 @@ type MaybeOrderedCmp = [
 // make-comparator with the three predicates → a comparator tuple
 expectTypeOf(
   make$dash$comparator(
-    (x: unknown): boolean => true,
+    (_x: unknown): boolean => true,
     (a: unknown, b: unknown): boolean => a === b,
-    (a: unknown, b: unknown): boolean => true,
+    (_a: unknown, _b: unknown): boolean => true,
   ),
 ).toEqualTypeOf<MaybeOrderedCmp>();
 // make-comparator with ordering = #f
 expectTypeOf(
   make$dash$comparator(
-    (x: unknown): boolean => true,
+    (_x: unknown): boolean => true,
     (a: unknown, b: unknown): boolean => a === b,
     false,
   ),
@@ -38,10 +38,10 @@ expectTypeOf(
 // 4th hash arg accepted (ignored at runtime)
 expectTypeOf(
   make$dash$comparator(
-    (x: unknown): boolean => true,
-    (a: unknown, b: unknown): boolean => true,
-    (a: unknown, b: unknown): boolean => true,
-    (x: unknown): number => 0,
+    (_x: unknown): boolean => true,
+    (_a: unknown, _b: unknown): boolean => true,
+    (_a: unknown, _b: unknown): boolean => true,
+    (_x: unknown): number => 0,
   ),
 ).toEqualTypeOf<MaybeOrderedCmp>();
 
@@ -77,8 +77,8 @@ $eq$$qmark$(5, 1, 1);
 make$dash$comparator(
   // @ts-expect-error make-comparator's type-test must be a 1-arg predicate, not a number
   5,
-  (a: unknown, b: unknown): boolean => true,
-  (a: unknown, b: unknown): boolean => true,
+  (_a: unknown, _b: unknown): boolean => true,
+  (_a: unknown, _b: unknown): boolean => true,
 );
 // @ts-expect-error comparator-equality-predicate requires a comparator, not a list
 comparator$dash$equality$dash$predicate([1, 2, 3]);

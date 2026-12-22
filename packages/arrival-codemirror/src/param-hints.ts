@@ -57,7 +57,7 @@ class HintWidget extends WidgetType {
   ) {
     super();
   }
-  eq(other: HintWidget): boolean {
+  override eq(other: HintWidget): boolean {
     return other.name === this.name && other.hang === this.hang;
   }
   toDOM(): HTMLElement {
@@ -68,7 +68,7 @@ class HintWidget extends WidgetType {
     if (this.hang > 0) el.style.marginLeft = `-${this.hang}ch`;
     return el;
   }
-  ignoreEvent(): boolean {
+  override ignoreEvent(): boolean {
     return true; // non-interactive
   }
 }

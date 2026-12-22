@@ -22,7 +22,7 @@ import type { RunContext } from "../../run/RunContext.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 import type { SourceLocation } from "../../errors.js";
 import type { MaybePromise } from "../../types/utility.js";
-import { ACallable } from "./ACallable.js";
+import type { ACallable } from "./ACallable.js";
 
 /** Shared empty set that THROWS on mutation — `Object.freeze` does not stop `Set#add`, and this
  *  singleton is aliased by every un-stamped value, so one stray `.add` would stamp them all. */

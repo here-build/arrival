@@ -199,7 +199,7 @@ export class PayloadStoreFake implements PayloadStore {
     }
   }
 
-  private applySettle(hash: PayloadHash, slot: PayloadSlot, outcome: "settled" | "failed"): void {
+  private applySettle(_hash: PayloadHash, slot: PayloadSlot, outcome: "settled" | "failed"): void {
     if (outcome === "settled") {
       slot.tier = "r2";
     } else {

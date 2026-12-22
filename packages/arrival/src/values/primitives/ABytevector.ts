@@ -65,7 +65,7 @@ export class ABytevector extends AValue {
     return this.__bytevector__;
   }
 
-  valueOf(): Uint8Array {
+  override valueOf(): Uint8Array {
     return this.__bytevector__;
   }
 
@@ -96,13 +96,13 @@ export class ABytevector extends AValue {
 
   // Ord (extends Setoid) — lexicographic over unsigned bytes. A proper prefix is ≤ its
   // extension; antisymmetry holds against the Setoid above. Non-ABytevector → false.
-  ["arrival/tagless-final/lte"](other: unknown): boolean {
+  override ["arrival/tagless-final/lte"](other: unknown): boolean {
     if (!(other instanceof ABytevector)) return false;
     const a = this.__bytevector__;
     const b = other.__bytevector__;
     const n = Math.min(a.length, b.length);
     for (let i = 0; i < n; i++) {
-      if (a[i] !== b[i]) return a[i] < b[i];
+      if (a[i] !== b[i]) return a[i]! < b[i]!;
     }
     return a.length <= b.length;
   }
@@ -115,7 +115,7 @@ export class ABytevector extends AValue {
     return this.__bytevector__[Symbol.iterator]();
   }
 
-  ["arrival/tagless-final/concat"](other: ABytevector): ABytevector {
+  override ["arrival/tagless-final/concat"](other: ABytevector): ABytevector {
     const a = this.__bytevector__;
     const b = other.__bytevector__;
     const result = new Uint8Array(a.length + b.length);
@@ -129,7 +129,7 @@ export class ABytevector extends AValue {
   // provenance via `withInputProvenance(runCtx, [this], count)` — always a fresh boxed AExact post
   // bare-value purge (A4/P4): stamped when non-empty, the empty-provenance flyweight-free
   // fresh box otherwise (numbers have no flyweight, only ABool does). No strict-gating.
-  ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
+  override ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
     return withInputProvenance(runCtx, [this], this.__bytevector__.byteLength);
   }
 }

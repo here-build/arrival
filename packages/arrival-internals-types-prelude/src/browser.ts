@@ -34,11 +34,9 @@ export const getBundledPreludeFiles = (): Map<string, string> => {
   // (older Vite key shapes) so the guard is on CONTENT, not Vite's key cosmetics.
   for (const [key, content] of Object.entries(preludeModules)) {
     const match = /builtins\/([^/]+)\.d\.ts(?:\?raw)?$/.exec(key);
-    if (match) {
-      const f = match[1];
-      if (!f.startsWith("_")) {
-        map.set(`__leaf_${f}.d.ts`, content);
-      }
+    const f = match?.[1];
+    if (f !== undefined && !f.startsWith("_")) {
+      map.set(`__leaf_${f}.d.ts`, content);
     }
   }
 

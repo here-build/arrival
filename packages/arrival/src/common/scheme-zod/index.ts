@@ -34,7 +34,7 @@ import { AJSObject } from "../../membrane/AJSObject.js";
 import { AJSArray } from "../../membrane/AJSArray.js";
 import { markSpineAdopting } from "../spine-adoption.js";
 import { CodecFidelityError, R7RSError } from "../../errors.js";
-import { ALambda, DoorProcedure, applyCallback, ACallable, trimToArity } from "../../values/primitives/ACallable.js";
+import { ALambda, DoorProcedure, applyCallback, type ACallable, trimToArity } from "../../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "../../values/primitives/ARosettaProcedure.js";
 import { currentRegionScope, detachedScope, withRegionCall } from "../../membrane/region-scope.js";

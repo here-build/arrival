@@ -73,6 +73,7 @@ export function closureWalk<N extends DagNode<N>>(
 function findGoodHead(work: string[][]): string | undefined {
   for (const list of work) {
     const candidate = list[0];
+    if (candidate === undefined) continue;
     const inSomeTail = work.some((l) => l.slice(1).includes(candidate));
     if (!inSomeTail) return candidate;
   }
@@ -94,8 +95,9 @@ function merge(
     }
     out.push(head);
     for (let i = work.length - 1; i >= 0; i--) {
-      if (work[i][0] === head) work[i].shift();
-      if (work[i].length === 0) work.splice(i, 1);
+      const list = work[i]!;
+      if (list[0] === head) list.shift();
+      if (list.length === 0) work.splice(i, 1);
     }
   }
   return out;

@@ -285,7 +285,7 @@ function isPortBearingMeta(meta: SymbolProvenanceMeta | undefined): boolean {
 function combine(op: string, nodes: readonly LineageNode[]): LineageNode {
   const bearing = nodes.filter(isProvBearing);
   if (bearing.length === 0) return { kind: "literal" };
-  if (bearing.length === 1) return { kind: "pipe", op, child: bearing[0] };
+  if (bearing.length === 1) return { kind: "pipe", op, child: bearing[0]! };
   return { kind: "merge", op, children: bearing };
 }
 

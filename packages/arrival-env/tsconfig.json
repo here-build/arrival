@@ -1,5 +1,5 @@
 {
-  "extends": ["@here.build/tsconfig/purpose/lib", "@here.build/tsconfig/env/node"],
+  "extends": ["@here.build/tsconfig/purpose/lib", "@here.build/tsconfig/env/node", "../../tsconfig.strict.json"],
   "compilerOptions": {
     "rootDir": "../..",
     "outDir": "./dist",

@@ -43,9 +43,6 @@ import { ASymbol, AVector } from "@here.build/arrival/reflect-internals";
 
 import { resolveOutputForm } from "./output-form.js";
 
-/** Same fusion as arrival `LexicalScopeWithInternals` (on `/host-internals` after rebuild). */
-type UnevalWritableScope = LexicalScope & { readonly env: { bind(name: string, value: SchemeValue): void } };
-
 /** One reverse-chain answer: the effective value the selector produced, the origin reads it
  *  traces to, and a re-runnable Scheme program that re-derives it. */
 export interface Uneval {

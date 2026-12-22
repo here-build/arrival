@@ -5,7 +5,7 @@ import { ArrivalError, type ErrorClass } from "@here.build/arrival";
 
 /** A require verb ran outside evaluator dispatch, so `this.resolver` is missing. */
 export class RunResolverUnreachableError extends ArrivalError {
-  public readonly name = "RunResolverUnreachableError";
+  public override readonly name = "RunResolverUnreachableError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(public readonly verb: string) {
@@ -18,7 +18,7 @@ export class RunResolverUnreachableError extends ArrivalError {
 
 /** A `require`d path fails the traversal jail: a NUL byte, or a `..` that would escape the root. */
 export class RequirePathError extends ArrivalError {
-  public readonly name = "RequirePathError";
+  public override readonly name = "RequirePathError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -35,7 +35,7 @@ export class RequirePathError extends ArrivalError {
 
 /** `require` detected its own module still evaluating higher up the same chain. */
 export class RequireCycleError extends ArrivalError {
-  public readonly name = "RequireCycleError";
+  public override readonly name = "RequireCycleError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(public readonly chain: readonly string[]) {
@@ -59,7 +59,7 @@ function noResolverHint(path: string): string {
 
 /** No handler for a path, or no armed extension for a requested `:name`. */
 export class RequireResolverError extends ArrivalError {
-  public readonly name = "RequireResolverError";
+  public override readonly name = "RequireResolverError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -83,7 +83,7 @@ export class RequireResolverError extends ArrivalError {
 
 /** Two capabilities registered different resolver verbs for the same file suffix. */
 export class ExtensionSuffixConflictError extends ArrivalError {
-  public readonly name = "ExtensionSuffixConflictError";
+  public override readonly name = "ExtensionSuffixConflictError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(

@@ -12,7 +12,7 @@
  * The holder itself stays module-local.
  */
 export class DuplicateModuleLoadError extends Error {
-  readonly name = "DuplicateModuleLoadError";
+  override readonly name = "DuplicateModuleLoadError";
   constructor(readonly moduleId: string) {
     super(
       `${moduleId} evaluated twice in this isolate. A bundler duplicated the module; ` +

@@ -78,10 +78,10 @@ function compileResolutionChain(base: AmbientRuntime): CompiledResolutionChain {
   const merged = new Map<string | symbol, AmbientValue>();
   // Deepest layer first so a CLOSER layer's entry overwrites — child-wins union.
   for (let i = layers.length - 1; i >= 0; i--) {
-    const layer = layers[i];
+    const layer = layers[i]!;
     const record = layer.__env__;
-    for (const key of Object.keys(record)) merged.set(key, record[key]);
-    for (const sym of Object.getOwnPropertySymbols(record)) merged.set(sym, record[sym]);
+    for (const [key, val] of Object.entries(record)) merged.set(key, val);
+    for (const sym of Object.getOwnPropertySymbols(record)) merged.set(sym, record[sym]!);
   }
 
   return new CompiledResolutionChain(merged);

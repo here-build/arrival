@@ -55,7 +55,9 @@ export function appendOrdinal(parent: OrdinalPath, ordinal: number): OrdinalPath
 export function compareOrdinalPaths(a: OrdinalPath, b: OrdinalPath): number {
   const len = Math.min(a.length, b.length);
   for (let i = 0; i < len; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
+    const ai = a[i]!;
+    const bi = b[i]!;
+    if (ai !== bi) return ai - bi;
   }
   return a.length - b.length;
 }

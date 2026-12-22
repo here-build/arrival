@@ -28,7 +28,7 @@ import { maybeThen, promise_all } from "../../utils/promises.js";
 import { collapseProvenance } from "../../provenance/provenance-collapse.js";
 import { reStampChild } from "./deep-restamp.js";
 import { egressContainerProxy } from "../../membrane/egress-proxy.js";
-import { AListAlike, APairAsListValue, type MembraneExit, type SchemeValue } from "../types.js";
+import { type AListAlike, type APairAsListValue, type MembraneExit, type SchemeValue } from "../types.js";
 import { AString } from "./AString.js";
 import { ASymbol } from "./ASymbol.js";
 import { AExact } from "./AExact.js";
@@ -336,7 +336,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   // Print: toString → arrival/print (SOLE pair renderer). mark_cycles then cdr-walk;
   // cyclic repr is a known gap.
-  toString(): string {
+  override toString(): string {
     return this["arrival/print"]();
   }
 
@@ -436,7 +436,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   // READ-side alist tolerance: `:key` finds an entry when spine is alist-shaped
   // (`((a . 1) …)`). FIRST match wins (assq/assoc shadowing). No match → nil; never throws.
   // LOAD-BEARING: nothing converted or promoted — pair stays a pair; only when asked via `:key`.
-  ["arrival/tagless-final/get"](key: SchemeValue | string): SchemeValue {
+  override ["arrival/tagless-final/get"](key: SchemeValue | string): SchemeValue {
     const wanted = foldMemberName(key);
     let node: SchemeValue = this;
     while (node instanceof APair) {
@@ -475,7 +475,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   /** Deep re-stamp (inbound membrane). Fresh cell; car/cdr through reStampChild.
    *  Does NOT copy LOCATION/CYCLES/REF — membrane-crossed cell is constructed, not reader-minted. */
-  ["arrival/withProvenanceDeep"](
+  override ["arrival/withProvenanceDeep"](
     ctx: RunContext,
     p: ReadonlySet<number>,
     seen: WeakSet<object> = new WeakSet(),
@@ -516,7 +516,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   // Callback is ACallable only — bare host fns are not scheme-applicable;
   // mint ANativeProcedure / hostFnToCallable. RegExp is a host-side filter sugar
   // evaluated without applyCallback.
-  ["arrival/tagless-final/map"](fn: ACallable, runCtx: RunContext): MaybePromise<AListAlike> {
+  override ["arrival/tagless-final/map"](fn: ACallable, runCtx: RunContext): MaybePromise<AListAlike> {
     const elements = spineElements(this);
     const results = elements.map((x) => applyCallback(fn, [x], makeCallCtx(runCtx)));
     if (results.some(is_promise)) {
@@ -529,7 +529,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   // Filterable — preserves kept boxes. LENGTH-CHANGING — PROVENANCED fresh
   // (container stamp ∪ survivors). R7RS: only #f is false.
-  ["arrival/tagless-final/filter"](arg: ACallable | RegExp, runCtx: RunContext): MaybePromise<AListAlike> {
+  override ["arrival/tagless-final/filter"](arg: ACallable | RegExp, runCtx: RunContext): MaybePromise<AListAlike> {
     const elements = spineElements(this);
     const kept = (verdict: unknown): boolean => !is_false(verdict);
     if (arg instanceof RegExp) {
@@ -551,7 +551,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   // Async-aware reduce, SRFI fold `fn(element, acc)`, left fold.
   // `(reduce - 100 '(1 2 3 4 5))` = -97, NOT the FL acc-first 85.
-  async ["arrival/tagless-final/reduce"]<Acc>(fn: ACallable, initial: Acc, runCtx: RunContext): Promise<Acc> {
+  override async ["arrival/tagless-final/reduce"]<Acc>(fn: ACallable, initial: Acc, runCtx: RunContext): Promise<Acc> {
     const callCtx = makeCallCtx(runCtx);
     let acc = initial;
     let node: unknown = this;
@@ -565,7 +565,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   // Structure-preserving sort — LENGTH-PRESERVING, PROXIED stamp (must agree with AVector).
   // Comparator is ACallable when supplied — sync native or async Scheme lambda.
-  ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AListAlike> {
+  override ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AListAlike> {
     const items = spineElements(this);
     return maybeThen(sortValues(items, comparator, runCtx), (sorted) =>
       withInputProvenance(runCtx, [this], APair.fromArray(runCtx, sorted, false)),
@@ -579,13 +579,13 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   // dialects — take/drop on a list read as slicing (Clojure/Haskell/JS `slice`: over-asking
   // returns what exists), whereas `string-take` is a SRFI-13 verb whose range error is its
   // documented contract. Do not "fix" the asymmetry in either direction.
-  ["arrival/tagless-final/take"](n: number, runCtx: RunContext): AListAlike {
+  override ["arrival/tagless-final/take"](n: number, runCtx: RunContext): AListAlike {
     const out = spineElements(this, n);
     return withInputProvenance(runCtx, [this, ...out], APair.fromArray(CONSTANT_CTX, out, false));
   }
 
   // SRFI-1 drop — the n-th cdr ITSELF (shared structure, pure projection).
-  ["arrival/tagless-final/drop"](n: number, _runCtx: RunContext): SchemeValue {
+  override ["arrival/tagless-final/drop"](n: number, _runCtx: RunContext): SchemeValue {
     let node: SchemeValue = this;
     let k = n;
     while (k > 0 && node instanceof APair) {
@@ -596,7 +596,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   }
 
   // SRFI-1 take-while — SEQUENTIAL (stop at first falsy). LENGTH-CHANGING.
-  async ["arrival/tagless-final/take-while"](pred: ACallable, runCtx: RunContext): Promise<AListAlike> {
+  override async ["arrival/tagless-final/take-while"](pred: ACallable, runCtx: RunContext): Promise<AListAlike> {
     const callCtx = makeCallCtx(runCtx);
     const out: SchemeValue[] = [];
     let node: unknown = this;
@@ -610,7 +610,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   }
 
   // SRFI-1 drop-while — SHARED tail, sequential pred.
-  async ["arrival/tagless-final/drop-while"](pred: ACallable, runCtx: RunContext): Promise<SchemeValue> {
+  override async ["arrival/tagless-final/drop-while"](pred: ACallable, runCtx: RunContext): Promise<SchemeValue> {
     const callCtx = makeCallCtx(runCtx);
     let node: SchemeValue = this;
     while (node instanceof APair) {
@@ -623,7 +623,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   // Element-count — container's OWN flat stamp, never elements' deep union.
   // Throws "length: circular list" on a cycle.
-  ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
+  override ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
     if (isCircularList(this)) throw new TypeError("length: circular list");
     let count = 0;
     let node: SchemeValue = this;
@@ -635,11 +635,11 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
   }
 
   // car/cdr on the term. Result inherits ONLY the element's own provenance, never the container's.
-  ["arrival/tagless-final/car"](runCtx: RunContext): Car {
+  override ["arrival/tagless-final/car"](runCtx: RunContext): Car {
     return withInputProvenance(runCtx, [this.car], this.car);
   }
 
-  ["arrival/tagless-final/cdr"](runCtx: RunContext): Cdr {
+  override ["arrival/tagless-final/cdr"](runCtx: RunContext): Cdr {
     const cdr = this.cdr;
     // Projected sub-spine is a REBUILD boundary: only the OUTER head got stamped at
     // construction, so bare withInputProvenance finds nothing. Stamp with DEEP union of
@@ -653,16 +653,16 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
     return withInputProvenance(runCtx, [cdr], cdr);
   }
 
-  ["arrival/tagless-final/pair?"](): boolean {
+  override ["arrival/tagless-final/pair?"](): boolean {
     return true;
   }
 
-  ["arrival/tagless-final/traverse"](of: (x: unknown) => unknown, f: (x: unknown) => unknown): unknown {
+  override ["arrival/tagless-final/traverse"](of: (x: unknown) => unknown, f: (x: unknown) => unknown): unknown {
     return traversePair(of as (x: unknown) => SchemeValue, f, this);
   }
 
   // Semigroup — pure list append (fresh spine, never mutates operands).
-  ["arrival/tagless-final/concat"]<T extends AListAlike>(other: T): AConcatPair<APair<Car, Cdr>, T> {
+  override ["arrival/tagless-final/concat"]<T extends AListAlike>(other: T): AConcatPair<APair<Car, Cdr>, T> {
     return concatPair<APair<Car, Cdr>, T>(this, other);
   }
 }
@@ -708,7 +708,7 @@ export function concatPair<Car extends SchemeValue, Cdr extends AListAlike>(a: C
   }
   let result: AListAlike = b ?? nil;
   for (let i = cars.length; i--; ) {
-    result = new APair(cars[i], result);
+    result = new APair(cars[i]!, result);
   }
   if (result instanceof APair) {
     const deep = new Set([...collapseProvenance(a), ...collapseProvenance(b)]);

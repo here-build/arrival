@@ -54,7 +54,7 @@ function completionAnchor(
   const direct = a.toScheme(pos);
   if (direct !== null) return { scheme: a.scheme, pos: direct };
   let k = pos;
-  while (k > 0 && /[ \t]/.test(sugarcoat[k - 1])) k--;
+  while (k > 0 && /[ \t]/.test(sugarcoat.charAt(k - 1))) k--;
   if (k === pos || k === 0) return null;
   const end = a.toScheme(k); // inclusive end of the preceding token
   if (end === null) return null;

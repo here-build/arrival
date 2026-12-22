@@ -307,7 +307,7 @@ function toRichCmCompletion(e: SchemeIdeRichCompletion): Completion {
   };
 }
 
-function infoDom(e: SchemeIdeRichCompletion): HTMLElement {
+function infoDom(_e: SchemeIdeRichCompletion): HTMLElement {
   const dom = document.createElement("div");
   dom.className = "cm-scheme-quickinfo";
   const note = document.createElement("div");

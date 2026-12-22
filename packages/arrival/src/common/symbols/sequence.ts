@@ -4,7 +4,7 @@
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { buildSlotAdopter } from "../../membrane/adopt-spine.js";
 import { type SchemeValue } from "../../values/types.js";
-import { CallCtx } from "../../run/CallCtx.js";
+import type { CallCtx } from "../../run/CallCtx.js";
 import {
   assertContractAxes,
   type ContourContract,

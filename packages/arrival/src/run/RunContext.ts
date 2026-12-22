@@ -256,7 +256,7 @@ export type RunAmbient = RunAmbientSlots;
 
 /** Door: an ambient window was opened on a context that cannot hold one, or its body went async. */
 export class AmbientWindowError extends ArrivalError {
-  public readonly name = "AmbientWindowError";
+  public override readonly name = "AmbientWindowError";
   readonly "arrival/error-category": ErrorClass = "other";
   constructor(message: string) {
     super(message, []);

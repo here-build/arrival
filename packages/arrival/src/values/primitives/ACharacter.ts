@@ -71,7 +71,7 @@ export class ACharacter extends AValue {
     // so `(integer->char 7)` resolves to #\alarm, not #\bel.
     for (const key of Object.keys(characters)) {
       const codepoint = characters[key];
-      if (!(codepoint in rev)) {
+      if (codepoint !== undefined && !(codepoint in rev)) {
         rev[codepoint] = key;
       }
     }
@@ -93,9 +93,10 @@ export class ACharacter extends AValue {
     if ([...charValue].length > 1) {
       charValue = charValue.toLowerCase();
       // this should never happen - parser doesn't allow undefined named characters
-      invariant(ACharacter.__names__[charValue], "Internal: Unknown named character");
+      const resolved = ACharacter.__names__[charValue];
+      invariant(resolved, "Internal: Unknown named character");
       name = charValue;
-      charValue = ACharacter.__names__[charValue];
+      charValue = resolved;
     } else {
       name = ACharacter.__rev_names__[charValue];
     }
@@ -106,11 +107,11 @@ export class ACharacter extends AValue {
     }
   }
 
-  toString(): string {
+  override toString(): string {
     return `#\\${this.__name__ || this.__char__}`;
   }
 
-  valueOf(): string {
+  override valueOf(): string {
     return this.__char__;
   }
 
@@ -134,13 +135,13 @@ export class ACharacter extends AValue {
     return other instanceof ACharacter && this.__char__ === other.__char__;
   }
 
-  ["arrival/tagless-final/lte"](other: unknown): boolean {
+  override ["arrival/tagless-final/lte"](other: unknown): boolean {
     return other instanceof ACharacter && (this.__char__.codePointAt(0) ?? 0) <= (other.__char__.codePointAt(0) ?? 0);
   }
 
   // Type predicate — `(char? x)` (a `symbol.taglessGuard`) asks the receiver instead of the
   // builtin reaching around with `instanceof ACharacter`. A Character answers #t; others #f.
-  ["arrival/tagless-final/char?"](): boolean {
+  override ["arrival/tagless-final/char?"](): boolean {
     return true;
   }
 }

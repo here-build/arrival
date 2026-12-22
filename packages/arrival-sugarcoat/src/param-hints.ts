@@ -59,7 +59,8 @@ function defOf(nd: Node): { name: string; params: string[] } | null {
     const formals = sig.list;
     if (formals.length > 0 && formals.every(isAtom)) {
       const names = formals.map((a) => a.atom);
-      return { name: names[0], params: positional(names.slice(1)) };
+      const name = names[0];
+      if (name !== undefined) return { name, params: positional(names.slice(1)) };
     }
   }
   // (define f (lambda (a b) …))
@@ -136,7 +137,10 @@ function hintsFromForms(forms: Node[]): ParamHint[] {
     if (!isList(nd) || nd.list.length === 0) return;
     const head = nd.list[0];
     if (isAtom(head) && (head.atom === "define" || head.atom === "lambda" || head.atom === "define-macro")) {
-      for (let k = 2; k < nd.list.length; k++) walk(nd.list[k]); // body only; skip the formals
+      for (let k = 2; k < nd.list.length; k++) {
+        const child = nd.list[k];
+        if (child !== undefined) walk(child); // body only; skip the formals
+      }
       return;
     }
     // `(if cond then else)` → cond:/then:/else: before each branch (else optional).
@@ -144,7 +148,8 @@ function hintsFromForms(forms: Node[]): ParamHint[] {
       const labels = ["cond", "then", "else"];
       for (let a = 1; a < nd.list.length && a <= 3; a++) {
         const pos = startOf(nd.list[a]);
-        if (pos !== undefined) hints.push({ pos, name: labels[a - 1] });
+        const label = labels[a - 1];
+        if (pos !== undefined && label !== undefined) hints.push({ pos, name: label });
       }
       for (const c of nd.list) walk(c);
       return;
@@ -173,8 +178,9 @@ function hintsFromForms(forms: Node[]): ParamHint[] {
       const args = nd.list.slice(1);
       if (!hasKwarg(args)) {
         for (let a = 0; a < args.length && a < params.length; a++) {
-          const span = args[a].span;
-          if (span) hints.push({ pos: span[0], name: params[a] });
+          const span = args[a]?.span;
+          const param = params[a];
+          if (span && param !== undefined) hints.push({ pos: span[0], name: param });
         }
       }
     }

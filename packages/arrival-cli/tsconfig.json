@@ -1,5 +1,5 @@
 {
-  "extends": ["@here.build/tsconfig/purpose/lib", "@here.build/tsconfig/env/node"],
+  "extends": ["@here.build/tsconfig/purpose/lib", "@here.build/tsconfig/env/node", "../../tsconfig.strict.json"],
   // TYPECHECK program: every TS/TSX file (src incl. `__tests__`/`__visual__`, root configs).
   // Emit is the separate src-only `tsconfig.build.json`.
   "compilerOptions": {

@@ -172,7 +172,7 @@ export class ARosettaProcedure extends AValue {
     return this;
   }
 
-  ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
+  override ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
     if (this.membrane !== undefined) {
       invariant(
         membraneApply !== undefined,

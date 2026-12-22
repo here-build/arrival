@@ -81,6 +81,7 @@
     "@lezer/highlight": "1.2.3",
     "@storybook/react": "10.5.10",
     "@storybook/react-vite": "10.5.10",
+    "@types/react": "19.2.18",
     "eslint": "9.39.5",
     "react": "19.2.8",
     "react-dom": "19.2.8",

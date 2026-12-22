@@ -24,7 +24,7 @@ import {
   type MetadataRecord,
   type RestSpec,
   type VectorSpec,
-  NoCrossingBrand,
+  type NoCrossingBrand,
 } from "./_bake.js";
 import { assertNoResourcePathProducers } from "../../run/resource-paths.js";
 

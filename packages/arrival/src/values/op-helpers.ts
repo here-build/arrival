@@ -9,7 +9,7 @@
 
 import { type RunContext } from "../run/RunContext.js";
 import { makeCallCtx } from "../run/CallCtx.js";
-import { ACallable, applyCallback } from "./primitives/ACallable.js";
+import { type ACallable, applyCallback } from "./primitives/ACallable.js";
 import {
   closeRegionScope,
   currentRegionScope,

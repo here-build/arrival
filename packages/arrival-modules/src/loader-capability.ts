@@ -150,9 +150,6 @@ const isLoader = (v: unknown): v is Loader =>
   typeof (v as Loader).read === "function" &&
   (v as Loader).resolvers instanceof Map;
 
-/** Per-branch require state key carried immutably on `Resolver.meta`. */
-const REQUIRE_FRAME_KEY = Symbol.for("arrival-modules:require-frame");
-
 interface RequireBranchFrame {
   readonly dir: string;
   readonly chain: readonly string[];
@@ -341,7 +338,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               loader !== undefined,
               "require: no loader derivable — the fs/loader door should have bound instead.",
             );
-            const { tap, execInFrame: cfgExecInFrame, rustSession } = this.configuration as LoaderConfigSlice;
+            const { execInFrame: cfgExecInFrame, rustSession } = this.configuration as LoaderConfigSlice;
             const execInFrameFn =
               cfgExecInFrame ??
               (rustSession !== undefined ? (source: string) => rustSession.execInFrame(source) : undefined) ??

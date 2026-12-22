@@ -1,5 +1,5 @@
 {
-  "extends": ["@here.build/tsconfig/purpose/lib", "@here.build/tsconfig/env/node"],
+  "extends": ["@here.build/tsconfig/purpose/lib", "@here.build/tsconfig/env/node", "../../tsconfig.strict.json"],
   // TYPECHECK program: src incl. `__tests__`/`__research__`, root configs, scripts.
   // Emit is the separate src-only `tsconfig.build.json`.
   "compilerOptions": {

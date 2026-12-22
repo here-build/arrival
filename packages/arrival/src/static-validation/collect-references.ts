@@ -268,11 +268,11 @@ export function collectReferences(form: SchemeValue, opts: CollectReferencesOpti
       const loc = n.location ?? span;
       const forms = n.literalForms;
       for (let i = 0; i + 1 < forms.length; i += 2) {
-        const k = forms[i];
+        const k = forms[i]!;
         if (isUnquoteForm(k) && k instanceof APair) {
           walk(k.cdr instanceof APair ? k.cdr.car : k.cdr, bound, localMacros, loc);
         }
-        walk(forms[i + 1], bound, localMacros, loc);
+        walk(forms[i + 1]!, bound, localMacros, loc);
       }
       return;
     }

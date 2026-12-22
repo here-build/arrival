@@ -109,7 +109,7 @@ export async function emitForms(source: string, opts: FormEmitterOptions): Promi
   const sources = forms.map((form, index) => sourceTextFor(form, index, forms, source));
   onEvent({ kind: "topology", total: forms.length, forms: sources.map((s, index) => ({ index, source: s })) });
 
-  for (const [index, form] of forms.entries()) {
+  for (const [index] of forms.entries()) {
     const formStarted = Date.now();
     try {
       const state = await execState(sources[index]!, { capabilities, config, runCtx, scope, budgetMs });

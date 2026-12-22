@@ -13,7 +13,7 @@ export class ANil extends AValue {
     super(provenance);
   }
 
-  toString(): string {
+  override toString(): string {
     return "()";
   }
 
@@ -21,7 +21,7 @@ export class ANil extends AValue {
     return this.toString();
   }
 
-  valueOf(): undefined {
+  override valueOf(): undefined {
     return undefined;
   }
 
@@ -48,7 +48,7 @@ export class ANil extends AValue {
   // Semigroup/Monoid — Nil is the EMPTY LIST, the identity of the list monoid. `nil ⋄ other
   // = other`. Co-declared with Pair's list-append Semigroup so the algebra is total over all
   // lists. Returns `other` as-is — the identity does not allocate.
-  ["arrival/tagless-final/concat"]<T extends SchemeValue>(other: T): T {
+  override ["arrival/tagless-final/concat"]<T extends SchemeValue>(other: T): T {
     return other;
   }
 
@@ -57,12 +57,12 @@ export class ANil extends AValue {
   // longer carries a per-value ctx at all — see AValue.ts's ctx-removal note): strict ⇒
   // the R7RS "() is not a pair" throw; tolerant ⇒ nil, so a multi-leaf proof grounds its
   // OTHER leaves rather than crashing on one absent read.
-  ["arrival/tagless-final/car"](runCtx: RunContext): ANil {
+  override ["arrival/tagless-final/car"](runCtx: RunContext): ANil {
     if (runCtx.strict) throw new TypeError("car: () is not a pair");
     return nil;
   }
 
-  ["arrival/tagless-final/cdr"](runCtx: RunContext): ANil {
+  override ["arrival/tagless-final/cdr"](runCtx: RunContext): ANil {
     if (runCtx.strict) throw new TypeError("cdr: () is not a pair");
     return nil;
   }
@@ -70,37 +70,37 @@ export class ANil extends AValue {
   // Sequence ops over the EMPTY list — the identity cases (the fl-interop dissolution: the
   // empty case lives ON the term, not a dispatch branch). map/filter of nothing is nothing
   // (nil); reduce of nothing is the seed, fn never called.
-  ["arrival/tagless-final/map"](_fn: unknown): ANil {
+  override ["arrival/tagless-final/map"](_fn: unknown): ANil {
     return nil;
   }
 
-  ["arrival/tagless-final/filter"](_arg: unknown): ANil {
+  override ["arrival/tagless-final/filter"](_arg: unknown): ANil {
     return nil;
   }
 
-  ["arrival/tagless-final/reduce"]<A>(_fn: unknown, initial: A): A {
+  override ["arrival/tagless-final/reduce"]<A>(_fn: unknown, initial: A): A {
     return initial;
   }
 
   // Sort of the EMPTY list is the empty list — the identity case (mirrors map/filter above).
   // The comparator is never consulted; nil is the canonical empty singleton.
-  ["arrival/tagless-final/sort"](_comparator?: unknown, _runCtx?: unknown): ANil {
+  override ["arrival/tagless-final/sort"](_comparator?: unknown, _runCtx?: unknown): ANil {
     return nil;
   }
 
-  ["arrival/tagless-final/take"](_n: unknown): ANil {
+  override ["arrival/tagless-final/take"](_n: unknown): ANil {
     return nil;
   }
 
-  ["arrival/tagless-final/drop"](_n: unknown): ANil {
+  override ["arrival/tagless-final/drop"](_n: unknown): ANil {
     return nil;
   }
 
-  ["arrival/tagless-final/take-while"](_pred: unknown): ANil {
+  override ["arrival/tagless-final/take-while"](_pred: unknown): ANil {
     return nil;
   }
 
-  ["arrival/tagless-final/drop-while"](_pred: unknown): ANil {
+  override ["arrival/tagless-final/drop-while"](_pred: unknown): ANil {
     return nil;
   }
 
@@ -115,7 +115,7 @@ export class ANil extends AValue {
   // no runCtx argument at all — so threading this parameter alone would not change what gets
   // minted. Fixing that requires the caller to thread its own live runCtx (`m.call(obj,
   // runCtx)`) first; that change is owned by the env/r7rs cluster, not this term.
-  ["arrival/tagless-final/length"](_runCtx?: unknown): AExact {
+  override ["arrival/tagless-final/length"](_runCtx?: unknown): AExact {
     return new AExact(0);
   }
 }

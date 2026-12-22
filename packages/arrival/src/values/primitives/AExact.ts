@@ -67,7 +67,7 @@ export class AExact extends AValue {
     return a;
   }
 
-  valueOf(): number {
+  override valueOf(): number {
     return this.num / this.denom;
   }
 
@@ -84,7 +84,7 @@ export class AExact extends AValue {
     return new AExact(this.num, this.denom, p, this.location);
   }
 
-  toString(): string {
+  override toString(): string {
     if (this.denom === 1) {
       return this.num.toString();
     }
@@ -128,7 +128,7 @@ export class AExact extends AValue {
 
   // Ord — numeric via schemeCompare: `(<= 1 1.0)` is #t (cross-type), unlike Setoid.
   // NaN ⇒ schemeCompare returns NaN ⇒ every derived relation collapses to #f.
-  ["arrival/tagless-final/lte"](other: unknown): boolean {
+  override ["arrival/tagless-final/lte"](other: unknown): boolean {
     return (other instanceof AExact || other instanceof AInexact) && schemeCompare(this, other) <= 0;
   }
 }

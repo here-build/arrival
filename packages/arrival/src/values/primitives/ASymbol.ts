@@ -114,7 +114,7 @@ export class ASymbol extends AValue {
     );
   }
 
-  toString(quote?: boolean): string {
+  override toString(quote?: boolean): string {
     if (isSymbol(this.__name__)) {
       return symbol_to_string(this.__name__);
     }
@@ -149,7 +149,7 @@ export class ASymbol extends AValue {
     return this.__name__ as string;
   }
 
-  valueOf(): string | symbol {
+  override valueOf(): string | symbol {
     // Returned raw — used as environment keys (a gensym's ES6-symbol name is a
     // legal, collision-free Map/Record key like any string).
     return this.__name__;
@@ -164,13 +164,13 @@ export class ASymbol extends AValue {
   // Ord (extends Setoid) — lexicographic over STRING names. A gensym's `__name__` is an ES6
   // symbol with no meaningful order — falling back to `String(...)` gives a STABLE total
   // order within a run (Symbol toString is stable), so totality/antisymmetry/transitivity hold.
-  ["arrival/tagless-final/lte"](other: unknown): boolean {
+  override ["arrival/tagless-final/lte"](other: unknown): boolean {
     return other instanceof ASymbol && String(this.__name__) <= String(other.__name__);
   }
 
   // Type predicate — `(symbol? x)` (a `symbol.taglessGuard`) asks the receiver instead of the
   // builtin reaching around with `instanceof ASymbol`. A Symbol answers #t; others default #f.
-  ["arrival/tagless-final/symbol?"](): boolean {
+  override ["arrival/tagless-final/symbol?"](): boolean {
     return true;
   }
 
@@ -212,7 +212,7 @@ export class ASymbol extends AValue {
  * string) so the target decides how to fold/match it — no centralized accessor call here.
  */
 export class AKeywordSymbol extends ASymbol {
-  ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
+  override ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
     if (args.length === 0) return this;
     const target = args[0] as unknown as Record<string, unknown> | null | undefined;
     const getter = target?.["arrival/tagless-final/get"];

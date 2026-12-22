@@ -100,7 +100,7 @@ export class AOpaqueHandle extends AValue {
     return restamped;
   }
 
-  toString(): string {
+  override toString(): string {
     return `#<${this.className}>`;
   }
 

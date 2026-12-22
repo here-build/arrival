@@ -142,7 +142,7 @@ export class ANativeProcedure extends AValue {
   withProvenance(): SchemeValue {
     return this;
   }
-  ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
+  override ["arrival/tagless-final/apply"](args: readonly SchemeValue[], callCtx: CallCtx): CallResult {
     return this.#impl(args, callCtx);
   }
   ["arrival/tagless-final/equals"](other: unknown): boolean {

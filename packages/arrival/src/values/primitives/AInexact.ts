@@ -16,7 +16,7 @@ export class AInexact extends AValue {
     this.real = real;
   }
 
-  valueOf(): number {
+  override valueOf(): number {
     return this.real;
   }
 
@@ -30,7 +30,7 @@ export class AInexact extends AValue {
   }
 
   // Scheme inexact form with decimal point; chibi-compatible markers for non-finites.
-  toString(): string {
+  override toString(): string {
     if (Number.isInteger(this.real)) {
       return `${this.real}.0`;
     }
@@ -64,7 +64,7 @@ export class AInexact extends AValue {
   }
 
   // Ord — numeric value via schemeCompare (cross-type; NaN ⇒ #f). Distinct from Setoid's Object.is.
-  ["arrival/tagless-final/lte"](other: unknown): boolean {
+  override ["arrival/tagless-final/lte"](other: unknown): boolean {
     return (other instanceof AExact || other instanceof AInexact) && schemeCompare(this, other) <= 0;
   }
 

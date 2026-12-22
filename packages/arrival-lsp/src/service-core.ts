@@ -1232,7 +1232,12 @@ export function createSchemeLanguageServiceCore(
       const localEntries = entries.filter((e) => !builtinSigs.has(e.name));
       const localEmittedNames = localEntries.map((e) => emittedNameOf(e.name));
       const localSigsByEmitted = probeLocalSignatures(scheme, localEmittedNames);
-      const localSigs = new Map(localEntries.map((e, i) => [e.name, localSigsByEmitted.get(localEmittedNames[i])]));
+      const localSigs = new Map(
+        localEntries.map((e, i) => {
+          const emitted = localEmittedNames[i];
+          return [e.name, emitted === undefined ? undefined : localSigsByEmitted.get(emitted)] as const;
+        }),
+      );
       // At an argument slot: one batched probe gives every candidate's verdict
       // (exactly the sampler's per-step mask) + the parameter's rendered type.
       let verdicts: (boolean | null)[] | null = null;
@@ -1616,7 +1621,7 @@ export function createSchemeLanguageServiceCore(
    *     number/boolean/object, NOT a closed string-literal union): the force-quote case. A string-literal
    *     union is `false` (it is the `enum` case — its members are bound value-symbols). */
   function deriveElementVerdict(
-    checker: ts.TypeChecker,
+    _checker: ts.TypeChecker,
     elem: ts.Type,
   ): { isStringy: boolean | null; enum: string[] | null } {
     // ENUM — a string-literal, or a union all of whose members are string literals.

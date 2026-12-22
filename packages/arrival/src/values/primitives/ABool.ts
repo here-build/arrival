@@ -17,14 +17,14 @@ export class ABool extends AValue {
     super(provenance);
   }
 
-  toString(): string {
+  override toString(): string {
     return this.value ? "#t" : "#f";
   }
 
   ["arrival/print"](): string {
     return this.toString();
   }
-  valueOf(): boolean {
+  override valueOf(): boolean {
     return this.value;
   }
   ["arrival/toJS"](): boolean {

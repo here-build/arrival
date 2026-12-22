@@ -134,7 +134,7 @@ type NameOf = Map<Atom, string>;
  * type-check without widening every binding to `let`, so we only relax the ones
  * actually mutated.
  */
-function collectSetBangNames(forest: readonly Node[], nameOf: NameOf): Set<string> {
+function collectSetBangNames(forest: readonly Node[], _nameOf: NameOf): Set<string> {
   const out = new Set<string>();
   const visit = (n: Node): void => {
     if (!isList(n)) return;

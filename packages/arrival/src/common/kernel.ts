@@ -173,8 +173,10 @@ export function createRuntimeAssembler<E>(env: E): RuntimeAssembler<E> {
     },
     dispose: async (): Promise<void> => {
       for (let i = disposers.length - 1; i >= 0; i--) {
+        const dispose = disposers[i];
+        if (!dispose) continue;
         try {
-          await disposers[i]();
+          await dispose();
         } catch {
           /* best-effort teardown */
         }

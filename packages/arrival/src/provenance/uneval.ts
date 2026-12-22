@@ -172,6 +172,7 @@ export function foldFramesFreeVars(
   let fv = new Set<string>(initialFv);
   for (let i = frames.length - 1; i >= startIdx; i--) {
     const frame = frames[i];
+    if (frame === undefined) continue;
     const names = new Set(frame.entries.map((en) => en.name));
     if (frame.kind === "let") {
       const next = new Set<string>([...fv].filter((n) => !names.has(n)));
@@ -181,8 +182,9 @@ export function foldFramesFreeVars(
       fv = next;
     } else if (frame.kind === "let*") {
       for (let j = frame.entries.length - 1; j >= 0; j--) {
-        fv.delete(frame.entries[j].name);
-        for (const n of freeVars(frame.entries[j].rhs, { ...opts, formCell: frame.entries[j].cell })) fv.add(n);
+        const en = frame.entries[j]!;
+        fv.delete(en.name);
+        for (const n of freeVars(en.rhs, { ...opts, formCell: en.cell })) fv.add(n);
       }
     } else {
       // letrec / letrec*: all names bind everywhere (inits included).
@@ -226,7 +228,7 @@ export function pruneDeadFrames(e: WireEmission): readonly WireFrame[] {
   const keptReversed: WireFrame[] = [];
 
   for (let i = e.frames.length - 1; i >= 0; i--) {
-    const frame = e.frames[i];
+    const frame = e.frames[i]!;
     if (frame.pinned) {
       keptReversed.push(frame);
       need = foldFramesFreeVars(need, [frame], 0, opts);
@@ -248,7 +250,7 @@ export function pruneDeadFrames(e: WireEmission): readonly WireFrame[] {
       case "let*": {
         const liveReversed: (typeof frame.entries)[number][] = [];
         for (let j = frame.entries.length - 1; j >= 0; j--) {
-          const en = frame.entries[j];
+          const en = frame.entries[j]!;
           if (!need.has(en.name)) continue;
           liveReversed.push(en);
           need.delete(en.name);
@@ -269,7 +271,7 @@ export function pruneDeadFrames(e: WireEmission): readonly WireFrame[] {
           changed = false;
           for (let j = 0; j < frame.entries.length; j++) {
             if (liveIdx.has(j)) continue;
-            const en = frame.entries[j];
+            const en = frame.entries[j]!;
             if (!need.has(en.name)) continue;
             liveIdx.add(j);
             changed = true;
@@ -387,7 +389,7 @@ export function unevalWire(e: WireEmission): EmittedWire {
   }
   let body = rootCut ?? writeFormWith(pruned.expr, sub, subCell, subElement, rewrite);
   for (let i = pruned.frames.length - 1; i >= 0; i--) {
-    const frame = pruned.frames[i];
+    const frame = pruned.frames[i]!;
     const binds = frame.entries
       .map(
         (en) =>

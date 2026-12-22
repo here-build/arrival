@@ -201,6 +201,8 @@ export function validateProgram(forms: readonly SchemeValue[], vocabulary: Progr
     return out;
   })();
   for (const node of graph.missingSymbols.values()) {
+    const firstRef = node.references[0];
+    if (firstRef === undefined) continue;
     const sites = node.references.map((r) => siteOf(node.name, r));
     const suggestions = suggestFromVocabulary(node.name, satisfied);
     const hint = suggestions.length === 0 ? "" : ` — did you mean ${suggestions.map((s) => `\`${s}\``).join(" or ")}?`;
@@ -215,7 +217,7 @@ export function validateProgram(forms: readonly SchemeValue[], vocabulary: Progr
       suggestions.length === 0 ? "" : ` (did you mean ${suggestions.map((s) => `\`${s}\``).join(" or ")}?)`
     }`;
     diagnostics.push({
-      firstOrder: node.references[0].order,
+      firstOrder: firstRef.order,
       diagnostic: {
         severity: impure ? "warning" : "error",
         code: "unbound-symbol",
@@ -236,7 +238,7 @@ export function validateProgram(forms: readonly SchemeValue[], vocabulary: Progr
     if (referencedDoors.length === 0) continue; // present in the assembly, untouched by this program
     for (const d of referencedDoors) doorsExplainedByConfig.add(d);
     diagnostics.push({
-      firstOrder: Math.min(...referencedDoors.map((d) => d.references[0].order)),
+      firstOrder: Math.min(...referencedDoors.map((d) => d.references[0]!.order)),
       diagnostic: missingConfigDiagnostic(cfg, referencedDoors),
     });
   }
@@ -246,7 +248,8 @@ export function validateProgram(forms: readonly SchemeValue[], vocabulary: Progr
   // explained by a missing-configuration diagnostic is NOT double-reported — its
   // cure is the config key, and that diagnostic carries its sites.
   for (const door of graph.doors.values()) {
-    if (door.references.length === 0 || doorsExplainedByConfig.has(door)) continue;
+    const firstRef = door.references[0];
+    if (firstRef === undefined || doorsExplainedByConfig.has(door)) continue;
     const sites = door.references.map((r) => siteOf(door.name, r));
     const identity = door.owner === undefined ? `\`${door.name}\`` : `\`${door.name} @ ${door.owner}\``;
     const message =
@@ -254,7 +257,7 @@ export function validateProgram(forms: readonly SchemeValue[], vocabulary: Progr
       `Referenced at ${siteList(sites)} — this program would crash there.`;
     const publicMessage = `${door.name} is not available: ${door.door.reason}`;
     diagnostics.push({
-      firstOrder: door.references[0].order,
+      firstOrder: firstRef.order,
       diagnostic: {
         severity: "error",
         code: "bound-to-door",

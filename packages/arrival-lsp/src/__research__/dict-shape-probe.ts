@@ -89,7 +89,9 @@ for (const W of [500, 1000, 2000]) {
       check(s);
       xs.push(performance.now() - t);
     }
-    return xs.toSorted((a, b) => a - b)[1];
+    const median = xs.toSorted((a, b) => a - b)[1];
+    if (median === undefined) throw new Error("Expected 3 benchmark samples");
+    return median;
   };
   console.log(
     `W=${String(W).padStart(4)} | A mapped+index=${run(sa).toFixed(0)}ms | B direct+index=${run(sb).toFixed(0)}ms | D direct+GENERIC-prop=${run(sd).toFixed(0)}ms | C brand=${run(sc).toFixed(0)}ms`,

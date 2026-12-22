@@ -16,7 +16,7 @@ expectTypeOf(drop(1, ["a", "b", "c"])).toEqualTypeOf<List<string>>();
 
 // fold — Scheme callback (element, acc); B threads from seed through body
 expectTypeOf(fold((x: number, acc: number): number => acc + x, 0, [1, 2, 3])).toEqualTypeOf<number>();
-expectTypeOf(fold((x: number, a: List<number>): List<number> => a, [], [1, 2, 3])).toEqualTypeOf<List<number>>();
+expectTypeOf(fold((_x: number, a: List<number>): List<number> => a, [], [1, 2, 3])).toEqualTypeOf<List<number>>();
 
 // nth — index-first, element-or-undefined
 expectTypeOf(nth(1, [10, 20, 30])).toEqualTypeOf<number | undefined>();

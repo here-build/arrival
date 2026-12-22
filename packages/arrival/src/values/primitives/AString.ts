@@ -76,13 +76,13 @@ export class AString extends AValue {
   }
 
   // Ord — lexicographic via JS `<=` (total code-unit order). Non-AString → false.
-  ["arrival/tagless-final/lte"](other: unknown): boolean {
+  override ["arrival/tagless-final/lte"](other: unknown): boolean {
     return other instanceof AString && this.__string__ <= other.__string__;
   }
 
   // Functor — map over characters by code point. Supports both bare JS unary mappers
   // (for algebra laws) and Scheme ACallable with loose/strict gating + provenance.
-  ["arrival/tagless-final/map"](
+  override ["arrival/tagless-final/map"](
     fn: ACallable | ((char: string) => string),
     runCtx: RunContext = CONSTANT_CTX,
   ): MaybePromise<AString> {
@@ -108,19 +108,19 @@ export class AString extends AValue {
   // Element-count — code-point length. Characters carry no element ids, so this carries
   // the STRING's OWN provenance (unlike Pair/Vector element-union). Code-point length
   // (spread), so astral chars count once.
-  ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
+  override ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
     return withInputProvenance(runCtx, [this], [...this.__string__].length);
   }
 
-  ["arrival/tagless-final/concat"](other: AString): AString {
+  override ["arrival/tagless-final/concat"](other: AString): AString {
     return new AString(this.__string__ + other.valueOf());
   }
 
-  valueOf(): string {
+  override valueOf(): string {
     return this.__string__;
   }
 
-  toString(): string {
+  override toString(): string {
     return this.__string__;
   }
 

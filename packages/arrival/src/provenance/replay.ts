@@ -573,7 +573,8 @@ export function bindFormals(
 ): IngressBindings {
   const out: Record<string, AmbientValue> = {};
   params.forEach((name, i) => {
-    out[name] = args[i];
+    const arg = args[i];
+    if (arg !== undefined) out[name] = arg;
   });
   if (rest !== undefined) out[rest] = listOf(args.slice(params.length));
   return out;
@@ -707,9 +708,11 @@ export async function applyFan(
     }
   }
   const ingress: Record<string, AmbientValue> = {};
-  const names = sources.map((_, i) => `__fan_s${i}`);
+  const names: string[] = [];
   sources.forEach((v, i) => {
-    ingress[names[i]] = v;
+    const name = `__fan_s${i}`;
+    names.push(name);
+    ingress[name] = v;
   });
   if (fn === undefined && node.fnOp === undefined) {
     throw new ReplayScopeError("fan", node.span, "fan has neither a template, a by-name callback, nor an `fn` wire");
@@ -991,6 +994,9 @@ async function* walkGraphInstance(
     const memo = nodeMemo.get(idx);
     if (memo !== undefined) return memo;
     const node = graph.nodes[idx];
+    if (node === undefined) {
+      throw new ReplayScopeError("node", "?", `node index ${idx} is out of bounds`);
+    }
     let value: SchemeValue;
     switch (node.kind) {
       case "source": {

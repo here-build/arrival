@@ -291,7 +291,7 @@ function returnType(output: z.ZodTypeAny): string {
     }
     if (def.rest == null && items.length === 1) {
       // 1-tuple output = the impl returns a SINGLE value (symbol.ts isSingleOutput).
-      return printType(items[0]);
+      return printType(items[0]!);
     }
     // n-tuple (or variadic tuple) = the multiple-values vector.
     return printType(output);

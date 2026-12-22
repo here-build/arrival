@@ -37,7 +37,7 @@ import type { EvalTrace } from "@here.build/arrival/provenance";
  * shape preserved byte-identically.
  */
 export class TraceArtifactVersionError extends ArrivalError {
-  public readonly name = "TraceArtifactVersionError";
+  public override readonly name = "TraceArtifactVersionError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(

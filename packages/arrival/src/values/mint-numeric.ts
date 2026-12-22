@@ -6,7 +6,7 @@ import { ArrivalError, type ErrorClass } from "../errors.js";
  * rational component) left the safe-integer range.
  */
 export class ExactOverflowError extends ArrivalError {
-  public readonly name = "ExactOverflowError";
+  public override readonly name = "ExactOverflowError";
   readonly "arrival/error-category": ErrorClass = "exact-overflow";
 
   constructor(

@@ -43,11 +43,11 @@ function resolve_promises(arg: SchemeValue): SchemeValue {
   const promises: Promise<unknown>[] = [];
   traverse(arg);
   if (promises.length > 0) {
-    return resolve(arg);
+    return resolve(arg) as SchemeValue;
   }
   return arg;
 
-  function traverse(node) {
+  function traverse(node: unknown): void {
     if (is_promise(node)) {
       promises.push(node);
     } else if (node instanceof APair) {
@@ -62,10 +62,10 @@ function resolve_promises(arg: SchemeValue): SchemeValue {
     }
   }
 
-  async function promise(node) {
+  async function promise(node: APair<SchemeValue, SchemeValue>): Promise<APair<SchemeValue, SchemeValue>> {
     const pair = new APair(
-      node.have_cycles("car") ? node.car : await resolve(node.car),
-      node.have_cycles("cdr") ? node.cdr : await resolve(node.cdr),
+      node.have_cycles("car") ? node.car : ((await resolve(node.car)) as SchemeValue),
+      node.have_cycles("cdr") ? node.cdr : ((await resolve(node.cdr)) as SchemeValue),
     );
     if (node[DATA]) {
       pair[DATA] = true;
@@ -73,7 +73,7 @@ function resolve_promises(arg: SchemeValue): SchemeValue {
     return pair;
   }
 
-  function resolve(node) {
+  function resolve(node: unknown): unknown {
     if (Array.isArray(node)) {
       return promise_all(node.map(resolve));
     }

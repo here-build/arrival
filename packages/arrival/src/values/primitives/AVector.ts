@@ -75,7 +75,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
     ) as readonly unknown[];
   }
 
-  valueOf(): readonly T[] {
+  override valueOf(): readonly T[] {
     return this.__vector__;
   }
 
@@ -89,7 +89,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
 
   /** Deep re-stamp (inbound membrane). Fresh vector; elements through reStampChild.
    *  Does NOT copy `evalElements` — a membrane-crossed vector is never a reader-minted literal. */
-  ["arrival/withProvenanceDeep"](
+  override ["arrival/withProvenanceDeep"](
     ctx: RunContext,
     p: ReadonlySet<number>,
     seen: WeakSet<object> = new WeakSet(),
@@ -107,7 +107,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   // Code-position lowering: `[…]` reader-literal lowers ONCE, cached, to `(vector …)`
   // (or `(#:vector …)` when hygienically stamped by a macro expander).
   // `#(…)` and constructed vectors answer null.
-  ["arrival/tagless-final/lower"](): APair<SchemeValue, SchemeValue> | null {
+  override ["arrival/tagless-final/lower"](): APair<SchemeValue, SchemeValue> | null {
     if (!this.evalElements) return null;
     let lowered = LOWERED_LITERAL.get(this);
     if (lowered === undefined) {
@@ -135,7 +135,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
     return true;
   }
 
-  ["arrival/tagless-final/concat"](other: AVector): AVector {
+  override ["arrival/tagless-final/concat"](other: AVector): AVector {
     // Container provenance is the union of both operands' (elements keep their own stamps).
     return new AVector([...this.__vector__, ...other.__vector__], mergeProvenance(this.provenance, other.provenance));
   }
@@ -144,16 +144,16 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   // non-portable; LOOSE tolerates: car = first element (nil when empty); cdr = rest as
   // fresh AVector SLICE — stays a genuine vector, deliberately NOT an AJSArrayList spine
   // view (that chart belongs on borrowed arrays only; see AJSArrayList manifold note).
-  ["arrival/tagless-final/car"](runCtx?: RunContext): SchemeValue {
+  override ["arrival/tagless-final/car"](runCtx?: RunContext): SchemeValue {
     strictGate(runCtx, {
       op: "car",
       rule: "R7RS `car` requires a pair; a vector is not a pair",
       alternative: "use `(vector-ref v 0)` for the first element, or `(vector->list v)`",
     });
-    return this.__vector__.length > 0 ? this.__vector__[0] : nil;
+    return this.__vector__.length > 0 ? this.__vector__[0]! : nil;
   }
 
-  ["arrival/tagless-final/cdr"](runCtx?: RunContext): AVector | ANil {
+  override ["arrival/tagless-final/cdr"](runCtx?: RunContext): AVector | ANil {
     strictGate(runCtx, {
       op: "cdr",
       rule: "R7RS `cdr` requires a pair; a vector is not a pair",
@@ -178,7 +178,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   // Functor map — PRESERVES every mapped element's box, rebuilds fresh AVector.
   // LENGTH-PRESERVING — PROXY container's own stamp through unchanged.
   // Callback is ACallable only — same discipline as APair.
-  ["arrival/tagless-final/map"](fn: ACallable, runCtx: RunContext): AVector | Promise<AVector> {
+  override ["arrival/tagless-final/map"](fn: ACallable, runCtx: RunContext): AVector | Promise<AVector> {
     strictGate(runCtx, {
       op: "map",
       rule: "R7RS `map` operates on lists; a vector is not a list",
@@ -196,7 +196,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
 
   // Filterable — keeps matching elements, PRESERVING boxes. LENGTH-CHANGING —
   // PROVENANCED fresh as union of container stamp + survivors' stamps.
-  async ["arrival/tagless-final/filter"](arg: ACallable | RegExp, runCtx: RunContext): Promise<AVector> {
+  override async ["arrival/tagless-final/filter"](arg: ACallable | RegExp, runCtx: RunContext): Promise<AVector> {
     strictGate(runCtx, {
       op: "filter",
       rule: "`filter` (SRFI-1) operates on lists; a vector is not a list",
@@ -220,7 +220,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   }
 
   // Async-aware reduce, SRFI fold `fn(element, acc)`, left fold.
-  async ["arrival/tagless-final/reduce"]<Acc extends SchemeValue>(
+  override async ["arrival/tagless-final/reduce"]<Acc extends SchemeValue>(
     fn: ACallable,
     initial: Acc,
     runCtx: RunContext,
@@ -239,14 +239,14 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
 
   // Structure-preserving sort — LENGTH-PRESERVING, PROXIED stamp (must agree with APair).
   // Comparator is ACallable when supplied.
-  ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AVector> {
+  override ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AVector> {
     return maybeThen(sortValues(this.__vector__, comparator, runCtx), (sorted) =>
       withInputProvenance(runCtx, [this], new AVector(sorted)),
     );
   }
 
   // Prefix — SAME-KIND, LENGTH-CHANGING (PROVENANCED fresh). `n` clamped into [0, length].
-  ["arrival/tagless-final/take"](n: number, runCtx: RunContext): AVector {
+  override ["arrival/tagless-final/take"](n: number, runCtx: RunContext): AVector {
     strictGate(runCtx, {
       op: "take",
       rule: "`take` (SRFI-1) operates on lists; a vector is not a list",
@@ -257,7 +257,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
     return withInputProvenance(runCtx, [this, ...out], new AVector(out));
   }
 
-  ["arrival/tagless-final/drop"](n: number, runCtx: RunContext): AVector {
+  override ["arrival/tagless-final/drop"](n: number, runCtx: RunContext): AVector {
     strictGate(runCtx, {
       op: "drop",
       rule: "`drop` (SRFI-1) operates on lists; a vector is not a list",
@@ -269,7 +269,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   }
 
   // Longest satisfying prefix — SEQUENTIAL walk (stop at first falsy is the semantics).
-  async ["arrival/tagless-final/take-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
+  override async ["arrival/tagless-final/take-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
     strictGate(runCtx, {
       op: "take-while",
       rule: "`take-while` (SRFI-1) operates on lists; a vector is not a list",
@@ -285,7 +285,7 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
     return withInputProvenance(runCtx, [this, ...out], new AVector(out));
   }
 
-  async ["arrival/tagless-final/drop-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
+  override async ["arrival/tagless-final/drop-while"](pred: ACallable, runCtx: RunContext): Promise<AVector> {
     strictGate(runCtx, {
       op: "drop-while",
       rule: "`drop-while` (SRFI-1) operates on lists; a vector is not a list",
@@ -302,20 +302,20 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
   }
 
   // Element-count — container's OWN flat stamp, never elements' deep union.
-  ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
+  override ["arrival/tagless-final/length"](runCtx: RunContext): AValue | number {
     return withInputProvenance(runCtx, [this], this.__vector__.length);
   }
 
-  ["arrival/tagless-final/vector?"](): boolean {
+  override ["arrival/tagless-final/vector?"](): boolean {
     return true;
   }
 
   // Bounds-checked (R7RS §6.8) — out-of-range throws clean RangeError, never leaks undefined.
-  ["arrival/tagless-final/vector-ref"](k: number): SchemeValue {
+  override ["arrival/tagless-final/vector-ref"](k: number): SchemeValue {
     if (!Number.isInteger(k) || k < 0 || k >= this.__vector__.length) {
       throw new RangeError(`vector-ref: index ${k} out of range for a vector of length ${this.__vector__.length}`);
     }
-    return this.__vector__[k];
+    return this.__vector__[k]!;
   }
 
   // Host-JS iterability. Membrane never exposes Symbol.iterator (BLOCKED_WELL_KNOWN_SYMBOL).

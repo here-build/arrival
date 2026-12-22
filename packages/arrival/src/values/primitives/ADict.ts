@@ -135,7 +135,7 @@ export class ADict extends AValue {
     for (let i = 0; i + 1 < forms.length; i += 2) {
       const keyDatum = forms[i];
       if ((keyDatum instanceof ASymbol || keyDatum instanceof AString) && staticDictKey(keyDatum) !== null) {
-        pairs.push([keyDatum, forms[i + 1]]);
+        pairs.push([keyDatum, forms[i + 1]!]);
       }
     }
     return new ADict(pairs, EMPTY_PROVENANCE, loc, forms) as DictLiteralNode;
@@ -187,7 +187,7 @@ export class ADict extends AValue {
 
   /** Deep re-stamp (inbound membrane). Fresh dict; non-Promise entries through reStampChild.
    *  Does NOT copy `literalForms` or `location` — a membrane-crossed dict is never a reader-minted literal. */
-  ["arrival/withProvenanceDeep"](
+  override ["arrival/withProvenanceDeep"](
     ctx: RunContext,
     p: ReadonlySet<number>,
     seen: WeakSet<object> = new WeakSet(),
@@ -208,7 +208,7 @@ export class ADict extends AValue {
   // Code-position lowering: `{…}` reader-literal lowers ONCE, cached, to `(dict …)`
   // (or `(#:dict …)` when hygienically stamped by a macro expander).
   // Non-literal ADict answers null (self-evaluating).
-  ["arrival/tagless-final/lower"](): APair<SchemeValue, SchemeValue> | null {
+  override ["arrival/tagless-final/lower"](): APair<SchemeValue, SchemeValue> | null {
     if (this.literalForms === undefined) return null;
     let lowered = LOWERED_LITERAL.get(this);
     if (lowered === undefined) {
@@ -268,15 +268,15 @@ export class ADict extends AValue {
     return true;
   }
 
-  ["arrival/tagless-final/get"](key: SchemeValue | string): SchemeValue | Promise<SchemeValue> {
+  override ["arrival/tagless-final/get"](key: SchemeValue | string): SchemeValue | Promise<SchemeValue> {
     return this.get(typeof key === "string" ? key : foldKeyName(key as DictKey));
   }
 
-  ["arrival/tagless-final/has"](key: SchemeValue | string): boolean {
+  override ["arrival/tagless-final/has"](key: SchemeValue | string): boolean {
     return this.has(typeof key === "string" ? key : foldKeyName(key as DictKey));
   }
 
-  ["arrival/tagless-final/keys"](): string[] {
+  override ["arrival/tagless-final/keys"](): string[] {
     return this.keys();
   }
 }

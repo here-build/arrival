@@ -240,7 +240,7 @@ function freezeNonEmptyPaths(paths: readonly ResourcePath[]): readonly ResourceP
  * impl must not run. Category remains domain-immutability.
  */
 export class ResourcePathConflictError extends ArrivalError {
-  public readonly name = "ResourcePathConflictError";
+  public override readonly name = "ResourcePathConflictError";
   readonly "arrival/error-category": ErrorClass = "domain-immutability";
 
   constructor(
@@ -275,7 +275,7 @@ export class ResourcePathConflictError extends ArrivalError {
 
 /** Bake-time: path producers only on rosetta. */
 export class ResourcePathDeclarationError extends ArrivalError {
-  public readonly name = "ResourcePathDeclarationError";
+  public override readonly name = "ResourcePathDeclarationError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -313,7 +313,7 @@ export function assertNoResourcePathProducers(
  * verb also declares `cacheClass: "view"`, the same slots are the cache key).
  */
 export class ResourcePathShapeError extends ArrivalError {
-  public readonly name = "ResourcePathShapeError";
+  public override readonly name = "ResourcePathShapeError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -341,7 +341,7 @@ export class ResourcePathShapeError extends ArrivalError {
  *     Effects-only with a real return mints world data it never declared reading.
  */
 export class ResourcePathRoleConflictError extends ArrivalError {
-  public readonly name = "ResourcePathRoleConflictError";
+  public override readonly name = "ResourcePathRoleConflictError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -365,7 +365,7 @@ export class ResourcePathRoleConflictError extends ArrivalError {
  * Category is type-mismatch — the producer's output violated the path contract.
  */
 export class ResourcePathProducerError extends ArrivalError {
-  public readonly name = "ResourcePathProducerError";
+  public override readonly name = "ResourcePathProducerError";
   readonly "arrival/error-category": ErrorClass = "type-mismatch";
 
   constructor(

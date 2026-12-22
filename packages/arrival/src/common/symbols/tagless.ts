@@ -3,7 +3,7 @@
 // docs/environments.md §SYMBOL-KINDS. Algebra on terms (AValue) is the source of truth.
 
 import * as z from "../scheme-zod/index.js";
-import { CallCtx } from "../../run/CallCtx.js";
+import type { CallCtx } from "../../run/CallCtx.js";
 import { parseNameDoc, PURE_PIPE_META, resolveMethod, type TaglessSymbolDef } from "./_bake.js";
 import { tf, type TaglessOp } from "../../values/tagless-final.js";
 import { attachOffendingValue, TaglessProtocolError } from "../../errors.js";

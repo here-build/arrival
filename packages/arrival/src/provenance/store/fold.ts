@@ -96,7 +96,7 @@ export function nextTrackOrdinal(records: readonly ProvenanceRecord[], coordinat
     }
     if (!matchesPrefix) continue;
     const trailing = id.ordinalPath[prefixLen];
-    if (trailing > maxOrdinal) maxOrdinal = trailing;
+    if (trailing !== undefined && trailing > maxOrdinal) maxOrdinal = trailing;
   }
   return maxOrdinal + 1;
 }

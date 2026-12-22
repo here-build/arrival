@@ -427,7 +427,7 @@ class GraphBuilder {
     const expr = peeled.site.value;
     this.walkForCuts(expr, peeled.env, peeled.site);
     const cutId = this.cuts.get(expr);
-    if (cutId !== undefined && this.nodes[cutId].kind === "sink") return;
+    if (cutId !== undefined && this.nodes[cutId]?.kind === "sink") return;
     const out = this.addNode({ kind: "port", direction: "out", span: span ?? scopeId(expr) });
     this.egress = out;
     this.emitWire(expr, { node: out, slot: "out" }, peeled.env, peeled.site, span);
@@ -445,7 +445,7 @@ class GraphBuilder {
         const { env: bodyEnv, forms } = this.enterBody(sitesOf(expr, expr.cdr), curEnv);
         if (forms.length === 0) break;
         for (const dropped of forms.slice(0, -1)) this.walkDropped(dropped, bodyEnv);
-        curSite = forms[forms.length - 1];
+        curSite = forms[forms.length - 1]!;
         curEnv = bodyEnv;
         continue;
       }
@@ -455,7 +455,7 @@ class GraphBuilder {
         const entered = this.enterLet(expr, form, rest, curEnv);
         if (entered.forms.length === 0) break;
         for (const dropped of entered.forms.slice(0, -1)) this.walkDropped(dropped, entered.env);
-        curSite = entered.forms[entered.forms.length - 1];
+        curSite = entered.forms[entered.forms.length - 1]!;
         curEnv = entered.env;
         continue;
       }
@@ -553,7 +553,7 @@ class GraphBuilder {
     return (expr !== null && typeof expr === "object" ? this.synthSpans.get(expr) : undefined) ?? scopeId(expr);
   }
 
-  private emitWire(expr: unknown, consumer: WireConsumer, env: WalkEnv, site: Site, span?: string): void {
+  private emitWire(_expr: unknown, consumer: WireConsumer, env: WalkEnv, site: Site, span?: string): void {
     const peeled = env.inGuardBody ? { site, env } : this.peelValue(site, env);
     const targetExpr = peeled.site.value;
     this.walkForCuts(targetExpr, peeled.env, peeled.site);
@@ -611,7 +611,7 @@ class GraphBuilder {
     );
     const kept: WireFrameEntry[] = [];
     for (let i = root.entries.length - 1; i >= 0; i--) {
-      const en = root.entries[i];
+      const en = root.entries[i]!;
       if (!need.has(en.name)) continue;
       need.delete(en.name);
       for (const n of freeVars(en.rhs, { ...opts, formCell: en.cell })) need.add(n);
@@ -662,7 +662,8 @@ class GraphBuilder {
     for (const raw of chainOf(rest)) {
       const sites = this.clauseSites(raw);
       if (sites === undefined || sites.length === 0) continue;
-      const headSym = sites[0].value;
+      const firstSite = sites[0]!;
+      const headSym = firstSite.value;
       const isElse =
         headSym instanceof ASymbol &&
         ((!env.subst.has("else") && opName(headSym) === "else") || opName(headSym) === ":else");
@@ -675,8 +676,8 @@ class GraphBuilder {
         opName(arrowSym) === "=>";
       const bodySites = arrow ? sites.slice(2, 3) : sites.slice(1);
       out.push({
-        test: sites[0].value,
-        testSite: sites[0],
+        test: firstSite.value,
+        testSite: firstSite,
         isElse,
         arrow,
         body: bodySites.map((x) => x.value),
@@ -691,7 +692,8 @@ class GraphBuilder {
     for (const raw of chainOf(rest)) {
       const sites = this.clauseSites(raw);
       if (sites === undefined || sites.length === 0) continue;
-      const headSym = sites[0].value;
+      const firstSite = sites[0]!;
+      const headSym = firstSite.value;
       const isElse =
         headSym instanceof ASymbol &&
         ((!env.subst.has("else") && opName(headSym) === "else") || opName(headSym) === ":else");
@@ -703,7 +705,7 @@ class GraphBuilder {
         opName(arrowSym) === "=>";
       const bodySites = arrow ? sites.slice(2, 3) : sites.slice(1);
       out.push({
-        datums: sites[0].value,
+        datums: firstSite.value,
         isElse,
         arrow,
         body: bodySites.map((x) => x.value),
@@ -936,7 +938,7 @@ class GraphBuilder {
             this.cuts.set(expr, this.buildAndOrMux(expr, form, sites, env));
             return true;
           }
-          const firstHasCut = sites.length > 0 ? this.walkForCuts(sites[0].value, env, sites[0]) : false;
+          const firstHasCut = sites.length > 0 ? this.walkForCuts(sites[0]!.value, env, sites[0]!) : false;
           let restHasCut = false;
           for (const sub of sites.slice(1)) {
             if (this.walkForCuts(sub.value, env, sub)) restHasCut = true;
@@ -1182,9 +1184,9 @@ class GraphBuilder {
     if (!(site.value instanceof ASymbol) || site.value instanceof AKeywordSymbol) return undefined;
     const name = opName(site.value);
     for (let fIdx = env.frames.length - 1; fIdx >= 0; fIdx--) {
-      const frame = env.frames[fIdx];
+      const frame = env.frames[fIdx]!;
       for (let eIdx = frame.entries.length - 1; eIdx >= 0; eIdx--) {
-        const entry = frame.entries[eIdx];
+        const entry = frame.entries[eIdx]!;
         if (entry.name !== name) continue;
         if (frame.pinned || (frame.kind !== "let" && frame.kind !== "let*")) return undefined;
         const rhsEnv = this.entryEnv.get(entry);
@@ -1217,11 +1219,11 @@ class GraphBuilder {
       steps = [{ kind: "cdr" }];
       family = "pair";
     } else if (/^c([ad]{2,4})r$/.test(op) && argSites.length === 1) {
-      const inner = /^c([ad]{2,4})r$/.exec(op)![1];
+      const inner = /^c([ad]{2,4})r$/.exec(op)![1]!;
       steps = [...inner].reverse().map((c): WirePathStep => (c === "a" ? { kind: "car" } : { kind: "cdr" }));
       family = "pair";
     } else if ((op === "list-ref" || op === "vector-ref") && argSites.length === 2) {
-      const idx = nonNegExactIndex(argSites[1].value);
+      const idx = nonNegExactIndex(argSites[1]!.value);
       if (idx === undefined) return undefined;
       steps = [{ kind: "index", index: idx }];
       family = op === "list-ref" ? "list-index" : "vector";
@@ -1230,7 +1232,7 @@ class GraphBuilder {
       family = "dict";
       defaultSite = argSites[1];
     } else if ((op === "dict-ref" || op === "@") && (argSites.length === 2 || argSites.length === 3)) {
-      const key = dictKeyOfDatum(argSites[1].value, allowQuotedKey);
+      const key = dictKeyOfDatum(argSites[1]!.value, allowQuotedKey);
       if (key === undefined) return undefined;
       steps = [{ kind: "key", key }];
       family = "dict";
@@ -1240,7 +1242,7 @@ class GraphBuilder {
     }
 
     const queue: WirePathStep[] = [...steps];
-    let curSite = argSites[0];
+    let curSite = argSites[0]!;
     let curEnv = env;
     let curInline = true;
     const inlineDiscards: { readonly site: Site; readonly env: WalkEnv }[] = [];
@@ -1249,7 +1251,7 @@ class GraphBuilder {
       this.exprTouchesCut(curSite.value, curEnv) ||
       (defaultSite !== undefined && this.exprTouchesCut(defaultSite.value, env));
     const visitedEntries = new Set<WireFrameEntry>();
-    let lastStep: WirePathStep = steps[steps.length - 1];
+    let lastStep: WirePathStep = steps[steps.length - 1]!;
 
     while (queue.length > 0) {
       while (curSite.value instanceof ASymbol && !(curSite.value instanceof AKeywordSymbol)) {
@@ -1282,12 +1284,12 @@ class GraphBuilder {
           const matchIdx = entries.findLastIndex((e) => e.key === step.key);
           if (curInline) {
             for (let i = 0; i < entries.length; i++) {
-              if (i !== matchIdx) inlineDiscards.push({ site: entries[i].site, env: curEnv });
+              if (i !== matchIdx) inlineDiscards.push({ site: entries[i]!.site, env: curEnv });
             }
           }
           if (matchIdx !== -1) {
             if (defaultSite !== undefined && queue.length === 0) defaultInlineDiscard = true;
-            curSite = entries[matchIdx].site;
+            curSite = entries[matchIdx]!.site;
           } else if (defaultSite === undefined) {
             curSite = holder(listOf(sym("quote"), nil), expr);
           } else {
@@ -1308,19 +1310,19 @@ class GraphBuilder {
           if (cArgs.length % 2 !== 0) return undefined;
           const entries: { readonly key: string; readonly site: Site }[] = [];
           for (let i = 0; i < cArgs.length; i += 2) {
-            const k = dictKeyOfDatum(cArgs[i].value, !curEnv.subst.has("quote"));
+            const k = dictKeyOfDatum(cArgs[i]!.value, !curEnv.subst.has("quote"));
             if (k === undefined) return undefined;
-            entries.push({ key: k, site: cArgs[i + 1] });
+            entries.push({ key: k, site: cArgs[i + 1]! });
           }
           const matchIdx = entries.findLastIndex((e) => e.key === step.key);
           if (curInline) {
             for (let i = 0; i < entries.length; i++) {
-              if (i !== matchIdx) inlineDiscards.push({ site: entries[i].site, env: curEnv });
+              if (i !== matchIdx) inlineDiscards.push({ site: entries[i]!.site, env: curEnv });
             }
           }
           if (matchIdx !== -1) {
             if (defaultSite !== undefined && queue.length === 0) defaultInlineDiscard = true;
-            curSite = entries[matchIdx].site;
+            curSite = entries[matchIdx]!.site;
           } else if (defaultSite === undefined) {
             curSite = holder(listOf(sym("quote"), nil), expr);
           } else {
@@ -1344,10 +1346,10 @@ class GraphBuilder {
           }));
           if (curInline) {
             for (let i = 0; i < elSites.length; i++) {
-              if (i !== step.index) inlineDiscards.push({ site: elSites[i], env: curEnv });
+              if (i !== step.index) inlineDiscards.push({ site: elSites[i]!, env: curEnv });
             }
           }
-          curSite = elSites[step.index];
+          curSite = elSites[step.index]!;
           continue;
         }
         if (
@@ -1361,10 +1363,10 @@ class GraphBuilder {
           if (step.index >= cArgs.length) return undefined;
           if (curInline) {
             for (let i = 0; i < cArgs.length; i++) {
-              if (i !== step.index) inlineDiscards.push({ site: cArgs[i], env: curEnv });
+              if (i !== step.index) inlineDiscards.push({ site: cArgs[i]!, env: curEnv });
             }
           }
-          curSite = cArgs[step.index];
+          curSite = cArgs[step.index]!;
           continue;
         }
         return undefined;
@@ -1381,23 +1383,23 @@ class GraphBuilder {
         const cArgs = sitesOf(val, val.cdr);
         if (ctor === "cons" && cArgs.length === 2) {
           if (step.kind === "car") {
-            if (curInline) inlineDiscards.push({ site: cArgs[1], env: curEnv });
-            curSite = cArgs[0];
+            if (curInline) inlineDiscards.push({ site: cArgs[1]!, env: curEnv });
+            curSite = cArgs[0]!;
             continue;
           }
           if (step.kind === "cdr") {
-            if (curInline) inlineDiscards.push({ site: cArgs[0], env: curEnv });
-            curSite = cArgs[1];
+            if (curInline) inlineDiscards.push({ site: cArgs[0]!, env: curEnv });
+            curSite = cArgs[1]!;
             continue;
           }
           if (step.kind === "index") {
             if (step.index === 0) {
-              if (curInline) inlineDiscards.push({ site: cArgs[1], env: curEnv });
-              curSite = cArgs[0];
+              if (curInline) inlineDiscards.push({ site: cArgs[1]!, env: curEnv });
+              curSite = cArgs[0]!;
               continue;
             }
-            if (curInline) inlineDiscards.push({ site: cArgs[0], env: curEnv });
-            curSite = cArgs[1];
+            if (curInline) inlineDiscards.push({ site: cArgs[0]!, env: curEnv });
+            curSite = cArgs[1]!;
             queue.unshift({ kind: "index", index: step.index - 1 });
             continue;
           }
@@ -1405,13 +1407,13 @@ class GraphBuilder {
         if (ctor === "list") {
           if (step.kind === "car" && cArgs.length > 0) {
             if (curInline) {
-              for (let i = 1; i < cArgs.length; i++) inlineDiscards.push({ site: cArgs[i], env: curEnv });
+              for (let i = 1; i < cArgs.length; i++) inlineDiscards.push({ site: cArgs[i]!, env: curEnv });
             }
-            curSite = cArgs[0];
+            curSite = cArgs[0]!;
             continue;
           }
           if (step.kind === "cdr" && cArgs.length > 0) {
-            if (curInline) inlineDiscards.push({ site: cArgs[0], env: curEnv });
+            if (curInline) inlineDiscards.push({ site: cArgs[0]!, env: curEnv });
             if (cArgs.length === 1) {
               curSite = holder(listOf(sym("quote"), nil), val);
             } else {
@@ -1424,10 +1426,10 @@ class GraphBuilder {
           if (step.kind === "index" && step.index < cArgs.length) {
             if (curInline) {
               for (let i = 0; i < cArgs.length; i++) {
-                if (i !== step.index) inlineDiscards.push({ site: cArgs[i], env: curEnv });
+                if (i !== step.index) inlineDiscards.push({ site: cArgs[i]!, env: curEnv });
               }
             }
-            curSite = cArgs[step.index];
+            curSite = cArgs[step.index]!;
             continue;
           }
         }
@@ -1612,7 +1614,7 @@ class GraphBuilder {
     const partial: WireFrameEntry[] = [];
     let hasCut = false;
     entries.forEach((entry, idx) => {
-      const wireEntry = wireEntries[idx];
+      const wireEntry = wireEntries[idx]!;
       const rhsEnv: WalkEnv = recursive
         ? { subst: extended, frames: [...env.frames, fullFrame], recur: env.recur }
         : sequential
@@ -1714,7 +1716,7 @@ class GraphBuilder {
   ): number {
     const testSite: Site = { value: rest.car, cell: rest, parent: expr };
     const bodySites = sitesOf(expr, rest.cdr);
-    const arms = form === "if" ? bodySites : bodySites.length > 0 ? [bodySites[bodySites.length - 1]] : [];
+    const arms = form === "if" ? bodySites : bodySites.length > 0 ? [bodySites[bodySites.length - 1]!] : [];
     if (form !== "if") for (const dropped of bodySites.slice(0, -1)) this.walkForCuts(dropped.value, env, dropped);
     const id = this.addNode({ kind: "mux", op: form, span: scopeId(expr), arms: arms.length });
     this.emitWire(testSite.value, { node: id, slot: "selector" }, env, testSite);
@@ -1734,7 +1736,7 @@ class GraphBuilder {
         this.synthSpans.set(call, `${parentSpan}#clause${k}`);
         armSite = holder(call, expr);
       } else {
-        armSite = clause.bodySites.length > 0 ? clause.bodySites[clause.bodySites.length - 1] : clause.testSite;
+        armSite = clause.bodySites.length > 0 ? clause.bodySites[clause.bodySites.length - 1]! : clause.testSite;
       }
       for (const dropped of clause.arrow ? [] : clause.bodySites.slice(0, -1)) {
         this.walkForCuts(dropped.value, env, dropped);
@@ -1751,11 +1753,14 @@ class GraphBuilder {
     env: WalkEnv,
   ): number {
     const [first, ...rest] = sites;
+    if (first === undefined || rest.length === 0) {
+      throw new Error("buildAndOrMux requires at least two sites");
+    }
     const id = this.addNode({ kind: "mux", op: form, span: scopeId(expr), arms: 1 });
     this.emitWire(first.value, { node: id, slot: "selector" }, env, first);
     const armSite = rest.length === 1 ? rest[0] : undefined;
     const armExpr =
-      armSite === undefined ? new APair(expr.car, rest[0].cell!, EMPTY_PROVENANCE, expr.location) : armSite.value;
+      armSite === undefined ? new APair(expr.car, rest[0]!.cell!, EMPTY_PROVENANCE, expr.location) : armSite.value;
     this.emitWire(armExpr, { node: id, slot: "arm0" }, env, armSite ?? holder(armExpr, expr));
     return id;
   }
@@ -1962,7 +1967,7 @@ class GraphBuilder {
       const doSpan = scopeId(expr);
       const resultSites = clause.resultForms.map((f) => holder(f, expr));
       for (const dropped of resultSites.slice(0, -1)) interior.walkDropped(dropped, resultEnv);
-      interior.emitEgress(resultSites[resultSites.length - 1], resultEnv, doSpan);
+      interior.emitEgress(resultSites[resultSites.length - 1]!, resultEnv, doSpan);
     }
 
     const interiorGraph = interior.finish();

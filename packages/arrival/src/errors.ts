@@ -36,7 +36,7 @@ export class Unterminated extends Error {
 
   /** errors-as-doors: X.invariant(cond, ...facts) throws the RECEIVER, never bare Error.
    *  Repeated per-class — Unterminated/ParseError do not extend ArrivalError. */
-  static invariant<T extends new (...args: any) => any>(
+  static override invariant<T extends new (...args: any) => any>(
     this: T,
     condition: boolean,
     ...args: ConstructorParameters<T>
@@ -59,7 +59,7 @@ export class ParseError extends Error {
   // Interop: instanceof ParseError arm in interop-access.ts.
 
   /** Same invariant idiom as Unterminated — repeated per non-ArrivalError root. */
-  static invariant<T extends new (...args: any) => any>(
+  static override invariant<T extends new (...args: any) => any>(
     this: T,
     condition: boolean,
     ...args: ConstructorParameters<T>
@@ -130,14 +130,14 @@ function readLocation(code: SchemeValue): SourceLocation | undefined {
 
 export abstract class ArrivalError extends Error {
   // Interop: nominal instanceof ArrivalError family rule in interop-access.ts.
-  public readonly name: string = "ArrivalError";
+  public override readonly name: string = "ArrivalError";
 
   abstract readonly "arrival/error-category": ErrorClass;
 
   /** errors-as-doors: MyError.invariant(cond, ...facts) throws the RECEIVER.
    *  NOT the global @here.build/error-invariant install (that strips messages under
    *  NODE_ENV=production; arrival doors never strip — message richness is free). */
-  static invariant<T extends new (...args: any) => any>(
+  static override invariant<T extends new (...args: any) => any>(
     this: T,
     condition: boolean,
     ...args: ConstructorParameters<T>
@@ -148,18 +148,18 @@ export abstract class ArrivalError extends Error {
   constructor(
     message: string,
     public readonly schemeStack: StackFrame[] = [],
-    public readonly cause?: Error,
+    public override readonly cause?: Error,
   ) {
     super(message);
     // Capture on THIS wrapper only — capturing on the cause overwrites its original stack.
     Error.captureStackTrace?.(this);
   }
 
-  get stack() {
+  override get stack() {
     return this.cause?.stack ?? super.stack;
   }
 
-  toString(): string {
+  override toString(): string {
     let result = `${this.name}: ${this.message}`;
     if (this.schemeStack.length > 0) {
       result += "\n\nScheme Stack Trace:";
@@ -197,7 +197,7 @@ export function formatRunError(error: unknown): string {
 // Call sites build their own full message.
 // -------------------------------------------------------------------------
 export class BudgetExceededError extends ArrivalError {
-  public readonly name = "BudgetExceededError";
+  public override readonly name = "BudgetExceededError";
   readonly "arrival/error-category": ErrorClass = "other";
 }
 
@@ -205,7 +205,7 @@ export class BudgetExceededError extends ArrivalError {
 // :: RunContextBusyError — door: two calls armed on one reused run handle at once.
 // -------------------------------------------------------------------------
 export class RunContextBusyError extends ArrivalError {
-  public readonly name = "RunContextBusyError";
+  public override readonly name = "RunContextBusyError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor() {
@@ -222,7 +222,7 @@ export class RunContextBusyError extends ArrivalError {
 // -------------------------------------------------------------------------
 export class PurityError extends ArrivalError {
   public readonly owner: string;
-  public readonly name = "PurityError";
+  public override readonly name = "PurityError";
   readonly "arrival/error-category": ErrorClass = "prohibited-dynamics";
 
   constructor(
@@ -244,7 +244,7 @@ export class PurityError extends ArrivalError {
 // immutability and retroactively alters earlier closures.
 // -------------------------------------------------------------------------
 export class RedefinitionError extends ArrivalError {
-  public readonly name = "RedefinitionError";
+  public override readonly name = "RedefinitionError";
   readonly "arrival/error-category": ErrorClass = "prohibited-dynamics";
   readonly code = "E-REDEFINE";
   readonly location?: SourceLocation;
@@ -266,7 +266,7 @@ export class RedefinitionError extends ArrivalError {
 // LOOSE (default) tolerates modern conveniences; STRICT rejects with educational error.
 // -------------------------------------------------------------------------
 export class PortabilityError extends ArrivalError {
-  public readonly name = "PortabilityError";
+  public override readonly name = "PortabilityError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -296,7 +296,7 @@ export function strictGate(
 // (when a callback violates a slot's `z.lambda({ effectful: ... })` constraint).
 // -------------------------------------------------------------------------
 export class ContractPurityError extends ArrivalError {
-  public readonly name = "ContractPurityError";
+  public override readonly name = "ContractPurityError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -322,7 +322,7 @@ export class ContractPurityError extends ArrivalError {
 // is persisted; the author's way out of this door is declaring `pure` (or nothing).
 // -------------------------------------------------------------------------
 export class CacheClassShapeError extends ArrivalError {
-  public readonly name = "CacheClassShapeError";
+  public override readonly name = "CacheClassShapeError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -347,7 +347,7 @@ export class CacheClassShapeError extends ArrivalError {
 // pattern. Shallow scope — same top-level slot view as the sibling shape gates.
 // -------------------------------------------------------------------------
 export class ContractSlotKindError extends ArrivalError {
-  public readonly name = "ContractSlotKindError";
+  public override readonly name = "ContractSlotKindError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -382,7 +382,7 @@ export class ContractSlotKindError extends ArrivalError {
 // cacheClass/effectful/…) through that channel.
 // -------------------------------------------------------------------------
 export class ContractSealError extends ArrivalError {
-  public readonly name = "ContractSealError";
+  public override readonly name = "ContractSealError";
   readonly "arrival/error-category": ErrorClass = "contract-shape";
 
   constructor(
@@ -443,7 +443,7 @@ export class R7RSError extends Error {
    *  R7RSReadError inherits the boundary through it too. */
 
   readonly irritants: unknown[];
-  readonly name: string = "R7RSError";
+  override readonly name: string = "R7RSError";
   /** Not an `ArrivalError` (R7RS errors are user-raised, not internal doors), but
    *  still names its own category directly — the ONE non-`ArrivalError` class that
    *  does: `failAndWrap` (eval/evaluator.ts) normally wraps an `(error …)` raise
@@ -461,7 +461,7 @@ export class R7RSError extends Error {
 }
 
 export class R7RSReadError extends R7RSError {
-  readonly name = "R7RSReadError";
+  override readonly name = "R7RSReadError";
 }
 
 // -------------------------------------------------------------------------
@@ -502,7 +502,7 @@ export class AssembleLinearizationError extends Error {
 export class AssemblePackError extends Error {
   constructor(
     public readonly packName: string,
-    public readonly cause: unknown,
+    public override readonly cause: unknown,
   ) {
     super(`env-pack "${packName}" failed to apply: ${cause instanceof Error ? cause.message : String(cause)}`);
     this.name = "AssemblePackError";
@@ -559,7 +559,7 @@ export class ResourceNotLiveError extends Error {
 // a bare rejection.
 // -------------------------------------------------------------------------
 export class PreludeMembershipError extends ArrivalError {
-  public readonly name = "PreludeMembershipError";
+  public override readonly name = "PreludeMembershipError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -582,7 +582,7 @@ export class PreludeMembershipError extends ArrivalError {
 // never a captured value).
 // -------------------------------------------------------------------------
 export class WireLocalityError extends ArrivalError {
-  public readonly name = "WireLocalityError";
+  public override readonly name = "WireLocalityError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -605,7 +605,7 @@ export class WireLocalityError extends ArrivalError {
 // converts into a bake-time door instead of assembly-order luck.
 // -------------------------------------------------------------------------
 export class DefineLocalityError extends ArrivalError {
-  public readonly name = "DefineLocalityError";
+  public override readonly name = "DefineLocalityError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -629,7 +629,7 @@ export class DefineLocalityError extends ArrivalError {
 // eval-time crash.
 // -------------------------------------------------------------------------
 export class DefineForwardReferenceError extends ArrivalError {
-  public readonly name = "DefineForwardReferenceError";
+  public override readonly name = "DefineForwardReferenceError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -664,7 +664,7 @@ export class DefineForwardReferenceError extends ArrivalError {
  *  always at the WRITER/resolver, never the read site (`AmbientRuntime.ts`'s
  *  `assertNotRawInStorage`/`assertResolvedBinding`). */
 export class RawCrossingError extends ArrivalError {
-  public readonly name = "RawCrossingError";
+  public override readonly name = "RawCrossingError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -694,7 +694,7 @@ export class RawCrossingError extends ArrivalError {
  *  representation to a JS caller expecting a plain value (P5, docs/PRINCIPLES.md).
  *  Terminal-passthrough door: every `AValue` subclass implements the protocol. */
 export class UnrecognizedCrossingError extends ArrivalError {
-  public readonly name = "UnrecognizedCrossingError";
+  public override readonly name = "UnrecognizedCrossingError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -718,7 +718,7 @@ export class UnrecognizedCrossingError extends ArrivalError {
  *  Checked bare AND nested inside plain arrays/objects (the shapes jsToScheme recurses);
  *  fires BEFORE z.encode so coded slots teach the same cure as escape slots. */
 export class WorldFlipError extends ArrivalError {
-  public readonly name = "WorldFlipError";
+  public override readonly name = "WorldFlipError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -742,7 +742,7 @@ export class WorldFlipError extends ArrivalError {
  *  settles lazily on first read). A raw Promise in scheme space would be an
  *  opaque, unawaitable leak (P5, docs/PRINCIPLES.md). */
 export class AsyncCrossingError extends ArrivalError {
-  public readonly name = "AsyncCrossingError";
+  public override readonly name = "AsyncCrossingError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor() {
@@ -760,7 +760,7 @@ export class AsyncCrossingError extends ArrivalError {
  *  every inbound value crosses via OWNED-ARTIFACT mark, FOREIGN LENS, or here —
  *  no lens exists. Never a silent degrade. Each kind names its own cure. */
 export class NoLensError extends ArrivalError {
-  public readonly name = "NoLensError";
+  public override readonly name = "NoLensError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -788,7 +788,7 @@ export class NoLensError extends ArrivalError {
 /** `toJS` received a value already on the JS side of the membrane. STRICT one-way
  *  door: the caller is confused about which side it stands on. */
 export class RedundantCrossingError extends ArrivalError {
-  public readonly name = "RedundantCrossingError";
+  public override readonly name = "RedundantCrossingError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(public readonly direction: "toJS" = "toJS") {
@@ -804,7 +804,7 @@ export class RedundantCrossingError extends ArrivalError {
  *  region-bound to the calling symbol; a persistent handler needs an explicit
  *  capability granting a DETACHED scope. */
 export class RegionEscapeError extends ArrivalError {
-  public readonly name = "RegionEscapeError";
+  public override readonly name = "RegionEscapeError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor() {
@@ -821,7 +821,7 @@ export class RegionEscapeError extends ArrivalError {
  *  reverse-lambda re-entries it started were still in flight. Every re-entry
  *  started during a call must settle (resolve or reject) before that call returns. */
 export class RegionIncompleteError extends ArrivalError {
-  public readonly name = "RegionIncompleteError";
+  public override readonly name = "RegionIncompleteError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -840,7 +840,7 @@ export class RegionIncompleteError extends ArrivalError {
 /** Door (region-scope.ts): an exported callable was invoked AFTER its owning
  *  RunContext was explicitly disposed via disposeRunContext / Symbol.asyncDispose. */
 export class RunDisposedError extends ArrivalError {
-  public readonly name = "RunDisposedError";
+  public override readonly name = "RunDisposedError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor() {
@@ -870,7 +870,7 @@ export class RunDisposedError extends ArrivalError {
  *  under `.cause` (vocabulary-suggestions.law.test.ts's LIVE `.enriched` law pins
  *  this). */
 export class UnboundVariableError extends ArrivalError {
-  public readonly name = "UnboundVariableError";
+  public override readonly name = "UnboundVariableError";
   readonly "arrival/error-category": ErrorClass = "unbound-variable";
   /** Agent/MCP-facing wording (same hint, different frame — see unbound-variable.ts). */
   public readonly publicMessage: string;
@@ -908,7 +908,7 @@ export class UnboundVariableError extends ArrivalError {
  *  a reference) — echoing the string's own content back reads like the tool
  *  itself failed, so this variant names the cure (drop the quotes) instead. */
 export class NotCallableError extends ArrivalError {
-  public readonly name = "NotCallableError";
+  public override readonly name = "NotCallableError";
   readonly "arrival/error-category": ErrorClass = "type-mismatch";
   public readonly code?: string;
 
@@ -944,7 +944,7 @@ export class NotCallableError extends ArrivalError {
  *  a wrong answer with no signal. The message names the arity and the way out: supply the
  *  missing argument, or declare the parameter list to accept it (`(a . rest)`). */
 export class ArityMismatchError extends ArrivalError {
-  public readonly name = "ArityMismatchError";
+  public override readonly name = "ArityMismatchError";
   readonly "arrival/error-category": ErrorClass = "arity-mismatch";
 
   constructor(
@@ -981,7 +981,7 @@ export class ArityMismatchError extends ArrivalError {
  *  with a wrong value. The message names both cures: read it inside a lambda (which defers the
  *  read until every binding is initialized), or order the bindings sequentially with `let*`. */
 export class LetrecUnassignedError extends ArrivalError {
-  public readonly name = "LetrecUnassignedError";
+  public override readonly name = "LetrecUnassignedError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(public readonly variable: string) {
@@ -1008,7 +1008,7 @@ export class LetrecUnassignedError extends ArrivalError {
 // carry no corpus code, and backfilling one per form is deferred).
 // -------------------------------------------------------------------------
 export class SpecialFormShapeError extends ArrivalError {
-  public readonly name = "SpecialFormShapeError";
+  public override readonly name = "SpecialFormShapeError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1033,7 +1033,7 @@ export class SpecialFormShapeError extends ArrivalError {
  *  forms at all, or its last value doesn't satisfy the declared schema. The
  *  outbound twin of define/overridable's inbound validation. */
 export class OutputContractError extends ArrivalError {
-  public readonly name = "OutputContractError";
+  public override readonly name = "OutputContractError";
   readonly "arrival/error-category": ErrorClass = "type-mismatch";
 
   constructor(
@@ -1060,7 +1060,7 @@ export class OutputContractError extends ArrivalError {
  *  value, or an `inputRest` variadic tail declared over a non-tuple `input`
  *  (no well-defined prefix length to split at). */
 export class KeywordPairingError extends ArrivalError {
-  public readonly name = "KeywordPairingError";
+  public override readonly name = "KeywordPairingError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1081,7 +1081,7 @@ export class KeywordPairingError extends ArrivalError {
 /** A `schema/object` tagged-list field isn't the `(name type)`/`(name type
  *  description)` shape the JSON-Schema lowering (`common/schema-tag.ts`) requires. */
 export class SchemaFieldShapeError extends ArrivalError {
-  public readonly name = "SchemaFieldShapeError";
+  public override readonly name = "SchemaFieldShapeError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor() {
@@ -1097,7 +1097,7 @@ export class SchemaFieldShapeError extends ArrivalError {
  *  throw in `common/scheme-zod/index.ts` self-documents that; this class gives them
  *  one shared identity instead of ad hoc `Error`/`TypeError`. */
 export class CodecFidelityError extends ArrivalError {
-  public readonly name = "CodecFidelityError";
+  public override readonly name = "CodecFidelityError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1120,7 +1120,7 @@ export class CodecFidelityError extends ArrivalError {
  *  SAME capability's own `symbols` record (an alias only dissolves to a sibling),
  *  or its target is itself another alias (chains aren't supported). */
 export class AliasTargetError extends ArrivalError {
-  public readonly name = "AliasTargetError";
+  public override readonly name = "AliasTargetError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1155,7 +1155,7 @@ export class AliasTargetError extends ArrivalError {
  *  .name` introspection). Declaration-time authoring bug, not a runtime condition — the
  *  fix is renaming the record key (or the template head) to match, never a rebind. */
 export class SymbolKeyMismatchError extends ArrivalError {
-  public readonly name = "SymbolKeyMismatchError";
+  public override readonly name = "SymbolKeyMismatchError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1184,7 +1184,7 @@ export class SymbolKeyMismatchError extends ArrivalError {
  *  (a param a replay driver forgot to supply), named at γ's own boundary instead
  *  of surfacing as an opaque unbound-variable error three calls deep in `exec`. */
 export class IngressBindingError extends ArrivalError {
-  public readonly name = "IngressBindingError";
+  public override readonly name = "IngressBindingError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1205,7 +1205,7 @@ export class IngressBindingError extends ArrivalError {
  *  contained rather than an unhandled crash. Run aborts with a partial trace
  *  instead of OOMing the isolate or freezing the canvas. */
 export class TraceBudgetError extends ArrivalError {
-  public readonly name = "TraceBudgetError";
+  public override readonly name = "TraceBudgetError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(public readonly maxEntries: number) {
@@ -1237,7 +1237,7 @@ export class TraceBudgetError extends ArrivalError {
  *  lte` (no natural order, e.g. a bare pair) — `values/op-helpers.ts`. Supply an
  *  explicit comparator instead of relying on the default total order. */
 export class ComparatorRequiredError extends ArrivalError {
-  public readonly name = "ComparatorRequiredError";
+  public override readonly name = "ComparatorRequiredError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(public readonly elementDescription: string) {
@@ -1252,7 +1252,7 @@ export class ComparatorRequiredError extends ArrivalError {
  *  `real-part`/`imag-part`/`magnitude`/`angle` all door here (`values/numbers.ts`'s
  *  `complexDoor`) rather than silently misparsing. */
 export class ComplexNumberError extends ArrivalError {
-  public readonly name = "ComplexNumberError";
+  public override readonly name = "ComplexNumberError";
   readonly "arrival/error-category": ErrorClass = "other";
   public readonly code = "E-COMPLEX-UNSUPPORTED";
 
@@ -1267,7 +1267,7 @@ export class ComplexNumberError extends ArrivalError {
  *  not-callable doors note in evaluator.ts for why `invariant`'s "Invariant
  *  failed: " prefix reads wrong for a program mistake. */
 export class TaglessProtocolError extends ArrivalError {
-  public readonly name = "TaglessProtocolError";
+  public override readonly name = "TaglessProtocolError";
   readonly "arrival/error-category": ErrorClass = "other";
 
   constructor(
@@ -1339,7 +1339,7 @@ export class ReplayScopeError extends Error {
 
 /** Raised during `resumeExec` when live program crossings diverge from recorded history (`argsHash` or op mismatch). */
 export class ReplayDivergenceError extends ArrivalError {
-  public readonly name = "ReplayDivergenceError";
+  public override readonly name = "ReplayDivergenceError";
   readonly "arrival/error-category": ErrorClass = "other";
   readonly op: string;
   readonly track: readonly number[];
@@ -1410,7 +1410,7 @@ export interface SyntaxRulesErrorFacts {
 }
 
 export class SyntaxRulesError extends ArrivalError {
-  public readonly name = "SyntaxRulesError";
+  public override readonly name = "SyntaxRulesError";
   readonly "arrival/error-category": ErrorClass = "unsupported-form";
   readonly hint?: string | string[];
   readonly location?: SourceLocation;

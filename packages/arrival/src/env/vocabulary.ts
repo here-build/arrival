@@ -136,7 +136,7 @@ function makeBindTarget(
       bakeEnv.bind(name, value as AmbientValue);
       // STORED value — raw `__env__` read, not `.get()`
       // (which quotes APair for host; vocabulary must hold chain-lookup shape).
-      const stored = bakeEnv.__env__[name];
+      const stored = bakeEnv.__env__[name] ?? (value as AmbientValue);
       const target = "preludeOnly" in def && def.preludeOnly ? preludeOnlyMap : mainMap;
       target.set(name, stored);
       return stored;
@@ -152,7 +152,7 @@ function bindDirect(
   value: AmbientValue,
 ): void {
   bakeEnv.bind(name, value);
-  mainMap.set(name, bakeEnv.__env__[name]);
+  mainMap.set(name, bakeEnv.__env__[name] ?? value);
 }
 
 /** Process one capability's `symbols`: Pass 1 (non-define kinds) then Pass 2

@@ -249,7 +249,7 @@ function multiListMap(fn: ACallable, lists: readonly SchemeValue[], runCtx: RunC
     results.push(
       call_function(
         fn,
-        arrays.map((a) => a[i]),
+        arrays.map((a) => a[i]!),
         { runCtx },
       ),
     );
@@ -293,7 +293,7 @@ const STDLIB_SEQUENCE_IMPLS: ReadonlyMap<string, SequenceDispatchImpl> = new Map
       const [fn, ...lists] = args;
       assertNotClojureAnonFnVector(fn);
       if (lists.length === 1) {
-        const seq = lists[0];
+        const seq = lists[0]!;
         const m = asReceiver(seq)?.[tf("map")];
         if (m === undefined) {
           throw attachOffendingValue(
@@ -318,9 +318,12 @@ const STDLIB_SEQUENCE_IMPLS: ReadonlyMap<string, SequenceDispatchImpl> = new Map
   [
     "reduce",
     (args, runCtx) => {
+      if (args.length < 3) {
+        throw new ArityMismatchError("reduce", ["fn", "initial", "seq"], false, args.length);
+      }
       const [fn, initial, seq] = args;
       const m = requireTerm(seq, "reduce");
-      return m.call(seq, fn as ACallable, initial, runCtx);
+      return m.call(seq, fn as ACallable, initial!, runCtx);
     },
   ],
   [

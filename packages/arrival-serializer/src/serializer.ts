@@ -864,7 +864,8 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
   if (Array.isArray(sexpr)) {
     if (sexpr.length === 0) return "()";
 
-    const [head, ...tail] = sexpr;
+    const head = sexpr[0]!;
+    const tail = sexpr.slice(1);
 
     // Dict literals render as Arrival's curly open-key form `{:k v …}` (the reader
     // accepts this as a first-class literal). A truncation/elision marker in the
@@ -882,9 +883,12 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
           continue;
         }
         if (i + 1 < tail.length) {
-          const key = formatSExpr(item, 0);
-          const value = formatSExpr(tail[i + 1], 0);
-          pairs.push(`${key} ${value}`);
+          const next = tail[i + 1];
+          if (item !== undefined && next !== undefined) {
+            const key = formatSExpr(item, 0);
+            const value = formatSExpr(next, 0);
+            pairs.push(`${key} ${value}`);
+          }
         }
       }
 
@@ -922,18 +926,20 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
           continue;
         }
         if (i + 1 < tail.length) {
-          const key = formatSExpr(item, 0);
-          const value = formatSExpr(tail[i + 1], 0);
-
-          // Check if value needs to be on new line
           const valueItem = tail[i + 1];
-          const isComplexValue = Array.isArray(valueItem) || (typeof valueItem === "string" && valueItem.length > 40);
+          if (item !== undefined && valueItem !== undefined) {
+            const key = formatSExpr(item, 0);
+            const value = formatSExpr(valueItem, 0);
 
-          if (isComplexValue) {
-            const formattedValue = formatSExpr(tail[i + 1], indent + 2 + key.length + 1);
-            pairs.push(`${key} ${formattedValue}`);
-          } else {
-            pairs.push(`${key} ${value}`);
+            // Check if value needs to be on new line
+            const isComplexValue = Array.isArray(valueItem) || (typeof valueItem === "string" && valueItem.length > 40);
+
+            if (isComplexValue) {
+              const formattedValue = formatSExpr(valueItem, indent + 2 + key.length + 1);
+              pairs.push(`${key} ${formattedValue}`);
+            } else {
+              pairs.push(`${key} ${value}`);
+            }
           }
         }
       }
@@ -995,16 +1001,25 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
           // leading flags get silently dropped (the value-pairing never fires for them).
           if (isKey(item) && index + 1 < tail.length) {
             const nextItem = tail[index + 1];
-            const nextFormatted = formatSExpr(nextItem, 0);
-            if (!isKey(nextItem) && !Array.isArray(nextItem) && nextFormatted.length < 40) {
-              return null; // the value (next item) carries this key on its own line, below
+            if (nextItem !== undefined) {
+              const nextFormatted = formatSExpr(nextItem, 0);
+              if (!isKey(nextItem) && !Array.isArray(nextItem) && nextFormatted.length < 40) {
+                return null; // the value (next item) carries this key on its own line, below
+              }
             }
           }
 
           // Emit a `:key value` pair: the preceding key was skipped above, so the
           // value carries it — but only when THIS item is a value (not itself a keyword).
-          if (index > 0 && isKey(tail[index - 1]) && !isKey(item) && !Array.isArray(item) && formatted.length < 40) {
-            return `${spaces}  ${formatSExpr(tail[index - 1], 0)} ${formatted}`;
+          const prevItem = index > 0 ? tail[index - 1] : undefined;
+          if (
+            prevItem !== undefined &&
+            isKey(prevItem) &&
+            !isKey(item) &&
+            !Array.isArray(item) &&
+            formatted.length < 40
+          ) {
+            return `${spaces}  ${formatSExpr(prevItem, 0)} ${formatted}`;
           }
 
           // A list that starts on the same line: no extra indent.
@@ -1249,7 +1264,7 @@ function pruneTreeToBudget(
 ): { tree: SExpr; standaloneText?: string } {
   if (Array.isArray(tree)) {
     if (tree.length === 0) return { tree };
-    const head = tree[0];
+    const head = tree[0]!;
     const tail = tree.slice(1).filter((item) => !isTruncatedNode(item));
 
     if (head === "dict" || head === "map") {
