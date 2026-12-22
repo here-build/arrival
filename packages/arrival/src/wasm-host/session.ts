@@ -68,6 +68,7 @@ import {
 import { emitHostSchedule, trackEmission } from "../provenance/store/emit.js";
 import { appendOrdinal, type OrdinalPath } from "../provenance/store/ids.js";
 import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
+import { SITE_ID } from "../provenance/scope-id.js";
 import { is_promise } from "../values/value-guards.js";
 import { closeRegionScope, openRegionScope, withRegionScope, withRegionScopeCall } from "../membrane/region-scope.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
@@ -182,6 +183,8 @@ export interface ExecOptions {
   readonly strictMembrane?: boolean;
   /** Evaluate against the post-prelude base scope without advancing the session's committed scope (used when reusing `runCtx` without an explicit `scope`). */
   readonly ephemeralScope?: boolean;
+  /** Optional structural `SITE_ID` prefix stamped on AST slots produced by `execInFrame` (e.g. `mod:lib.scm:`). */
+  readonly sitePrefix?: string;
 }
 
 export interface DegradedExtensionInfo {
@@ -219,6 +222,8 @@ export interface RustExecSessionOptions {
   readonly strictMembrane?: boolean;
   /** Evaluate against the post-prelude base scope without advancing the session's committed scope (used when reusing `runCtx` without an explicit `scope`). */
   readonly ephemeralScope?: boolean;
+  /** Optional structural `SITE_ID` prefix stamped on AST slots produced by `execInFrame` (e.g. `mod:lib.scm:`). */
+  readonly sitePrefix?: string;
 }
 
 interface HostFnStampBox {
@@ -1474,10 +1479,9 @@ function stripLeadingSchemeComments(src: string): string {
   return src.slice(i);
 }
 
-/** True when a `symbol.defineSyntax` entry is a pure non-`preludeOnly` `syntax-rules` transformer. */
+/** True when a `symbol.defineSyntax` entry is a pure `syntax-rules` transformer (including `preludeOnly`). */
 export function isPureSyntaxRulesDefineSyntax(def: DefineSyntaxSymbolDef): boolean {
   if (def.kind !== "define-syntax") return false;
-  if (def.preludeOnly) return false;
   if (def.hygienic !== undefined && def.hygienic.length > 0) return false;
   if (typeof def.body !== "string") return false;
   const trimmed = stripLeadingSchemeComments(def.body);
@@ -1594,7 +1598,15 @@ function compileCapabilities(
           if (kind === "define-syntax") {
             const syntaxDef = def as DefineSyntaxSymbolDef;
             if (isPureSyntaxRulesDefineSyntax(syntaxDef)) {
-              macroPreludes.push(`(define-syntax ${key} ${syntaxDef.body})`);
+              if (syntaxDef.preludeOnly) {
+                preludeSeedDefines.push({
+                  capName: cap.name,
+                  text: `(define-syntax ${key} ${syntaxDef.body})`,
+                  commitDefines: false,
+                });
+              } else {
+                macroPreludes.push(`(define-syntax ${key} ${syntaxDef.body})`);
+              }
             }
             continue;
           }
@@ -1886,6 +1898,13 @@ function encodePlainOrHandle(
     }
     items.push(encodePlainOrHandle(cur, slab, extensionsByName, internObjects, schemeCallableOwner));
     return items;
+  }
+  if (value instanceof ADict) {
+    const out: Record<string, unknown> = {};
+    for (const k of value.keys()) {
+      out[k] = encodePlainOrHandle(value.get(k), slab, extensionsByName, false, schemeCallableOwner);
+    }
+    return out;
   }
   if (value instanceof AValue) {
     if (value.kind === "void") return { __void: true };
@@ -2401,6 +2420,9 @@ export function decodeBoxedWireValue(
         const refId = typeof obj.refId === "number" ? obj.refId : undefined;
         if (refId !== undefined) {
           const pair = new APair<SchemeValue, SchemeValue>(nil, nil, prov, loc);
+          if (typeof obj.siteId === "string") {
+            Object.defineProperty(pair, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+          }
           refs.set(refId, pair);
           const car = decodeBoxedWireValue(
             obj.car,
@@ -2442,7 +2464,11 @@ export function decodeBoxedWireValue(
           schemeCallableInvoker,
           lineIndex,
         );
-        return new APair(car, cdr, prov, loc);
+        const pair = new APair(car, cdr, prov, loc);
+        if (typeof obj.siteId === "string") {
+          Object.defineProperty(pair, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+        }
+        return pair;
       }
       case "vector": {
         const rawElems = Array.isArray(obj.v) ? obj.v : [];
@@ -2451,6 +2477,9 @@ export function decodeBoxedWireValue(
           const elems: SchemeValue[] = [];
           const vec = new AVector(elems, prov, loc);
           if (obj.evalElements === true) vec.evalElements = true;
+          if (typeof obj.siteId === "string") {
+            Object.defineProperty(vec, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+          }
           refs.set(refId, vec);
           for (const el of rawElems) {
             elems.push(
@@ -2487,6 +2516,9 @@ export function decodeBoxedWireValue(
         }
         const vec = new AVector(elems, prov, loc);
         if (obj.evalElements === true) vec.evalElements = true;
+        if (typeof obj.siteId === "string") {
+          Object.defineProperty(vec, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+        }
         return vec;
       }
       case "dict": {
@@ -2519,7 +2551,11 @@ export function decodeBoxedWireValue(
             );
           }
           const dict = ADict.fromLiteralForms(flatForms, loc);
-          return prov.size > 0 ? dict.withProvenance(prov) : dict;
+          const stamped = prov.size > 0 ? dict.withProvenance(prov) : dict;
+          if (typeof obj.siteId === "string") {
+            Object.defineProperty(stamped, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+          }
+          return stamped;
         }
         const deduped = new Map<string, [DictKey, SchemeValue]>();
         for (const entry of rawEntries) {
@@ -2548,7 +2584,11 @@ export function decodeBoxedWireValue(
           );
           deduped.set(foldKeyName(key), [key, val]);
         }
-        return new ADict([...deduped.values()], prov, loc);
+        const dict = new ADict([...deduped.values()], prov, loc);
+        if (typeof obj.siteId === "string") {
+          Object.defineProperty(dict, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+        }
+        return dict;
       }
       case "error": {
         const message = typeof obj.message === "string" ? obj.message : String(obj.message ?? "");
@@ -2757,6 +2797,18 @@ function checkPreflightBound(signal: AbortSignal | undefined, budgetMs: number |
  * High-level TypeScript session host wrapping `WasmEngineSession`, `HostSlab`,
  * TS `EnvCapability[]` adapters, and `ValueExtension` registries.
  */
+export type RustExecInFrameFn = (
+  code: string,
+  opts?: { boxedResults?: boolean; sitePrefix?: string },
+) => Promise<unknown[]>;
+
+const rustExecInFrameByRunCtx = new WeakMap<RunContext, RustExecInFrameFn>();
+
+/** Return the `execInFrame` callback for the `RustExecSession` bound to `runCtx`, if any. */
+export function rustExecInFrameOf(runCtx: RunContext): RustExecInFrameFn | undefined {
+  return rustExecInFrameByRunCtx.get(runCtx);
+}
+
 export class RustExecSession {
   readonly slab: HostSlab;
   private readonly wasmSession: WasmEngineSession;
@@ -2775,6 +2827,7 @@ export class RustExecSession {
   private readonly disposedResources = new WeakSet<object>();
   private readonly callableInvoker: SchemeCallableInvoker;
   private readonly exportSignal?: AbortSignal;
+  private readonly execInFrameEntry: RustExecInFrameFn;
   private callQueue: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
@@ -2799,6 +2852,8 @@ export class RustExecSession {
     this.strictMembrane = Boolean(options.strictMembrane);
     this.ownRunCtx = options.runCtx === undefined;
     this.runCtx = options.runCtx ?? new RunContext({ strict: false });
+    this.execInFrameEntry = (code, opts) => this.execInFrame(code, opts);
+    rustExecInFrameByRunCtx.set(this.runCtx, this.execInFrameEntry);
 
     const extensions = options.extensions ?? [];
     for (const ext of extensions) {
@@ -2835,8 +2890,14 @@ export class RustExecSession {
     if (this.capabilityResources.has(cap)) {
       return this.capabilityResources.get(cap);
     }
+    const existingOnRunCtx = this.runCtx.capabilityResources?.get(cap);
+    if (existingOnRunCtx !== undefined) {
+      this.capabilityResources.set(cap, existingOnRunCtx);
+      return existingOnRunCtx;
+    }
     const produced = cap["arrival/get-resources"](this.runCtx, cfg);
     this.capabilityResources.set(cap, produced);
+    this.runCtx.capabilityResources?.set(cap, produced);
     const track = (bag: unknown): void => {
       if (typeof bag !== "object" || bag === null) return;
       const d = bag as { dispose?: unknown };
@@ -2849,6 +2910,7 @@ export class RustExecSession {
     if (produced instanceof Promise) {
       void produced.then((resolved) => {
         this.capabilityResources.set(cap, resolved);
+        this.runCtx.capabilityResources?.set(cap, resolved);
         track(resolved);
       });
     } else {
@@ -3296,6 +3358,11 @@ export class RustExecSession {
     const deadline = checkPreflightBound(signal, budgetMs);
     const outcome = this.wasmSession.startExecInFrame(code, wireOpts) as StepOutcome;
     const rawValues = await this.driveOutcome(outcome, code, onCrossing, signal, deadline, budgetMs);
+    if (opts.boxedResults) {
+      return rawValues.map((v) =>
+        decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+      );
+    }
     return rawValues.map((v) =>
       decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
     );
@@ -3552,6 +3619,9 @@ export class RustExecSession {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (rustExecInFrameByRunCtx.get(this.runCtx) === this.execInFrameEntry) {
+      rustExecInFrameByRunCtx.delete(this.runCtx);
+    }
     for (const bag of this.resourceDisposables) {
       if (this.disposedResources.has(bag)) continue;
       this.disposedResources.add(bag);
@@ -3575,6 +3645,9 @@ export class RustExecSession {
   async disposeAsync(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    if (rustExecInFrameByRunCtx.get(this.runCtx) === this.execInFrameEntry) {
+      rustExecInFrameByRunCtx.delete(this.runCtx);
+    }
     const tasks: Promise<unknown>[] = [];
     for (const bag of this.resourceDisposables) {
       if (this.disposedResources.has(bag)) continue;

@@ -904,7 +904,6 @@ function isPureSyntaxRulesDef(def: object): boolean {
     readonly preludeOnly?: boolean;
   };
   if (d.kind !== "define-syntax") return false;
-  if (d.preludeOnly) return false;
   if (d.hygienic !== undefined && d.hygienic.length > 0) return false;
   if (typeof d.body !== "string") return false;
   let i = 0;
@@ -1089,6 +1088,10 @@ function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
   return true;
 }
 
+function hasExtensionRegistryConfig(config: object | undefined): boolean {
+  return config !== undefined && (config as { extensionRegistry?: unknown }).extensionRegistry !== undefined;
+}
+
 function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boolean {
   const engine = typeof process === "undefined" ? undefined : process.env?.ARRIVAL_ENGINE;
   if (engine === "ts") return false;
@@ -1109,6 +1112,8 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boo
     isRunCtxRustCompatible(options.runCtx) &&
     options.resolver === undefined &&
     options.resourcePaths === undefined &&
+    // `require/extension` hands a live TS `AmbientRuntime` to `EnvPack.apply`.
+    !hasExtensionRegistryConfig(options.config) &&
     // Rust `resume_with_value` carries one `Option<u32>` stamp, so mixed `z.pipe` outputs stay on TS.
     !(hasProv && hasMixedOutputPlanCapability(options.capabilities)) &&
     !((options.effects !== undefined || options.runCtx?.effects !== undefined) && hasCqsEffectsCapability(options.capabilities)) &&

@@ -8,7 +8,7 @@
  * per-RunContext resources bag. `runResolverOf`/`runEnvOf` read the composed
  * resolver off `this: CallCtx` (evaluator dispatch puts it there).
  */
-import { execExpr, parse, type CallCtx, type SchemeValue } from "@here.build/arrival";
+import { parse, type CallCtx, type SchemeValue } from "@here.build/arrival";
 import { NoLensError } from "@here.build/arrival/errors";
 import type { SchemeEnv } from "@here.build/arrival/host-internals";
 import {
@@ -36,10 +36,8 @@ export type MaybePromise<T> = T | Promise<T>;
  *  (the prelude-scope mint in loader-capability.ts's `require/extension`). */
 export type RunEnv = SchemeEnv;
 
-/** A scheme value, derived from the public `execExpr` (the concrete union is not on
- *  arrival's public surface, but the alias is exported so `dataToScheme` / `require`'s
- *  declaration (loader-capability.ts) can name it — a derived name, not a new type). */
-export type SchemeVal = Awaited<ReturnType<typeof execExpr>>;
+/** A scheme value alias exported for `dataToScheme` / `require`'s declaration. */
+export type SchemeVal = SchemeValue;
 
 /** The run's COMPOSED resolver (scope + capability base) — teaching error when absent.
  *  require is a membrane penetration; it reads `this.resolver`, which evaluator

@@ -177,6 +177,8 @@ struct ExecOptionsJson {
     include_prov: bool,
     #[serde(default)]
     ephemeral_scope: bool,
+    #[serde(default)]
+    site_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -737,6 +739,7 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        site_id: Option<String>,
     },
     FinishVector {
         origin: OriginId,
@@ -747,6 +750,7 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        site_id: Option<String>,
     },
     FinishDict {
         origin: OriginId,
@@ -756,6 +760,7 @@ enum BoxedFrame {
         ext: Option<ExtEntry>,
         span: Option<[u32; 2]>,
         prov: BoxedProv,
+        site_id: Option<String>,
     },
     FinishError {
         origin: OriginId,
@@ -765,6 +770,23 @@ enum BoxedFrame {
         span: Option<[u32; 2]>,
         prov: BoxedProv,
     },
+}
+
+fn extract_site_id(
+    arena: &ValueArena,
+    id: ValueId,
+    site_prefix_ranges: &[(u32, u32, String)],
+) -> Option<String> {
+    if site_prefix_ranges.is_empty() {
+        return None;
+    }
+    let sid = arena.site_id(id)?;
+    let raw = id.0;
+    site_prefix_ranges
+        .iter()
+        .rev()
+        .find(|(start, end, _)| raw >= *start && raw < *end)
+        .map(|(_, _, prefix)| format!("{prefix}{sid}"))
 }
 
 fn extract_boxed_prov(arena: &ValueArena, id: ValueId, include_prov: bool) -> BoxedProv {
@@ -779,13 +801,21 @@ fn extract_boxed_prov(arena: &ValueArena, id: ValueId, include_prov: bool) -> Bo
     }
 }
 
-fn attach_boxed_meta(mut val: JsonValue, span: Option<[u32; 2]>, prov: BoxedProv) -> JsonValue {
+fn attach_boxed_meta(
+    mut val: JsonValue,
+    span: Option<[u32; 2]>,
+    prov: BoxedProv,
+    site_id: Option<String>,
+) -> JsonValue {
     if let Some(map) = val.as_object_mut() {
         if let Some(sp) = span {
             map.insert("span".to_string(), serde_json::json!([sp[0], sp[1]]));
         }
         if let Some(p) = prov.into_inner() {
             map.insert("prov".to_string(), serde_json::json!(p));
+        }
+        if let Some(sid) = site_id {
+            map.insert("siteId".to_string(), JsonValue::String(sid));
         }
     }
     val
@@ -797,7 +827,7 @@ fn value_to_boxed_wire_json(
     exts: &ExtensionRegistry,
     root: ValueId,
 ) -> JsonValue {
-    value_to_boxed_wire_json_opts(arena, exts, root, false, false)
+    value_to_boxed_wire_json_opts(arena, exts, root, false, false, &[])
 }
 
 fn value_to_boxed_wire_json_opts(
@@ -806,6 +836,7 @@ fn value_to_boxed_wire_json_opts(
     root: ValueId,
     include_spans: bool,
     include_prov: bool,
+    site_prefix_ranges: &[(u32, u32, String)],
 ) -> JsonValue {
     let mut active: FastIntMap<OriginId, u32> = HashMap::with_hasher(FastIntBuildHasher);
     let mut used_refs: HashSet<u32> = HashSet::new();
@@ -906,6 +937,7 @@ fn value_to_boxed_wire_json_opts(
                                 ext: ext.cloned(),
                                 span,
                                 prov,
+                                site_id: extract_site_id(arena, id, site_prefix_ranges),
                             });
                             stack.push(BoxedFrame::Enter(cdr));
                             stack.push(BoxedFrame::Enter(car));
@@ -936,6 +968,7 @@ fn value_to_boxed_wire_json_opts(
                                 ext: ext.cloned(),
                                 span,
                                 prov,
+                                site_id: extract_site_id(arena, id, site_prefix_ranges),
                             });
                             for &el in elems.iter().rev() {
                                 stack.push(BoxedFrame::Enter(el));
@@ -977,6 +1010,7 @@ fn value_to_boxed_wire_json_opts(
                                     ext: ext.cloned(),
                                     span,
                                     prov,
+                                    site_id: extract_site_id(arena, id, site_prefix_ranges),
                                 });
                                 for &(k, v) in entries.iter().rev() {
                                     stack.push(BoxedFrame::Enter(v));
@@ -1058,7 +1092,7 @@ fn value_to_boxed_wire_json_opts(
                 };
                 if let Some((json, leaf_span, leaf_prov)) = leaf {
                     out.push(wrap_boxed_ext(
-                        attach_boxed_meta(json, leaf_span, leaf_prov),
+                        attach_boxed_meta(json, leaf_span, leaf_prov, None),
                         ext.cloned(),
                         exts,
                     ));
@@ -1070,6 +1104,7 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                site_id,
             } => {
                 active.remove(&origin);
                 let cdr = out.pop().unwrap_or(JsonValue::Null);
@@ -1082,7 +1117,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, site_id),
                     ext,
                     exts,
                 ));
@@ -1096,6 +1131,7 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                site_id,
             } => {
                 active.remove(&origin);
                 let start = out.len().saturating_sub(len);
@@ -1113,7 +1149,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, site_id),
                     ext,
                     exts,
                 ));
@@ -1126,6 +1162,7 @@ fn value_to_boxed_wire_json_opts(
                 ext,
                 span,
                 prov,
+                site_id,
             } => {
                 active.remove(&origin);
                 let start = out.len().saturating_sub(len * 2);
@@ -1145,7 +1182,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, site_id),
                     ext,
                     exts,
                 ));
@@ -1170,7 +1207,7 @@ fn value_to_boxed_wire_json_opts(
                     map.insert("refId".to_string(), JsonValue::from(u64::from(cycle_id)));
                 }
                 out.push(wrap_boxed_ext(
-                    attach_boxed_meta(JsonValue::Object(map), span, prov),
+                    attach_boxed_meta(JsonValue::Object(map), span, prov, None),
                     ext,
                     exts,
                 ));
@@ -1730,6 +1767,7 @@ struct EngineSessionCore {
     prelude_seed_frame: Option<arrival_eval::FrameId>,
     prelude_eval_frame: Option<arrival_eval::FrameId>,
     prelude_committed_defines: Vec<(arrival_core::SymbolId, ValueId)>,
+    site_prefix_ranges: Vec<(u32, u32, String)>,
     eval_stack: Vec<ActiveEval>,
     active_resume: Option<ActiveResume>,
     sigma: SigmaStore,
@@ -1766,6 +1804,7 @@ impl EngineSessionCore {
             prelude_seed_frame: None,
             prelude_eval_frame: None,
             prelude_committed_defines: Vec::new(),
+            site_prefix_ranges: Vec::new(),
             eval_stack: Vec::new(),
             active_resume: None,
             sigma: SigmaStore::new(),
@@ -1911,6 +1950,10 @@ impl EngineSessionCore {
         };
         let user_ast_end = eval.arena().slot_count() as u32;
         eval.set_user_ast_range(Some((user_ast_start, user_ast_end)));
+        if let Some(prefix) = opts.site_prefix {
+            self.site_prefix_ranges
+                .push((user_ast_start, user_ast_end, prefix));
+        }
         self.macros = turn_macros;
 
         let parent_frame = self.prelude_eval_frame.unwrap_or(seed_frame);
@@ -2034,6 +2077,10 @@ impl EngineSessionCore {
         };
         let user_ast_end = eval.arena().slot_count() as u32;
         eval.set_user_ast_range(Some((user_ast_start, user_ast_end)));
+        if let Some(prefix) = opts.site_prefix {
+            self.site_prefix_ranges
+                .push((user_ast_start, user_ast_end, prefix));
+        }
 
         if in_frame {
             self.macros = turn_macros;
@@ -2360,6 +2407,7 @@ impl EngineSessionCore {
                                 v,
                                 false,
                                 active.include_prov,
+                                &self.site_prefix_ranges,
                             )
                         } else {
                             value_to_wire_json_opts(
@@ -2577,6 +2625,7 @@ impl EngineSessionCore {
                 val_id,
                 false,
                 opts.include_prov,
+                &self.site_prefix_ranges,
             )
         } else {
             value_to_wire_json(self.slab.arena(), &self.extensions, val_id)
@@ -2690,6 +2739,7 @@ impl EngineSessionCore {
                                 v,
                                 false,
                                 active.include_prov,
+                                &self.site_prefix_ranges,
                             )
                         } else {
                             value_to_wire_json(active.eval.arena(), &self.extensions, v)
@@ -2906,6 +2956,7 @@ impl EngineSessionCore {
                         v,
                         false,
                         opts.include_prov,
+                        &self.site_prefix_ranges,
                     )
                 } else {
                     value_to_wire_json(eval.arena(), &self.extensions, v)
@@ -3323,7 +3374,7 @@ fn parse_program_boxed_json(source: &str, strict: bool) -> Result<Vec<JsonValue>
         .map_err(|e| WasmErrorJson::from_arrival(&e))?;
     Ok(forms
         .into_iter()
-        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false))
+        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false, &[]))
         .collect())
 }
 

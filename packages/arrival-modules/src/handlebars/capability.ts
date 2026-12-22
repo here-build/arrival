@@ -10,6 +10,7 @@
  * `@here.build/arrival-modules/handlebars/runtime` (the mercury reference example).
  */
 import { EnvCapability, execExpr, parse, toJS, type SchemeValue } from "@here.build/arrival";
+import { rustExecInFrameOf } from "@here.build/arrival/host-internals";
 import { Call, type EmitRule, type R } from "@here.build/arrival/emit";
 
 import { arrivalLoaderCapability } from "../loader-capability.js";
@@ -47,6 +48,11 @@ export const arrivalHandlebarsCapability = EnvCapability.define("arrival/handleb
     "ext/handlebars/resolve": symbol.native`ext/handlebars/resolve: pretreat .hbs to a scheme lambda`(
       { input: [z.union([z.string, z.bytevector])], output: [z.pipe(z.schemeValue)], effectful: false },
       async function (contents) {
+        const execInFrameFn = rustExecInFrameOf(this.runCtx);
+        if (execInFrameFn !== undefined) {
+          const values = await execInFrameFn(hbsContentsToSchemeSource(contentsToText(contents)));
+          return values.at(-1) as SchemeValue;
+        }
         const resolver = runResolverOf(this, "ext/handlebars/resolve");
         const [form] = await parse(hbsContentsToSchemeSource(contentsToText(contents)));
         return execExpr(form, { resolver, runCtx: this.runCtx });

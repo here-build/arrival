@@ -33,6 +33,7 @@ import {
   isAmbientRuntime,
   type ResolvingAmbient,
   type RuntimeAssembler,
+  rustExecInFrameOf,
 } from "@here.build/arrival/host-internals";
 import { ABytevector, AString, theVoid } from "@here.build/arrival/reflect-internals";
 import invariant from "tiny-invariant";
@@ -40,6 +41,7 @@ import invariant from "tiny-invariant";
 import { RequireCycleError, RequireResolverError } from "./errors.js";
 import {
   lookupExtensionResolverIn,
+  registerExtensionIn,
   registerExtensionTransformer,
   type ExtensionResolverRegistry,
 } from "./loader-extensions.js";
@@ -67,7 +69,41 @@ export interface RustExecFrameHost {
 const isRustExecFrameHost = (v: unknown): v is RustExecFrameHost =>
   v !== null && typeof v === "object" && typeof (v as RustExecFrameHost).execInFrame === "function";
 
-type ExecInFrameFn = (source: string) => Promise<unknown[]>;
+type ExecInFrameFn = (
+  source: string,
+  opts?: { boxedResults?: boolean; sitePrefix?: string },
+) => Promise<unknown[]>;
+
+function encodeSchemeLiteral(contents: string | Uint8Array): string {
+  if (typeof contents === "string") {
+    let out = '"';
+    for (let i = 0; i < contents.length; i++) {
+      const code = contents.codePointAt(i)!;
+      if (code > 0xffff) i++;
+      switch (code) {
+        case 0x22:
+          out += '\\"';
+          break;
+        case 0x5c:
+          out += "\\\\";
+          break;
+        case 0x0a:
+          out += "\\n";
+          break;
+        case 0x0d:
+          out += "\\r";
+          break;
+        case 0x09:
+          out += "\\t";
+          break;
+        default:
+          out += code < 0x20 || code === 0x7f ? `\\x${code.toString(16)};` : String.fromCodePoint(code);
+      }
+    }
+    return `${out}"`;
+  }
+  return `#u8(${Array.from(contents).join(" ")})`;
+}
 
 interface LoaderConfigSlice {
   fs?: FsReadLike;
@@ -240,13 +276,29 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
   // Flipped form: symbol record STATIC — every verb always enumerated; config-gating via
   // requiresConfig; impls read this.configuration/this.resources at dispatch.
   symbols: (symbol) => {
-    // Assembly-time-only MACRO (§LOADER / §PRELUDE): unevaluated resolver name.
-    // loaderRegistryOf referenced before const finishes — safe (lazy, post-load expansion).
-    const registerExtension = symbol.macro`require/register-extension`(registerExtensionTransformer(loaderRegistryOf), {
-      preludeOnly: true,
-    });
+    // Mid-run `require/extension` seed (TS live-frame path only — never emitted into the
+    // capability symbol record so Rust/Wasm stays pure syntax-rules).
+    const registerExtensionMidRun = symbol.macro`require/register-extension`(
+      registerExtensionTransformer(loaderRegistryOf),
+      { preludeOnly: true },
+    );
     return {
-      "require/register-extension": registerExtension,
+      "%require/register-extension!": symbol.rosetta`%require/register-extension!: registers a file suffix resolver name in this run's loader registry`(
+        {
+          input: [z.string, z.foldName],
+          output: [],
+          preludeOnly: true,
+        },
+        function (suffix, resolverName) {
+          const resources = this.resources as LoaderRunResources | undefined;
+          const registry = resources !== undefined ? resources.extensionResolvers : loaderRegistryOf(this.runCtx);
+          registerExtensionIn(registry, suffix, resolverName);
+        },
+      ),
+      "require/register-extension": symbol.defineSyntax`require/register-extension: register a file-suffix resolver name during prelude`(
+        `(syntax-rules () ((_ suffix resolver) (%require/register-extension! suffix 'resolver)))`,
+        { preludeOnly: true },
+      ),
 
       require:
         symbol.native`require: loads a module by specifier and returns its value or spills its defines into the environment`(
@@ -281,7 +333,8 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
             const { tap, execInFrame: cfgExecInFrame, rustSession } = this.configuration as LoaderConfigSlice;
             const execInFrameFn =
               cfgExecInFrame ??
-              (rustSession !== undefined ? (source: string) => rustSession.execInFrame(source) : undefined);
+              (rustSession !== undefined ? (source: string) => rustSession.execInFrame(source) : undefined) ??
+              rustExecInFrameOf(this.runCtx);
 
             if (execInFrameFn !== undefined && this.resolver === undefined) {
               const { inflight, rootDir, frameStack } = session;
@@ -302,6 +355,13 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
                 } catch (error) {
                   throw readModuleError(path, error);
                 }
+                const resolverName = lookupExtensionResolverIn(resources.extensionResolvers, path);
+                if (resolverName !== undefined) {
+                  const values = await execInFrameFn(`(${resolverName} ${encodeSchemeLiteral(contents)})`, {
+                    boxedResults: true,
+                  });
+                  return values.at(-1);
+                }
                 const handler = pickHandler(path, loader.resolvers);
                 RequireResolverError.invariant(handler !== undefined, "no-resolver", path);
 
@@ -309,7 +369,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
                   const source = contentsToText(contents);
                   frameStack.push({ dir: dirOf(path), chain: [...frame.chain, path] });
                   try {
-                    await execInFrameFn(source);
+                    await execInFrameFn(source, { sitePrefix: `mod:${path}:` });
                   } finally {
                     frameStack.pop();
                   }
@@ -318,7 +378,11 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
 
                 const result = await handler.resolve(contents, { path });
                 if (result.kind === "value") {
-                  return result.value;
+                  // Preserve list/dict parity across .json/.ndjson/.yaml/.toml on auto-attached Rust sessions;
+                  // explicit `cfgExecInFrame`/`rustSession` callers (e.g. rust-loader.test.ts) keep raw JS arrays.
+                  return cfgExecInFrame === undefined && rustSession === undefined
+                    ? dataToScheme(result.value)
+                    : result.value;
                 }
                 if (result.source === undefined) {
                   throw new Error(
@@ -469,7 +533,7 @@ export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
               "require/extension: the run env is not an arrival AmbientRuntime — a mid-run prelude scope must be minted off a real frame to receive bindings.",
             );
             const preludeScope = env.child(`prelude/${name}`) as EnvWithInternals;
-            preludeScope.bind("require/register-extension", registerExtension.macro);
+            preludeScope.bind("require/register-extension", registerExtensionMidRun.macro);
             // The eval child: pack prelude defines land HERE, apart from the seed binds.
             const preludeEvalScope = preludeScope.child(`prelude/${name}/defines`);
             await assembler.require(pack, {
