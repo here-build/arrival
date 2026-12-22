@@ -591,6 +591,10 @@ async function acquireRustSession(
       ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
       ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
       ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
+      ...(options.emission === undefined ? {} : { emission: options.emission }),
+      ...(options.playback === undefined ? {} : { playback: options.playback }),
+      ...(options.silent === undefined ? {} : { silent: options.silent }),
+      ...(options.eagerStamps === undefined ? {} : { eagerStamps: options.eagerStamps }),
       ...(vocabulary === undefined ? {} : { vocabulary: vocabulary.map }),
     });
   const session = await RustExecSession.create({
@@ -617,6 +621,7 @@ function rustSourceOf(code: string | SchemeValue, options: ExecOptions): string 
     if (isExpandedProgram(options.program)) return undefined;
     if (
       options.program.source !== undefined &&
+      (typeof code !== "string" || options.program.source === code) &&
       (options.program.strict === undefined || options.program.strict === (options.strict ?? false))
     ) {
       return options.program.source;
@@ -1045,18 +1050,48 @@ function hasCqsEffectsCapability(capabilities: readonly EnvCapability[] | undefi
   return capabilities.some((c) => visit(c));
 }
 
-function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
+function hasMixedOutputPlanCapability(capabilities: readonly EnvCapability[] | undefined): boolean {
+  if (!capabilities || capabilities.length === 0) return false;
+  const seen = new Set<EnvCapability>();
+  const visit = (cap: EnvCapability): boolean => {
+    if (seen.has(cap)) return false;
+    seen.add(cap);
+    if (
+      cap.name.startsWith("scheme/") ||
+      cap.name.startsWith("srfi/") ||
+      cap.name === "arrival/core" ||
+      cap.name === "arrival/overridable" ||
+      cap.name === "arrival/schema"
+    ) {
+      return false;
+    }
+    if (cap.spec.deps?.some((d) => visit(d))) return true;
+    const symbols = cap.spec.symbols;
+    if (typeof symbols === "function" || !symbols) return false;
+    for (const def of Object.values(symbols)) {
+      if (def instanceof ARosettaProcedure && def.membrane?.outputPlan.origin === "mixed") {
+        return true;
+      }
+    }
+    return false;
+  };
+  return capabilities.some((c) => visit(c));
+}
+
+function needsTsEmission(emission: RunEmission | undefined, silent: boolean): boolean {
+  // Non-silent `emission` stays on TS until Rust `YieldHostCall` carries AST `site`/`siteId`/`rootSite`
+  // (required by `ResultHandle.fromSigma`, `buildUneval`, `buildSliceFromForms`, `SigmaProgressProjector`),
+  // P18 `[-1, i]` parallel branch markers, and `srfi/95` `sort` `host-schedule` records.
+  // `silent: true` with `emission` (and standalone `playback` / `eagerStamps`) run on Rust.
+  return emission !== undefined && !silent;
+}
+
+function isRunCtxRustCompatible(runCtx: RunContext | undefined, silentOverride?: boolean): boolean {
   if (runCtx === undefined) return true;
   if (runCtx.bound.armed) return false;
   if (rustSessionByRunCtx.has(runCtx)) return true;
   if (vocabularyOf(runCtx) !== undefined) return false;
-  if (
-    runCtx.emission !== undefined ||
-    runCtx.playback !== undefined ||
-    runCtx.silent ||
-    runCtx.eagerStamps ||
-    runCtx.signal !== undefined
-  ) {
+  if (needsTsEmission(runCtx.emission, silentOverride ?? runCtx.silent) || runCtx.signal !== undefined) {
     return false;
   }
   return true;
@@ -1065,20 +1100,27 @@ function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
 function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boolean {
   const engine = typeof process === "undefined" ? undefined : process.env?.ARRIVAL_ENGINE;
   if (engine === "ts") return false;
+  const src = rustSourceOf(code, options);
+  if (src === undefined) return false;
+  const isSilent = options.silent ?? options.runCtx?.silent ?? false;
+  const hasEmission = options.emission !== undefined || options.runCtx?.emission !== undefined;
+  const hasProv =
+    hasEmission ||
+    options.playback !== undefined ||
+    options.runCtx?.playback !== undefined ||
+    Boolean(options.eagerStamps || options.runCtx?.eagerStamps);
 
   return (
-    rustSourceOf(code, options) !== undefined &&
     isArrivalWasmReady() &&
     options.tap === undefined &&
     options.nodeFilter === undefined &&
     isScopeRustCompatible(options.scope) &&
-    isRunCtxRustCompatible(options.runCtx) &&
+    isRunCtxRustCompatible(options.runCtx, options.silent) &&
     options.resolver === undefined &&
-    options.emission === undefined &&
-    options.playback === undefined &&
+    !needsTsEmission(options.emission, isSilent) &&
     options.resourcePaths === undefined &&
-    options.silent === undefined &&
-    options.eagerStamps === undefined &&
+    // Rust `resume_with_value` carries one `Option<u32>` stamp, so mixed `z.pipe` outputs stay on TS.
+    !(hasProv && hasMixedOutputPlanCapability(options.capabilities)) &&
     !((options.effects !== undefined || options.runCtx?.effects !== undefined) && hasCqsEffectsCapability(options.capabilities)) &&
     !(options.staticValidation === "on" && hasCallbackPurityConstraint(options.capabilities)) &&
     !hasRustIncompatibleCapability(options.capabilities)
@@ -1187,7 +1229,11 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       options.reads !== undefined ||
       options.strictCQSstrings !== undefined ||
       options.resourcePaths !== undefined ||
-      options.membraneClosure !== undefined;
+      options.membraneClosure !== undefined ||
+      options.emission !== undefined ||
+      options.playback !== undefined ||
+      options.silent !== undefined ||
+      options.eagerStamps !== undefined;
     const runCtx = needsRunCtx
       ? new RunContext({
           strict: options.strict ?? false,
@@ -1200,6 +1246,10 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
           ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
           ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
           ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
+          ...(options.emission === undefined ? {} : { emission: options.emission }),
+          ...(options.playback === undefined ? {} : { playback: options.playback }),
+          ...(options.silent === undefined ? {} : { silent: options.silent }),
+          ...(options.eagerStamps === undefined ? {} : { eagerStamps: options.eagerStamps }),
         })
       : undefined;
     const session = await RustExecSession.create({
