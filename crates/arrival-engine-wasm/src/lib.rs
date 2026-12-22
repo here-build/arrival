@@ -2977,6 +2977,11 @@ impl EngineSessionCore {
                         }
                         eval.set_base_branch_track(branch_track);
                         eval.start_apply(split.proc, vec![item_val]);
+                        eval.set_parallel_call_context(
+                            split.last_call_site,
+                            split.current_root_site,
+                            split.user_ast_range,
+                        );
                         let sibling_run_id = self.alloc_run_id();
                         self.eval_order.push(sibling_run_id);
                         let sibling_active = ActiveEval {

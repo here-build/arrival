@@ -3881,7 +3881,7 @@ export class RustExecSession {
             form.car instanceof ASymbol &&
             (form.car.valueOf() === "define" || form.car.valueOf() === "define/overridable")
           ) {
-            const inv = activeTap.enter(form, undefined);
+            const inv = activeTap.enter(form, null);
             if (inv !== undefined) {
               activeTap.exit(inv, { value: theVoid });
             }

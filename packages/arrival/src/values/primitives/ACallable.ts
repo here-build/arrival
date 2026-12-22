@@ -19,25 +19,23 @@
 // one cache a callable's host projection ever lives in, regardless of which door reached it.
 
 import { AValue } from "./AValue.js";
-import type { MembraneExit, SchemeBounceMarker, SchemeValue, WrapperKey } from "../types.js";
+import type { MembraneExit, SchemeValue, WrapperKey } from "../types.js";
 import { tf } from "../tagless-final.js";
 import { applyMembraneClosure, type RunContext } from "../../run/RunContext.js";
 // CallCtx lives here-ward specifically so this file never transitively imports
 // common/scheme-zod/index.ts (would close a cycle that could leave z.instanceof codecs undefined).
 import { makeCallCtx, withResolvedCallee, type CallCtx } from "../../run/CallCtx.js";
 import { PurityError, NotCallableError } from "../../errors.js";
-import type { ClosureCallWindow } from "../../eval/provenance-hooks.js";
 import type { DoorSymbolDef } from "../../common/symbols/_bake.js";
 import { jsToScheme, toJS, type InvocationLike } from "../../membrane/rosetta.js";
 // Region discipline sits BELOW this file — safe runtime edge, no cycle.
 import { currentRegionScope, detachedScope, withRegionCall, withRegionScopeCall } from "../../membrane/region-scope.js";
-import { withDynamicCallSite, withFiberContext } from "../../eval/dynamic-call-site.js";
-import invariant from "tiny-invariant";
+import { withDynamicCallSite } from "../../eval/dynamic-call-site.js";
 import { ARosettaProcedure, _getRosettaExitHook, _linkRosettaHostProjection } from "./ARosettaProcedure.js";
 import { ANativeProcedure, _linkNativeHostProjection } from "./ANativeProcedure.js";
 import type { MaybePromise } from "../../types/utility.js";
 
-export type CallResult = SchemeBounceMarker | MaybePromise<SchemeValue>;
+export type CallResult = MaybePromise<SchemeValue>;
 
 /** Arity bounds. `max: null` ⇒ variadic. Drives arity check and MCP/type-lens introspection. */
 export interface Arity {
@@ -135,11 +133,6 @@ export function hostFnToCallable(
   return proc;
 }
 
-/** Bounce-marker check — a host caller (this wrapper IS that boundary) must never see one. */
-function isBounceMarker(x: unknown): x is SchemeBounceMarker {
-  return typeof x === "object" && x !== null && (x as Partial<SchemeBounceMarker>).__bounce === true;
-}
-
 /** Wrapper cache key for this crossing family. Callable host projection never varies by
  *  RosettaOptions — `"mem"` is this family's fixed slot (alongside scheme-zod's `"typed"`). */
 const WRAPPER_KEY: WrapperKey = "mem";
@@ -179,7 +172,6 @@ function hostProjectionOf(self: ACallable, exit?: MembraneExit): (...args: unkno
         const raw = await withDynamicCallSite(scope.runCtx, scope.dynSite, () =>
           applyCallback(target, schemeArgs, callCtx),
         );
-        invariant(!isBounceMarker(raw), "arrival/toJS: a reverse-membrane call resolved to a bounce token");
         return withRegionScopeCall(scope, () => (exit === undefined ? toJS(raw) : exit.element(raw)));
       }),
     );
@@ -356,71 +348,4 @@ export function applyCallback(
     }
   }
   return result;
-}
-
-/**
- * Re-install the dynamic call site on every invocation of a lambda VALUE passed
- * as an arg. Native HOFs (reduce/fold/find) recurse via promise chains, so
- * iteration N+1 fires from a microtask AFTER the outer evaluatePair's finally
- * restored the holder. Without per-call re-install, iteration ≥1 inherits the
- * WRONG dynamic parent.
- */
-export function wrapLambdaArgs(
-  args: SchemeValue[],
-  dynSite: unknown,
-  exceptionHandlers?: readonly unknown[],
-  closureCall?: ClosureCallWindow,
-  callNode?: object,
-): SchemeValue[] {
-  if (dynSite === undefined && exceptionHandlers === undefined && closureCall === undefined && callNode === undefined) {
-    return args;
-  }
-  let out: SchemeValue[] | null = null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a instanceof ALambda) {
-      if (!out) out = [...args];
-      out[i] = wrapLambdaValue(a, dynSite, exceptionHandlers, closureCall, callNode);
-    }
-  }
-  return out ?? args;
-}
-
-/** Re-install dynamic call site, fiber exception handlers, and closure-call window on each HOF-arg lambda invocation.
- *  Delegates to the original's apply term inside {@link withFiberContext}; holders are read in the
- *  runner's synchronous prologue, so finally-restore never races the bounced async body. */
-function wrapLambdaValue(
-  lambda: ALambda,
-  dynSite: unknown,
-  exceptionHandlers?: readonly unknown[],
-  closureCall?: ClosureCallWindow,
-  callNode?: object,
-): ALambda {
-  const base = lambda.origin;
-  const wrapped = new ALambda({
-    name: lambda.name,
-    arity: lambda.arity,
-    scope: lambda.scope,
-    origin: base,
-    descriptor: base.descriptor,
-    runner: (values, callCtx) => {
-      const effectiveHandlers = callCtx.exceptionHandlers ?? exceptionHandlers;
-      const effectiveClosure = callCtx.closureCall ?? closureCall;
-      const effectiveCtx =
-        effectiveHandlers === callCtx.exceptionHandlers && effectiveClosure === callCtx.closureCall
-          ? callCtx
-          : { ...callCtx, exceptionHandlers: effectiveHandlers, closureCall: effectiveClosure };
-      return withFiberContext(
-        callCtx.runCtx,
-        dynSite,
-        effectiveHandlers,
-        () => base[tf("apply")](values, effectiveCtx),
-        effectiveClosure,
-        callNode,
-      );
-    },
-  });
-  wrapped.__name__ = lambda.__name__;
-  wrapped.__params__ = lambda.__params__;
-  return wrapped;
 }

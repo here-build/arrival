@@ -14,13 +14,6 @@ import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
 import { schemeCompare } from "../numbers.js";
 import { AInexact } from "./AInexact.js";
 import type { SourceLocation } from "../../errors.js";
-import {
-  checkedAdd,
-  checkedMul,
-  debugCrossCheckRational,
-  isNumericDebugEnabled,
-  mintExact,
-} from "../mint-numeric.js";
 
 export class AExact extends AValue {
   readonly kind = "number" as const;
@@ -137,40 +130,5 @@ export class AExact extends AValue {
   // NaN ⇒ schemeCompare returns NaN ⇒ every derived relation collapses to #f.
   ["arrival/tagless-final/lte"](other: unknown): boolean {
     return (other instanceof AExact || other instanceof AInexact) && schemeCompare(this, other) <= 0;
-  }
-
-  // Same-type arithmetic. Each cross-multiplied intermediate is checked BEFORE the
-  // gcd-normalizing constructor — mintExact's re-check is defense in depth (a float
-  // product that already overflowed can round back to something that LOOKS safe).
-  // DEBUG belt (ARRIVAL_NUMERIC_DEBUG) cross-checks against BigInt when set.
-  add(other: AExact): AExact {
-    const num = checkedAdd(
-      checkedMul(this.num, other.denom, "exact +"),
-      checkedMul(other.num, this.denom, "exact +"),
-      "exact +",
-    );
-    const denom = checkedMul(this.denom, other.denom, "exact +");
-    const result = mintExact(num, denom, undefined, "exact +");
-    if (isNumericDebugEnabled()) {
-      debugCrossCheckRational("add", this.num, this.denom, other.num, other.denom, result.num, result.denom);
-    }
-    return result;
-  }
-
-  mod(other: AExact): AExact {
-    invariant(this.isInteger && other.isInteger, "mod requires integers");
-    return mintExact(this.num % other.num, 1, undefined, "exact modulo");
-  }
-
-  quotient(other: AExact): AExact {
-    invariant(this.isInteger && other.isInteger, "quotient requires integers");
-    const r = this.num % other.num;
-    const q = (this.num - r) / other.num;
-    return mintExact(q, 1, undefined, "quotient");
-  }
-
-  gcd(other: AExact): AExact {
-    invariant(this.isInteger && other.isInteger, "gcd requires integers");
-    return mintExact(AExact.gcd(this.num, other.num), 1, undefined, "gcd");
   }
 }

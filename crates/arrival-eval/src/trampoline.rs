@@ -84,6 +84,9 @@ pub struct ParallelMapSplit {
     pub first_eval: Evaluator,
     pub first_idx: usize,
     pub remaining: Vec<(usize, ValueId, Vec<i32>)>,
+    pub last_call_site: Option<(Option<SymbolId>, Span)>,
+    pub current_root_site: Option<(SymbolId, Span)>,
+    pub user_ast_range: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1343,7 +1346,22 @@ impl Evaluator {
             first_eval,
             first_idx: idx,
             remaining,
+            last_call_site: self.last_call_site,
+            current_root_site: self.current_root_site,
+            user_ast_range: self.user_ast_range,
         })
+    }
+
+    /// Seed inherited call-site metadata for a child evaluator spawned by parallel `map`.
+    pub fn set_parallel_call_context(
+        &mut self,
+        last_call_site: Option<(Option<SymbolId>, Span)>,
+        current_root_site: Option<(SymbolId, Span)>,
+        user_ast_range: Option<(u32, u32)>,
+    ) {
+        self.last_call_site = last_call_site;
+        self.current_root_site = current_root_site;
+        self.user_ast_range = user_ast_range;
     }
 
     /// Resume a parent evaluator suspended on `Frame::AwaitParallelMap` with the ordered
