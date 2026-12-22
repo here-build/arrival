@@ -6,12 +6,13 @@ import { describe, expect, it } from "vitest";
 import ts from "typescript";
 import dedent from "dedent";
 import { signatureOf } from "../schema-to-ts.js";
-import equality from "../../env/r7rs/equality.js";
-import vectors from "../../env/r7rs/vectors.js";
+const equality = loadRustCapability("scheme/equality");
+const vectors = loadRustCapability("scheme/vectors");
 import * as symbol from "../../common/symbols/index.js";
 import { contractOf } from "../../common/capability-internals.js";
 import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
 import * as z from "../../common/scheme-zod/index.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 

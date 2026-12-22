@@ -33,8 +33,9 @@ import {
   Spread,
   type R,
 } from "../../../emit/residual-lite.js";
-import listsPack from "../lists.js";
+const listsPack = loadRustCapability("scheme/lists");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(listsPack.spec.symbols);
 

@@ -16,7 +16,7 @@
 // harvest prefers over any schema-derived composition — so the pin is the declared
 // overload set verbatim.
 import { describe, expect, it } from "vitest";
-import srfi1 from "../srfi-1.js";
+const srfi1 = loadRustCapability("scheme/srfi-1");
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
@@ -24,6 +24,7 @@ import { ANativeProcedure } from "../../../values/primitives/ANativeProcedure.js
 import { APair } from "../../../values/primitives/APair.js";
 import { nil } from "../../../values/primitives/ANil.js";
 import { AExact } from "../../../values/primitives/AExact.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(srfi1.spec.symbols);
 function def(name: string): AEntity {

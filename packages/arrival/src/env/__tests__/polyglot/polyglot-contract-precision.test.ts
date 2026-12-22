@@ -26,10 +26,11 @@
 
 import { describe, expect, it } from "vitest";
 import dedent from "dedent";
-import polyglot from "../../polyglot/polyglot.js";
+const polyglot = loadRustCapability("scheme/polyglot");
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { ADict } from "../../../values/primitives/ADict.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 

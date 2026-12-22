@@ -2,8 +2,9 @@
 // doors-only pack for set! + the multi-return family (impl-or-door R7RS law).
 // No harvest signature proofs: doors carry no Contract.type / in/out surface.
 import { describe, expect, it } from "vitest";
-import bindingPack from "../binding.js";
+const bindingPack = loadRustCapability("scheme/r7rs/binding");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(bindingPack.spec.symbols);
 

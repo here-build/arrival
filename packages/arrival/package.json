@@ -51,12 +51,12 @@
       "default": "./dist/capabilities/index.js"
     },
     "./capabilities/overridable": {
-      "types": "./dist/env/overridable/overridable.d.ts",
-      "default": "./dist/env/overridable/overridable.js"
+      "types": "./dist/capabilities/overridable.d.ts",
+      "default": "./dist/capabilities/overridable.js"
     },
     "./capabilities/schema": {
-      "types": "./dist/env/schema/schema.d.ts",
-      "default": "./dist/env/schema/schema.js"
+      "types": "./dist/capabilities/schema.d.ts",
+      "default": "./dist/capabilities/schema.js"
     },
     "./resources": {
       "types": "./dist/common/resources-surface/index.d.ts",

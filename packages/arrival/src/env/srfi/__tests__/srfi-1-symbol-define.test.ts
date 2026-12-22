@@ -32,11 +32,12 @@ import { execOverFrame, execStateOverFrame, execInFrame } from "../../../eval/ge
 import { envFromCapabilities, freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import { DefineLocalityError } from "../../../errors.js";
-import { BASE_PACKS } from "../../base-packs.js";
-import srfi1 from "../srfi-1.js";
+import { BASE_ROSTER as BASE_PACKS } from "../../base-roster.js";
+const srfi1 = loadRustCapability("scheme/srfi-1");
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import { printValue } from "../../../values/print.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 // Mirrors `_fresh-env.ts`'s own injected evalScheme — the internal bake seam
 // (`execInFrame`), since these execs run against an env this suite is itself

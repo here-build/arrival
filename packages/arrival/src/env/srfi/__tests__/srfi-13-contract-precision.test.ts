@@ -17,10 +17,11 @@
 //     `(...args: unknown[]) => unknown`. `type:` recovers char|pred (a char's TS image is
 //     `string`) and, for trim, optionality (default whitespace).
 import { describe, expect, it } from "vitest";
-import srfi13 from "../srfi-13.js";
+const srfi13 = loadRustCapability("scheme/srfi-13");
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(srfi13.spec.symbols);
 function def(name: string): AEntity {

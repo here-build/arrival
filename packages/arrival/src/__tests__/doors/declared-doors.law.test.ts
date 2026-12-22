@@ -31,7 +31,7 @@
 import { describe, expect, it } from "vitest";
 import { exec } from "../../eval/generator-exec.js";
 import { PurityError } from "../../errors.js";
-import { BASE_PACKS } from "../../env/base-packs.js";
+import { BASE_ROSTER as BASE_PACKS } from "../../env/base-roster.js";
 import { contractOf } from "../../common/capability-internals.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
 

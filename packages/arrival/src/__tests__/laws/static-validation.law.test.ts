@@ -55,7 +55,7 @@ import * as sz from "../../common/scheme-zod/index.js";
 import { EnvCapability } from "../../common/capability.js";
 import { exec, parse, validateSource } from "../../eval/generator-exec.js";
 import { parseProgram } from "../../eval/exec-phases.js";
-import { overridableCapability } from "../../env/overridable/overridable.js";
+const overridableCapability = loadRustCapability("arrival/overridable");
 import { CompiledResolutionChain } from "../../eval/CompiledResolutionChain.js";
 import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { AKernelKeyword } from "../../values/AKernelKeyword.js";
@@ -67,6 +67,7 @@ import type { AmbientValue } from "../../env/AmbientRuntime.js";
 import type { DoorSymbolDef } from "../../common/symbols/_bake.js";
 import { PurityError } from "../../errors.js";
 import type { CallCtx } from "../../run/CallCtx.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 // ── Fixture helpers ────────────────────────────────────────────────────────────────
 

@@ -71,13 +71,14 @@ import { AValue, EMPTY_PROVENANCE, pointProvenance } from "../../values/primitiv
 import { AVoid, theVoid } from "../../values/primitives/AVoid.js";
 import { tf } from "../../values/tagless-final.js";
 import type { SchemeValue } from "../../values/types.js";
-import core from "../../env/core/core.js";
-import lists from "../../env/r7rs/lists.js";
-import strings from "../../env/r7rs/strings.js";
-import vectors from "../../env/r7rs/vectors.js";
-import srfi1 from "../../env/srfi/srfi-1.js";
-import srfi95 from "../../env/srfi/srfi-95.js";
+const core = loadRustCapability("scheme/core");
+const lists = loadRustCapability("scheme/lists");
+const strings = loadRustCapability("scheme/strings");
+const vectors = loadRustCapability("scheme/vectors");
+const srfi1 = loadRustCapability("scheme/srfi-1");
+const srfi95 = loadRustCapability("scheme/srfi-95");
 import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 function contractOf<T>(v: { contract: unknown }): T {
   return v.contract as T;

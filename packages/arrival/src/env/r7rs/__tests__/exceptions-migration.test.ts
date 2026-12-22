@@ -17,8 +17,9 @@ import { describe, expect, it } from "vitest";
 import { execStateOverFrame, type ExecOptionsOverFrame } from "../../../eval/generator-exec.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import type { SchemeValue } from "../../../values/types.js";
-import exceptionsPack from "../exceptions.js";
+const exceptionsPack = loadRustCapability("scheme/r7rs/exceptions");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 async function exec(code: string, options: ExecOptionsOverFrame): Promise<SchemeValue[]> {
   return [...(await execStateOverFrame(code, options)).values];

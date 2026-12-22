@@ -1,6 +1,8 @@
 // scheme/r7rs/host — §6.13/§6.14 doors totalized (implement-or-door).
 import { describe, expect, it } from "vitest";
-import hostPack, { HOST_DOOR_NAMES } from "../host.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
+const hostPack = loadRustCapability("scheme/r7rs/host");
+const HOST_DOOR_NAMES = Object.keys(hostPack.spec.symbols ?? {});
 import { exec } from "../../../eval/generator-exec.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { PurityError } from "../../../errors.js";

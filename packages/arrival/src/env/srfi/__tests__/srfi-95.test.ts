@@ -14,9 +14,10 @@
 // from "custom" directly (verified against the installed zod 4.3.6 by hand before
 // writing this).
 import { describe, expect, it } from "vitest";
-import srfi95Pack from "../srfi-95.js";
+const srfi95Pack = loadRustCapability("scheme/srfi-95");
 import { AEntity } from "../../../common/symbols/_bake.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 function symbolsOf(pack: { spec: { symbols?: unknown } }): Record<string, AEntity> {
   return harvestContracts(pack.spec.symbols);

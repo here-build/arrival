@@ -11,10 +11,11 @@
 // The comparator type mirrors AValue.ts's own declared `(a: unknown, b: unknown) => unknown` for the
 // sort protocol — the override states that documented shape, not an invention.
 import { describe, expect, it } from "vitest";
-import srfi95 from "../srfi-95.js";
+const srfi95 = loadRustCapability("scheme/srfi-95");
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(srfi95.spec.symbols);
 function def(name: string): AEntity {

@@ -30,12 +30,13 @@ import { envFromCapabilities, freshEnv } from "../../../__tests__/_fresh-env.js"
 import { buildVocabulary } from "../../vocabulary.js";
 import { DefineLocalityError } from "../../../errors.js";
 import { StaticValidationError } from "../../../static-validation/validate-program.js";
-import { BASE_PACKS } from "../../base-packs.js";
-import polyglot from "../../polyglot/polyglot.js";
-import polyglotClojure from "../../polyglot/polyglot-clojure.js";
-import polyglotLisp from "../../polyglot/polyglot-lisp.js";
-import polyglotRacket from "../../polyglot/polyglot-racket.js";
+import { BASE_ROSTER as BASE_PACKS } from "../../base-roster.js";
+const polyglot = loadRustCapability("scheme/polyglot");
+const polyglotClojure = loadRustCapability("scheme/polyglot-clojure");
+const polyglotLisp = loadRustCapability("scheme/polyglot-lisp");
+const polyglotRacket = loadRustCapability("scheme/polyglot-racket");
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 // Mirrors `_fresh-env.ts`'s own injected evalScheme — `skipBootstrapWait` because
 // these execs run against an env this suite is itself assembling/re-lowering onto,

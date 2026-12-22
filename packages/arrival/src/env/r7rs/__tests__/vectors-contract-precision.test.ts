@@ -17,13 +17,14 @@
 // `vector-append`'s elements, `vector-ref`'s vec arg, and `vector-map`/`vector-for-each`'s rest
 // elements ARE runtime-discriminating — those three are what this file exercises.
 import { describe, expect, it } from "vitest";
-import vectorsPack from "../vectors.js";
+const vectorsPack = loadRustCapability("scheme/vectors");
 import dedent from "dedent";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { AVector } from "../../../values/primitives/AVector.js";
 import { AExact } from "../../../values/primitives/AExact.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
 import { ANativeProcedure } from "../../../values/primitives/ANativeProcedure.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 

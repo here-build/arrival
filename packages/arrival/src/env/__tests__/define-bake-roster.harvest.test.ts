@@ -23,31 +23,32 @@ import { buildVocabulary } from "../vocabulary.js";
 import { BASE_ROSTER } from "../base-roster.js";
 import type { EnvCapability } from "../../common/capability.js";
 import type { ResolvingAmbient } from "../AmbientRuntime.js";
+import { loadRustCapability } from "../rust-capability-loader.js";
 
 // Migration-set packs (Appendix A of the redundancy proposal) that are NOT already
 // co-roots of BASE_ROSTER as independent imports — overridable/schema are opt-in.
-import { overridableCapability } from "../overridable/overridable.js";
-import { schemaCapability } from "../schema/schema.js";
+const overridableCapability = loadRustCapability("arrival/overridable");
+const schemaCapability = loadRustCapability("arrival/schema");
 
 // Explicit imports for migration-set packs so the harvest never depends on
 // "whatever happens to be in BASE_ROSTER today" for opt-ins / named receipts.
-import core from "../core/core.js";
-import binding from "../r7rs/binding.js";
-import control from "../r7rs/control.js";
-import lists from "../r7rs/lists.js";
-import strings from "../r7rs/strings.js";
-import syntax from "../r7rs/syntax.js";
-import srfi1 from "../srfi/srfi-1.js";
-import srfi8 from "../srfi/srfi-8.js";
-import srfi26 from "../srfi/srfi-26.js";
-import srfi43 from "../srfi/srfi-43.js";
-import srfi128 from "../srfi/srfi-128.js";
-import srfi189 from "../srfi/srfi-189.js";
-import srfi235 from "../srfi/srfi-235.js";
-import polyglot from "../polyglot/polyglot.js";
-import polyglotClojure from "../polyglot/polyglot-clojure.js";
-import polyglotLisp from "../polyglot/polyglot-lisp.js";
-import polyglotRacket from "../polyglot/polyglot-racket.js";
+const core = loadRustCapability("scheme/core");
+const binding = loadRustCapability("scheme/r7rs/binding");
+const control = loadRustCapability("scheme/r7rs/control");
+const lists = loadRustCapability("scheme/lists");
+const strings = loadRustCapability("scheme/strings");
+const syntax = loadRustCapability("scheme/r7rs/syntax");
+const srfi1 = loadRustCapability("scheme/srfi-1");
+const srfi8 = loadRustCapability("scheme/srfi-8");
+const srfi26 = loadRustCapability("scheme/srfi-26");
+const srfi43 = loadRustCapability("scheme/srfi-43");
+const srfi128 = loadRustCapability("scheme/srfi-128");
+const srfi189 = loadRustCapability("scheme/srfi-189");
+const srfi235 = loadRustCapability("scheme/srfi-235");
+const polyglot = loadRustCapability("scheme/polyglot");
+const polyglotClojure = loadRustCapability("scheme/polyglot-clojure");
+const polyglotLisp = loadRustCapability("scheme/polyglot-lisp");
+const polyglotRacket = loadRustCapability("scheme/polyglot-racket");
 
 /** Mirrors `_fresh-env.ts` evalScheme for standalone vocabulary builds. */
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);

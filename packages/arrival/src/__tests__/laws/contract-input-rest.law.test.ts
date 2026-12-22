@@ -20,7 +20,7 @@
 import { describe, expect, it } from "vitest";
 import { ZodDefault, ZodOptional, type ZodTypeAny } from "zod";
 import * as z from "../../common/scheme-zod/index.js";
-import { BASE_PACKS } from "../../env/base-packs.js";
+import { BASE_ROSTER as BASE_PACKS } from "../../env/base-roster.js";
 import { harvestContracts } from "../_symbols-harvest.js";
 import type { AEntity } from "../../common/symbols/_bake.js";
 

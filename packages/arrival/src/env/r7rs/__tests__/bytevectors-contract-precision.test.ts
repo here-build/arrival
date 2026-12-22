@@ -12,11 +12,12 @@
 // — literally anything, any arity, slips through — so every "must reject" assertion below fails
 // (`.success` is `true`, not `false`) until the fix narrows the element schema.
 import { describe, expect, it } from "vitest";
-import bytevectorsPack from "../bytevectors.js";
+const bytevectorsPack = loadRustCapability("scheme/bytevectors");
 import { ABytevector } from "../../../values/primitives/ABytevector.js";
 import { AExact } from "../../../values/primitives/AExact.js";
 import { AString } from "../../../values/primitives/AString.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(bytevectorsPack.spec.symbols);
 

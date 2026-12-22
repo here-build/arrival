@@ -5,13 +5,13 @@ import { contractOf } from "../../common/capability-internals.js";
 import * as z from "../../common/scheme-zod/index.js";
 import { contractMayCarryCallable, topLevelSchemas, type SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
-import srfi2Capability from "../../env/srfi/srfi-2.js";
-import srfi13Capability from "../../env/srfi/srfi-13.js";
-import srfi26Capability from "../../env/srfi/srfi-26.js";
-import srfi28Capability from "../../env/srfi/srfi-28.js";
-import srfi95Capability from "../../env/srfi/srfi-95.js";
-import srfi128Capability from "../../env/srfi/srfi-128.js";
-import srfi189Capability from "../../env/srfi/srfi-189.js";
+const srfi2Capability = loadRustCapability("scheme/srfi-2");
+const srfi13Capability = loadRustCapability("scheme/srfi-13");
+const srfi26Capability = loadRustCapability("scheme/srfi-26");
+const srfi28Capability = loadRustCapability("scheme/srfi-28");
+const srfi95Capability = loadRustCapability("scheme/srfi-95");
+const srfi128Capability = loadRustCapability("scheme/srfi-128");
+const srfi189Capability = loadRustCapability("scheme/srfi-189");
 import { buildVocabulary } from "../../env/vocabulary.js";
 import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import {
@@ -34,6 +34,7 @@ import { APair } from "../../values/primitives/APair.js";
 import { schemeTrue } from "../../values/primitives/ABool.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { AValue } from "../../values/primitives/AValue.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 

@@ -33,10 +33,11 @@ import { describe, expect, it } from "vitest";
 import { exec, execInFrame } from "../../../eval/generator-exec.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import { DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
-import { schemaCapability } from "../../schema/schema.js";
+const schemaCapability = loadRustCapability("arrival/schema");
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import type { SymbolDeclaration } from "../../../common/capability.js";
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const capabilities = [schemaCapability];
 

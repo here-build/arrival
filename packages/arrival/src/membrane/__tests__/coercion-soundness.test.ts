@@ -40,8 +40,8 @@ import { ABool } from "../../values/primitives/ABool.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { AString } from "../../values/primitives/AString.js";
 import { AJSArray } from "../AJSArray.js";
-import listsCap from "../../env/r7rs/lists.js";
-import vectorsCap from "../../env/r7rs/vectors.js";
+const listsCap = loadRustCapability("scheme/lists");
+const vectorsCap = loadRustCapability("scheme/vectors");
 import { vector, schemeValue } from "../../common/scheme-zod/index.js";
 import type { EnvCapability } from "../../common/capability.js";
 import { nil } from "../../values/primitives/ANil.js";
@@ -50,6 +50,7 @@ import { tf } from "../../values/tagless-final.js";
 import { eagerCallCtx, eagerRunCtx } from "../../__tests__/_require-eager-oracle.js";
 import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
 import { AExact } from "../../values/primitives/AExact.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 // Source op fns FROM THE CAPABILITY's inlined `symbols` (the bare *_OPS map was
 // inlined into the constructor; the capability default export is the single

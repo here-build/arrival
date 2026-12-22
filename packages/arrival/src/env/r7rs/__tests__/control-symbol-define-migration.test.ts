@@ -41,7 +41,7 @@
 //     update fails LOUDLY here rather than silently under-covering/over-covering
 //     the conformance ledger's 651-EXACT gate.
 import { describe, expect, it } from "vitest";
-import controlPack from "../control.js";
+const controlPack = loadRustCapability("scheme/r7rs/control");
 import { EXCLUDED } from "../../../__tests__/scheme-compliance/chibi/registries.js";
 import { PurityError, DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
 import { DoorProcedure } from "../../../values/primitives/ACallable.js";
@@ -51,6 +51,7 @@ import { execInFrame } from "../../../eval/generator-exec.js";
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import type { DoorSymbolDef } from "../../../common/symbols/_bake.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 

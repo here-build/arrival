@@ -24,7 +24,7 @@
 // make-list's output (now z.pair|z.nil), and list->array's
 // output (now z.array(z.schemeValue) — Array.isArray refinement).
 import { describe, expect, it } from "vitest";
-import listsPack from "../lists.js";
+const listsPack = loadRustCapability("scheme/lists");
 import dedent from "dedent";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { APair } from "../../../values/primitives/APair.js";
@@ -37,6 +37,7 @@ import type { SchemeValue } from "../../../values/types.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
 import { ANativeProcedure } from "../../../values/primitives/ANativeProcedure.js";
 import { theVoid } from "../../../values/primitives/AVoid.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 

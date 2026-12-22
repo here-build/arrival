@@ -10,9 +10,7 @@
 
 import invariant from "tiny-invariant";
 import { resolveMethod } from "../common/symbols/_bake.js";
-import { notImplemented } from "../common/symbols/notImplemented.js";
 import { attachOffendingValue, R7RSError } from "../errors.js";
-import { toIndex } from "../values/op-helpers.js";
 import { tf, type TaglessOp } from "../values/tagless-final.js";
 import { APair, isCircularList } from "../values/primitives/APair.js";
 import { ANil } from "../values/primitives/ANil.js";
@@ -96,33 +94,6 @@ export function requireTerm<K extends TaglessOp>(value: unknown, op: K): TermOf<
   }
   // resolveMethod only checks that the key holds a function; AValue declares its signature.
   return m as TermOf<K>;
-}
-
-/** Resolve an optional `[start, end)` pair against a sequence of `len` elements.
- *  Out-of-range is a taught error, never JS `slice` semantics (negative = from the
- *  end, past-the-end = clamp) — `(vector-copy #(1 2 3) -2)` must not answer `#(2 3)`. */
-export function sliceRange(
-  name: string,
-  len: number,
-  start: unknown,
-  end: unknown,
-  what = "sequence",
-): { readonly start: number; readonly end: number } {
-  const s = start === undefined ? 0 : toIndex(start);
-  const e = end === undefined ? len : toIndex(end);
-  if (!Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e > len || s > e) {
-    throw new RangeError(
-      `${name}: range [${s}, ${e}) out of range for a ${what} of length ${len} (need 0 <= start <= end <= ${len})`,
-    );
-  }
-  return { start: s, end: e };
-}
-
-/** One `symbol.notImplemented` purity door per `[name, reason]` entry. */
-export function doorSymbols(
-  doors: Readonly<Record<string, string>>,
-): Record<string, ReturnType<typeof notImplemented>> {
-  return Object.fromEntries(Object.entries(doors).map(([name, reason]) => [name, notImplemented`${name}: ${reason}`]));
 }
 
 /** Placeholder JS impl for native/rosetta stdlib procedures whose runtime body lives in Rust/Wasm. */

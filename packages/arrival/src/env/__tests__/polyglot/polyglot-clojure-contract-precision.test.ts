@@ -3,9 +3,10 @@
 
 import { describe, expect, it } from "vitest";
 import dedent from "dedent";
-import polyglotClojure from "../../polyglot/polyglot-clojure.js";
+const polyglotClojure = loadRustCapability("scheme/polyglot-clojure");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 

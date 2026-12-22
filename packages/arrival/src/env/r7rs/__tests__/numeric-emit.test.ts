@@ -19,8 +19,9 @@ import { exec } from "../../../eval/generator-exec.js";
 
 import type { EmitCtx } from "../../../emit/emit-rule.js";
 import { Bin, Binding, Call, Lit, Method, Ref, Un, type R } from "../../../emit/residual-lite.js";
-import numericPack from "../numeric.js";
+const numericPack = loadRustCapability("scheme/numeric");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(numericPack.spec.symbols);
 

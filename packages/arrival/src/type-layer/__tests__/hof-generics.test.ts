@@ -3,11 +3,12 @@ import { describe, expect, it } from "vitest";
 import ts from "typescript";
 import dedent from "dedent";
 import { signatureOf } from "../schema-to-ts.js";
-import lists from "../../env/r7rs/lists.js";
-import vectors from "../../env/r7rs/vectors.js";
-import strings from "../../env/r7rs/strings.js";
-import srfi1 from "../../env/srfi/srfi-1.js";
+const lists = loadRustCapability("scheme/lists");
+const vectors = loadRustCapability("scheme/vectors");
+const strings = loadRustCapability("scheme/strings");
+const srfi1 = loadRustCapability("scheme/srfi-1");
 import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 // harvestContracts / contractOf pulls the AEntity CONTRACT off each pack's minted `spec.symbols` entries.

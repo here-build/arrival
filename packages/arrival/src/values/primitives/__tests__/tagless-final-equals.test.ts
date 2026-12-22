@@ -22,11 +22,12 @@ import { AJSObject } from "../../../membrane/AJSObject.js";
 import { ANil, nil } from "../ANil.js";
 import { ACharacter } from "../ACharacter.js";
 import { eq, eqv, structuralEqual } from "../../structural-equal.js";
-import listsCap from "../../../env/r7rs/lists.js";
+const listsCap = loadRustCapability("scheme/lists");
 import type { EnvCapability } from "../../../common/capability.js";
 import type { AListAlike, SchemeValue } from "../../types.js";
 import { tf } from "../../tagless-final.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../../env/rust-capability-loader.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // B2 — arrival/tagless-final/equals as a totalic, cycle-safe, tagless-final Setoid.

@@ -19,9 +19,10 @@
 // element schema is the whole fix.
 
 import { describe, expect, it } from "vitest";
-import charsPack from "../chars.js";
+const charsPack = loadRustCapability("scheme/chars");
 import { ACharacter } from "../../../values/primitives/ACharacter.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(charsPack.spec.symbols);
 

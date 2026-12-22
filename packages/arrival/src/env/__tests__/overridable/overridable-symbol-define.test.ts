@@ -34,11 +34,12 @@ import { LexicalScope } from "../../../eval/LexicalScope.js";
 import { AString } from "../../../values/primitives/AString.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import { DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
-import { overridableCapability } from "../../overridable/overridable.js";
+const overridableCapability = loadRustCapability("arrival/overridable");
 import type { AEntity, DefineSyntaxSymbolDef } from "../../../common/symbols/_bake.js";
 import type { SymbolDeclaration } from "../../../common/capability.js";
 import { contractOf } from "../../../common/capability-internals.js";
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const capabilities = [overridableCapability];
 

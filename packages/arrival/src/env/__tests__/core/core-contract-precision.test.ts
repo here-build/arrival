@@ -14,10 +14,11 @@
 // (native ops never validate — see _bake.ts's bakeNative doc); this is a pure type-lens
 // surface proof, same posture as the sibling polyglot-contract-precision.test.ts.
 import { describe, expect, it } from "vitest";
-import core from "../../core/core.js";
+const core = loadRustCapability("scheme/core");
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 // `scheme/core`'s `symbols` is a plain object (no config/resources builder), but realize
 // through the same builder-tolerant shape the polyglot precision test uses, so this stays

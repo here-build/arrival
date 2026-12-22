@@ -27,8 +27,9 @@ import { describe, expect, it } from "vitest";
 
 import type { EmitCtx } from "../../../emit/emit-rule.js";
 import { Arrow, Bin, Binding, Call, Lit, Method, Ref, type R } from "../../../emit/residual-lite.js";
-import srfi1Pack from "../srfi-1.js";
+const srfi1Pack = loadRustCapability("scheme/srfi-1");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(srfi1Pack.spec.symbols);
 

@@ -28,11 +28,12 @@
 // instead of reporting a graceful issue — orthogonal to this fix, so not exercised here).
 
 import { describe, expect, it } from "vitest";
-import numericPack from "../numeric.js";
+const numericPack = loadRustCapability("scheme/numeric");
 import { AExact } from "../../../values/primitives/AExact.js";
 import { AInexact } from "../../../values/primitives/AInexact.js";
 import { APair } from "../../../values/primitives/APair.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const symbols = harvestContracts(numericPack.spec.symbols);
 

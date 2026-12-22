@@ -40,8 +40,9 @@ import { exec, execOverFrame, execStateOverFrame, execInFrame } from "../../../e
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import { DefineLocalityError } from "../../../errors.js";
-import srfi189 from "../srfi-189.js";
+const srfi189 = loadRustCapability("scheme/srfi-189");
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 // Mirrors `_fresh-env.ts`'s own injected evalScheme — `skipBootstrapWait` because
 // these execs run against an env this suite is itself assembling/re-lowering onto,

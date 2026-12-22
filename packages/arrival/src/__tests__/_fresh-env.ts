@@ -32,16 +32,17 @@
 import { AmbientRuntime, type EnvWithInternals, ResolvingAmbient } from "../env/AmbientRuntime.js";
 import type { EnvCapability } from "../common/capability.js";
 import { buildVocabulary } from "../env/vocabulary.js";
-import { BASE_PACKS } from "../env/base-packs.js";
+import { BASE_ROSTER as BASE_PACKS } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
 import { ensureInferenceEnvPopulated, execInFrame } from "../eval/generator-exec.js";
-import chars from "../env/r7rs/chars.js";
-import strings from "../env/r7rs/strings.js";
-import vectors from "../env/r7rs/vectors.js";
-import bytevectors from "../env/r7rs/bytevectors.js";
-import equality from "../env/r7rs/equality.js";
-import numeric from "../env/r7rs/numeric.js";
-import errorObjects from "../env/r7rs/error-objects.js";
+import { loadRustCapability } from "../env/rust-capability-loader.js";
+const chars = loadRustCapability("scheme/chars");
+const strings = loadRustCapability("scheme/strings");
+const vectors = loadRustCapability("scheme/vectors");
+const bytevectors = loadRustCapability("scheme/bytevectors");
+const equality = loadRustCapability("scheme/equality");
+const numeric = loadRustCapability("scheme/numeric");
+const errorObjects = loadRustCapability("scheme/exceptions");
 
 // The evaluator injected into pack preludes/define-bake in this file — the SAME internal bake
 // seam generator-exec.ts's own private `capabilityEvalScheme` uses, reached here because THIS
@@ -128,5 +129,5 @@ export async function nativeOnlyRoot(): Promise<ResolvingAmbient> {
  *  them) — so this closure is exactly `env/base-roster.ts`'s own `BASE_ROSTER`, not bare
  *  `BASE_PACKS`. */
 export async function freshBasePacksEnv(): Promise<ResolvingAmbient> {
-  return envFromCapabilities([...BASE_PACKS, bytevectors, errorObjects], undefined, "test-base-packs");
+  return envFromCapabilities(BASE_PACKS, undefined, "test-base-packs");
 }

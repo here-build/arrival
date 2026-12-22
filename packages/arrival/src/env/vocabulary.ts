@@ -42,7 +42,8 @@ import {
 } from "../common/capability-internals.js";
 import { buildDegradationInfo, collectDegraded, type DegradedCapability } from "../common/degradation.js";
 import { bindCapabilityDefines, KEYWORD_SYNTAX_BASELINE } from "../common/symbols/define-bake.js";
-import core from "./core/core.js";
+import { loadRustCapability } from "./rust-capability-loader.js";
+const core = loadRustCapability("scheme/core");
 import type { AEntity, DefineSymbolDef, DefineSyntaxSymbolDef, RosettaSymbolDef } from "../common/symbols/_bake.js";
 import type { PreludeBindTarget } from "../common/kernel.js";
 import { linearizeDag } from "../common/dag-linearize.js";

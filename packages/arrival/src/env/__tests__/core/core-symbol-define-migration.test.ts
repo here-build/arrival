@@ -21,7 +21,8 @@ import { execOverFrame, execStateOverFrame, execInFrame } from "../../../eval/ge
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import { DefineLocalityError } from "../../../errors.js";
-import core from "../../core/core.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
+const core = loadRustCapability("scheme/core");
 
 // Mirrors every other migration suite's injected evalScheme (srfi-235/-43/-189's own
 // `__tests__/*-symbol-define.test.ts`).

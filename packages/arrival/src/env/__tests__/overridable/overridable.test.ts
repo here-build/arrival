@@ -15,7 +15,8 @@ import { execState, type ExecOptions } from "../../../eval/generator-exec.js";
 import { AExact } from "../../../values/primitives/AExact.js";
 import { AString } from "../../../values/primitives/AString.js";
 import { APair } from "../../../values/primitives/APair.js";
-import { overridableCapability } from "../../overridable/overridable.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
+const overridableCapability = loadRustCapability("arrival/overridable");
 
 const capabilities = [overridableCapability];
 

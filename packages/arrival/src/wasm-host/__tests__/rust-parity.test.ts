@@ -5,8 +5,8 @@ import { LexicalScope } from "../../eval/LexicalScope.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
 import { EnvCapability } from "../../common/capability.js";
 import { ArityMismatchError, ArrivalError, PurityError, UnboundVariableError } from "../../errors.js";
-import { overridableCapability } from "../../env/overridable/overridable.js";
-import srfi151 from "../../env/srfi/srfi-151.js";
+const overridableCapability = loadRustCapability("arrival/overridable");
+const srfi151 = loadRustCapability("scheme/srfi-151");
 import { ABytevector } from "../../values/primitives/ABytevector.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { ADict } from "../../values/primitives/ADict.js";
@@ -15,6 +15,7 @@ import { APair } from "../../values/primitives/APair.js";
 import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { RustExecSession } from "../session.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 interface ParityCase {
   readonly name: string;

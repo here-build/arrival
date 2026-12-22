@@ -8,8 +8,8 @@
 //   import { overridableCapability } from "@here.build/arrival/capabilities";
 //   import { overridableCapability } from "@here.build/arrival/capabilities/overridable";
 
-export { overridableCapability } from "../env/overridable/overridable.js";
-export { schemaCapability } from "../env/schema/schema.js";
+export { overridableCapability } from "./overridable.js";
+export { schemaCapability } from "./schema.js";
 
 /**
  * Full Scheme stdlib capability roster (`BASE_ROSTER`) for capability authors

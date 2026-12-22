@@ -51,17 +51,18 @@
 //     structural fact this migration must not disturb (the task's own DISCIPLINE
 //     line): `lists` sits LAST in the assembled array, after every consumer.
 import { describe, expect, it } from "vitest";
-import listsPack from "../lists.js";
+const listsPack = loadRustCapability("scheme/lists");
 import { EXPECTED_FAILURES } from "../../../__tests__/scheme-compliance/chibi/registries.js";
 import { PurityError, DefineForwardReferenceError, DefineLocalityError } from "../../../errors.js";
 import { DoorProcedure } from "../../../values/primitives/ACallable.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
-import { BASE_PACKS } from "../../base-packs.js";
+import { BASE_ROSTER as BASE_PACKS } from "../../base-roster.js";
 import { execOverFrame as exec, execInFrame } from "../../../eval/generator-exec.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import type { AEntity, DoorSymbolDef } from "../../../common/symbols/_bake.js";
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 
@@ -248,17 +249,21 @@ describe("ROW 6 — chibi conformance cross-check: the 4 mutator doors are cover
   });
 });
 
-describe("ROW 7 — base-packs.ts positioning: lists stays LAST (C3-safe for every deps edge naming it)", () => {
+describe("ROW 7 — BASE_ROSTER positioning: lists follows every deps edge naming it (C3-safe)", () => {
   // Polyglot declares deps of its own (incl. `lists` and `srfi-1`), so it leads
-  // the C3 tail and `lists` is last — still after every consumer. See
-  // base-packs.ts's header for the full tail-order story.
-  it("lists is present in BASE_PACKS exactly once, at the LAST position — after every deps-declaring consumer (polyglot leads the tail)", () => {
+  // the C3 tail and `lists` follows every dependent — only standalone zero-dep
+  // packs (`scheme/r7rs/binding`, `scheme/bytevectors`, `scheme/exceptions`) trail it.
+  it("lists is present in BASE_ROSTER exactly once, after every deps-declaring consumer (polyglot → srfi-1 → lists)", () => {
     const names = BASE_PACKS.map((pack) => pack.name);
+    expect(names.filter((n) => n === "scheme/lists")).toHaveLength(1);
     const listsIndex = names.indexOf("scheme/lists");
     expect(listsIndex).toBeGreaterThan(-1);
-    expect(listsIndex).toBe(names.length - 1);
-    // polyglot precedes lists (it depends on it now) — and srfi-1 sits between
-    // (polyglot → srfi-1 → … → lists is the declared dep chain's tail order).
+    for (let i = 0; i < BASE_PACKS.length; i++) {
+      const deps = BASE_PACKS[i]?.spec.deps ?? [];
+      if (deps.some((d) => d.name === "scheme/lists")) {
+        expect(i, `${BASE_PACKS[i]?.name} depends on scheme/lists and must precede it`).toBeLessThan(listsIndex);
+      }
+    }
     const polyglotIndex = names.indexOf("scheme/polyglot");
     const srfi1Index = names.indexOf("scheme/srfi-1");
     expect(polyglotIndex).toBeGreaterThan(-1);

@@ -3,12 +3,13 @@
 import { describe, expect, it } from "vitest";
 import { exec, execInFrame } from "../../../eval/generator-exec.js";
 import { PurityError } from "../../../errors.js";
-import srfi8 from "../srfi-8.js";
+const srfi8 = loadRustCapability("scheme/srfi-8");
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import { DoorProcedure } from "../../../values/primitives/ACallable.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 

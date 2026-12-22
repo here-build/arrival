@@ -35,7 +35,7 @@
 // single-element probes instead (a same-arity, wrong-shaped value).
 
 import { describe, expect, it } from "vitest";
-import stringsPack from "../strings.js";
+const stringsPack = loadRustCapability("scheme/strings");
 import dedent from "dedent";
 import { signatureOf } from "../../../type-layer/schema-to-ts.js";
 import { AString } from "../../../values/primitives/AString.js";
@@ -44,6 +44,7 @@ import { APair } from "../../../values/primitives/APair.js";
 import { nil } from "../../../values/primitives/ANil.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
 import { ANativeProcedure } from "../../../values/primitives/ANativeProcedure.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 

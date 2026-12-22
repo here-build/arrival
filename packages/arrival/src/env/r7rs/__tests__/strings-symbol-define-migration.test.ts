@@ -42,9 +42,10 @@
 import { describe, expect, it } from "vitest";
 import { execStateOverFrame as execState } from "../../../eval/generator-exec.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
-import stringsPack from "../strings.js";
-import srfi13Pack from "../../srfi/srfi-13.js";
+const stringsPack = loadRustCapability("scheme/strings");
+const srfi13Pack = loadRustCapability("scheme/srfi-13");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const stringsSymbols = harvestContracts(stringsPack.spec.symbols);
 const srfi13Symbols = harvestContracts(srfi13Pack.spec.symbols);

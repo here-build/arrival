@@ -33,9 +33,10 @@ import { EnvCapability } from "../../../common/capability.js";
 import { exec, execOverFrame, execInFrame } from "../../../eval/generator-exec.js";
 import { applyCapability, freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
-import srfi26 from "../srfi-26.js";
+const srfi26 = loadRustCapability("scheme/srfi-26");
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 // Mirrors `_fresh-env.ts`'s own injected evalScheme — `skipBootstrapWait` because
 // these execs run against an env this suite is itself assembling/re-lowering onto,

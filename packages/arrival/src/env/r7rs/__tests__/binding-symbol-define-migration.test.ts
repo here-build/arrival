@@ -5,7 +5,7 @@
 // define-values. No prelude, no defineSyntax macros, no live multi-return.
 // Mirrors control-symbol-define-migration's doors-only posture.
 import { describe, expect, it } from "vitest";
-import bindingPack from "../binding.js";
+const bindingPack = loadRustCapability("scheme/r7rs/binding");
 import { exec, execInFrame } from "../../../eval/generator-exec.js";
 import { freshEnv } from "../../../__tests__/_fresh-env.js";
 import { buildVocabulary } from "../../vocabulary.js";
@@ -13,6 +13,7 @@ import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import { PurityError } from "../../../errors.js";
 import { DoorProcedure } from "../../../values/primitives/ACallable.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 

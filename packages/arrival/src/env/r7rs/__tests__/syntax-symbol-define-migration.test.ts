@@ -61,7 +61,7 @@
 //     inside a bound form's body is the documented `binder` blind spot — it
 //     surfaces only at runtime, not as a StaticValidationError.
 import { describe, expect, it } from "vitest";
-import syntaxPack from "../syntax.js";
+const syntaxPack = loadRustCapability("scheme/r7rs/syntax");
 import { execOverFrame as exec, execInFrame } from "../../../eval/generator-exec.js";
 import { StaticValidationError } from "../../../static-validation/validate-program.js";
 import { Macro } from "../../../eval/Macro.js";
@@ -70,6 +70,7 @@ import { buildVocabulary } from "../../vocabulary.js";
 import type { ResolvingAmbient } from "../../AmbientRuntime.js";
 import type { DefineSyntaxSymbolDef } from "../../../common/symbols/_bake.js";
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../rust-capability-loader.js";
 
 const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
 
