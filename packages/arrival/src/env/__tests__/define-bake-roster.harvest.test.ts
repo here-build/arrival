@@ -130,25 +130,8 @@ describe("define-bake roster harvest — real pack instantiation", () => {
  */
 const ENV_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-/** Paths relative to `src/env/`, posix-style. Shrink as receipts retire. */
-const ALLOWED_MIGRATION_RECEIPTS = new Set([
-  "__tests__/core/core-symbol-define-migration.test.ts",
-  "__tests__/overridable/overridable-symbol-define.test.ts",
-  "__tests__/polyglot/polyglot-symbol-define.test.ts",
-  "__tests__/schema/schema-symbol-define-migration.test.ts",
-  "r7rs/__tests__/binding-symbol-define-migration.test.ts",
-  "r7rs/__tests__/control-symbol-define-migration.test.ts",
-  "r7rs/__tests__/lists-symbol-define-migration.test.ts",
-  "r7rs/__tests__/strings-symbol-define-migration.test.ts",
-  "r7rs/__tests__/syntax-symbol-define-migration.test.ts",
-  "srfi/__tests__/srfi-1-symbol-define.test.ts",
-  "srfi/__tests__/srfi-8-symbol-define.test.ts",
-  "srfi/__tests__/srfi-26-symbol-define.test.ts",
-  "srfi/__tests__/srfi-43-symbol-define.test.ts",
-  "srfi/__tests__/srfi-128-symbol-define.test.ts",
-  "srfi/__tests__/srfi-189-symbol-define.test.ts",
-  "srfi/__tests__/srfi-235-symbol-define.test.ts",
-]);
+/** Paths relative to `src/env/`, posix-style. All receipts have been ported to Rust (`crates/arrival-stdlib/tests/`). */
+const ALLOWED_MIGRATION_RECEIPTS = new Set<string>();
 
 function walkTsFiles(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
