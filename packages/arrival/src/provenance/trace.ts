@@ -233,10 +233,6 @@ export class Invocation {
     this.isProvenancePoint = true;
   }
 
-  setMetadata(meta: unknown): void {
-    this.metadata = meta;
-  }
-
   ancestors(): Invocation[] {
     const out: Invocation[] = [];
     let cur: Invocation | null = this;

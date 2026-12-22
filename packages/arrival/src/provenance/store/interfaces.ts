@@ -7,7 +7,7 @@
  * against real DO/R2 is a later concern, never this file's.
  */
 import type { OrdinalPath, PayloadHash, RegionId, RegionSeq, SiteHash, TemplateHash } from "./ids.js";
-import type { AggregationRun, ProvenanceRecord } from "./records.js";
+import type { ProvenanceRecord } from "./records.js";
 import type { WireframeGraph } from "../wireframe/types.js";
 
 /** "The stream header records the interpreter version (semantics epoch)."
@@ -102,44 +102,6 @@ export interface ProvenanceStore {
 
   /** Write the region's stream header — called once, at region-open. */
   putHeader(regionId: RegionId, header: StreamHeader): Promise<void>;
-}
-
-/** The write-side AGGREGATION HOOK's storage-side contract.
- *  ADDITIVE companion to `ProvenanceStore`, never a replacement: aggregation sits
- *  BEHIND `ProvenanceStore`, not in the emitters (`store/emit.ts`'s `emit*`
- *  functions are unchanged by this port's existence — they still call
- *  `ProvenanceStore.append` exactly once per logical event). `store/aggregate.ts`'s
- *  `AggregatingProvenanceStore` is the reference write-side hook: it decorates a
- *  base `ProvenanceStore` (the never-list kinds — mint/mux-decision/host-schedule
- *  — pass straight through to `base.append`, unchanged) plus a `RunStore` (the
- *  four aggregatable kinds — fan-instantiation/ingress-binding/track-open/
- *  track-close — buffered in memory and materialized here ONLY when a run
- *  closes, never one write per instance). This keeps `ProvenanceStore.append`/
- *  `append`'s EXISTING contract stable; `readStream` of the aggregating decorator
- *  also unfolds closed runs (seq 0) so fold-as-recovery sees every fact; a reader that wants
- *  the compacted view reads `readRuns` ADDITIONALLY, never instead. See `aggregate.ts`'s module doc
- *  for the full routing diagram and the losslessness law (`unfoldRun`) that
- *  proves a run answers the same reads as its expansion. */
-export interface RunStore {
-  /** Persist one finalized run — called by the write-side hook when a run
-   *  CLOSES (a non-matching next record arrives at that exact key, or an
-   *  explicit `flush`/`flushAll` call, e.g. at a port boundary — "flush AT
-   *  PORTS"). Idempotent by the run's own key (kind, templateHash,
-   *  regionEpoch, parentOrdinalPath, start) — same upsert-by-key contract shape
-   *  as `ProvenanceStore.append`; a run re-`putRun`'d under the identical key
-   *  keeps the WIDER of the two (a re-close of the same run, never a duplicate and
-   *  never a narrowing). */
-  putRun(regionId: RegionId, run: AggregationRun): Promise<void>;
-
-  /** The region's compacted runs — `readStream`'s counterpart for the
-   *  aggregated view: the SAME underlying facts `readStream` would show as many
-   *  raw records for an aggregatable kind, folded to `O(1)+count` per run.
-   *  `unfoldRun` (`aggregate.ts`) is the losslessness law's witness between the
-   *  two views. No ordering guarantee beyond "some order" — counter folds are
-   *  order-insensitive by construction, unlike `readStream`'s emission
-   *  order, which callers that need ordering (host-schedule, mints) still get
-   *  from `readStream` itself. */
-  readRuns(regionId: RegionId): Promise<readonly AggregationRun[]>;
 }
 
 /** R2-shaped port, content-addressed by `PayloadHash`. The tiering state machine

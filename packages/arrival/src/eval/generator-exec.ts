@@ -5,7 +5,6 @@
  */
 import { AmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
 import { buildVocabularyMetadata, type Vocabulary } from "../env/vocabulary.js";
-import { vocabularyOf } from "../env/assemble-run.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import type { EvalTap } from "../eval-types.js";
 import { OutputContractError, R7RSError } from "../errors.js";
@@ -30,7 +29,7 @@ import type { ResourcePathLog } from "../run/resource-paths.js";
 // TYPE-ONLY (erased — no runtime scheme-zod edge): exec exit contract's schema type.
 import type { output as ZodOutputOf, ZodType } from "../common/scheme-zod/index.js";
 import type { AListAlike, SchemeValue } from "../values/types.js";
-import { jsToScheme, toJS } from "../membrane/rosetta.js";
+import { jsToScheme } from "../membrane/rosetta.js";
 import { ADict } from "../values/primitives/ADict.js";
 import { APair } from "../values/primitives/APair.js";
 import { AValue, mergeProvenance } from "../values/primitives/AValue.js";

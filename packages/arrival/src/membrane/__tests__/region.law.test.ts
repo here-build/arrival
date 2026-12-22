@@ -34,8 +34,7 @@ import { toJS } from "../rosetta.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { closeRegionScope, openRegionScope, withRegionScope } from "../region-scope.js";
 import { CONSTANT_CTX, RunContext } from "../../run/RunContext.js";
-import { exec, execState } from "../../eval/generator-exec.js";
-import { EvalTrace, type Invocation } from "../../provenance/trace.js";
+import { exec } from "../../eval/generator-exec.js";
 import { EnvCapability } from "../../common/capability.js";
 import { MemoryEffectLog } from "../../run/effect-log.js";
 

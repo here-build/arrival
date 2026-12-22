@@ -20,21 +20,6 @@ import type { AmbientValue } from "../env/AmbientRuntime.js";
 import type { RunContext } from "../run/RunContext.js";
 import type { MaybePromise } from "../types/utility.js";
 
-/** A rosetta (host-fn) contribution config. Defined here, not imported, so this package
- *  needn't depend on the runtime. */
-export interface RosettaSpec {
-  fn: (...args: any[]) => unknown;
-  /** Optional ambient `.d.ts` member-body type fragment, harvested by the type-lens. */
-  type?: string;
-  /** Rosetta options (e.g. `{ argProvenance: true }`) — passed through verbatim. */
-  options?: unknown;
-  /** PURE (provenance-PROPAGATING) rosetta — forwards its inputs' provenance instead of
-   *  minting a fresh source point (`mintsPoint = pure !== true`). Absent ⇒ source/mint
-   *  (the conservative default). Carried here so a cross-package pack declaring a
-   *  pure verb (`(approve …)`, `(expose …)`) types against this surface. */
-  pure?: boolean;
-}
-
 /** What a resolver may answer with: a BOXED scheme/runtime binding (the same union
  *  environment storage holds), or a membrane primitive — a bare fn like the `:key`
  *  pluck, which is NOT rosetta-wrapped because it IS part of the membrane, like `@`.

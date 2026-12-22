@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { stdlibCapabilities } from "../../capabilities/index.js";
 import { EnvCapability } from "../../common/capability.js";
-import { exec, execState, parse } from "../../eval/generator-exec.js";
-import { toJS } from "../../membrane/rosetta.js";
-import { buildSlice, buildSliceFromForms, EvalTrace, resumeExec, SigmaStore } from "../index.js";
+import { exec, parse } from "../../eval/generator-exec.js";
+import { buildSliceFromForms, resumeExec, SigmaStore } from "../index.js";
 
 describe("R2 Fix 3 — stdlibCapabilities, symbol.define/polyglot buildSliceFromForms, and separate-parse buildSlice", () => {
   it("1. capability using deps: [...stdlibCapabilities] whose symbol.define calls string-append, +, and list bakes cleanly and executes", async () => {

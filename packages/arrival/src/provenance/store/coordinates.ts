@@ -3,7 +3,7 @@
  * between `store/sigma.ts` and `eval/provenance-hooks.ts` so `store/` carries zero
  * compile-time or runtime dependency on `eval/`.
  */
-import type { OrdinalPath, RecordId, RegionEpoch, TemplateHash } from "./ids.js";
+import type { OrdinalPath, RegionEpoch, TemplateHash } from "./ids.js";
 
 /** One port's static address — everything an emission needs BESIDES which
  *  store/region to write to (the rest of `RunEmission`). */
@@ -20,16 +20,4 @@ export interface RecordCoordinate {
 export interface ClosureSite {
   readonly templateHash: TemplateHash;
   readonly rootOrdinal: number;
-}
-
-const emissionHandledCallbacks = new WeakMap<object, (id: RecordId) => void>();
-
-/** Register a per-emission callback invoked when a raised crossing is caught and handled cleanly. */
-export function registerEmissionHandledCallback(emission: object, fn: (id: RecordId) => void): void {
-  emissionHandledCallbacks.set(emission, fn);
-}
-
-/** Look up the handled-raise callback registered for `emission`, if any. */
-export function getEmissionHandledCallback(emission: object): ((id: RecordId) => void) | undefined {
-  return emissionHandledCallbacks.get(emission);
 }

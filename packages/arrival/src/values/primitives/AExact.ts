@@ -11,13 +11,12 @@
 // AExact↔numbers.ts and AExact↔AInexact edges are benign runtime cycles (method-body only).
 import invariant from "tiny-invariant";
 import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
-import { isComplex, schemeCompare } from "../numbers.js";
+import { schemeCompare } from "../numbers.js";
 import { AInexact } from "./AInexact.js";
 import type { SourceLocation } from "../../errors.js";
 import {
   checkedAdd,
   checkedMul,
-  checkedSub,
   debugCrossCheckRational,
   isNumericDebugEnabled,
   mintExact,
@@ -61,42 +60,6 @@ export class AExact extends AValue {
 
   get isInteger(): boolean {
     return this.denom === 1;
-  }
-
-  get isRational(): boolean {
-    return true; // all exact numbers are rational
-  }
-
-  get isReal(): boolean {
-    return true;
-  }
-
-  get isComplex(): boolean {
-    return isComplex(this);
-  }
-
-  get isExact(): boolean {
-    return true;
-  }
-
-  get isZero(): boolean {
-    return this.num === 0;
-  }
-
-  get isPositive(): boolean {
-    return this.num > 0;
-  }
-
-  get isNegative(): boolean {
-    return this.num < 0;
-  }
-
-  get isNaN(): boolean {
-    return false;
-  }
-
-  get isFinite(): boolean {
-    return true;
   }
 
   /** Euclid over safe-int `number`s. `%` never grows magnitude past its larger operand. */
@@ -194,104 +157,6 @@ export class AExact extends AValue {
     return result;
   }
 
-  sub(other: AExact): AExact {
-    const num = checkedSub(
-      checkedMul(this.num, other.denom, "exact -"),
-      checkedMul(other.num, this.denom, "exact -"),
-      "exact -",
-    );
-    const denom = checkedMul(this.denom, other.denom, "exact -");
-    const result = mintExact(num, denom, undefined, "exact -");
-    if (isNumericDebugEnabled()) {
-      debugCrossCheckRational("sub", this.num, this.denom, other.num, other.denom, result.num, result.denom);
-    }
-    return result;
-  }
-
-  mul(other: AExact): AExact {
-    const num = checkedMul(this.num, other.num, "exact *");
-    const denom = checkedMul(this.denom, other.denom, "exact *");
-    const result = mintExact(num, denom, undefined, "exact *");
-    if (isNumericDebugEnabled()) {
-      debugCrossCheckRational("mul", this.num, this.denom, other.num, other.denom, result.num, result.denom);
-    }
-    return result;
-  }
-
-  div(other: AExact): AExact {
-    const num = checkedMul(this.num, other.denom, "exact /");
-    const denom = checkedMul(this.denom, other.num, "exact /");
-    // Zero-denominator still throws via AExact's "Division by zero" invariant inside mintExact.
-    // R7RS: exact `(/ x 0)` errors; only `0.0` division is IEEE `inf`/`nan`.
-    const result = mintExact(num, denom, undefined, "exact /");
-    if (isNumericDebugEnabled()) {
-      debugCrossCheckRational("div", this.num, this.denom, other.num, other.denom, result.num, result.denom);
-    }
-    return result;
-  }
-
-  neg(): AExact {
-    return mintExact(-this.num, this.denom, undefined, "exact negate");
-  }
-
-  abs(): AExact {
-    return mintExact(this.num < 0 ? -this.num : this.num, this.denom, undefined, "exact abs");
-  }
-
-  inverse(): AExact {
-    return mintExact(this.denom, this.num, undefined, "exact inverse");
-  }
-
-  // Floor/ceiling/truncate/round return exact integers. Quotient via `%` then
-  // exact subtraction-then-division so the result is the TRUE truncated integer.
-  floor(): AExact {
-    if (this.denom === 1) return this;
-    const r = this.num % this.denom;
-    const q = (this.num - r) / this.denom;
-    if (this.num < 0 && r !== 0) {
-      return mintExact(q - 1, 1, undefined, "exact floor");
-    }
-    return mintExact(q, 1, undefined, "exact floor");
-  }
-
-  ceiling(): AExact {
-    if (this.denom === 1) return this;
-    const r = this.num % this.denom;
-    const q = (this.num - r) / this.denom;
-    if (this.num > 0 && r !== 0) {
-      return mintExact(q + 1, 1, undefined, "exact ceiling");
-    }
-    return mintExact(q, 1, undefined, "exact ceiling");
-  }
-
-  truncate(): AExact {
-    if (this.denom === 1) return this;
-    const r = this.num % this.denom;
-    const q = (this.num - r) / this.denom;
-    return mintExact(q, 1, undefined, "exact truncate");
-  }
-
-  round(): AExact {
-    if (this.denom === 1) return this;
-    // Round to nearest, ties to even
-    const r = this.num % this.denom;
-    const q = (this.num - r) / this.denom;
-    const absR = r < 0 ? -r : r;
-    // Dividing a safe-int by 2 is always exact in a double (exponent shift).
-    const halfDenom = Math.trunc(this.denom / 2);
-
-    if (absR < halfDenom) {
-      return mintExact(q, 1, undefined, "exact round");
-    } else if (absR > halfDenom) {
-      return mintExact(this.num < 0 ? q - 1 : q + 1, 1, undefined, "exact round");
-    } else {
-      if (q % 2 === 0) {
-        return mintExact(q, 1, undefined, "exact round");
-      }
-      return mintExact(this.num < 0 ? q - 1 : q + 1, 1, undefined, "exact round");
-    }
-  }
-
   mod(other: AExact): AExact {
     invariant(this.isInteger && other.isInteger, "mod requires integers");
     return mintExact(this.num % other.num, 1, undefined, "exact modulo");
@@ -307,9 +172,5 @@ export class AExact extends AValue {
   gcd(other: AExact): AExact {
     invariant(this.isInteger && other.isInteger, "gcd requires integers");
     return mintExact(AExact.gcd(this.num, other.num), 1, undefined, "gcd");
-  }
-
-  toInexact(): AInexact {
-    return new AInexact(this.valueOf());
   }
 }

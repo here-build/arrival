@@ -32,11 +32,9 @@ import {
 } from "../../provenance/lineage.js";
 import { classifierFromEnv } from "./_helpers/lineage-classifier-from-env.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
-import * as provSurface from "../../provenance/index.js";
 import { unboundSlots } from "./_helpers/validate-wireframe.js";
 import { classifyProgramPrelude, assertPreludeEligible } from "../../provenance/prelude.js";
-import { defaultWireframeBuildOptions, resumeExec } from "../../provenance/replay.js";
-import { SigmaStore } from "../../provenance/store/sigma.js";
+import { defaultWireframeBuildOptions } from "../../provenance/replay.js";
 import { foldRegionStream } from "../../provenance/store/fold.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import * as z from "../../common/scheme-zod/index.js";
@@ -50,7 +48,7 @@ import {
   type TaglessSymbolDef,
 } from "../../common/symbols/_bake.js";
 import { EnvCapability } from "../../common/capability.js";
-import { ANativeProcedure, type NativeSymbolDef } from "../../values/primitives/ANativeProcedure.js";
+import { type NativeSymbolDef } from "../../values/primitives/ANativeProcedure.js";
 import { ContractPurityError, PreludeMembershipError, RegionEscapeError, RunDisposedError } from "../../errors.js";
 import { ResourcePathRoleConflictError } from "../../run/resource-paths.js";
 import { applyCapability, freshEnv } from "../../__tests__/_fresh-env.js";
@@ -63,15 +61,11 @@ import { EvalTrace } from "../../provenance/trace.js";
 import { type InvocationLike } from "../../membrane/rosetta.js";
 import { ARosettaProcedure } from "../../values/primitives/ARosettaProcedure.js";
 import { AString } from "../../values/primitives/AString.js";
-import { AExact } from "../../values/primitives/AExact.js";
-import type { AInexact } from "../../values/primitives/AInexact.js";
-import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { ADict } from "../../values/primitives/ADict.js";
-import { AValue, EMPTY_PROVENANCE, pointProvenance } from "../../values/primitives/AValue.js";
+import { AValue } from "../../values/primitives/AValue.js";
 import { AVoid, theVoid } from "../../values/primitives/AVoid.js";
 import { tf } from "../../values/tagless-final.js";
 import type { SchemeValue } from "../../values/types.js";
-const core = loadRustCapability("scheme/core");
 const lists = loadRustCapability("scheme/lists");
 const strings = loadRustCapability("scheme/strings");
 const vectors = loadRustCapability("scheme/vectors");

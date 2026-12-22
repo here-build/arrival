@@ -24,7 +24,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { EnvCapability } from "../../common/capability.js";
-import type { EvalPreludeInto, EvalSchemeInto } from "../../common/scheme-env.js";
+import type { EvalSchemeInto } from "../../common/scheme-env.js";
 import { exec } from "../../eval/generator-exec.js";
 import { assembleRun } from "../../env/assemble-run.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";

@@ -126,10 +126,6 @@ export function seedResumeEmission(
   if (perTrack.size > 0) resumeTracksByEmission.set(emission, perTrack);
 }
 
-export function getTrackResumeSeed(emission: RunEmission, coordinatePath: OrdinalPath): TrackResumeSeed | undefined {
-  return resumeTracksByEmission.get(emission)?.get(ordinalPathKey(coordinatePath));
-}
-
 /**
  * Claim the next INSTANCE ordinal under `emission.coordinate` — shared by every event kind a run
  * emits there (port mints AND track open/close), because the store upserts by `RecordId` alone

@@ -97,13 +97,6 @@ export function parseDoClause(clause: unknown): DoClause {
   return { test: parts[0], resultForms: parts.slice(1) };
 }
 
-/** Every node index reachable backward from `from` within one `WireframeGraph`.
- *  Follows ingress wires (`consumer.node` → `paramRefs` of kind `"node"`).
- *  Carries its own visited-set: the graph is index-addressed and may cycle. */
-export function reachableNodes(graph: WireframeGraph, from: number): ReadonlySet<number> {
-  return reachableNodesForDemand(graph, from, "value");
-}
-
 /** The demand grade: `"value"` follows every ingress wire; `"count"` follows only a
  *  wire the builder tagged `fact` PLUS a fan's own container-source wire (see this
  *  file's header, item 3, and `builder.ts`'s `factTagOf`). */

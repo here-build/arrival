@@ -27,26 +27,15 @@ import {
   flushEmission as flushEmissionWrites,
   trackEmission,
 } from "../provenance/store/emit.js";
-import {
-  getEmissionHandledCallback,
-  registerEmissionHandledCallback,
-  type ClosureSite,
-  type RecordCoordinate,
-} from "../provenance/store/coordinates.js";
-import {
-  appendOrdinal,
-  type OrdinalPath,
-  type RecordId,
-} from "../provenance/store/ids.js";
+import { type RecordCoordinate } from "../provenance/store/coordinates.js";
+import { appendOrdinal, type OrdinalPath, type RecordId } from "../provenance/store/ids.js";
 import { AValue } from "../values/primitives/AValue.js";
 import { _linkRosettaExitHook } from "../values/primitives/ARosettaProcedure.js";
 import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
-import { ArrivalError, rawRaisedValues } from "../errors.js";
+import { ArrivalError } from "../errors.js";
 import { isCrossingRaise, raiseMessage } from "../membrane/crossing-raise.js";
 import type { RunContext, RunEmission } from "../run/RunContext.js";
 import type { SchemeValue } from "../values/types.js";
-
-export { registerEmissionHandledCallback, type ClosureSite, type RecordCoordinate };
 
 /**
  * One closure CALL's emission window — a TRACK (docs/PROVENANCE.md §3): ports inside the call emit
@@ -204,27 +193,6 @@ export function bindCrossingRaiseRecord(error: unknown, recordId: RecordId): voi
   }
 }
 
-/** Notify the active emission that `error` (from a raised crossing) was caught and recovered from. */
-export function markCrossingRaiseHandled(runCtx: RunContext, error: unknown): void {
-  const emission = runCtx.emission;
-  if (emission === undefined || runCtx.silent) return;
-  const cb = getEmissionHandledCallback(emission);
-  if (cb === undefined || error === null || typeof error !== "object") return;
-  let bound = crossingRaiseRecords.get(error);
-  if (bound === undefined && error instanceof ArrivalError) {
-    if (error.cause !== undefined && typeof error.cause === "object") {
-      bound = crossingRaiseRecords.get(error.cause);
-    }
-    if (bound === undefined) {
-      const raw = rawRaisedValues.get(error);
-      if (raw !== null && typeof raw === "object") {
-        bound = crossingRaiseRecords.get(raw);
-      }
-    }
-  }
-  if (bound !== undefined) cb(bound.recordId);
-}
-
 export function emitCrossingMint(opts: {
   readonly runCtx: RunContext;
   readonly id: RecordId;
@@ -346,3 +314,8 @@ export function notePotentialRosettaExit(
 _linkRosettaExitHook((runCtx, inv, result, window) => {
   notePotentialRosettaExit(runCtx, inv as Invocation, result, window as ClosureCallWindow | undefined);
 });
+
+export {
+  type RecordCoordinate as RecordCoordinate,
+  type ClosureSite as ClosureSite,
+} from "../provenance/store/coordinates.js";

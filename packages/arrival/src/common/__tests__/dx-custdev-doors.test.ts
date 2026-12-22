@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { EnvCapability } from "../capability.js";
-import { stdlibCapabilities } from "../../capabilities/index.js";
 import { WorldFlipError } from "../../errors.js";
 import { exec, execState, validateSource } from "../../eval/generator-exec.js";
 

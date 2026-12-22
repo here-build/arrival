@@ -225,19 +225,6 @@ export class AmbientRuntime {
     return Object.hasOwn(this.__env__, name);
   }
 
-  hasOwnBinding(name: BindingName): boolean {
-    const key = name instanceof ASymbol ? name.__name__ : name instanceof AString ? name.valueOf() : name;
-    return Object.hasOwn(this.__env__, key);
-  }
-
-  hasInAncestor(name: BindingName): boolean {
-    const key = name instanceof ASymbol ? name.__name__ : name instanceof AString ? name.valueOf() : name;
-    for (let env = this.__parent__; env !== null; env = env.__parent__) {
-      if (Object.hasOwn(env.__env__, key)) return true;
-    }
-    return false;
-  }
-
   get sealed(): boolean {
     return this._sealed;
   }
@@ -417,15 +404,6 @@ export class ResolvingAmbient extends AmbientRuntime implements SchemeEnv {
     if (!this.__resolvers__.some((r) => r.id === resolver.id)) {
       this.__resolvers__.push(resolver);
     }
-    return this;
-  }
-
-  /** Unregister by id. No-op for unknown id. Production bake/seal does not call this —
-   *  `compileResolutionChain` asserts no live resolver remains; prelude uses a discarded
-   *  per-run frame (`assembleRun`). */
-  unregisterResolver(id: string): this {
-    const at = this.__resolvers__.findIndex((r) => r.id === id);
-    if (at !== -1) this.__resolvers__.splice(at, 1);
     return this;
   }
 

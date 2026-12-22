@@ -8,8 +8,6 @@
 // The residual Pair ↔ value-guards 2-cycle is intentional and harmless: both live
 // inside the values package; ESM resolves it because instanceof is call-time only.
 import { ABool } from "./primitives/ABool.js";
-import { APair } from "./primitives/APair.js";
-import { ANil } from "./primitives/ANil.js";
 import { ALambda, DoorProcedure, type ACallable } from "./primitives/ACallable.js";
 import { ANativeProcedure } from "./primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "./primitives/ARosettaProcedure.js";
@@ -18,23 +16,6 @@ import { tf } from "./tagless-final.js";
 import type { Macro } from "../eval/Macro.js";
 import type { Syntax } from "../eval/Syntax.js";
 
-export function is_plain_object(object: unknown): object is Record<string, unknown> {
-  return object !== null && typeof object === "object" && object.constructor === Object;
-}
-
-/**
- * `nil` is the module-load singleton with empty provenance. `nil.withProvenance(p)`
- * mints a FRESH Nil so the singleton's empty set is preserved. Control-flow
- * re-stamping does exactly this when a nil arm carries non-empty provenance, so
- * `=== nil` would silently report false on those clones. Match by class instead.
- */
-export function is_nil(value: unknown): value is ANil {
-  return value instanceof ANil;
-}
-
-export function is_pair(o: unknown): o is APair<any, any> {
-  return o instanceof APair;
-}
 
 /**
  * Scheme falsiness — ONLY `#f` is falsy (R7RS §6.3): raw JS `false`, JS `null`
@@ -70,10 +51,6 @@ export function is_promise(o: unknown): o is Promise<unknown> {
   return !!o && typeof o === "object" && "then" in o && is_function(o.then);
 }
 
-// Callable-as-value guards. instanceof is call-time; no init-time cycle.
-export function is_lambda(o: unknown): o is ALambda {
-  return o instanceof ALambda;
-}
 export function is_callable_value(o: unknown): o is ACallable {
   return (
     o instanceof ALambda ||

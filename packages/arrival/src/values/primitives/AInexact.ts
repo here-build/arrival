@@ -1,11 +1,9 @@
 // AInexact — floating-point inexact number (reals only; complex axis omitted, see numbers.ts).
 // Safe-integer exact contract: float→exact conversion gates through mintExact (overflow throws).
 // AInexact↔AExact and AInexact↔numbers.ts edges are benign runtime cycles (method-body only).
-import invariant from "tiny-invariant";
 import { AValue, EMPTY_PROVENANCE } from "./AValue.js";
-import { complexDoor, isComplex, schemeCompare } from "../numbers.js";
+import { schemeCompare } from "../numbers.js";
 import { AExact } from "./AExact.js";
-import { mintExact } from "../mint-numeric.js";
 import type { SourceLocation } from "../../errors.js";
 
 export class AInexact extends AValue {
@@ -16,67 +14,6 @@ export class AInexact extends AValue {
   constructor(real: number, provenance: ReadonlySet<number> = EMPTY_PROVENANCE, location?: SourceLocation) {
     super(provenance, location);
     this.real = real;
-  }
-
-  get isInteger(): boolean {
-    return Number.isInteger(this.real);
-  }
-
-  get isRational(): boolean {
-    // R7RS: all finite reals are rational (IEEE floats are dyadic fractions).
-    return Number.isFinite(this.real);
-  }
-
-  // Reals-only tower: every inexact value IS real.
-  get isReal(): boolean {
-    return true;
-  }
-
-  get isComplex(): boolean {
-    return isComplex(this);
-  }
-
-  get isExact(): boolean {
-    return false;
-  }
-
-  get isZero(): boolean {
-    return this.real === 0;
-  }
-
-  get isPositive(): boolean {
-    return this.real > 0;
-  }
-
-  get isNegative(): boolean {
-    return this.real < 0;
-  }
-
-  get isNaN(): boolean {
-    return Number.isNaN(this.real);
-  }
-
-  get isFinite(): boolean {
-    return Number.isFinite(this.real);
-  }
-
-  private static floatToRational(x: number, _tolerance: number = 1e-10): AExact {
-    if (Number.isInteger(x)) {
-      return mintExact(x, 1, undefined, "inexact->exact");
-    }
-
-    // Decimal representation via mintExact so a wide expansion that leaves safe-integer
-    // range THROWS rather than silently truncating.
-    const str = x.toString();
-    const dotIndex = str.indexOf(".");
-    if (dotIndex === -1) {
-      return mintExact(x, 1, undefined, "inexact->exact");
-    }
-
-    const decimals = str.length - dotIndex - 1;
-    const denom = 10 ** decimals;
-    const num = Number(str.replace(".", ""));
-    return mintExact(num, denom, undefined, "inexact->exact");
   }
 
   valueOf(): number {
@@ -133,90 +70,5 @@ export class AInexact extends AValue {
 
   add(other: AInexact): AInexact {
     return new AInexact(this.real + other.real);
-  }
-
-  sub(other: AInexact): AInexact {
-    return new AInexact(this.real - other.real);
-  }
-
-  mul(other: AInexact): AInexact {
-    return new AInexact(this.real * other.real);
-  }
-
-  div(other: AInexact): AInexact {
-    // IEEE division: 1.0/0.0 = +inf.0, 0.0/0.0 = +nan.0.
-    return new AInexact(this.real / other.real);
-  }
-
-  neg(): AInexact {
-    return new AInexact(-this.real);
-  }
-
-  abs(): AInexact {
-    return new AInexact(Math.abs(this.real));
-  }
-
-  floor(): AInexact {
-    return new AInexact(Math.floor(this.real));
-  }
-
-  ceiling(): AInexact {
-    return new AInexact(Math.ceil(this.real));
-  }
-
-  truncate(): AInexact {
-    return new AInexact(Math.trunc(this.real));
-  }
-
-  round(): AInexact {
-    // Scheme: ties to even
-    const floored = Math.floor(this.real);
-    const diff = this.real - floored;
-    if (diff < 0.5) return new AInexact(floored);
-    if (diff > 0.5) return new AInexact(floored + 1);
-    if (floored % 2 === 0) return new AInexact(floored);
-    return new AInexact(floored + 1);
-  }
-
-  // Transcendentals. sqrt of a negative DOORS — complex not representable (complexDoor).
-  sqrt(): AInexact {
-    if (this.real < 0) complexDoor();
-    return new AInexact(Math.sqrt(this.real));
-  }
-
-  exp(): AInexact {
-    return new AInexact(Math.exp(this.real));
-  }
-
-  log(): AInexact {
-    return new AInexact(Math.log(this.real));
-  }
-
-  sin(): AInexact {
-    return new AInexact(Math.sin(this.real));
-  }
-
-  cos(): AInexact {
-    return new AInexact(Math.cos(this.real));
-  }
-
-  tan(): AInexact {
-    return new AInexact(Math.tan(this.real));
-  }
-
-  pow(exponent: AInexact): AInexact {
-    if (this.isZero) {
-      // R7RS §6.2.6: 0^0 = 1; 0^positive = 0; 0^negative is undefined.
-      if (exponent.isZero) return new AInexact(1);
-      invariant(exponent.real > 0, "expt: 0 raised to a negative power (division by zero)");
-      return new AInexact(0);
-    }
-    return new AInexact(Math.pow(this.real, exponent.real));
-  }
-
-  toExact(): AExact {
-    invariant(Number.isFinite(this.real), "Infinite number cannot be converted to exact");
-    invariant(!Number.isNaN(this.real), "NaN cannot be converted to exact");
-    return AInexact.floatToRational(this.real);
   }
 }

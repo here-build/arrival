@@ -77,8 +77,6 @@ export interface InvocationLike {
   cached?: boolean;
   /** MobX-action setter (strict-mode forbids raw field write). Plain test POJO may omit. */
   markProvenancePoint?(): void;
-  /** Trace-side only — binds node metadata at call time; never crosses to scheme. */
-  setMetadata?(meta: unknown): void;
 }
 
 /**

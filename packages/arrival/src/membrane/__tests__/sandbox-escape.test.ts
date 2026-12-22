@@ -19,7 +19,6 @@
  * canonical name is `.fails`.)
  */
 import { describe, expect, it } from "vitest";
-import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { exec } from "../../eval/generator-exec.js";
 import { INTEROP_BOUNDARY } from "../../well-known/symbols.js";

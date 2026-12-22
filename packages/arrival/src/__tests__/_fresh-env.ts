@@ -33,14 +33,6 @@ import { AmbientRuntime, type EnvWithInternals, ResolvingAmbient } from "../env/
 import type { EnvCapability } from "../common/capability.js";
 import { buildVocabulary, buildVocabularyMetadata } from "../env/vocabulary.js";
 import { BASE_ROSTER as BASE_PACKS } from "../env/base-roster.js";
-import { loadRustCapability } from "../env/rust-capability-loader.js";
-const chars = loadRustCapability("scheme/chars");
-const strings = loadRustCapability("scheme/strings");
-const vectors = loadRustCapability("scheme/vectors");
-const bytevectors = loadRustCapability("scheme/bytevectors");
-const equality = loadRustCapability("scheme/equality");
-const numeric = loadRustCapability("scheme/numeric");
-const errorObjects = loadRustCapability("scheme/exceptions");
 
 let counter = 0;
 
@@ -98,42 +90,4 @@ export async function applyCapability(
       "applyCapability: prelude execution requires Rust/Wasm exec/execState (legacy execInFrame has been removed).",
     );
   }
-}
-
-/** Bind exactly `caps`' own `Vocabulary` (deps walked, C3-ordered — `buildVocabulary` never
- *  skips a declared dep) onto a fresh, otherwise-empty frame — the general-purpose replacement
- *  for the retired `assembleEnv(env, [cap.lower({evalScheme})])` fixture idiom (this file's own
- *  header). `name` seeds the frame's debug label. Prelude text runs too — see
- *  {@link applyCapability}'s own doc for the full model (this is just that function against a
- *  freshly minted frame instead of a caller-held one). */
-export async function envFromCapabilities(
-  caps: readonly EnvCapability[],
-  config?: object,
-  name = "test-vocabulary",
-): Promise<ResolvingAmbient> {
-  const frame = ResolvingAmbient.root(`${name}-${++counter}`);
-  await applyCapability(frame, caps, config);
-  return frame;
-}
-
-/** A fresh env carrying ONLY the native clusters — see this file's own header for why a
- *  BASE_PACKS-free root is a genuinely distinct fixture, not an incidental subset. */
-export async function nativeOnlyRoot(): Promise<ResolvingAmbient> {
-  return envFromCapabilities(
-    [chars, strings, vectors, bytevectors, equality, numeric, errorObjects],
-    undefined,
-    "test-native-only",
-  );
-}
-
-/** A fresh env carrying the base-pack surface WITHOUT the memoized root shortcut of `freshEnv()`
- *  — a private, from-scratch assembly, for a suite that wants its OWN
- *  assembly (not a shared-root child) to apply a pack under test onto directly. Mirrors the
- *  pre-cut `freshEnv`'s own construction exactly: `BASE_PACKS`'s own declared `deps` already
- *  reach `chars`/`strings`/`vectors`/`equality`/`numeric` transitively (env/base-roster.ts's own
- *  finding), but NOT `bytevectors`/`errorObjects` (zero deps of their own, nothing depends on
- *  them) — so this closure is exactly `env/base-roster.ts`'s own `BASE_ROSTER`, not bare
- *  `BASE_PACKS`. */
-export async function freshBasePacksEnv(): Promise<ResolvingAmbient> {
-  return envFromCapabilities(BASE_PACKS, undefined, "test-base-packs");
 }

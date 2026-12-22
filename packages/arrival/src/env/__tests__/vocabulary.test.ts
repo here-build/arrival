@@ -10,7 +10,6 @@ import type { EvalSchemeInto } from "../../common/scheme-env.js";
 import { buildVocabulary } from "../vocabulary.js";
 import { assembleRun } from "../assemble-run.js";
 import { exec } from "../../eval/generator-exec.js";
-import { isAmbientRuntime } from "../AmbientRuntime.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";

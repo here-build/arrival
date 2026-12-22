@@ -11,10 +11,8 @@
 import { describe, expect, it } from "vitest";
 import { EnvCapability } from "../../common/capability.js";
 import type { EvalSchemeInto } from "../../common/scheme-env.js";
-import { buildVocabulary } from "../vocabulary.js";
 import { assembleRun } from "../assemble-run.js";
 import { exec } from "../../eval/generator-exec.js";
-import { isAmbientRuntime, ResolvingAmbient, type EnvWithInternals } from "../AmbientRuntime.js";
 import { UnboundVariableError } from "../../errors.js";
 import type { SchemeValue } from "../../values/types.js";
 import { ACallable, applyCallback } from "../../values/primitives/ACallable.js";

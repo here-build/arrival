@@ -15,16 +15,11 @@
  * Identity is stable per (callable, scope): toJS twice under the SAME scope answers the same
  * host fn (mirroring the callable's own load-bearing reference identity) — never across scopes.
  */
-import type { CallCtx } from "../../../run/CallCtx.js";
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 
-import { EnvCapability } from "../../../common/capability.js";
 import { execState } from "../../../eval/generator-exec.js";
-import { PurityError } from "../../../errors.js";
-import { DoorProcedure, ALambda } from "../ACallable.js";
+import { ALambda } from "../ACallable.js";
 import { ANativeProcedure } from "../ANativeProcedure.js";
-import { ARosettaProcedure } from "../ARosettaProcedure.js";
 import { is_callable_value } from "../../value-guards.js";
 
 async function lastValue(src: string, opts?: Parameters<typeof execState>[1]): Promise<unknown> {

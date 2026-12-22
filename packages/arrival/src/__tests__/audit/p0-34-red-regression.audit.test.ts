@@ -3,7 +3,7 @@ import { z as rawZod } from "zod";
 
 import { contractOf } from "../../common/capability-internals.js";
 import * as z from "../../common/scheme-zod/index.js";
-import { contractMayCarryCallable, topLevelSchemas, type SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
+import { contractMayCarryCallable, topLevelSchemas } from "../../common/symbols/_bake.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
 const srfi2Capability = loadRustCapability("scheme/srfi-2");
 const srfi13Capability = loadRustCapability("scheme/srfi-13");
@@ -20,7 +20,7 @@ import {
   PurityError,
   SymbolKeyMismatchError,
 } from "../../errors.js";
-import { deepProvenance, EMPTY_PROVENANCE, EnvCapability, exec, execState, parse, symbol } from "../../index.js";
+import { EMPTY_PROVENANCE, EnvCapability, exec, execState, parse, symbol } from "../../index.js";
 import { EvalTrace } from "../../provenance/index.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
@@ -31,7 +31,6 @@ import { AExact } from "../../values/primitives/AExact.js";
 import { APair } from "../../values/primitives/APair.js";
 import { schemeTrue } from "../../values/primitives/ABool.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
-import { AValue } from "../../values/primitives/AValue.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 const evalScheme = async (): Promise<undefined> => undefined;

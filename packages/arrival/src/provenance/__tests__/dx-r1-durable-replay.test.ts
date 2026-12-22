@@ -5,12 +5,9 @@ import { flushEmission } from "../../eval/provenance-hooks.js";
 import { type CallCtx } from "../../run/CallCtx.js";
 import {
   burst,
-  EvalTrace,
   MemoryEffectLog,
   recordIdKey,
-  resumeExec,
   SigmaStore,
-  snapshotTrace,
   type SigmaStoreSnapshot,
 } from "../index.js";
 

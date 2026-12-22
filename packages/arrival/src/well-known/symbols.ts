@@ -63,20 +63,3 @@ export const MERGE = Symbol.for("merge");
 
 /** Gensym literal name slot. Written by `hidden_prop(..., "__literal__", name)`. */
 export const ASYMBOL_LITERAL: unique symbol = Symbol.for("__literal__");
-
-// ── lexer FSM ───────────────────────────────────────────────────────────────
-// Interned so a syntax-extension (or a second Lexer evaluation) can name the
-// same states.
-
-export const LexerState = {
-  string: Symbol.for("string"),
-  string_escape: Symbol.for("string_escape"),
-  symbol: Symbol.for("symbol"),
-  comment: Symbol.for("comment"),
-  character: Symbol.for("character"),
-  b_symbol: Symbol.for("b_symbol"),
-  b_symbol_ex: Symbol.for("b_symbol_ex"),
-  b_comment: Symbol.for("b_comment"),
-  i_comment: Symbol.for("i_comment"),
-  l_datum: Symbol.for("l_datum"),
-} as const;

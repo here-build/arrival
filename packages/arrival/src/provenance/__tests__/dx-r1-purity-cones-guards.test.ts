@@ -1,15 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { EnvCapability } from "../../common/capability.js";
 import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import { ContractPurityError } from "../../errors.js";
-import { exec, parse } from "../../eval/generator-exec.js";
-import type { CallCtx } from "../../run/CallCtx.js";
+import { parse } from "../../eval/generator-exec.js";
 import { classify, countCone, fullCone, validateCallbackEffects, type Classifier } from "../lineage.js";
-import { resumeExec } from "../replay.js";
-import { foldRegionStream } from "../store/fold.js";
-import { SigmaStore } from "../store/sigma.js";
 import { buildWireframe } from "../wireframe/builder.js";
-import { unboundSlots } from "./_helpers/validate-wireframe.js";
 
 const SOURCE_META: SymbolProvenanceMeta = {
   effectful: true,

@@ -25,10 +25,7 @@
  * `replay.law.test.ts` (flipped) and `provenance/replay.ts`; nothing here attempts
  * those, this file stays the Q15 smoke/discipline suite.
  */
-import type { CallCtx } from "../../run/CallCtx.js";
 import { describe, expect, it } from "vitest";
-import { type ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { EvalTrace } from "../../provenance/trace.js";
 import { toJS } from "../../membrane/rosetta.js";
 import type { RecordCoordinate } from "../../eval/provenance-hooks.js";
 import {
@@ -44,8 +41,6 @@ import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fa
 import { hermeticApply } from "../../provenance/gamma.js";
 import { hermeticEnv } from "../../provenance/hermetic-env.js";
 import type { EmittedWire } from "../../provenance/wireframe/types.js";
-import { EnvCapability } from "../../common/capability.js";
-import { applyCapability } from "../../__tests__/_fresh-env.js";
 
 const COORD: RecordCoordinate = { templateHash: "th-silent", ordinalPath: [0], regionEpoch: "e0" };
 const REGION = "region-silent";
@@ -65,24 +60,6 @@ function makeEcho(): ANativeProcedure {
   });
 }
 
-/** Same shape `emission-hooks.test.ts` uses — one rosetta source, a real membrane
- *  crossing `notePotentialRosettaExit` can mint against. Test-local `EnvCapability`;
- *  a plain `z.number` output (the impl returns an ordinary JS number, no pre-stamped
- *  escape hatch needed). */
-async function registerSource(env: ResolvingAmbient): Promise<void> {
-  await applyCapability(env, [
-    EnvCapability.define("test/fetch-item", {
-      symbols: (symbol, z) => ({
-        "fetch-item": symbol.rosetta`fetch-item: a zero-arg numeric source`(
-          { input: [], output: [z.number] },
-          function (this: CallCtx) {
-            return 42;
-          },
-        ),
-      }),
-    }),
-  ]);
-}
 
 describe("A. silent runs suppress emission, never doors (§4 CHOSEN, round 2 A4)", () => {
   /** Open a scope on `runCtx` and wrap the echo callable under it. */

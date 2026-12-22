@@ -23,7 +23,6 @@ import * as symbol from "../../common/symbols/index.js";
 import { type CallCtx, testCallCtx } from "../../run/CallCtx.js";
 import { normalizeInputVector } from "../symbols/_bake.js";
 import * as z from "../scheme-zod/index.js";
-import { EnvCapability } from "../capability.js";
 
 /** Invoke a baked rosetta procedure via its apply term (the sole membrane spine). */
 function fire(proc: { ["arrival/tagless-final/apply"](args: any[], callCtx: any): any }, callCtx: any, ...args: any[]) {

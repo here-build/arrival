@@ -15,7 +15,6 @@
  * AValue makes `(eq? (@ obj :x) (@ obj :x))` return #t.
  */
 import { describe, expect, it } from "vitest";
-import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { EMPTY_PROVENANCE } from "../../values/primitives/AValue.js";
 import { schemeFalse, schemeTrue } from "../../values/primitives/ABool.js";

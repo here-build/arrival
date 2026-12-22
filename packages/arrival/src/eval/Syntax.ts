@@ -1,5 +1,5 @@
 import { TF_EXPAND } from "../values/tagless-final.js";
-import { INTEROP_BOUNDARY, MERGE } from "../well-known/symbols.js";
+import { INTEROP_BOUNDARY } from "../well-known/symbols.js";
 import type { AmbientRuntime } from "../env/AmbientRuntime.js";
 import type { SchemeValue } from "../values/types.js";
 import type { Expansion, MacroExpansion, MacroInvokeContext, MacroTransformer } from "./Macro.js";
@@ -22,19 +22,12 @@ export class Syntax {
   static [INTEROP_BOUNDARY] = true;
   // Value-layer macro identity — is_macro_value treats Syntax as a macro too.
   readonly ["arrival/is-macro"] = true;
-  static __merge_env__ = MERGE;
 
   __name__: string = "";
   __fn__: MacroTransformer;
   __env__: unknown;
   /** Ternary static-walk attribute (read by classifyBoundValue in static-validation). */
   macroAttribute?: "opaque" | "expression" | "binder";
-  /**
-   * Original macro FORM this transformer was built from (`(syntax-rules …)`
-   * operands), stashed by the syntax-rules constructor for inspection/printing.
-   * Held on the transformer object, outside the value channel.
-   */
-  __code__?: SchemeValue;
   /**
    * Def-time Resolver wrapping `__env__` — the hygiene identity root. Captured
    * here and closed over by the transformer in env/macros/macros.ts.

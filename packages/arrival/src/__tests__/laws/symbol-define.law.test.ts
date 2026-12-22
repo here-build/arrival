@@ -24,7 +24,6 @@ import { PURE_PIPE_META, type SymbolProvenanceMeta } from "../../common/symbols/
 import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
 import type { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
 const evalScheme = async (): Promise<undefined> => undefined;

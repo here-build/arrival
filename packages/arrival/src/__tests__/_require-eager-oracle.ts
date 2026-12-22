@@ -11,7 +11,6 @@
  *   the exec doors with `eagerStamps: true` merged into the options.
  * - `eagerRunCtx` / `eagerCallCtx()`: for direct native-op calls (`op.call(eagerCallCtx(), …)`).
  */
-import { exec, execState } from "../eval/generator-exec.js";
 import { type CallCtx, testCallCtx } from "../run/CallCtx.js";
 import { RunContext } from "../run/RunContext.js";
 
@@ -20,7 +19,3 @@ export const eagerRunCtx: RunContext = new RunContext({ eagerStamps: true });
 
 /** A `CallCtx` over {@link eagerRunCtx} — `this` for a raw native op under test. */
 export const eagerCallCtx = (): CallCtx => testCallCtx({ runCtx: eagerRunCtx });
-
-export const execEager = ((code, options = {}) => exec(code, { ...options, eagerStamps: true })) as typeof exec;
-export const execStateEager = ((code, options = {}) =>
-  execState(code, { ...options, eagerStamps: true })) as typeof execState;

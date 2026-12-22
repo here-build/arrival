@@ -28,37 +28,19 @@
  */
 import { describe, expect, it } from "vitest";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
-import { testCallCtx } from "../../run/CallCtx.js";
 import { isSchemeValue } from "../../membrane/membrane.js";
 import { toJS } from "../../membrane/rosetta.js";
-const listsCap = loadRustCapability("scheme/lists");
-import type { EnvCapability } from "../../common/capability.js";
 import { APair } from "../../values/primitives/APair.js";
 import { ANil, nil } from "../../values/primitives/ANil.js";
 import { tf } from "../../values/tagless-final.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { unaryContour, filterContour, reduceContour } from "../_contour-callback.js";
-import { harvestContracts } from "../_symbols-harvest.js";
-import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 // A nil clone carrying non-empty provenance — exactly what
 // `restrictControlFlowProvenance` (evaluator.ts) hands back when an `if` arm resolves
 // to nil while the predicate carries provenance. Same shape the rosetta wrapper mints
 // for AValue results.
 const cloneNil = (origin = 42) => nil.withProvenance(new Set<number>([origin]));
-
-// Source op fns from the capability's inlined `symbols` — migrated packs expose
-// `symbol.native` defs (`{ kind: "native", impl }`); the untagged `{ value }` form is the
-// fallback for any entry not yet on the symbol.* API.
-const opsOf = (cap: EnvCapability): Record<string, (...a: any[]) => any> =>
-  Object.fromEntries(
-    // Stage A2: the CONTRACT (native's raw `.impl`) rides `.contract` on the minted
-    // ANativeProcedure now — `harvestContracts` pulls it off (the shared read-side seam).
-    Object.entries(harvestContracts(cap.spec.symbols) as Record<string, { impl?: unknown; value?: unknown }>)
-      .map(([k, v]) => [k, v.impl ?? v.value] as const)
-      .filter((entry): entry is [string, (...a: any[]) => any] => typeof entry[1] === "function"),
-  );
-const LIST_OPS = opsOf(listsCap);
 
 describe("nil-clone witness sanity (NOT a bug — guards the test fixture)", () => {
   it("clone is an instance of Nil", () => {

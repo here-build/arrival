@@ -21,7 +21,7 @@
  * Same source twice → same hash; α-renamed → different (pinned by tests).
  */
 import { contentHash } from "../store/hash.js";
-import type { OrdinalPath, SiteHash, TemplateHash } from "../store/ids.js";
+import type { SiteHash, TemplateHash } from "../store/ids.js";
 import type { Wire, WireframeGraph, WireframeNode, WireParam } from "./types.js";
 
 /** Domain-separated content hash (SHA-256/128 — `store/hash.ts`). */
@@ -113,14 +113,6 @@ export function siteHash(templateHash: TemplateHash, site: string): SiteHash {
 
 /** Sentinel site for program.main (single static instantiation). */
 export const MAIN_PROGRAM_SITE = "@main";
-
-/**
- * Root ordinal = index in graph.nodes (deterministic builder order).
- * Separates content-addressed templateHash collisions across sites.
- */
-export function rootOrdinalPath(nodeIndex: number): OrdinalPath {
-  return [nodeIndex];
-}
 
 export function siteOf(node: WireframeNode): string {
   return node.span;

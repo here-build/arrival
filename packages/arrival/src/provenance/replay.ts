@@ -35,25 +35,16 @@
  *      evaluator's own `guard` and routes the condition to clause wires (`slot: "condition"`).
  */
 import { R7RSError, ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
-import { currentCallNode, currentClosureCall } from "../eval/dynamic-call-site.js";
 import { execState } from "../eval/generator-exec.js";
 import { type EvalTap } from "../eval-types.js";
 import { flushEmission, type ClosureSite } from "../eval/provenance-hooks.js";
-import { scopeId, siteIdOf } from "./scope-id.js";
-import {
-  type AmbientRuntime,
-  type AmbientValue,
-  type EnvWithInternals,
-  ResolvingAmbient,
-} from "../env/AmbientRuntime.js";
-import { type LexicalScope, type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
-import { Resolver } from "../eval/Resolver.js";
-import { Capabilities } from "../eval/Capabilities.js";
+import { type AmbientValue } from "../env/AmbientRuntime.js";
+import { type LexicalScope } from "../eval/LexicalScope.js";
 import { buildVocabularyMetadata } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { baseNamePredicate } from "./base-names.js";
 import { collapseProvenance } from "./provenance-collapse.js";
-import { AValue, EMPTY_PROVENANCE, pointProvenance, unionProvenance } from "../values/primitives/AValue.js";
+import { AValue, EMPTY_PROVENANCE, unionProvenance } from "../values/primitives/AValue.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
@@ -1184,36 +1175,6 @@ async function* walkGraphInstance(
   return yield* gammaWire(wireFor(graph.egress, "out"), graph.egress, "out");
 }
 
-/**
- * The sealed CAPTURE values of fan node `fanIdx` in `graph` (default `program.main`): γ of each
- * `capture:<name>` wire from frozen ingress — the slots a manual per-track replay of
- * `fan.template` needs beside its element params (track laws bind `{ v, ...captures }`).
- */
-export async function fanCaptureSlots(
-  opts: ReplayGraphOptions & { readonly fanIdx: number },
-): Promise<IngressBindings> {
-  const { program, frozen, decisions, slots = {}, basePacks = [], config, fanIdx } = opts;
-  const graph = opts.graph ?? program.main;
-  frozen.declareProgram(program);
-  const node = graph.nodes[fanIdx];
-  if (node?.kind !== "fan") throw new ReplayScopeError(node?.kind ?? "?", "?", "fanCaptureSlots: not a fan node");
-  const base = await hermeticEnv([...basePacks, ...BASE_ROSTER], program.prelude.source, {}, config);
-  const out: Record<string, AmbientValue> = {};
-  await replayGraphIn(
-    base,
-    program,
-    graph,
-    frozen,
-    slots,
-    decisions,
-    rootInstance(),
-    async ({ wireFor, gammaWire }) => {
-      for (const name of node.captures) out[name] = await gammaWire(wireFor(fanIdx, `capture:${name}`));
-      return theVoid;
-    },
-  );
-  return out;
-}
 
 // ── Face 2 — whole-program playback (also loop reconstruction via count + body) ─
 

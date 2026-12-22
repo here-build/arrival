@@ -191,13 +191,6 @@ export function isString(x: unknown): x is SchemeStringLike | string {
   return typeof x === "string" || isSchemeString(x);
 }
 
-// AList: "APair | ANil" spine. Deliberately NOT recursive — APair's method shapes are
-// already self-referential through Cdr; a second alias-recursion layer risks TS2589.
-// Car/Cdr default to `any`; `extends SchemeValue` bound is load-bearing (APair's own constraint).
-export type AList<Car extends SchemeValue = any, Cdr extends Car extends ANil ? ANil : SchemeValue = any> =
-  | APair<Car, Cdr>
-  | ANil;
-
 // ── Egress projection modes + membrane element exit ──
 // ONE crossing protocol `arrival/toJS(exit?)`: no exit = serialization, exit present = membrane.
 

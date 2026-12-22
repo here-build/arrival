@@ -4,9 +4,7 @@
  * compile-time edge to the retired TS evaluator or macro expander.
  */
 import type { SourceLocation } from "./errors.js";
-import type { AmbientValue } from "./env/AmbientRuntime.js";
 import type { Invocation } from "./eval/dynamic-call-site.js";
-import type { ParsedProgram } from "./eval/exec-phases.js";
 import type { ClosureCallWindow } from "./eval/provenance-hooks.js";
 import type { Resolver } from "./eval/Resolver.js";
 import type { RunContext } from "./run/RunContext.js";
@@ -75,15 +73,6 @@ export interface EvalContext {
   exceptionHandlers?: readonly unknown[];
   formSiteId?: string;
   readonly branchSignal?: () => AbortSignal;
-}
-
-export interface ExpandedProgram extends ParsedProgram {
-  readonly expanded: true;
-  readonly hygieneBindings: ReadonlyMap<symbol, AmbientValue>;
-}
-
-export interface ExpandProgramOptions {
-  readonly sitePrefix?: string;
 }
 
 /** Expand-time lexical variable metadata carried across macro expansion boundaries. */

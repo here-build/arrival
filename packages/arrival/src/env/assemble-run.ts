@@ -90,10 +90,6 @@ export interface AssembleRunOptions {
  *  family) — a reusing caller falls back to assembling from its tuple. */
 const vocabularyByRunCtx = new WeakMap<RunContext, Vocabulary>();
 
-export function vocabularyOf(runCtx: RunContext): Vocabulary | undefined {
-  return vocabularyByRunCtx.get(runCtx);
-}
-
 /** preludeOnly dies with the seed; `(define …)` persists; invocation survives, reference does not. */
 const preludeDefinesByRunCtx = new WeakMap<RunContext, ResolvingAmbient>();
 

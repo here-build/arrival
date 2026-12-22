@@ -52,22 +52,6 @@ export function appendOrdinal(parent: OrdinalPath, ordinal: number): OrdinalPath
   return [...parent, ordinal];
 }
 
-/** "Aggregation runs are PATH-SCOPED... a run is (parent ordinal-path,
- *  start, count)." The parent path an `AggregationRun` (`records.ts`) scopes against —
- *  drop the trailing (own-instance) ordinal, keeping every ordinal ABOVE it. Empty
- *  parent for a length-1 (root-only) path — "inner-loop/fan ordinals restart per outer
- *  element, so runs never span parents" bottoms out at the graph's own root. */
-export function parentOrdinalPath(path: OrdinalPath): OrdinalPath {
-  return path.slice(0, -1);
-}
-
-/** The trailing (own-instance) ordinal — `undefined` for the empty path (never a real
- *  node's path; see `ROOT_ORDINAL_PATH`'s doc). Pairs with `parentOrdinalPath`: every
- *  non-empty path is exactly `appendOrdinal(parentOrdinalPath(p), trailingOrdinal(p))`. */
-export function trailingOrdinal(path: OrdinalPath): number | undefined {
-  return path.length === 0 ? undefined : path.at(-1);
-}
-
 /** Deterministic lexicographic order over paths — shorter-is-earlier on a shared
  *  prefix (a parent sorts before any of its children), matching the plane's z-axis
  *  depth-first stacking. Used for the template-store's reverse index so a

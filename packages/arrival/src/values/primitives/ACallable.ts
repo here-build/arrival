@@ -45,16 +45,6 @@ export interface Arity {
   readonly max: number | null;
 }
 
-/** AST-level defunctionalized representation of an `ALambda` for wireframes and snapshots. */
-export interface DefunctionalizedLambda {
-  readonly siteId?: string;
-  readonly formals: readonly string[];
-  readonly rest?: string;
-  readonly bodyAst: readonly SchemeValue[];
-  readonly selfName?: string;
-  readonly captures: Readonly<Record<string, SchemeValue>>;
-}
-
 /** Construction-time closure descriptor supplied by the evaluator (keeps `values` free of `eval`). */
 export interface LambdaDescriptor {
   readonly siteId?: string;
@@ -253,20 +243,6 @@ export class ALambda extends AValue {
 
   get bodyAst(): readonly SchemeValue[] {
     return this.descriptor?.bodyAst ?? [];
-  }
-
-  /** Extract defunctionalized AST descriptor + lexical captures (absent for synthetic test lambdas). */
-  defunctionalize(): DefunctionalizedLambda | undefined {
-    const d = this.descriptor;
-    if (d === undefined) return undefined;
-    return {
-      ...(d.siteId === undefined ? {} : { siteId: d.siteId }),
-      formals: d.formals,
-      ...(d.rest === undefined ? {} : { rest: d.rest }),
-      bodyAst: d.bodyAst,
-      ...(d.selfName === undefined ? {} : { selfName: d.selfName }),
-      captures: d.extractCaptures(),
-    };
   }
 
   ["arrival/toJS"](exit?: MembraneExit): unknown {

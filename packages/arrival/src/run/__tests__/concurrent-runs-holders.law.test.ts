@@ -16,7 +16,7 @@
 import { describe, expect, it } from "vitest";
 import type { CallCtx } from "../../run/CallCtx.js";
 import { execState } from "../../eval/generator-exec.js";
-import { EvalTrace, type Invocation } from "../../provenance/trace.js";
+import { EvalTrace } from "../../provenance/trace.js";
 import { EnvCapability } from "../../common/capability.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import type { ProvenanceRecord } from "../../provenance/store/records.js";

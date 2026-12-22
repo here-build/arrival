@@ -9,26 +9,16 @@ import {
 } from "../../common/symbols/_bake.js";
 import { CacheClassShapeError, TraceBudgetError } from "../../errors.js";
 import { execState, parse } from "../../eval/generator-exec.js";
-import type { ClosureCallWindow, RecordCoordinate } from "../../eval/provenance-hooks.js";
 import { toJS } from "../../membrane/rosetta.js";
-import { makeCallCtx, type CallCtx } from "../../run/CallCtx.js";
+import { type CallCtx } from "../../run/CallCtx.js";
 import { ResourcePathShapeError } from "../../run/resource-paths.js";
-import { RunContext, type RunEmission } from "../../run/RunContext.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
-import { applyCallback, type ACallable } from "../../values/primitives/ACallable.js";
 import { APair } from "../../values/primitives/APair.js";
 import { AString } from "../../values/primitives/AString.js";
 import type { SchemeValue } from "../../values/types.js";
 import { gensym } from "../../values/values-repr.js";
-import { applyCapability } from "../../__tests__/_fresh-env.js";
-import { sStr } from "../../__tests__/_lineage-test-helpers.js";
-import { eagerRunCtx } from "../../__tests__/_require-eager-oracle.js";
-import { deepProvenance } from "../deep-provenance.js";
 import { CLASSIFIED_SPECIAL_FORMS, classify, fullCone, type Classifier, type LineageNode } from "../lineage.js";
 import { slotsOf } from "../lineage-auto-bindings.js";
-import { headOf } from "../scope-id.js";
-import { buildSlice, lastTopLevelForm } from "../slice.js";
-import { PayloadStoreFake, ProvenanceStoreFake } from "../store/fakes.js";
 import { EvalTrace } from "../trace.js";
 import { buildWireframe } from "../wireframe/builder.js";
 import { reachableNodesForDemand } from "../wireframe/loops.js";
@@ -40,72 +30,6 @@ class HandleBox {
   }
 }
 
-function makeWave2Cap() {
-  return EnvCapability.define("test/wave2-sources", {
-    symbols: (symbol, z) => ({
-      "src-a": symbol.rosetta`src-a: source A`(
-        { input: [], inputRest: z.dynamic, output: [z.string] },
-        function (this: CallCtx) {
-          return "val-a";
-        },
-      ),
-      "src-b": symbol.rosetta`src-b: source B`(
-        { input: [], inputRest: z.dynamic, output: [z.string] },
-        function (this: CallCtx) {
-          return "val-b";
-        },
-      ),
-      "src-c": symbol.rosetta`src-c: source C`(
-        { input: [], inputRest: z.dynamic, output: [z.string] },
-        function (this: CallCtx) {
-          return "val-c";
-        },
-      ),
-      "fetch-item": symbol.rosetta`fetch-item: parameterized source`(
-        { input: [z.string], output: [z.string] },
-        function (this: CallCtx, s: string) {
-          return `item:${s}`;
-        },
-      ),
-      "fetch-dict": symbol.rosetta`fetch-dict: dict source`(
-        { input: [], output: [z.record(z.string, z.string)] },
-        function (this: CallCtx) {
-          return { a: "from-rosetta", b: "other-rosetta" };
-        },
-      ),
-      "fetch-list": symbol.rosetta`fetch-list: list source`(
-        { input: [], output: [z.array(z.string)] },
-        function (this: CallCtx) {
-          return ["alpha", "beta"];
-        },
-      ),
-      "rosetta-keep?": symbol.rosetta`rosetta-keep?: boolean predicate oracle`(
-        { input: [z.string], output: [z.boolean] },
-        function (this: CallCtx, s: string) {
-          return s === "val-a";
-        },
-      ),
-      "rosetta-combine": symbol.rosetta`rosetta-combine: binary combiner`(
-        { input: [z.string, z.string], output: [z.string] },
-        function (this: CallCtx, a: string, b: string) {
-          return `${a}+${b}`;
-        },
-      ),
-      "rosetta-cmp": symbol.rosetta`rosetta-cmp: comparator oracle`(
-        { input: [z.string, z.string], output: [z.boolean], effectful: false },
-        function (this: CallCtx, a: string, b: string) {
-          return a > b;
-        },
-      ),
-      "rosetta-id": symbol.rosetta`rosetta-id: unary oracle`(
-        { input: [z.string], output: [z.string] },
-        function (this: CallCtx, s: string) {
-          return s;
-        },
-      ),
-    }),
-  });
-}
 
 describe("Wave 2.1 — trace.ts spine, field isolation, R2 length, HOFs, straggler #openCount & TraceBudgetError", () => {
   it("tolerates straggler exit after beginRun(), rejects active clear(), and handles gensym/ACharacter toolNameFor", async () => {
@@ -381,17 +305,3 @@ describe("Wave 2.1 — lineage.ts, lineage-auto-bindings.ts & wireframe/loops.ts
     expect(ops2).toEqual(expect.arrayContaining(["emit!", "filter", "fetch-list", "src-t"]));
   });
 });
-
-function to_list_elements(list: SchemeValue): SchemeValue[] {
-  const out: SchemeValue[] = [];
-  let cur: SchemeValue = list;
-  while (cur instanceof APair) {
-    out.push(cur.car);
-    cur = cur.cdr;
-  }
-  return out;
-}
-
-function deepIds(v: unknown): number[] {
-  return [...deepProvenance(v)].toSorted((a, b) => a - b);
-}

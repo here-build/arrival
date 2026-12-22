@@ -234,8 +234,6 @@ export interface ContractKindMismatch<Msg extends string> {
   readonly "arrival/contract-kind-mismatch": Msg;
 }
 
-export type NoContourBrand<T> = HasBrand<T, z.ContourOnly<unknown>> extends true ? never : T;
-
 export type NoCrossingBrand<T> = HasBrand<T, z.CrossingOnly<unknown>> extends true ? never : T;
 
 type ContourMsgIn =

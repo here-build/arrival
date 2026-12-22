@@ -7,9 +7,8 @@
  * without a cycle. Dependency: clusters → op-helpers → value-type classes.
  */
 
-import invariant from "tiny-invariant";
 import { CONSTANT_CTX, type RunContext } from "../run/RunContext.js";
-import { makeCallCtx, type CallCtx } from "../run/CallCtx.js";
+import { makeCallCtx } from "../run/CallCtx.js";
 import { ACallable, applyCallback } from "./primitives/ACallable.js";
 import {
   closeRegionScope,
@@ -25,8 +24,6 @@ import { maybeThen } from "../utils/promises.js";
 import { AValue, EMPTY_PROVENANCE, unionProvenance } from "./primitives/AValue.js";
 import { type ABool, schemeFalse, schemeTrue } from "./primitives/ABool.js";
 import { fromJs } from "../membrane/boxing.js";
-import { ABytevector } from "./primitives/ABytevector.js";
-import { AString } from "./primitives/AString.js";
 import { AExact } from "./primitives/AExact.js";
 import { AInexact } from "./primitives/AInexact.js";
 import { is_false, is_promise } from "../values/value-guards.js";
@@ -55,15 +52,6 @@ export function isEagerAccumulationActive(runCtx: RunContext): boolean {
   return runCtx.eagerStamps || runCtx.silent;
 }
 
-// Allocation cap — DoS defense for size-parameterized constructors
-// Default 2^24: worst case (~32MB UTF-16 / one 16M-slot array) is recoverable.
-const allocationLimit = 1 << 24;
-
-export function assertAllocatable(len: number, fnName: string): void {
-  invariant(Number.isFinite(len) && len >= 0, `${fnName}: length must be a non-negative integer, got ${len}`);
-  invariant(len <= allocationLimit, `${fnName}: requested length ${len} exceeds allocation limit ${allocationLimit}`);
-}
-
 /**
  * Unwrap an `ACharacter`. Refuses anything else — never silently mints a wrong value.
  * A blind cast on a non-character silently reads `undefined` and `chars.join("")`
@@ -77,10 +65,6 @@ export function charValue(char: unknown): string {
   );
 }
 
-// Container/nil kinds stringValue refuses: `String(nil)` → `"()"` is plausible-looking but WRONG.
-// Leaf/scalar kinds KEEP the `String(x)` fallback.
-const STRING_COERCION_REFUSED_KINDS = new Set(["pair", "nil", "vector", "object", "dict"]);
-
 /** Best-effort short preview for a door message — never throws, truncated. */
 function previewOf(v: unknown): string {
   let s: string;
@@ -92,60 +76,6 @@ function previewOf(v: unknown): string {
   return s.length > 40 ? `${s.slice(0, 40)}…` : s;
 }
 
-/** Unwrap AString.valueOf(); String(str) for leaf/scalar; throws for container/nil kinds. */
-export function stringValue(str: unknown): string {
-  if (str instanceof AString) return str.valueOf();
-  if (str instanceof AValue && STRING_COERCION_REFUSED_KINDS.has(str.kind)) {
-    throw attachOffendingValue(new TypeError(`expected a string, got ${str.kind}: ${previewOf(str)}`), str);
-  }
-  return String(str);
-}
-
-/** Coerce to index number for vector/string ops. */
-export function toIndex(v: unknown): number {
-  return typeof v === "number" ? v : Number((v as AExact).valueOf());
-}
-
-/** Vector PROTOCOL guard: boxed AVector or borrowed AJSArray — both answer vector? + __vector__. */
-interface VectorLike {
-  "arrival/tagless-final/vector?"(): boolean;
-  __vector__: SchemeValue[];
-}
-function isVectorLike(obj: unknown): obj is VectorLike {
-  return obj != null && typeof (obj as Record<string, unknown>)["arrival/tagless-final/vector?"] === "function";
-}
-
-/**
- * Resolve vector arg to raw element array (read view). Protocol dispatch —
- * anything answering `arrival/tagless-final/vector?` exposes `__vector__`.
- * Raw JS array tolerated (transitional). Throws otherwise.
- */
-export function asVector(obj: unknown, fnName: string): SchemeValue[] {
-  if (isVectorLike(obj)) {
-    return obj.__vector__;
-  }
-  if (Array.isArray(obj)) return obj; // transitional raw-array tolerance
-  throw attachOffendingValue(new TypeError(`${fnName}: expected vector`), obj);
-}
-
-export function asBytevector(obj: unknown, fnName: string): Uint8Array {
-  switch (true) {
-    case obj instanceof ABytevector:
-      // Unwrap by reference: env is immutable (bytevector-u8-set! is notImplemented stub).
-      return obj.__bytevector__;
-    case obj instanceof Uint8Array:
-      // FFI coercion: raw Uint8Array from a JS fn. Stays permanently — it's the FFI adapter.
-      return obj;
-    case obj instanceof ArrayBuffer:
-      return new Uint8Array(obj);
-    case obj instanceof DataView:
-      return new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength);
-    case typeof Buffer !== "undefined" && obj instanceof Buffer:
-      return new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength);
-    default:
-      throw attachOffendingValue(new TypeError(`${fnName}: expected bytevector, got ${typeof obj}`), obj);
-  }
-}
 
 // ── Fantasy Land Ord — type-agnostic ordered-comparison chain ──
 // All four relations derive from the single `lte`. Nil = universal-order BOTTOM
@@ -164,26 +94,6 @@ export function nilOrderCompare(a: unknown, b: unknown): -1 | 0 | 1 | undefined 
   if (!aN && !bN) return undefined;
   return aN && bN ? 0 : aN ? -1 : 1;
 }
-export const ORD_REL: Record<"<" | ">" | "<=" | ">=", (a: AOrd, b: AOrd) => boolean> = {
-  "<": (a, b) => !lte(b, a),
-  ">": (a, b) => !lte(a, b),
-  "<=": (a, b) => lte(a, b),
-  ">=": (a, b) => lte(b, a),
-};
-export function deriveOrd(sym: "<" | ">" | "<=" | ">="): (this: CallCtx, ...args: unknown[]) => ABool {
-  const rel = ORD_REL[sym];
-  return function (this: CallCtx, ...args: unknown[]): ABool {
-    let verdict = true;
-    for (let i = 0; i < args.length - 1; i++) {
-      if (!rel(args[i] as AOrd, args[i + 1] as AOrd)) {
-        verdict = false;
-        break;
-      }
-    }
-    return mintVerdict(this.runCtx, args, verdict);
-  };
-}
-
 const describeOrdElement = (v: unknown): string =>
   v instanceof AValue ? v.kind : v === null || v === undefined ? String(v) : Array.isArray(v) ? "array" : typeof v;
 
@@ -360,24 +270,6 @@ export function coerceNumeric(value: unknown, _ctx: RunContext = CONSTANT_CTX): 
     }
     default:
       throw new TypeError(`Cannot convert to SchemeNumeric: ${value}`);
-  }
-}
-
-/** Convertible to SchemeNumeric without throwing. NOT a closed type guard:
- *  valueOf arm admits any object exposing number valueOf(). Host bigint never a scheme number. */
-export function isSchemeNumber(value: unknown): boolean {
-  switch (true) {
-    case value instanceof AExact:
-    case value instanceof AInexact:
-      return true;
-    case typeof value === "number":
-      return true;
-    case value && typeof value === "object" && "valueOf" in value && typeof value.valueOf === "function": {
-      const val = value.valueOf();
-      return typeof val === "number";
-    }
-    default:
-      return false;
   }
 }
 

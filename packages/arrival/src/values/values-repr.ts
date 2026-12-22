@@ -13,10 +13,7 @@ import { ASymbol } from "./primitives/ASymbol.js";
 import { AExact } from "./primitives/AExact.js";
 import { AInexact } from "./primitives/AInexact.js";
 import { DATA } from "../well-known/symbols.js";
-import { ACharacter } from "./primitives/ACharacter.js";
 import type { SchemeValue } from "./types.js";
-import { ABool } from "./primitives/ABool.js";
-import { ANil } from "./primitives/ANil.js";
 import { APair } from "./primitives/APair.js";
 import { AValue } from "./primitives/AValue.js";
 import { NoLensError, R7RSError } from "../errors.js";
@@ -164,23 +161,4 @@ export function patch_value(value: unknown, ctx: RunContext = CONSTANT_CTX): Sch
     return quote(value);
   }
   return box(value, ctx);
-}
-
-// ----------------------------------------------------------------------
-// An atom is any self-evaluating leaf (symbol, string, nil, char, number,
-// boolean) — not a compound pair/structure. Accepts `unknown` because it also
-// classifies the raw-JS leaf surface (a bare `null` is the membrane's #f
-// sibling, raw `true`/`false` are pre-L1 booleans) — none of which are
-// SchemeValue members.
-// ----------------------------------------------------------------------
-export function is_atom(obj: unknown): obj is ASymbol | AString | ANil | ACharacter | AExact | AInexact | ABool {
-  return (
-    obj instanceof ASymbol ||
-    obj instanceof AString ||
-    obj instanceof ANil ||
-    obj instanceof ACharacter ||
-    obj instanceof AExact ||
-    obj instanceof AInexact ||
-    obj instanceof ABool
-  );
 }

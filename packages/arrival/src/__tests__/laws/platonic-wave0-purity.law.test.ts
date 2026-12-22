@@ -17,9 +17,7 @@ import { LexicalScope } from "../../eval/LexicalScope.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { AJSArray } from "../../membrane/AJSArray.js";
 import { AJSObject } from "../../membrane/AJSObject.js";
-import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import { EvalTrace } from "../../provenance/trace.js";
-import { buildWireframe } from "../../provenance/wireframe/builder.js";
 import { eq, eqv } from "../../values/structural-equal.js";
 import { ABytevector } from "../../values/primitives/ABytevector.js";
 import { ADict } from "../../values/primitives/ADict.js";
@@ -28,16 +26,7 @@ import { APair } from "../../values/primitives/APair.js";
 import { AString } from "../../values/primitives/AString.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { AVector } from "../../values/primitives/AVector.js";
-import type { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import type { AValue } from "../../values/primitives/AValue.js";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 describe("Wave 0.1 — define single-assignment + sealed session turns (Ruling 1a)", () => {
   it.each([

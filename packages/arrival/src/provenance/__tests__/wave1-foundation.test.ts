@@ -2,7 +2,6 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { encodeSchemeString } from "@here.build/arrival-syntax";
 import { execState, parse } from "../../eval/generator-exec.js";
 import { notePotentialRosettaExit, type RecordCoordinate } from "../../eval/provenance-hooks.js";
-import type { CallCtx } from "../../run/CallCtx.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import { nil } from "../../values/primitives/ANil.js";
@@ -14,11 +13,10 @@ import { structuralEqual } from "../../values/structural-equal.js";
 import type { SchemeValue } from "../../values/types.js";
 import { gensym } from "../../values/values-repr.js";
 import { headOf } from "../scope-id.js";
-import { buildSlice, lastTopLevelForm, referencedSymbols, topLevelBindingNames, writeForm } from "../slice.js";
+import { referencedSymbols, writeForm } from "../slice.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../store/fakes.js";
 import { walkQuasi } from "../surface.js";
 import { EvalTrace } from "../trace.js";
-import { peelSnapshotValue, snapshotTrace } from "../trace-snapshot.js";
 
 describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", () => {
   beforeAll(async () => {});

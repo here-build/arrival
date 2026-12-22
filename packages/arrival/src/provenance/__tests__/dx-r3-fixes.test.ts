@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { EnvCapability } from "../../common/capability.js";
 import { stdlibCapabilities } from "../../capabilities/index.js";
-import { ContractPurityError } from "../../errors.js";
 import { exec, execState, parse } from "../../eval/generator-exec.js";
 import { parseProgram } from "../../eval/exec-phases.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
-import { BASE_ROSTER } from "../../env/base-roster.js";
 import {
   buildSliceFromForms,
   buildWireframe,
@@ -15,8 +13,6 @@ import {
   SigmaStore,
   validateCallbackEffects,
 } from "../index.js";
-import { replayGraphEgress, FrozenMints } from "../replay.js";
-import { deepProvenance, toJS } from "../../index.js";
 
 describe("R3 Fix 1 — cond => and case => static purity enforcement", () => {
   it("allows pure cond => and pure case datums matching effectful names", async () => {

@@ -1467,10 +1467,6 @@ export class GuardEscapeSignal extends Error {
   }
 }
 
-/** Side channel preserving the original raised Scheme value when `failAndWrap`
- *  wraps a non-Error throw inside `ArrivalError`. */
-export const rawRaisedValues = new WeakMap<ArrivalError, SchemeValue>();
-
 /** Containment faults, host-runtime faults, and active guard escapes must skip
  *  user `try/catch` handlers (`finally` still runs). */
 export function isUncatchable(error: Error, signal: AbortSignal | undefined): boolean {

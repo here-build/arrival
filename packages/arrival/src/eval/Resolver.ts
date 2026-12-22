@@ -23,10 +23,8 @@
  */
 import { AValue } from "../values/primitives/AValue.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
-import { APair } from "../values/primitives/APair.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
-import { AString } from "../values/primitives/AString.js";
-import { type BindingName, AmbientRuntime, type AmbientValue } from "../env/AmbientRuntime.js";
+import { AmbientRuntime, type AmbientValue } from "../env/AmbientRuntime.js";
 import type { RunContext } from "../run/RunContext.js";
 import type { SchemeValue } from "../values/types.js";
 import { LexicalScope } from "./LexicalScope.js";
@@ -35,7 +33,6 @@ import type { CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { unboundVariableError } from "../unbound-variable.js";
 import { attachOffendingValue } from "../errors.js";
 import { tf } from "../values/tagless-final.js";
-import { quote } from "../values/values-repr.js";
 
 /** Resolver.meta key carrying pre-execution macro hygiene bindings (`symbol -> value`). */
 export const HYGIENE_BINDINGS_KEY = Symbol.for("arrival/hygiene-bindings");
@@ -176,13 +173,6 @@ export class Resolver {
     this.capabilities = capabilities ?? new Capabilities(scopeEnv);
   }
 
-  /** Return a shallow-copied Resolver sharing this scope/capabilities with one added meta entry. */
-  withMeta(key: symbol, value: unknown): Resolver {
-    const next = new Map(this.meta);
-    next.set(key, value);
-    return new Resolver(this.env, this.capabilities, this.kind, next);
-  }
-
   /** Lexical frame env — kept for consumers that still expect `resolver.env`. */
   get env(): AmbientRuntime {
     return this.scope.env;
@@ -241,45 +231,6 @@ export class Resolver {
    */
   refFrame(name: string): LexicalScope | AmbientRuntime | CompiledResolutionChain | undefined {
     return this.scope.refFrame(name) ?? this.capabilities.refFrame(name);
-  }
-
-  /**
-   * SETTLED value read — bound value of `name` (scope then capabilities),
-   * read-settled by AmbientRuntime.get (pair → quote; raw-in-storage doors),
-   * resolver-aware, NON-synth, `undefined` on miss (never throws).
-   * Used by hygiene's gensym rename to copy a bound value onto its gensym;
-   * distinct from {@link resolve} (which synthesizes c[ad]+r and throws on miss).
-   */
-  lookupSettled(name: BindingName, ctx?: RunContext): AmbientValue | undefined {
-    // Scope first so a user's lexical shadowing wins; the capability base
-    // second so a macro template naming a builtin (`list`, `if`) finds it.
-    let key: string | symbol;
-    if (name instanceof ASymbol) key = name.__name__;
-    else if (name instanceof AString) key = name.valueOf();
-    else key = name;
-    const direct = this.env.get(name, { throwError: false }) ?? this.capabilities.lookup(key, ctx);
-    if (direct !== undefined) return direct;
-    if (typeof key === "symbol") {
-      const hyg = (this.meta?.get(HYGIENE_BINDINGS_KEY) as ReadonlyMap<symbol, AmbientValue> | undefined)?.get(key);
-      if (hyg !== undefined) {
-        if (hyg instanceof APair) {
-          hyg.mark_cycles();
-          return quote(hyg);
-        }
-        return hyg;
-      }
-    }
-    return undefined;
-  }
-
-  /**
-   * The SYNTHESIZED binding for `name` (c[ad]+r composition) or `undefined` — the non-throwing
-   * half of {@link resolveSynth}. Hygiene's gensym rename uses it: a synthesized name has no
-   * binding to copy ({@link lookupSettled} misses), yet a template naming `car`/`cadr` must
-   * still carry that procedure under its gensym.
-   */
-  synthesize(name: string | symbol): AmbientValue | undefined {
-    return typeof name === "string" ? cxrUnfold(name) : undefined;
   }
 
   /**

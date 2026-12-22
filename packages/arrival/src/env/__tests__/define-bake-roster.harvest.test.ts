@@ -21,7 +21,6 @@ import { describe, expect, it } from "vitest";
 import { buildVocabulary } from "../vocabulary.js";
 import { BASE_ROSTER } from "../base-roster.js";
 import type { EnvCapability } from "../../common/capability.js";
-import type { ResolvingAmbient } from "../AmbientRuntime.js";
 import { loadRustCapability } from "../rust-capability-loader.js";
 
 // Migration-set packs (Appendix A of the redundancy proposal) that are NOT already

@@ -11,36 +11,10 @@
  * real-part/imag-part/magnitude/angle are DOORED via complexDoor. complex? is an
  * honest stub — always #f; no complex value exists to answer #t.
  */
-import invariant from "tiny-invariant";
 import { AExact } from "./primitives/AExact.js";
 import { AInexact } from "./primitives/AInexact.js";
-import { ComplexNumberError } from "../errors.js";
-
-/**
- * Complex tower omitted (R7RS §6.2.3). Door recognizes the omitted feature and
- * explains the real-only alternative. See `ComplexNumberError` (errors.ts).
- */
-export function complexDoor(): never {
-  throw new ComplexNumberError();
-}
 
 export type ANumeric = AExact | AInexact;
-
-/**
- * Integer square root of a non-negative safe-integer `number` (`exact-integer-sqrt`).
- * Under the safe-int invariant `n` never exceeds `Number.MAX_SAFE_INTEGER`, so a float
- * estimate plus correction suffices. `Math.sqrt` can be off by one at the boundary;
- * the two correction loops walk to the true integer sqrt. Returns r with
- * r*r ≤ n < (r+1)*(r+1).
- */
-export function exactISqrt(n: number): number {
-  invariant(Number.isSafeInteger(n) && n >= 0, "isqrt: requires a non-negative safe integer");
-  if (n < 2) return n;
-  let r = Math.floor(Math.sqrt(n));
-  while (r * r > n) r -= 1;
-  while ((r + 1) * (r + 1) <= n) r += 1;
-  return r;
-}
 
 /**
  * Real value from SchemeNumeric. Lives in the value layer so number classes' own
@@ -68,25 +42,6 @@ export function schemeCompare(a: ANumeric, b: ANumeric): number {
   if (ar > br) return 1;
   if (ar === br) return 0;
   return Number.NaN;
-}
-
-/** Honest stub — complex tower omitted (R7RS §6.2.3). Always #f. */
-export function isComplex(_n: unknown): boolean {
-  return false;
-}
-
-export function isInteger(n: unknown): n is AExact | number {
-  if (n instanceof AExact) {
-    return n.denom === 1;
-  }
-  if (n instanceof AInexact) {
-    return false;
-  }
-  // Host bigint is not a scheme number (membrane NoLensError).
-  if (typeof n === "number") {
-    return Number.isInteger(n);
-  }
-  return false;
 }
 
 // INTEROP BOUNDARY: AExact/AInexact carry the tower surface on their prototypes.

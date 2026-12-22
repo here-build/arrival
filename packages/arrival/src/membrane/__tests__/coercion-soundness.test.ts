@@ -40,10 +40,7 @@ import { ABool } from "../../values/primitives/ABool.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { AString } from "../../values/primitives/AString.js";
 import { AJSArray } from "../AJSArray.js";
-const listsCap = loadRustCapability("scheme/lists");
-const vectorsCap = loadRustCapability("scheme/vectors");
 import { vector, schemeValue } from "../../common/scheme-zod/index.js";
-import type { EnvCapability } from "../../common/capability.js";
 import { nil } from "../../values/primitives/ANil.js";
 import { provOf } from "../../provenance/lineage.js";
 import { tf } from "../../values/tagless-final.js";
@@ -52,29 +49,7 @@ import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
-// Source op fns FROM THE CAPABILITY's inlined `symbols` (the bare *_OPS map was
-// inlined into the constructor; the capability default export is the single
-// declaration site). These packs are all the record form of `spec.symbols`.
-const opsOf = (cap: EnvCapability): Record<string, (...a: any[]) => any> =>
-  Object.fromEntries(
-    Object.entries(harvestContracts(cap.spec.symbols))
-      // Stage A2: the CONTRACT (native's raw `.impl`) rides `.contract` on the minted
-      // ANativeProcedure now, pulled off via `harvestContracts`/`contractOf` (the shared
-      // read-side seam) — same `v.impl ?? v.value` idiom as before, just off the contract.
-      .map(
-        ([k, v]) =>
-          [
-            k,
-            (v as { impl?: (...a: any[]) => any; value?: (...a: any[]) => any }).impl ??
-              (v as { value?: (...a: any[]) => any }).value,
-          ] as const,
-      )
-      // A def may carry neither `impl` nor `value` (a baked bare-`Fn` def) — that's
-      // not a callable op for this test's purposes, so drop it rather than admit an
-      // `undefined` into the op map (honest narrowing, not a cast over the union).
-      .filter((e): e is [string, (...a: any[]) => any] => e[1] !== undefined),
-  );
-const listOps = opsOf(listsCap); // r7rs scheme/lists — assoc lives here now
+const vectorsCap = loadRustCapability("scheme/vectors");
 
 // ── DR5 helpers (provOf is the canonical one; never `equal?`) ─────────────────
 /** A provenance-bearing scalar element. SchemeString so `unwrapSchemeValue` (the

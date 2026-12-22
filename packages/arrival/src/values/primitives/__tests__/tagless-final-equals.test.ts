@@ -19,42 +19,11 @@ import { ABytevector } from "../ABytevector.js";
 import { AExact } from "../AExact.js";
 import { AInexact } from "../AInexact.js";
 import { AJSObject } from "../../../membrane/AJSObject.js";
-import { ANil, nil } from "../ANil.js";
+import { nil } from "../ANil.js";
 import { ACharacter } from "../ACharacter.js";
 import { eq, eqv, structuralEqual } from "../../structural-equal.js";
-const listsCap = loadRustCapability("scheme/lists");
-import type { EnvCapability } from "../../../common/capability.js";
 import type { AListAlike, SchemeValue } from "../../types.js";
 import { tf } from "../../tagless-final.js";
-import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
-import { loadRustCapability } from "../../../env/rust-capability-loader.js";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// B2 — arrival/tagless-final/equals as a totalic, cycle-safe, tagless-final Setoid.
-//
-// Every AValue subtype owns its equality; structuralEqual is a thin co-induction
-// harness that records the (a, b) partner pair BEFORE descending and threads a
-// shared seen map so mutually-cyclic structures terminate.
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Source op fns FROM THE CAPABILITY's inlined `symbols` (the bare *_OPS map was
-// inlined into the constructor; the capability default export is the single
-// declaration site). These packs are all the record form of `spec.symbols`.
-const opsOf = (cap: EnvCapability): Record<string, (...a: any[]) => any> =>
-  Object.fromEntries(
-    // Stage A2: the CONTRACT (native's raw `.impl`) rides `.contract` on the minted
-    // ANativeProcedure now; `harvestContracts` pulls it off (the shared read-side seam).
-    // The untagged `{ value }` form is the fallback for any entry not yet on the symbol.*
-    // API. Entries resolving to neither (no `impl`, no `value`) are DROPPED so the
-    // record's values are honestly all-functions — the op-helpers below call them as such.
-    Object.entries(harvestContracts(cap.spec.symbols)).flatMap(([k, v]) => {
-      const op =
-        (v as { impl?: (...a: any[]) => any; value?: (...a: any[]) => any }).impl ??
-        (v as { value?: (...a: any[]) => any }).value;
-      return op ? [[k, op] as const] : [];
-    }),
-  );
-const LIST_OPS = opsOf(listsCap);
 
 // Build a proper list of Pairs terminated by nil.
 function list(...xs: SchemeValue[]): AListAlike {

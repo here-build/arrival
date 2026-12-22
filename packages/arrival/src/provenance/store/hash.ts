@@ -117,14 +117,3 @@ export function hex128(digest: Uint8Array): ContentHash {
 export function contentHash(domain: string, text: string): ContentHash {
   return hex128(sha256(encoder.encode(`${domain}\0${text}`)));
 }
-
-/** 32-bit FNV-1a — deterministic PRNG seed ONLY (never identity). Walks UTF-16 indices with
- *  `codePointAt(i)`, as the sampler's reproducibility has always depended on. */
-export function seed32(text: string): number {
-  let h = 0x81_1c_9d_c5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.codePointAt(i) ?? 0;
-    h = Math.imul(h, 0x01_00_01_93);
-  }
-  return h >>> 0;
-}

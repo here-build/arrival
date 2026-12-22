@@ -25,7 +25,7 @@
  * into it, and when absent the trace touches nothing.
  */
 import { deepProvenance } from "./deep-provenance.js";
-import type { Bindings, LineageNode } from "./lineage.js";
+import type { LineageNode } from "./lineage.js";
 
 /** The free LEAF/SOURCE slots a classified skeleton references — the slots an auto-binding
  *  must resolve. Descends a `field`'s focused child
@@ -132,21 +132,5 @@ export class AutoBindings {
     if (pick) return [...pick(candidates)].toSorted((a, z) => a - z);
     const ordered = candidates.toSorted((a, z) => a.invocationId - z.invocationId);
     return [...ordered[0]!.ids].toSorted((a, z) => a - z);
-  }
-
-  /**
-   * Assemble a `Bindings` for a classified skeleton's free LEAF/SOURCE slots — each slot
-   * resolves to the producer ids the RUNTIME VALUE carried (per-value), not `provOf(env.get(slot))`
-   * (which reads the top-level env where a lambda-param leaf like `reactions` isn't even
-   * bound). `slots` is the set the skeleton references (the consumer reads it off
-   * `classify`'s tree via {@link slotsOf}).
-   */
-  bindingsFor(slots: Iterable<string>): Bindings {
-    const b: Record<string, readonly number[]> = {};
-    for (const slot of slots) {
-      const ids = this.producersFor(slot);
-      if (ids.length > 0) b[slot] = ids;
-    }
-    return b;
   }
 }
