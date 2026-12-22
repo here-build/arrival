@@ -55,48 +55,9 @@ function windowDynSite<T>(runCtx: RunContext, site: Invocation | undefined, fn: 
   }
 }
 
-/** The closure-call window of the apply site currently in its synchronous prologue (see
- *  {@link enterCallSite}); `undefined` outside one or when the run does not window closure calls. */
+/** The closure-call window currently active on `runCtx.ambient`, if any. */
 export function currentClosureCall(runCtx: RunContext): ClosureCallWindow | undefined {
   return runCtx.ambient.closureCall;
-}
-
-/**
- * {@link enterDynamicCallSite} for the evaluator's generic apply term, which also publishes the
- * apply site's closure-call window for the same synchronous window. A host verb that fans
- * (`map`, `filter`, `vector-map`, …) invokes its element callbacks synchronously, in index order,
- * with no `CallCtx` of its own; each reads the window here, so a direct port callback is addressed
- * by the TRACK of the `(map fetch-item …)` site rather than by when it completes.
- */
-export function enterCallSite<T>(
-  runCtx: RunContext,
-  site: Invocation | undefined,
-  closureCall: ClosureCallWindow | undefined,
-  callNode: object,
-  fn: () => T,
-  exceptionHandlers?: readonly unknown[],
-): T {
-  const holder = runCtx.ambient;
-  if (Object.isFrozen(holder)) return fn();
-  const hadWindow = Object.hasOwn(holder, "closureCall");
-  const savedWindow = holder.closureCall;
-  const hadNode = Object.hasOwn(holder, "callNode");
-  const savedNode = holder.callNode;
-  const hadHandlers = Object.hasOwn(holder, "exceptionHandlers");
-  const savedHandlers = holder.exceptionHandlers;
-  holder.closureCall = closureCall;
-  holder.callNode = callNode;
-  holder.exceptionHandlers = exceptionHandlers;
-  try {
-    return windowDynSite(runCtx, site, fn);
-  } finally {
-    if (hadWindow) holder.closureCall = savedWindow;
-    else delete holder.closureCall;
-    if (hadNode) holder.callNode = savedNode;
-    else delete holder.callNode;
-    if (hadHandlers) holder.exceptionHandlers = savedHandlers;
-    else delete holder.exceptionHandlers;
-  }
 }
 
 /** Sync-window installation of a fiber's immutable exception-handler stack for HOF callbacks
@@ -144,7 +105,7 @@ export function withFiberContext<T>(
   }
 }
 
-/** The call expression of the apply site currently in its synchronous prologue (see {@link enterCallSite}). */
+/** The call expression currently active on `runCtx.ambient`, if any. */
 export function currentCallNode(runCtx: RunContext): object | undefined {
   return runCtx.ambient.callNode;
 }

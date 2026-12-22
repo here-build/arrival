@@ -24,11 +24,7 @@ import { is_promise } from "../values/value-guards.js";
 import {
   claimInstanceOrdinal,
   emitMint,
-  emitTrackClose,
-  emitTrackOpen,
   flushEmission as flushEmissionWrites,
-  getTrackResumeSeed,
-  seedInstanceOrdinal,
   trackEmission,
 } from "../provenance/store/emit.js";
 import {
@@ -39,7 +35,6 @@ import {
 } from "../provenance/store/coordinates.js";
 import {
   appendOrdinal,
-  PARALLEL_BRANCH_MARKER,
   type OrdinalPath,
   type RecordId,
 } from "../provenance/store/ids.js";
@@ -75,9 +70,6 @@ export interface ClosureCallWindow {
   /** Real enclosing closure owner when this window is a branch (`undefined` = closure window, `null` = root branch, `ClosureCallWindow` = enclosing closure); keeps tracks from nesting under `[-1, i]`. */
   readonly closureParent?: ClosureCallWindow | null;
 }
-
-/** Run-scoped root counters: the calls whose parent is the run's own root coordinate. */
-const rootCalls = new WeakMap<RunEmission, Map<number, number>>();
 
 /** Per-run provenance point stamp counter when running without EvalTrace (`inv.id`). */
 const runStampCounters = new WeakMap<RunContext, number>();
@@ -128,112 +120,6 @@ export function bumpRunStampCounter(runCtx: RunContext, stampIds: readonly numbe
 
 export function flushEmission(emission: RunEmission): Promise<void> {
   return flushEmissionWrites(emission);
-}
-
-/**
- * Open a closure call's window and its track (`track-open` now; the returned `close()` emits
- * `track-close`). `undefined` unless the run carries an emission target and `site` is a known closure.
- *
- * A SILENT run (hermetic playback replay) still opens the window — coordinates are how a replay
- * addresses the recorded payloads (`replay.ts`, D1) — but writes nothing: the counters advance exactly
- * as in the recording run, so a replayed call lands on the SAME `[…enclosing, r_C, k]` path.
- */
-export function openClosureCall(
-  runCtx: RunContext,
-  parent: ClosureCallWindow | undefined,
-  site: ClosureSite | undefined,
-): { readonly window: ClosureCallWindow; readonly close: () => void } | undefined {
-  const emission = runCtx.emission;
-  if (emission === undefined || site === undefined) return undefined;
-  const silent = runCtx.silent;
-  // Unwrap parallel branches to real closure owner so `replay.ts` closure track numbering stays free of `[-1, i]`.
-  const closureOwner = parent?.closureParent === undefined ? parent : (parent.closureParent ?? undefined);
-  let counters = closureOwner?.calls;
-  if (counters === undefined) {
-    counters = rootCalls.get(emission) ?? new Map<number, number>();
-    rootCalls.set(emission, counters);
-  }
-  const k = counters.get(site.rootOrdinal) ?? 0;
-  counters.set(site.rootOrdinal, k + 1);
-  const base = closureOwner?.coordinate ?? emission.coordinate;
-  const coordinate: RecordCoordinate = {
-    templateHash: site.templateHash,
-    ordinalPath: appendOrdinal(appendOrdinal(base.ordinalPath, site.rootOrdinal), k),
-    regionEpoch: base.regionEpoch,
-  };
-  const window: ClosureCallWindow = { coordinate, calls: new Map(), instance: 0, logicalStep: 0 };
-  const eventId = (): RecordId => ({
-    templateHash: coordinate.templateHash,
-    ordinalPath: appendOrdinal(coordinate.ordinalPath, window.instance++),
-    regionEpoch: coordinate.regionEpoch,
-  });
-  const trackSeed = getTrackResumeSeed(emission, coordinate.ordinalPath);
-  const openId = eventId();
-  if (!silent && !trackSeed?.hasOpen) {
-    trackEmission(emission, emitTrackOpen({ store: emission.store, regionId: emission.regionId, id: openId }));
-  }
-  if (trackSeed !== undefined && trackSeed.nextOrdinal > window.instance) {
-    window.instance = trackSeed.nextOrdinal;
-  }
-  let closed = false;
-  return {
-    window,
-    close: () => {
-      if (closed) return;
-      closed = true;
-      const closeId = eventId();
-      if (silent || trackSeed?.hasClose) return;
-      trackEmission(
-        emission,
-        emitTrackClose({ store: emission.store, regionId: emission.regionId, id: closeId, settled: true }),
-      );
-    },
-  };
-}
-
-/**
- * Open deterministic parallel branch windows `[...parent, forkOrd, PARALLEL_BRANCH_MARKER, i]` synchronously
- * before launch so async completion order never scrambles coordinates; `seedInstanceOrdinal` reserves `forkOrd` against colliding root crossings.
- */
-export function openParallelBranches(
-  runCtx: RunContext,
-  parent: ClosureCallWindow | undefined,
-  count: number,
-): readonly ClosureCallWindow[] {
-  const emission = runCtx.emission;
-  let forkOrd: number;
-  if (parent === undefined) {
-    forkOrd = claimRootLogicalStep(runCtx);
-    if (emission !== undefined) seedInstanceOrdinal(emission, forkOrd + 1);
-  } else {
-    forkOrd = parent.logicalStep ?? parent.instance;
-    parent.logicalStep = forkOrd + 1;
-    if (parent.instance <= forkOrd) parent.instance = forkOrd + 1;
-  }
-  const base = parent?.coordinate ?? emission?.coordinate ?? { templateHash: "", ordinalPath: [0], regionEpoch: "" };
-  let closureParent: ClosureCallWindow | null;
-  if (parent === undefined) {
-    closureParent = null;
-  } else {
-    closureParent = parent.closureParent === undefined ? parent : parent.closureParent;
-  }
-  const branches: ClosureCallWindow[] = [];
-  for (let i = 0; i < count; i++) {
-    const branchPath: OrdinalPath = [...base.ordinalPath, forkOrd, PARALLEL_BRANCH_MARKER, i];
-    const seed = emission === undefined ? undefined : getTrackResumeSeed(emission, branchPath);
-    branches.push({
-      coordinate: {
-        templateHash: base.templateHash,
-        ordinalPath: branchPath,
-        regionEpoch: base.regionEpoch,
-      },
-      calls: new Map(),
-      instance: seed?.nextOrdinal ?? 0,
-      logicalStep: 0,
-      closureParent,
-    });
-  }
-  return branches;
 }
 
 /** Advance `logicalStep` on playback hit without advancing durable `instance` ordinals (already seeded by `seedResumeEmission`). */
