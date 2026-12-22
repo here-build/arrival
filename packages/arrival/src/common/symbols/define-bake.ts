@@ -373,16 +373,19 @@ export interface BindCapabilityDefinesArgs {
   readonly scope: SchemeEnv;
   readonly bindTarget: (def: AEntity) => PreludeBindTarget;
   readonly evalScheme?: EvalSchemeInto<SchemeEnv>;
+  /** Skip evalScheme and bind frozen metadata stubs (for Rust execution / wireframe planning). */
+  readonly metadataOnly?: boolean;
 }
 
 export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Promise<void> {
-  const { capabilityName, ownNames, entries, deps, env, scope, bindTarget } = args;
+  const { capabilityName, ownNames, entries, deps, env, scope, bindTarget, metadataOnly = false } = args;
   if (entries.length === 0) return;
-  invariant(
-    args.evalScheme !== undefined,
-    `capability "${capabilityName}" has symbol.define/symbol.defineSyntax declarations but no evalScheme was provided to lower()`,
-  );
-  const evalScheme = args.evalScheme;
+  if (!metadataOnly) {
+    invariant(
+      args.evalScheme !== undefined,
+      `capability "${capabilityName}" has symbol.define/symbol.defineSyntax declarations but no evalScheme was provided to lower()`,
+    );
+  }
 
   const parsedByDef = new Map<DefineSymbolDef | DefineSyntaxSymbolDef, SchemeValue>();
   for (const [, def] of entries) parsedByDef.set(def, await parseDefineBody(capabilityName, def));
@@ -474,6 +477,45 @@ export async function bindCapabilityDefines(args: BindCapabilityDefinesArgs): Pr
     }
   }
   validateCallbackEffects(syntheticForms, classifier);
+
+  if (metadataOnly) {
+    for (const [verb, def] of entries) {
+      if (def.kind === "define-syntax") {
+        const macro = new Macro(verb, () => {
+          throw new Error(`metadataOnly vocabulary: macro "${verb}" is a metadata stub and cannot be invoked`);
+        });
+        macro.macroAttribute = def.macroAttribute;
+        stampSyntaxContract(macro, def);
+        Object.defineProperty(macro, "name", {
+          value: verb,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+        bindTarget(def).set(verb, Object.freeze(macro));
+        continue;
+      }
+      if (def.callable) {
+        assertCacheClassShape(verb, def.cacheClass, def.in, def.out);
+      }
+      const templateForm = membership.wireframe.has(verb) ? syntheticFormByVerb.get(verb) : undefined;
+      const stub = new ANativeProcedure({
+        name: verb,
+        arity: { min: 0, max: null },
+        contract: def,
+        provenanceMeta: def.provenanceMeta,
+        cacheClass: def.cacheClass,
+        ...(templateForm === undefined ? {} : { defineTemplateForm: templateForm }),
+        impl: () => {
+          throw new Error(`metadataOnly vocabulary: "${verb}" is a metadata stub and cannot be invoked`);
+        },
+      });
+      bindTarget(def).set(verb, Object.freeze(stub));
+    }
+    return;
+  }
+
+  const evalScheme = args.evalScheme!;
 
   function rewriteHygienicTemplate(
     node: SchemeValue,

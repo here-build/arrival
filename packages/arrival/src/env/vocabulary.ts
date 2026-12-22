@@ -89,8 +89,12 @@ interface MemoNode {
 }
 const freshNode = (): MemoNode => ({ children: new WeakMap(), byConfig: new WeakMap() });
 const rootMemo: MemoNode = freshNode();
+const rootMetadataMemo: MemoNode = freshNode();
 /** Stands in for `config === undefined` in the terminal WeakMap (object keys only). */
 const NO_CONFIG_SENTINEL: object = {};
+const METADATA_ONLY_EVAL_SCHEME: EvalSchemeInto = () => {
+  throw new Error("buildVocabularyMetadata: evalScheme must never be called in metadata-only mode");
+};
 
 /** Locale-independent code-unit comparator — same rationale as
  *  `CompiledResolutionChain.ts` `byCodeUnit`. Names never equal here (`onRevisit`). */
@@ -101,11 +105,12 @@ function byName(a: EnvCapability, b: EnvCapability): number {
 }
 
 function memoized(
+  root: MemoNode,
   sortedClosure: readonly EnvCapability[],
   config: object | undefined,
   build: () => Promise<Vocabulary>,
 ): Promise<Vocabulary> {
-  let node = rootMemo;
+  let node = root;
   for (const cap of sortedClosure) {
     let child = node.children.get(cap);
     if (child === undefined) {
@@ -163,6 +168,7 @@ async function processCapability(
   preludeOnlyMap: Map<string, AmbientValue>,
   bakeEnv: EnvWithInternals<ResolvingAmbient>,
   evalScheme: EvalSchemeInto,
+  metadataOnly: boolean,
 ): Promise<{ configuration: Record<string, unknown>; degraded: DegradedCapability | undefined }> {
   const capabilityName = cap.name;
   const spec = cap.spec;
@@ -315,6 +321,7 @@ async function processCapability(
       scope: bakeEnv,
       bindTarget: bind,
       evalScheme,
+      metadataOnly,
     });
   }
 
@@ -326,14 +333,11 @@ async function processCapability(
   return { configuration, degraded };
 }
 
-/** Build (or reuse memoized) {@link Vocabulary} for `capabilities` + `config`.
- *  C3 deps-first (self overwrites dep); scratch frame mirrors binds so Pass-2 bake
- *  sees the same visibility. Result frozen + memoized by (closure, config) identity. */
-export async function buildVocabulary(
-  capabilities: readonly EnvCapability[],
-  config: object | undefined,
-  evalScheme: EvalSchemeInto,
-): Promise<Vocabulary> {
+function linearizeCapabilities(capabilities: readonly EnvCapability[]): {
+  order: readonly string[];
+  closureByName: ReadonlyMap<string, EnvCapability>;
+  sortedClosure: readonly EnvCapability[];
+} {
   const { order, byName: closureByName } = linearizeDag(capabilities, {
     onRevisit: (existing, candidate) => {
       if (existing !== candidate) throw new VocabularyCapabilityConflictError(candidate.name);
@@ -345,9 +349,33 @@ export async function buildVocabulary(
       throw new AssembleLinearizationError(owner, conflicting);
     },
   });
+  return { order, closureByName, sortedClosure: [...closureByName.values()].toSorted(byName) };
+}
 
-  const sortedClosure = [...closureByName.values()].toSorted(byName);
-  return memoized(sortedClosure, config, () => buildFresh(order, closureByName, config, evalScheme));
+/** Build (or reuse memoized) {@link Vocabulary} for `capabilities` + `config`.
+ *  C3 deps-first (self overwrites dep); scratch frame mirrors binds so Pass-2 bake
+ *  sees the same visibility. Result frozen + memoized by (closure, config) identity. */
+export async function buildVocabulary(
+  capabilities: readonly EnvCapability[],
+  config: object | undefined,
+  evalScheme: EvalSchemeInto,
+): Promise<Vocabulary> {
+  const { order, closureByName, sortedClosure } = linearizeCapabilities(capabilities);
+  return memoized(rootMemo, sortedClosure, config, () => buildFresh(order, closureByName, config, evalScheme, false));
+}
+
+/** Build (or reuse memoized) metadata-only {@link Vocabulary} without calling `evalScheme`.
+ *  Runs Pass 1 verbatim and Pass 2 static validation + wireframe template synthesis, binding
+ *  frozen metadata stubs for `symbol.define` / `symbol.defineSyntax`. Memoized separately
+ *  from {@link buildVocabulary} so metadata stubs never collide with live TS-baked entries. */
+export async function buildVocabularyMetadata(
+  capabilities: readonly EnvCapability[],
+  config: object | undefined,
+): Promise<Vocabulary> {
+  const { order, closureByName, sortedClosure } = linearizeCapabilities(capabilities);
+  return memoized(rootMetadataMemo, sortedClosure, config, () =>
+    buildFresh(order, closureByName, config, METADATA_ONLY_EVAL_SCHEME, true),
+  );
 }
 
 async function buildFresh(
@@ -355,6 +383,7 @@ async function buildFresh(
   byNameMap: ReadonlyMap<string, EnvCapability>,
   config: object | undefined,
   evalScheme: EvalSchemeInto,
+  metadataOnly: boolean,
 ): Promise<Vocabulary> {
   const mainMap = new Map<string, AmbientValue>();
   const preludeOnlyMap = new Map<string, AmbientValue>();
@@ -383,6 +412,7 @@ async function buildFresh(
       preludeOnlyMap,
       bakeEnv,
       evalScheme,
+      metadataOnly,
     );
     configsByCapability.set(cap, configuration);
     degradedByName.set(name, degraded);

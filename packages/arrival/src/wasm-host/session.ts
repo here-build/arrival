@@ -26,6 +26,7 @@ import {
   EvalError,
   InteropAccessError,
   LetrecUnassignedError,
+  NoLensError,
   NotCallableError,
   ParseError,
   PortabilityError,
@@ -41,9 +42,10 @@ import {
   Unterminated,
   WorldFlipError,
 } from "../errors.js";
-import { RunContext } from "../run/RunContext.js";
+import { applyMembraneClosure, RunContext } from "../run/RunContext.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";
+import { closeRegionScope, openRegionScope, withRegionScope, withRegionScopeCall } from "../membrane/region-scope.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { ABool, schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
 import { ABytevector } from "../values/primitives/ABytevector.js";
@@ -63,6 +65,7 @@ import { theVoid } from "../values/primitives/AVoid.js";
 import { eof } from "../values/primitives/EOF.js";
 import { AJSArray } from "../membrane/AJSArray.js";
 import { AJSObject } from "../membrane/AJSObject.js";
+import { hasInheritedInteropStamp, isMarkedInteropPrivate } from "../membrane/interop-access.js";
 import { jsToScheme } from "../membrane/rosetta.js";
 import { AOpaqueHandle } from "../values/primitives/AOpaqueHandle.js";
 import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
@@ -149,6 +152,8 @@ export interface ExecOptions {
   readonly templateHash?: string;
   readonly regionEpoch?: string;
   readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
+  /** Enforce TS `exec()` membrane laws (`NoLensError` for unbranded class returns, `z.dynamic` callable door, boxed plain containers). Default `false` to preserve direct `HostSlab` pass-by-reference interop. */
+  readonly strictMembrane?: boolean;
 }
 
 export interface DegradedExtensionInfo {
@@ -182,6 +187,8 @@ export interface RustExecSessionOptions {
   readonly invokeRemoteHostProc?: (realmId: number, handleId: number, args: unknown[]) => Promise<unknown>;
   readonly readRemoteField?: (realmId: number, handleId: number, key: string) => Promise<unknown>;
   readonly onCrossing?: (event: CrossingLifecycleEventLite) => void;
+  /** Enforce TS `exec()` membrane laws (`NoLensError` for unbranded class returns, `z.dynamic` callable door, boxed plain containers). Default `false` to preserve direct `HostSlab` pass-by-reference interop. */
+  readonly strictMembrane?: boolean;
 }
 
 interface CompiledHostFn {
@@ -605,6 +612,8 @@ const SCHEME_CALLABLE_REF = Symbol("arrival/scheme-callable-ref");
 interface SchemeCallableRefMeta {
   readonly owner: object;
   readonly handleId: number;
+  readonly minArity?: number;
+  readonly maxArity?: number | null;
 }
 
 export interface SchemeCallableWire {
@@ -612,6 +621,8 @@ export interface SchemeCallableWire {
     readonly handleId: number;
     readonly kind: "lambda" | "native";
     readonly name?: string | null;
+    readonly minArity?: number;
+    readonly maxArity?: number | null;
   };
 }
 
@@ -665,6 +676,8 @@ export function wrapSchemeCallable(
   (fn as unknown as Record<symbol, SchemeCallableRefMeta>)[SCHEME_CALLABLE_REF] = {
     owner,
     handleId: meta.handleId,
+    ...(typeof meta.minArity === "number" ? { minArity: meta.minArity } : {}),
+    ...(meta.maxArity === undefined ? {} : { maxArity: meta.maxArity }),
   };
   return fn;
 }
@@ -698,14 +711,102 @@ function stripSchemeCallablesDeep(value: unknown, seen = new WeakMap<object, unk
   return value;
 }
 
-function boxWireValue(runCtx: RunContext, value: unknown, schema: unknown, seen = new WeakSet<object>()): unknown {
+function schemaMayExpectCallable(schema: unknown, seen = new WeakSet<object>()): boolean {
+  if (!schema || typeof schema !== "object") return false;
+  if (seen.has(schema)) return false;
+  seen.add(schema);
+  const name = schemeZod.lookupName(schema);
+  if (name === "procedure" || name === "lambda") return true;
+  const def = schemeZod.defOf(schema);
+  if (!def) return false;
+  if (def.innerType !== undefined && schemaMayExpectCallable(def.innerType, seen)) return true;
+  if (def.out !== undefined && schemaMayExpectCallable(def.out, seen)) return true;
+  if (def.options !== undefined && def.options.some((opt) => schemaMayExpectCallable(opt, seen))) return true;
+  return false;
+}
+
+function findArrayElementSchema(
+  schema: unknown,
+  index: number,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (!schema || typeof schema !== "object" || seen.has(schema)) return undefined;
+  seen.add(schema);
+  const name = schemeZod.lookupName(schema);
+  if (name === "list" || name === "cons") {
+    const col = schemeZod.lookupCollectionElement(schema);
+    if (col !== undefined) {
+      return Array.isArray(col) ? col[index] : col;
+    }
+  }
+  const def = schemeZod.defOf(schema);
+  if (!def) return undefined;
+  if (def.element !== undefined) return def.element;
+  if (def.items !== undefined) {
+    return index < def.items.length ? def.items[index] : def.rest;
+  }
+  if (def.innerType !== undefined) {
+    const hit = findArrayElementSchema(def.innerType, index, seen);
+    if (hit !== undefined) return hit;
+  }
+  if (def.out !== undefined) {
+    const hit = findArrayElementSchema(def.out, index, seen);
+    if (hit !== undefined) return hit;
+  }
+  if (def.options !== undefined) {
+    for (const opt of def.options) {
+      const hit = findArrayElementSchema(opt, index, seen);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+function findObjectFieldSchema(
+  schema: unknown,
+  key: string,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (!schema || typeof schema !== "object" || seen.has(schema)) return undefined;
+  seen.add(schema);
+  const def = schemeZod.defOf(schema);
+  if (!def) return undefined;
+  if (def.shape !== undefined && key in def.shape) return def.shape[key];
+  if (def.valueType !== undefined) return def.valueType;
+  if (def.innerType !== undefined) {
+    const hit = findObjectFieldSchema(def.innerType, key, seen);
+    if (hit !== undefined) return hit;
+  }
+  if (def.out !== undefined) {
+    const hit = findObjectFieldSchema(def.out, key, seen);
+    if (hit !== undefined) return hit;
+  }
+  if (def.options !== undefined) {
+    for (const opt of def.options) {
+      const hit = findObjectFieldSchema(opt, key, seen);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+function boxWireValue(
+  runCtx: RunContext,
+  value: unknown,
+  schema: unknown,
+  seen = new WeakSet<object>(),
+  strictMembrane = false,
+): unknown {
   if (value instanceof AValue || value instanceof R7RSError) return value;
   if (typeof value === "function") {
-    const schemaName = schemeZod.lookupName(schema);
-    if (getSchemeCallableRef(value) !== undefined && schemaName === "procedure") {
+    const ref = getSchemeCallableRef(value);
+    if (ref !== undefined && schemaMayExpectCallable(schema)) {
       return new ANativeProcedure({
         name: value.name || "scheme-lambda",
-        arity: { min: 0, max: null },
+        arity: {
+          min: ref.minArity ?? 0,
+          max: ref.maxArity === undefined ? null : ref.maxArity,
+        },
         contract: undefined,
         impl: async (schemeArgs, callCtx) => {
           const jsArgs = schemeArgs.map((a) => {
@@ -746,14 +847,17 @@ function boxWireValue(runCtx: RunContext, value: unknown, schema: unknown, seen 
   if (value instanceof Uint8Array) return new ABytevector(value);
   if (typeof value === "object") {
     if (seen.has(value)) return value;
-    if (schemaName === "dynamic" || schemaName === "instance") {
+    if (schemaName === "instance") {
+      return AOpaqueHandle.for(runCtx, value);
+    }
+    if (schemaName === "dynamic" && (!strictMembrane || (!Array.isArray(value) && !isPlainObject(value)))) {
       return AOpaqueHandle.for(runCtx, value);
     }
     if (schemaName === "error" && value instanceof Error) {
       return new R7RSError(value.message);
     }
     if (def?.innerType !== undefined) {
-      return boxWireValue(runCtx, value, def.innerType, seen);
+      return boxWireValue(runCtx, value, def.innerType, seen, strictMembrane);
     }
     if (def?.type === "union" && def.options) {
       const proto = Object.getPrototypeOf(value) as object | null;
@@ -784,23 +888,24 @@ function boxWireValue(runCtx: RunContext, value: unknown, schema: unknown, seen 
         return new ABytevector(Uint8Array.from(value as number[]));
       }
       if (schemaName === "list") {
-        const elemSchema = schemeZod.lookupCollectionElement(schema);
         const items = value.map((el, i) => {
-          const sub = Array.isArray(elemSchema) ? elemSchema[i] : elemSchema;
-          return boxWireValue(runCtx, el, sub, seen) as SchemeValue;
+          const sub = findArrayElementSchema(schema, i);
+          return boxWireValue(runCtx, el, sub, seen, strictMembrane) as SchemeValue;
         });
         return APair.fromArray(runCtx, items, false);
       }
       if (schemaName === "cons") {
-        const pairSchemas = schemeZod.lookupCollectionElement(schema);
-        const carS = Array.isArray(pairSchemas) ? pairSchemas[0] : undefined;
-        const cdrS = Array.isArray(pairSchemas) ? pairSchemas[1] : undefined;
-        const car = boxWireValue(runCtx, value[0], carS, seen) as SchemeValue;
-        const cdr = value.length === 2 ? (boxWireValue(runCtx, value[1], cdrS, seen) as SchemeValue) : nil;
+        const carS = findArrayElementSchema(schema, 0);
+        const cdrS = findArrayElementSchema(schema, 1);
+        const car = boxWireValue(runCtx, value[0], carS, seen, strictMembrane) as SchemeValue;
+        const cdr =
+          value.length === 2 ? (boxWireValue(runCtx, value[1], cdrS, seen, strictMembrane) as SchemeValue) : nil;
         return new APair(car, cdr);
       }
-      const elemSchema = def?.element ?? (def?.out ? schemeZod.defOf(def.out)?.element : undefined);
-      const items = value.map((el) => boxWireValue(runCtx, el, elemSchema, seen) as SchemeValue);
+      const items = value.map((el, i) => {
+        const elemSchema = findArrayElementSchema(schema, i);
+        return boxWireValue(runCtx, el, elemSchema, seen, strictMembrane) as SchemeValue;
+      });
       return new AVector(items);
     }
     if (isPlainObject(value)) {
@@ -808,13 +913,10 @@ function boxWireValue(runCtx: RunContext, value: unknown, schema: unknown, seen 
       if (schemaName === "box") {
         return new AJSObject(value);
       }
-      const outDef = def?.out ? schemeZod.defOf(def.out) : undefined;
-      const shape = outDef?.shape;
-      const valueType = outDef?.valueType;
       const entries: [DictKey, SchemeValue][] = [];
       for (const [k, v] of Object.entries(value)) {
-        const sub = shape?.[k] ?? valueType;
-        entries.push([new ASymbol(k), boxWireValue(runCtx, v, sub, seen) as SchemeValue]);
+        const sub = findObjectFieldSchema(schema, k);
+        entries.push([new ASymbol(k), boxWireValue(runCtx, v, sub, seen, strictMembrane) as SchemeValue]);
       }
       return new ADict(entries);
     }
@@ -830,41 +932,51 @@ async function invokeRosettaThroughMembrane(
   runCtx: RunContext,
   configuration: Record<string, unknown>,
   resources: unknown,
+  strictMembrane: boolean,
 ): Promise<unknown> {
-  let decodedArgs: readonly unknown[];
-  if (membrane.kwargsShape) {
-    const kwargsShape = membrane.kwargsShape;
-    const boxedArgs = rawArgs.map((arg, i) => {
-      if (i % 2 === 0) return arg;
-      const key = String(rawArgs[i - 1]).replace(/^:/, "");
-      return boxWireValue(runCtx, arg, kwargsShape[key]);
-    });
-    const decoded = decodeKwargsStrict(name, kwargsShape, collectKwargsObject(boxedArgs));
-    const dropped = drainDroppedKwargNotes(decoded);
-    if (dropped !== undefined) {
-      const sink = runCtx.notes;
-      for (const line of dropped) sink?.push(`${name}: ${line}`);
-    }
-    decodedArgs = [decoded];
-  } else {
-    const boxedArgs = rawArgs.map((arg, i) => boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i)));
-    try {
-      decodedArgs = schemeZod.decode(membrane.inSchema, boxedArgs) as readonly unknown[];
-    } catch (error) {
-      if (error instanceof ZodError) {
-        throw new Error(formatPositionalRejection(name, error, boxedArgs, membrane.inSchema));
+  const scope = membrane.carriesCallable
+    ? openRegionScope({ runCtx, dynSite: undefined, outOfTime: membrane.outOfTime })
+    : undefined;
+  let result: unknown;
+  try {
+    const decode = (): readonly unknown[] => {
+      if (membrane.kwargsShape) {
+        const kwargsShape = membrane.kwargsShape;
+        const boxedArgs = rawArgs.map((arg, i) => {
+          if (i % 2 === 0) return arg;
+          const key = String(rawArgs[i - 1]).replace(/^:/, "");
+          return boxWireValue(runCtx, arg, kwargsShape[key], undefined, strictMembrane);
+        });
+        const decoded = decodeKwargsStrict(name, kwargsShape, collectKwargsObject(boxedArgs));
+        const dropped = drainDroppedKwargNotes(decoded);
+        if (dropped !== undefined) {
+          const sink = runCtx.notes;
+          for (const line of dropped) sink?.push(`${name}: ${line}`);
+        }
+        return [decoded];
       }
-      throw error;
-    }
-  }
+      const boxedArgs = rawArgs.map((arg, i) =>
+        boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i), undefined, strictMembrane),
+      );
+      try {
+        return schemeZod.decode(membrane.inSchema, boxedArgs) as readonly unknown[];
+      } catch (error) {
+        if (error instanceof ZodError) {
+          throw new Error(formatPositionalRejection(name, error, boxedArgs, membrane.inSchema));
+        }
+        throw error;
+      }
+    };
+    let decodedArgs: readonly unknown[] = scope ? withRegionScope(scope, decode) : decode();
 
     if (membrane.unwrapOpaqueHandles) {
       decodedArgs = membrane.unwrapOpaqueHandles(decodedArgs);
     }
     if (membrane.checkDynamicSlots) {
-      const checkArgs = containsSchemeCallableDeep(decodedArgs)
-        ? (stripSchemeCallablesDeep(decodedArgs) as readonly unknown[])
-        : decodedArgs;
+      const checkArgs =
+        !strictMembrane && containsSchemeCallableDeep(decodedArgs)
+          ? (stripSchemeCallablesDeep(decodedArgs) as readonly unknown[])
+          : decodedArgs;
       membrane.checkDynamicSlots(checkArgs);
     }
 
@@ -880,14 +992,36 @@ async function invokeRosettaThroughMembrane(
     }
 
     const callCtx = makeHostCallCtx(runCtx, configuration, resources);
-  const result = await membrane.hostImpl.call(callCtx as never, ...decodedArgs);
+    result = await applyMembraneClosure(runCtx, () =>
+      scope
+        ? withRegionScopeCall(scope, () => membrane.hostImpl.call(callCtx as never, ...decodedArgs))
+        : membrane.hostImpl.call(callCtx as never, ...decodedArgs),
+    );
+  } finally {
+    if (scope) closeRegionScope(scope);
+  }
   assertNoWorldFlip(name, result);
 
   if (membrane.voidOut) {
     return undefined;
   }
+  const assertHasLens = (val: unknown): void => {
+    if (
+      val !== null &&
+      typeof val === "object" &&
+      !Array.isArray(val) &&
+      !isPlainObject(val) &&
+      !isMarkedInteropPrivate(val) &&
+      !hasInheritedInteropStamp(val) &&
+      !(val instanceof Error) &&
+      !(val instanceof Uint8Array)
+    ) {
+      throw new NoLensError("unbranded-class", val.constructor?.name ?? "<anonymous object>");
+    }
+  };
   if (membrane.singleOut) {
     if (membrane.escapeSlots[0]) {
+      if (strictMembrane) assertHasLens(result);
       return result;
     }
     return (schemeZod.withMarshalCtx(runCtx, () => schemeZod.encode(membrane.outSchema, [result])) as unknown[])[0];
@@ -956,6 +1090,7 @@ function compileCapabilities(
   useNativeOverridable: boolean,
   getRunCtx: () => RunContext,
   getCapResources: (cap: EnvCapability, cfg: Record<string, unknown>) => unknown,
+  strictMembrane: boolean,
 ): {
   hostCapsWire: HostCapabilitySpecWire[];
   hostFns: Map<number, CompiledHostFn>;
@@ -1064,7 +1199,7 @@ function compileCapabilities(
               const resources = maybeResources instanceof Promise ? await maybeResources : maybeResources;
               const runCtx = getRunCtx();
               if (membrane) {
-                return invokeRosettaThroughMembrane(key, membrane, args, runCtx, cfg, resources);
+                return invokeRosettaThroughMembrane(key, membrane, args, runCtx, cfg, resources, strictMembrane);
               }
               return def["arrival/tagless-final/apply"](
                 args as never,
@@ -1263,6 +1398,25 @@ function encodePlainOrHandle(
   if (value instanceof AJSObject) {
     return slab.internWire(value.source, "object");
   }
+  if (value === nil) {
+    return { __list: [] };
+  }
+  if (value instanceof APair) {
+    const items: unknown[] = [];
+    let cur: unknown = value;
+    const seen = new Set<object>();
+    while (cur instanceof APair) {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      items.push(encodePlainOrHandle(cur.car, slab, extensionsByName, internObjects, schemeCallableOwner));
+      cur = cur.cdr;
+    }
+    if (cur === nil) {
+      return { __list: items };
+    }
+    items.push(encodePlainOrHandle(cur, slab, extensionsByName, internObjects, schemeCallableOwner));
+    return items;
+  }
   if (value instanceof AValue) {
     return value["arrival/toJS"]();
   }
@@ -1272,6 +1426,9 @@ function encodePlainOrHandle(
     );
   }
   if (typeof value === "object") {
+    if (isMarkedInteropPrivate(value)) {
+      return slab.internWire(value, "opaque");
+    }
     if (internObjects) {
       return slab.internWire(value, "object");
     }
@@ -1287,6 +1444,24 @@ function encodePlainOrHandle(
   return null;
 }
 
+function unwrapKeywordWireDeep(wire: unknown): unknown {
+  if (wire === null || typeof wire !== "object") return wire;
+  if (Array.isArray(wire)) return wire.map(unwrapKeywordWireDeep);
+  const obj = wire as Record<string, unknown>;
+  if ("__kw" in obj && typeof obj.__kw === "string" && Object.keys(obj).length === 1) {
+    return `:${obj.__kw}`;
+  }
+  if ("__improperPair" in obj && Object.keys(obj).length === 1 && typeof obj.__improperPair === "object" && obj.__improperPair !== null) {
+    const inner = obj.__improperPair as { readonly items?: unknown; readonly tail?: unknown };
+    const items = Array.isArray(inner.items) ? inner.items.map(unwrapKeywordWireDeep) : [];
+    return [...items, unwrapKeywordWireDeep(inner.tail)];
+  }
+  if (isHostHandleWire(wire) || isSchemeCallableWire(wire)) return wire;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) out[k] = unwrapKeywordWireDeep(v);
+  return out;
+}
+
 /** Decode a wire value emitted by `WasmEngineSession`, resolving local `HostHandle`s, exported Scheme callables, and optional `ValueExtension` facades. */
 export function decodeValueFromWasm(
   wire: unknown,
@@ -1294,6 +1469,7 @@ export function decodeValueFromWasm(
   extensionsByName: ReadonlyMap<string, DefinedValueExtension<any, any, any>>,
   materializeExtensions: boolean,
   schemeCallableInvoker?: SchemeCallableInvoker,
+  preserveKeywords = false,
 ): unknown {
   if (wire === null || wire === undefined) return wire === null ? null : undefined;
   if (typeof wire !== "object") return wire;
@@ -1331,6 +1507,7 @@ export function decodeValueFromWasm(
       extensionsByName,
       materializeExtensions,
       schemeCallableInvoker,
+      preserveKeywords,
     );
     if (!materializeExtensions) {
       return baseVal;
@@ -1343,10 +1520,49 @@ export function decodeValueFromWasm(
   }
   if (Array.isArray(wire)) {
     return wire.map((el) =>
-      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker),
+      decodeValueFromWasm(
+        el,
+        slab,
+        extensionsByName,
+        materializeExtensions,
+        schemeCallableInvoker,
+        preserveKeywords,
+      ),
     );
   }
   const obj = wire as Record<string, unknown>;
+  if ("__kw" in obj && typeof obj.__kw === "string" && Object.keys(obj).length === 1) {
+    return preserveKeywords ? new ASymbol(`:${obj.__kw}`) : `:${obj.__kw}`;
+  }
+  if (
+    "__improperPair" in obj &&
+    Object.keys(obj).length === 1 &&
+    typeof obj.__improperPair === "object" &&
+    obj.__improperPair !== null
+  ) {
+    const inner = obj.__improperPair as { readonly items?: unknown; readonly tail?: unknown };
+    const rawItems = Array.isArray(inner.items) ? inner.items : [];
+    const decodedItems = rawItems.map((el) =>
+      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker, preserveKeywords),
+    );
+    const decodedTail = decodeValueFromWasm(
+      inner.tail,
+      slab,
+      extensionsByName,
+      materializeExtensions,
+      schemeCallableInvoker,
+      preserveKeywords,
+    );
+    if (!preserveKeywords) {
+      return [...decodedItems, decodedTail];
+    }
+    const runCtx = new RunContext({ strict: false });
+    let acc: SchemeValue = jsToScheme(runCtx, decodedTail) as SchemeValue;
+    for (let i = decodedItems.length - 1; i >= 0; i--) {
+      acc = new APair(jsToScheme(runCtx, decodedItems[i]) as SchemeValue, acc);
+    }
+    return acc;
+  }
   if ("__void" in obj && Object.keys(obj).length === 1) {
     return undefined;
   }
@@ -1366,7 +1582,14 @@ export function decodeValueFromWasm(
     Object.keys(obj).length === 3
   ) {
     const irritants = obj.irritants.map((el) =>
-      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker),
+      decodeValueFromWasm(
+        el,
+        slab,
+        extensionsByName,
+        materializeExtensions,
+        schemeCallableInvoker,
+        preserveKeywords,
+      ),
     );
     return new R7RSError(obj.message, ...irritants);
   }
@@ -1381,6 +1604,7 @@ export function decodeValueFromWasm(
         extensionsByName,
         materializeExtensions,
         schemeCallableInvoker,
+        preserveKeywords,
       );
       if (k === "__proto__") {
         Object.defineProperty(out, k, {
@@ -1403,6 +1627,7 @@ export function decodeValueFromWasm(
       extensionsByName,
       materializeExtensions,
       schemeCallableInvoker,
+      preserveKeywords,
     );
     if (k === "__proto__") {
       Object.defineProperty(out, k, {
@@ -2041,6 +2266,7 @@ export class RustExecSession {
   private readonly invokeRemoteHostProc?: RustExecSessionOptions["invokeRemoteHostProc"];
   private readonly readRemoteField?: RustExecSessionOptions["readRemoteField"];
   private readonly onCrossing?: RustExecSessionOptions["onCrossing"];
+  private readonly strictMembrane: boolean;
   private readonly runCtx: RunContext;
   private readonly ownRunCtx: boolean;
   private readonly capabilityResources = new Map<EnvCapability, unknown>();
@@ -2069,6 +2295,7 @@ export class RustExecSession {
     this.invokeRemoteHostProc = options.invokeRemoteHostProc;
     this.readRemoteField = options.readRemoteField;
     this.onCrossing = options.onCrossing;
+    this.strictMembrane = Boolean(options.strictMembrane);
     this.ownRunCtx = options.runCtx === undefined;
     this.runCtx = options.runCtx ?? new RunContext({ strict: false });
 
@@ -2092,6 +2319,7 @@ export class RustExecSession {
       overridableParams !== null,
       () => this.runCtx,
       (cap, cfg) => this.resolveCapResources(cap, cfg),
+      Boolean(options.strictMembrane),
     );
     this.hostFns = hostFns;
 
@@ -2251,9 +2479,16 @@ export class RustExecSession {
         let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
         try {
           const decodedArgs = fnEntry.isRemote
-            ? outcome.args
+            ? outcome.args.map(unwrapKeywordWireDeep)
             : outcome.args.map((arg) =>
-                decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
+                decodeValueFromWasm(
+                  arg,
+                  this.slab,
+                  this.extensionsByName,
+                  true,
+                  this.callableInvoker,
+                  this.strictMembrane && fnEntry.isRosetta,
+                ),
               );
           const rawResult = await raceExecBound(
             fnEntry.invoke(decodedArgs),
@@ -2320,7 +2555,7 @@ export class RustExecSession {
               decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
             );
             rawResult = await raceExecBound(
-              (fn as (...a: unknown[]) => unknown)(...decodedArgs),
+              applyMembraneClosure(this.runCtx, () => (fn as (...a: unknown[]) => unknown)(...decodedArgs)),
               signal,
               activeDeadline,
               budgetMs,
@@ -2328,7 +2563,7 @@ export class RustExecSession {
             );
           } else if (this.invokeRemoteHostProc) {
             rawResult = await raceExecBound(
-              this.invokeRemoteHostProc(realmId, handleId, args),
+              applyMembraneClosure(this.runCtx, () => this.invokeRemoteHostProc!(realmId, handleId, args)),
               signal,
               activeDeadline,
               budgetMs,
@@ -2360,11 +2595,15 @@ export class RustExecSession {
           let fieldValue: unknown;
           if (handle.realmId === this.slab.realmId) {
             const target = this.slab.resolve(handle.handleId);
+            if (typeof target === "object" && target !== null && isMarkedInteropPrivate(target)) {
+              const label = target.constructor?.name ?? "opaque";
+              throw new TypeError(`:${key}: cannot access field on opaque handle #<${label}>`);
+            }
             if (target instanceof Error && key === "stack") {
               fieldValue = null;
             } else {
               try {
-                fieldValue = this.slab.readField(handle.handleId, key);
+                fieldValue = applyMembraneClosure(this.runCtx, () => this.slab.readField(handle.handleId, key));
               } catch (error) {
                 if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
                   fieldValue = null;
@@ -2378,7 +2617,7 @@ export class RustExecSession {
             }
           } else if (this.readRemoteField) {
             fieldValue = await raceExecBound(
-              this.readRemoteField(handle.realmId, handle.handleId, key),
+              applyMembraneClosure(this.runCtx, () => this.readRemoteField!(handle.realmId, handle.handleId, key)),
               signal,
               activeDeadline,
               budgetMs,
@@ -2493,7 +2732,9 @@ export class RustExecSession {
   async exec(code: string, opts?: ExecOptions): Promise<unknown[]> {
     const rawValues = await this.runTrampoline(code, opts);
     return rawValues.map((v) =>
-      decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
+      applyMembraneClosure(this.runCtx, () =>
+        decodeValueFromWasm(v, this.slab, this.extensionsByName, false, this.callableInvoker),
+      ),
     );
   }
 
@@ -2502,11 +2743,15 @@ export class RustExecSession {
     const rawValues = await this.runTrampoline(code, opts);
     if (opts?.boxedResults) {
       return rawValues.map((v) =>
-        decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+        applyMembraneClosure(this.runCtx, () =>
+          decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
+        ),
       );
     }
     return rawValues.map((v) =>
-      decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
+      applyMembraneClosure(this.runCtx, () =>
+        decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
+      ),
     );
   }
 
@@ -2579,9 +2824,16 @@ export class RustExecSession {
       let stampIds: Uint32Array | undefined;
       try {
         const decodedArgs = fnEntry.isRemote
-          ? outcome.args
+          ? outcome.args.map(unwrapKeywordWireDeep)
           : outcome.args.map((arg) =>
-              decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
+              decodeValueFromWasm(
+                arg,
+                this.slab,
+                this.extensionsByName,
+                true,
+                this.callableInvoker,
+                this.strictMembrane && fnEntry.isRosetta,
+              ),
             );
         const rawResult = await fnEntry.invoke(decodedArgs);
         if (rawResult instanceof AValue && rawResult.provenance.size > 0) {

@@ -51,7 +51,7 @@ import {
 import { type LexicalScope, type LexicalScopeWithInternals } from "../eval/LexicalScope.js";
 import { Resolver } from "../eval/Resolver.js";
 import { Capabilities } from "../eval/Capabilities.js";
-import { buildVocabulary } from "../env/vocabulary.js";
+import { buildVocabulary, buildVocabularyMetadata } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
 import { baseNamePredicate } from "./base-names.js";
@@ -1317,9 +1317,7 @@ export async function defaultWireframeBuildOptions(opts?: {
   const basePacks = opts?.basePacks;
   let vocabMap: ReadonlyMap<string, unknown> | undefined;
   if (basePacks !== undefined && basePacks.length > 0) {
-    const evalScheme = (env: unknown, src: unknown, forms?: readonly unknown[]): unknown =>
-      execInFrame((forms ?? src) as string | readonly SchemeValue[], env as AmbientRuntime);
-    const vocab = await buildVocabulary([...basePacks, ...BASE_ROSTER], opts?.config, evalScheme);
+    const vocab = await buildVocabularyMetadata([...basePacks, ...BASE_ROSTER], opts?.config);
     vocabMap = vocab.map;
   }
   const entryOf = (

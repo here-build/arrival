@@ -369,7 +369,12 @@ fn value_to_wire_json_opts(
     void_sentinel: bool,
 ) -> JsonValue {
     let mut active = HashSet::new();
-    value_to_wire_json_with_ext(arena, exts, id, &mut active, void_sentinel)
+    value_to_wire_json_with_ext(arena, exts, id, &mut active, void_sentinel, false)
+}
+
+fn value_to_wire_json_keywords(arena: &ValueArena, exts: &ExtensionRegistry, id: ValueId) -> JsonValue {
+    let mut active = HashSet::new();
+    value_to_wire_json_with_ext(arena, exts, id, &mut active, false, true)
 }
 
 fn value_to_wire_json_with_ext(
@@ -378,8 +383,9 @@ fn value_to_wire_json_with_ext(
     id: ValueId,
     active: &mut HashSet<OriginId>,
     void_sentinel: bool,
+    preserve_keywords: bool,
 ) -> JsonValue {
-    let base = value_to_wire_json_inner(arena, exts, id, active, void_sentinel);
+    let base = value_to_wire_json_inner(arena, exts, id, active, void_sentinel, preserve_keywords);
     if let Some(entry) = arena.extension_of(id) {
         let type_name = exts
             .get(entry.tag)
@@ -408,6 +414,7 @@ fn value_to_wire_json_inner(
     id: ValueId,
     active: &mut HashSet<OriginId>,
     void_sentinel: bool,
+    preserve_keywords: bool,
 ) -> JsonValue {
     let slot = arena.slot(id);
     match slot.payload {
@@ -444,7 +451,14 @@ fn value_to_wire_json_inner(
         }
         ValuePayload::Char(c) => JsonValue::String(c.to_string()),
         ValuePayload::Symbol(s) => JsonValue::String(arena.symbol_name(s).to_owned()),
-        ValuePayload::Keyword(s) => JsonValue::String(format!(":{}", arena.symbol_name(s))),
+        ValuePayload::Keyword(s) => {
+            let name = arena.symbol_name(s);
+            if preserve_keywords {
+                serde_json::json!({ "__kw": name })
+            } else {
+                JsonValue::String(format!(":{name}"))
+            }
+        }
         ValuePayload::String(_) => JsonValue::String(arena.as_string(id).unwrap_or_default().to_owned()),
         ValuePayload::Bytevector { .. } => {
             let bytes = arena.as_bytevector(id).unwrap_or(&[]);
@@ -457,10 +471,16 @@ fn value_to_wire_json_inner(
             let (items, tail) = arena.split_list(id);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(value_to_wire_json_with_ext(arena, exts, item, active, void_sentinel));
+                out.push(value_to_wire_json_with_ext(arena, exts, item, active, void_sentinel, preserve_keywords));
             }
             if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
-                out.push(value_to_wire_json_with_ext(arena, exts, tail, active, void_sentinel));
+                let tail_json = value_to_wire_json_with_ext(arena, exts, tail, active, void_sentinel, preserve_keywords);
+                active.remove(&slot.origin);
+                if preserve_keywords {
+                    return serde_json::json!({ "__improperPair": { "items": out, "tail": tail_json } });
+                }
+                out.push(tail_json);
+                return JsonValue::Array(out);
             }
             active.remove(&slot.origin);
             JsonValue::Array(out)
@@ -472,7 +492,7 @@ fn value_to_wire_json_inner(
             let elems = arena.as_vector(id).unwrap_or(&[]);
             let mut out = Vec::with_capacity(elems.len());
             for &el in elems {
-                out.push(value_to_wire_json_with_ext(arena, exts, el, active, void_sentinel));
+                out.push(value_to_wire_json_with_ext(arena, exts, el, active, void_sentinel, preserve_keywords));
             }
             active.remove(&slot.origin);
             JsonValue::Array(out)
@@ -497,7 +517,7 @@ fn value_to_wire_json_inner(
                 }
                 pairs.push((
                     key,
-                    value_to_wire_json_with_ext(arena, exts, v, active, void_sentinel),
+                    value_to_wire_json_with_ext(arena, exts, v, active, void_sentinel, preserve_keywords),
                 ));
             }
             active.remove(&slot.origin);
@@ -523,27 +543,47 @@ fn value_to_wire_json_inner(
         ValuePayload::OpaqueHandle(h) => host_handle_to_json(h, "opaque"),
         ValuePayload::HostProc(h) => host_handle_to_json(h, "proc"),
         ValuePayload::Lambda(_) => {
-            let name = arena
+            let (name, min_arity, max_arity) = arena
                 .as_lambda(id)
-                .and_then(|l| l.name)
-                .map(|s| arena.symbol_name(s).to_owned());
+                .map(|l| {
+                    let n = l.name.map(|s| arena.symbol_name(s).to_owned());
+                    let min = l.params.len();
+                    let max = if l.rest_param.is_some() { None } else { Some(min) };
+                    (n, min, max)
+                })
+                .unwrap_or((None, 0, None));
             let mut inner = serde_json::json!({
                 "handleId": id.0,
                 "kind": "lambda",
+                "minArity": min_arity,
             });
+            if let Some(m) = max_arity {
+                inner["maxArity"] = JsonValue::from(m);
+            }
             if let Some(n) = name {
                 inner["name"] = JsonValue::String(n);
             }
             serde_json::json!({ "__schemeCallable": inner })
         }
         ValuePayload::NativeProc(_) => {
-            let name = arena
+            let (name, min_arity, max_arity) = arena
                 .as_native_proc(id)
-                .map(|p| arena.symbol_name(p.name).to_owned());
+                .map(|p| {
+                    (
+                        Some(arena.symbol_name(p.name).to_owned()),
+                        usize::from(p.min_arity),
+                        p.max_arity.map(usize::from),
+                    )
+                })
+                .unwrap_or((None, 0, None));
             let mut inner = serde_json::json!({
                 "handleId": id.0,
                 "kind": "native",
+                "minArity": min_arity,
             });
+            if let Some(m) = max_arity {
+                inner["maxArity"] = JsonValue::from(m);
+            }
             if let Some(n) = name {
                 inner["name"] = JsonValue::String(n);
             }
@@ -911,27 +951,47 @@ fn value_to_boxed_wire_json_opts(
                     }
                     ValuePayload::HostProc(h) => Some((host_handle_to_json(h, "proc"), None, prov)),
                     ValuePayload::Lambda(_) => {
-                        let name = arena
+                        let (name, min_arity, max_arity) = arena
                             .as_lambda(id)
-                            .and_then(|l| l.name)
-                            .map(|s| arena.symbol_name(s));
+                            .map(|l| {
+                                let n = l.name.map(|s| arena.symbol_name(s));
+                                let min = l.params.len();
+                                let max = if l.rest_param.is_some() { None } else { Some(min) };
+                                (n, min, max)
+                            })
+                            .unwrap_or((None, 0, None));
                         let mut inner = serde_json::json!({
                             "handleId": id.0,
                             "kind": "lambda",
+                            "minArity": min_arity,
                         });
+                        if let Some(m) = max_arity {
+                            inner["maxArity"] = JsonValue::from(m);
+                        }
                         if let Some(n) = name {
                             inner["name"] = JsonValue::String(n.to_owned());
                         }
                         Some((serde_json::json!({ "__schemeCallable": inner }), None, prov))
                     }
                     ValuePayload::NativeProc(_) => {
-                        let name = arena
+                        let (name, min_arity, max_arity) = arena
                             .as_native_proc(id)
-                            .map(|p| arena.symbol_name(p.name));
+                            .map(|p| {
+                                (
+                                    Some(arena.symbol_name(p.name)),
+                                    usize::from(p.min_arity),
+                                    p.max_arity.map(usize::from),
+                                )
+                            })
+                            .unwrap_or((None, 0, None));
                         let mut inner = serde_json::json!({
                             "handleId": id.0,
                             "kind": "native",
+                            "minArity": min_arity,
                         });
+                        if let Some(m) = max_arity {
+                            inner["maxArity"] = JsonValue::from(m);
+                        }
                         if let Some(n) = name {
                             inner["name"] = JsonValue::String(n.to_owned());
                         }
@@ -1147,6 +1207,14 @@ fn parse_ext_entry(exts: &ExtensionRegistry, ext_json: &JsonValue) -> Result<Ext
     Ok(ExtEntry { tag, payload })
 }
 
+fn try_parse_list_wire(value: &JsonValue) -> Option<&[JsonValue]> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    obj.get("__list")?.as_array().map(Vec::as_slice)
+}
+
 fn try_parse_scheme_callable_ref(value: &JsonValue) -> Option<u32> {
     let obj = value.as_object()?;
     if obj.len() != 1 {
@@ -1181,6 +1249,13 @@ fn js_json_to_value(
     value: &JsonValue,
     fresh_bool: bool,
 ) -> Result<ValueId, ArrivalError> {
+    if let Some(items) = try_parse_list_wire(value) {
+        let mut elems = Vec::with_capacity(items.len());
+        for item in items {
+            elems.push(js_json_to_value(arena, item, false)?);
+        }
+        return Ok(arena.alloc_list(&elems));
+    }
     if let Some(handle_id) = try_parse_scheme_callable_ref(value) {
         return validate_callable_id(arena, handle_id);
     }
@@ -2097,14 +2172,27 @@ impl EngineSessionCore {
             } => {
                 let js_args: Vec<JsonValue> = args
                     .iter()
-                    .map(|&v| value_to_wire_json(active.evaluator.arena(), &self.extensions, v))
+                    .map(|&v| {
+                        if is_rosetta {
+                            value_to_wire_json_keywords(active.evaluator.arena(), &self.extensions, v)
+                        } else {
+                            value_to_wire_json(active.evaluator.arena(), &self.extensions, v)
+                        }
+                    })
                     .collect();
 
                 if let Some(rec) = active.recording.as_mut()
                     && let Some(op) = self.chain.host_fn(host_fn_id).map(|s| s.name.clone())
                 {
                     let coord = rec.next_coordinate()?;
-                    let args_hash = hash_host_args(&op, &js_args);
+                    let hash_args: Vec<JsonValue> = if is_rosetta {
+                        args.iter()
+                            .map(|&v| value_to_wire_json(active.evaluator.arena(), &self.extensions, v))
+                            .collect()
+                    } else {
+                        js_args.clone()
+                    };
+                    let args_hash = hash_host_args(&op, &hash_args);
                     rec.pending = Some(PendingRecordingCall {
                         op,
                         coordinate: coord,
@@ -2380,7 +2468,7 @@ impl EngineSessionCore {
             ));
         };
 
-        let (mut val_id, _, _) = match decode_resumed_value(
+        let (mut val_id, _, parsed_ext) = match decode_resumed_value(
             active.eval.arena_mut(),
             &self.extensions,
             value_json,
@@ -2393,6 +2481,14 @@ impl EngineSessionCore {
                 return Err(err);
             }
         };
+
+        if let Some(entry) = &parsed_ext
+            && let Err(err) = self.extensions.encode_sigma(entry)
+        {
+            active.pending_call = Some(call);
+            self.active_resume = Some(active);
+            return Err(err);
+        }
 
         if let Some(stamps) = stamp_ids
             && !stamps.is_empty()

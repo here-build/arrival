@@ -5,7 +5,7 @@
  * `run()`.
  */
 import { ResolvingAmbient, AmbientRuntime, isAmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
-import { buildVocabulary, type Vocabulary } from "../env/vocabulary.js";
+import { buildVocabulary, buildVocabularyMetadata, type Vocabulary } from "../env/vocabulary.js";
 import { assembleRun, preludeDefinesOf, vocabularyOf } from "../env/assemble-run.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import { inferenceEnv } from "../env/inference-env.js";
@@ -22,7 +22,7 @@ import { parse as readerParse, parseSync as readerParseSync } from "../reader/pa
 import { expandProgram, isExpandedProgram } from "./expand-program.js";
 import { parseProgram, validateAgainstResolution, type ParsedProgram } from "./exec-phases.js";
 import { validateCallbackEffects, type Classifier } from "../provenance/lineage.js";
-import type { SymbolProvenanceMeta } from "../common/symbols/_bake.js";
+import { schemaContainsNamed, type SymbolProvenanceMeta } from "../common/symbols/_bake.js";
 import { scopeId } from "../provenance/scope-id.js";
 import { isPair } from "../provenance/surface.js";
 import {
@@ -564,19 +564,25 @@ async function acquireRustSession(
   let vocabulary: Vocabulary | undefined;
   if (runCtxOwned && attachVocabulary) {
     const effectiveCapabilities = [...normalizeCapabilitiesOption(options.capabilities, "execState"), ...BASE_ROSTER];
-    vocabulary = await buildVocabulary(effectiveCapabilities, options.config, capabilityEvalScheme);
+    vocabulary = await buildVocabularyMetadata(effectiveCapabilities, options.config);
   }
   const runCtx =
     options.runCtx ??
     new RunContext({
       strict: options.strict ?? false,
       signal: options.signal,
+      ...(options.notes === undefined ? {} : { notes: options.notes }),
+      ...(options.display === undefined ? {} : { display: options.display }),
+      ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
+      ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
+      ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
       ...(vocabulary === undefined ? {} : { vocabulary: vocabulary.map }),
     });
   const session = await RustExecSession.create({
     capabilities: options.capabilities,
     config: options.config,
     runCtx,
+    strictMembrane: true,
   });
   rustSessionByRunCtx.set(runCtx, session);
   rustSessionByScope.set(baseScope, session);
@@ -590,13 +596,27 @@ async function acquireRustSession(
   return { session, baseScope, runCtx, runCtxOwned };
 }
 
+function rustSourceOf(code: string | SchemeValue, options: ExecOptions): string | undefined {
+  if (options.program !== undefined) {
+    // Already-expanded programs carry JS hygiene bindings, SITE_IDs, and ALambda defunctionalization metadata.
+    if (isExpandedProgram(options.program)) return undefined;
+    if (
+      options.program.source !== undefined &&
+      (options.program.strict === undefined || options.program.strict === (options.strict ?? false))
+    ) {
+      return options.program.source;
+    }
+    return undefined;
+  }
+  return typeof code === "string" ? code : undefined;
+}
+
 /** Whether `execState()` may run on the Rust/Wasm engine.
  *
  *  With lossless boxed wire encoding (`boxedResults: true`), `execState()` defaults
  *  to Rust for all compatible calls while preserving TS gates for callers that require
- *  TS `Vocabulary` on `runCtx`, `ANativeProcedure`, `export-callable`/`z.procedure`,
- *  provenance/emission/playback, or pre-bound TS `scope`. */
-function canUseRustExecState(code: string | SchemeValue, options: ExecOptions): code is string {
+ *  TS `Vocabulary` on `runCtx`, provenance/emission/playback, or pre-bound TS `scope`. */
+function canUseRustExecState(code: string | SchemeValue, options: ExecOptions): boolean {
   return canUseRustEngine(code, options);
 }
 
@@ -616,14 +636,15 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
   if (options.capabilities !== undefined) {
     normalizeCapabilitiesOption(options.capabilities, "execState");
   }
-  if (canUseRustExecState(code, options)) {
-    validateBeforeRustExec(code, options, "execState");
+  const rustCode = canUseRustExecState(code, options) ? rustSourceOf(code, options) : undefined;
+  if (rustCode !== undefined) {
+    validateBeforeRustExec(rustCode, options, "execState");
     const { session, baseScope, runCtx, runCtxOwned } = await acquireRustSession(options, true);
     const callBound = armCall(runCtx, options.signal, options.budgetMs);
     const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
     let succeeded = false;
     try {
-      const rawValues = await session.execState(code, {
+      const rawValues = await session.execState(rustCode, {
         ...(options.strict === undefined ? {} : { strict: options.strict }),
         ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
         ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
@@ -837,11 +858,6 @@ function describeExitSchema(schema: ZodType): string {
 
 function isRustSupportedSymbolDef(def: unknown): boolean {
   if (def instanceof ARosettaProcedure) {
-    // Rust wire format currently encodes Scheme callables as `{ __opaque: "lambda" }`,
-    // not live callable wrappers, so rosettas accepting `z.procedure`/`z.lambda` stay on TS.
-    if (def.membrane?.carriesCallable) return false;
-    // CQS path-log producers interact with per-run `RunContext.resourcePaths` and concurrent fibers.
-    if (def.membrane?.queries !== undefined || def.membrane?.effects !== undefined) return false;
     return true;
   }
   if (def instanceof DoorProcedure) return true;
@@ -907,6 +923,36 @@ function isScopeRustCompatible(scope: LexicalScope | undefined): boolean {
   return true;
 }
 
+const PROCEDURE_SCHEMA_NAMES: ReadonlySet<string> = new Set(["procedure"]);
+
+function hasCallbackPurityConstraint(capabilities: readonly EnvCapability[] | undefined): boolean {
+  if (!capabilities || capabilities.length === 0) return false;
+  const seen = new Set<EnvCapability>();
+  const visit = (cap: EnvCapability): boolean => {
+    if (seen.has(cap)) return false;
+    seen.add(cap);
+    if (
+      cap.name.startsWith("scheme/") ||
+      cap.name.startsWith("srfi/") ||
+      cap.name === "arrival/core" ||
+      cap.name === "arrival/overridable" ||
+      cap.name === "arrival/schema"
+    ) {
+      return false;
+    }
+    if (cap.spec.deps?.some((d) => visit(d))) return true;
+    const symbols = cap.spec.symbols;
+    if (typeof symbols === "function" || !symbols) return false;
+    for (const def of Object.values(symbols)) {
+      if (def instanceof ARosettaProcedure && def.membrane && schemaContainsNamed(def.membrane.inSchema, PROCEDURE_SCHEMA_NAMES)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return capabilities.some((c) => visit(c));
+}
+
 function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
   if (runCtx === undefined) return true;
   if (runCtx.bound.armed) return false;
@@ -919,8 +965,6 @@ function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
     runCtx.emission !== undefined ||
     runCtx.playback !== undefined ||
     runCtx.membraneClosure !== undefined ||
-    runCtx.notes !== undefined ||
-    runCtx.display !== undefined ||
     runCtx.silent ||
     runCtx.eagerStamps ||
     runCtx.signal !== undefined
@@ -930,18 +974,17 @@ function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
   return true;
 }
 
-function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): code is string {
+function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boolean {
   const engine = typeof process === "undefined" ? undefined : process.env?.ARRIVAL_ENGINE;
   if (engine === "ts") return false;
 
   return (
-    typeof code === "string" &&
+    rustSourceOf(code, options) !== undefined &&
     isArrivalWasmReady() &&
     options.tap === undefined &&
     options.nodeFilter === undefined &&
     isScopeRustCompatible(options.scope) &&
     isRunCtxRustCompatible(options.runCtx) &&
-    options.program === undefined &&
     options.resolver === undefined &&
     options.effects === undefined &&
     options.reads === undefined &&
@@ -949,12 +992,10 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): cod
     options.emission === undefined &&
     options.playback === undefined &&
     options.membraneClosure === undefined &&
-    options.strictCQSstrings === undefined &&
     options.resourcePaths === undefined &&
-    options.notes === undefined &&
-    options.display === undefined &&
     options.silent === undefined &&
     options.eagerStamps === undefined &&
+    !(options.staticValidation === "on" && hasCallbackPurityConstraint(options.capabilities)) &&
     !hasRustIncompatibleCapability(options.capabilities)
   );
 }
@@ -1013,8 +1054,9 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
   if (options.capabilities !== undefined) {
     normalizeCapabilitiesOption(options.capabilities, "exec");
   }
-  if (canUseRustEngine(code, options)) {
-    validateBeforeRustExec(code, options, "exec");
+  const rustCode = canUseRustEngine(code, options) ? rustSourceOf(code, options) : undefined;
+  if (rustCode !== undefined) {
+    validateBeforeRustExec(rustCode, options, "exec");
     if (options.scope === undefined && options.signal?.aborted) {
       throw options.signal.reason ?? new DOMException("aborted", "AbortError");
     }
@@ -1025,7 +1067,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       let succeeded = false;
       let keepSession = false;
       try {
-        const values = await session.exec(code, {
+        const values = await session.exec(rustCode, {
           ...(options.strict === undefined ? {} : { strict: options.strict }),
           ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
           ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
@@ -1050,14 +1092,33 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       }
     }
     const { RustExecSession, containsSchemeCallableDeep } = await import("../wasm-host/session.js");
+    const needsRunCtx =
+      options.notes !== undefined ||
+      options.display !== undefined ||
+      options.strictCQSstrings !== undefined ||
+      options.resourcePaths !== undefined ||
+      options.membraneClosure !== undefined;
+    const runCtx = needsRunCtx
+      ? new RunContext({
+          strict: options.strict ?? false,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.notes === undefined ? {} : { notes: options.notes }),
+          ...(options.display === undefined ? {} : { display: options.display }),
+          ...(options.strictCQSstrings === undefined ? {} : { strictCQSstrings: options.strictCQSstrings }),
+          ...(options.resourcePaths === undefined ? {} : { resourcePaths: options.resourcePaths }),
+          ...(options.membraneClosure === undefined ? {} : { membraneClosure: options.membraneClosure }),
+        })
+      : undefined;
     const session = await RustExecSession.create({
       capabilities: options.capabilities,
       config: options.config,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(runCtx === undefined ? {} : { runCtx }),
+      strictMembrane: true,
     });
     let keepSession = false;
     try {
-      const values = await session.exec(code, {
+      const values = await session.exec(rustCode, {
         ...(options.strict === undefined ? {} : { strict: options.strict }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
@@ -1067,7 +1128,10 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       keepSession = containsSchemeCallableDeep(out);
       return out;
     } finally {
-      if (!keepSession) await session.disposeAsync();
+      if (!keepSession) {
+        await session.disposeAsync();
+        if (runCtx !== undefined) await disposeRunContext(runCtx);
+      }
     }
   }
   const runCtxOwned = options.runCtx === undefined;
