@@ -10,29 +10,17 @@
 // lexical-capture, prelude-define discard, and per-run effect freshness.
 import { describe, expect, it } from "vitest";
 import { EnvCapability } from "../../common/capability.js";
-import type { EvalPreludeInto, EvalSchemeInto } from "../../common/scheme-env.js";
+import type { EvalSchemeInto } from "../../common/scheme-env.js";
 import { buildVocabulary } from "../vocabulary.js";
 import { assembleRun } from "../assemble-run.js";
-import { exec, execInFrame } from "../../eval/generator-exec.js";
+import { exec } from "../../eval/generator-exec.js";
 import { isAmbientRuntime, ResolvingAmbient, type EnvWithInternals } from "../AmbientRuntime.js";
 import { UnboundVariableError } from "../../errors.js";
 import type { SchemeValue } from "../../values/types.js";
 import { ACallable, applyCallback } from "../../values/primitives/ACallable.js";
 
-/** The REAL evalScheme, required whenever a fixture declares a `symbol.define` — mirrors
- *  `generator-exec.ts`'s own private `capabilityEvalScheme`: the internal bake seam, never the
- *  public exec surface. */
-const realEvalScheme: EvalSchemeInto = (env, src) => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(src, env);
-};
-
-/** The REAL per-run prelude evalScheme — mirrors `generator-exec.ts`'s own private
- *  `preludeEvalScheme`: threads THIS run's `runCtx` through every prelude form's dispatch. */
-const realEvalPrelude: EvalPreludeInto = (env, src, runCtx) => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(src, env, runCtx);
-};
+/** Stub `evalScheme` — `buildVocabulary` ignores it (Rust executes natively). */
+const realEvalScheme: EvalSchemeInto = async () => undefined;
 
 describe("assembleRun — prelude `(define …)` PERSISTS into the main phase (ruling 2026-08-13)", () => {
   // A prelude define is a per-run main-phase binding (the require-extension surface).

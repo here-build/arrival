@@ -34,10 +34,9 @@ import * as symbol from "../../common/symbols/index.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 import { LexicalScope } from "../../eval/LexicalScope.js";
 import { parseProgram } from "../../eval/exec-phases.js";
-import { exec, execState, execInFrame } from "../../eval/generator-exec.js";
+import { exec, execState } from "../../eval/generator-exec.js";
 import { assembleRun } from "../../env/assemble-run.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
-import { isAmbientRuntime } from "../../env/AmbientRuntime.js";
 import { StaticValidationError } from "../../static-validation/validate-program.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
 
@@ -83,18 +82,10 @@ function spyCapability() {
   return { capability, counts };
 }
 
-/** The same `isAmbientRuntime`-narrowed bake seam generator-exec.ts's own private
- *  `capabilityEvalScheme`/`preludeEvalScheme` use — `spyCapability()` declares neither
- *  `symbol.define` nor a prelude, so neither ever actually fires; required only to satisfy
- *  `AssembleRunOptions`' shape when this file mints a shareable RunContext directly. */
-const testEvalScheme = (env: unknown, source: string): Promise<unknown[]> => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(source, env);
-};
-const testEvalPrelude = (env: unknown, source: string, ctx: Parameters<typeof execInFrame>[2]): Promise<unknown[]> => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(source, env, ctx);
-};
+/** Stub `evalScheme` — `spyCapability()` declares neither `symbol.define` nor a prelude,
+ *  and `buildVocabulary` ignores `evalScheme` (Rust executes natively). */
+const testEvalScheme = async (): Promise<unknown[]> => [];
+const testEvalPrelude = async (): Promise<unknown[]> => [];
 
 describe("ownership table — phase 5 disposes exactly what the call minted", () => {
   it("per-call { capabilities }: resource teardown fires at run end", async () => {

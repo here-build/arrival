@@ -3,18 +3,16 @@
  * Rust/Wasm engine (`RustExecSession`). Every run executes 100% on Rust/Wasm;
  * the legacy TS evaluator and expander have been retired.
  */
-import { AmbientRuntime, isAmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
+import { AmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
 import { buildVocabularyMetadata, type Vocabulary } from "../env/vocabulary.js";
 import { vocabularyOf } from "../env/assemble-run.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
-import { inferenceEnv } from "../env/inference-env.js";
 import type { EvalTap } from "../eval-types.js";
-import { AmbientShapeError, OutputContractError, R7RSError } from "../errors.js";
+import { OutputContractError, R7RSError } from "../errors.js";
 import { LexicalScope } from "./LexicalScope.js";
 import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { StaticValidationError, type Diagnostic } from "../static-validation/validate-program.js";
 import { EnvCapability } from "../common/capability.js";
-import type { SchemeEnv } from "../common/scheme-env.js";
 import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
 import { parseProgram, validateAgainstResolution, type ParsedProgram } from "./exec-phases.js";
 import {
@@ -39,7 +37,7 @@ import { AValue, mergeProvenance } from "../values/primitives/AValue.js";
 import { AVector } from "../values/primitives/AVector.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { getArrivalWasmSync, initArrivalWasm, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
-import { getSchemeCallableRef, rustExecInFrameOf } from "../wasm-host/session.js";
+import { getSchemeCallableRef } from "../wasm-host/session.js";
 import { validateSourceViaWasm } from "../wasm-host/static-validate.js";
 import { EvalTrace } from "../provenance/trace.js";
 
@@ -69,27 +67,6 @@ async function ensureWasmReady(fnName: string): Promise<void> {
   if (!isArrivalWasmReady()) {
     throw new Error(`${fnName}: Arrival Wasm engine failed to initialize; the legacy TS evaluator has been removed.`);
   }
-}
-
-/**
- * INTERNAL BAKE SEAM — delegates to the active `RustExecSession.execInFrame` bound
- * to `runCtx` when present; otherwise throws a clear error because the legacy TS
- * evaluator has been retired.
- */
-export async function execInFrame(
-  source: string | readonly SchemeValue[],
-  _frame: AmbientRuntime,
-  runCtx?: RunContext,
-): Promise<unknown[]> {
-  if (typeof source === "string" && runCtx !== undefined) {
-    const rustExec = rustExecInFrameOf(runCtx);
-    if (rustExec !== undefined) {
-      return rustExec(source);
-    }
-  }
-  throw new Error(
-    "execInFrame: the legacy TS evaluator has been removed; use RustExecSession.execInFrame or execState on Rust/Wasm.",
-  );
 }
 
 export interface ExecOptions {
@@ -631,64 +608,4 @@ export function parseSync(code: string, source?: string, strict = false): Scheme
 
 export async function parse(code: string, source?: string): Promise<SchemeValue[]> {
   return readerParse(code, source);
-}
-
-// ── INTERNAL LIVE-FRAME SEAM ────────────────────────────────────────────────
-
-export type ExecOptionsOverFrame = ExecOptions & { readonly env: SchemeEnv };
-
-const inferenceEnvPopulation = new WeakMap<object, Promise<void>>();
-export function ensureInferenceEnvPopulated(): Promise<void> {
-  let populated = inferenceEnvPopulation.get(inferenceEnv);
-  if (populated === undefined) {
-    populated = (async () => {
-      const vocabulary = await buildVocabularyMetadata(BASE_ROSTER, undefined);
-      const env = inferenceEnv as EnvWithInternals<typeof inferenceEnv>;
-      for (const [name, value] of vocabulary.map) env.bind(name, value);
-    })();
-    inferenceEnvPopulation.set(inferenceEnv, populated);
-  }
-  return populated;
-}
-
-const rustScopeByFrame = new WeakMap<AmbientRuntime, LexicalScope>();
-
-export async function execStateOverFrame(
-  code: string | SchemeValue,
-  options: ExecOptionsOverFrame,
-): Promise<ExecState> {
-  const { env, scope, ...rest } = options;
-  if (!isAmbientRuntime(env)) throw new AmbientShapeError("execStateOverFrame", "expected a concrete AmbientRuntime");
-  if (scope !== undefined) {
-    return execState(code, { ...rest, scope });
-  }
-  if (env === inferenceEnv) {
-    return execState(code, rest);
-  }
-  if (env.list().length === 0 && (env.__parent__ === null || env.__parent__ === inferenceEnv)) {
-    const frameScope =
-      rustScopeByFrame.get(env) ??
-      (() => {
-        const s = LexicalScope.fresh("frame-rust");
-        rustScopeByFrame.set(env, s);
-        return s;
-      })();
-    return execState(code, { ...rest, scope: frameScope });
-  }
-  throw new Error(
-    "execStateOverFrame: the legacy TS evaluator has been removed; pre-populated AmbientRuntime frames are no longer supported.",
-  );
-}
-
-export async function execOverFrame(
-  code: string | SchemeValue,
-  options: ExecOptionsOverFrame,
-): Promise<readonly unknown[]> {
-  const runCtxOwned = options.runCtx === undefined;
-  const state = await execStateOverFrame(code, options);
-  try {
-    return state.values.map((v) => toJS(v));
-  } finally {
-    if (runCtxOwned) await disposeRunContext(state.runCtx);
-  }
 }

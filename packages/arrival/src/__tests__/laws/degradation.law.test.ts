@@ -61,10 +61,9 @@ import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { PurityError } from "../../errors.js";
 import { nil } from "../../values/primitives/ANil.js";
 import { ResolvingAmbient, type EnvWithInternals } from "../../env/AmbientRuntime.js";
-import { execInFrame } from "../../eval/generator-exec.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
+const evalScheme = async (): Promise<undefined> => undefined;
 
 /** A REAL recording env — same shape as door-cause.test.ts's, local here so this law
  *  suite has no cross-file coupling to another test's fixture. (Hermetic-AmbientRuntime

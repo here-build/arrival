@@ -7,10 +7,8 @@ import {
   contractMayCarryCallable,
   type SymbolProvenanceMeta,
 } from "../../common/symbols/_bake.js";
-import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { inferenceEnv } from "../../env/inference-env.js";
 import { CacheClassShapeError, TraceBudgetError } from "../../errors.js";
-import { execState, execStateOverFrame, parse } from "../../eval/generator-exec.js";
+import { execState, parse } from "../../eval/generator-exec.js";
 import type { ClosureCallWindow, RecordCoordinate } from "../../eval/provenance-hooks.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { makeCallCtx, type CallCtx } from "../../run/CallCtx.js";

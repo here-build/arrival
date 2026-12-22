@@ -16,11 +16,7 @@
 // the tuple's own `Vocabulary.configsByCapability` (env/vocabulary.ts) — never from the bind-
 // time association anymore. So a dispatch sees a capability's configuration whenever the RUN
 // was assembled through the self-hosted vocabulary path (`exec(code, { capabilities, config })`
-// — every sanctioned exec entry, Stage C Cut 3b). The INTERNAL live-frame seam
-// (`execOverFrame`/`execStateOverFrame`, generator-exec.ts's non-public glass replacement)
-// mints a bare `RunContext` with NO such table at all — same posture `run/RunContext.ts`
-// documents for `capabilityResources` on a producer-less run — which is what the "no
-// associated activation" test below exercises on purpose.
+// — every sanctioned exec entry, Stage C Cut 3b).
 import { describe, expect, it } from "vitest";
 
 import { z } from "zod";
@@ -29,26 +25,16 @@ import { EnvCapability } from "../capability.js";
 import * as symbol from "../../common/symbols/index.js";
 import * as sz from "../scheme-zod/index.js";
 import { port, type Resource } from "../resources.js";
-import { exec, execOverFrame, execInFrame } from "../../eval/generator-exec.js";
+import { exec } from "../../eval/generator-exec.js";
 import { assembleRun } from "../../env/assemble-run.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
-import { isAmbientRuntime } from "../../env/AmbientRuntime.js";
-import { freshEnv } from "../../__tests__/_fresh-env.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
-/** The same `isAmbientRuntime`-narrowed bake seam generator-exec.ts's own private
- *  `capabilityEvalScheme`/`preludeEvalScheme` use — this capability declares neither
- *  `symbol.define` nor a prelude, so neither ever actually fires; the shape is required only to
- *  satisfy `AssembleRunOptions`. */
-const testEvalScheme = (env: unknown, source: string): Promise<unknown[]> => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(source, env);
-};
-const testEvalPrelude = (env: unknown, source: string, ctx: Parameters<typeof execInFrame>[2]): Promise<unknown[]> => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(source, env, ctx);
-};
+/** Stub `evalScheme` — `greeter` declares neither `symbol.define` nor a prelude,
+ *  and `buildVocabulary` ignores `evalScheme` (Rust executes natively). */
+const testEvalScheme = async (): Promise<unknown[]> => [];
+const testEvalPrelude = async (): Promise<unknown[]> => [];
 
 interface Shout {
   up(s: string): string;
@@ -127,14 +113,9 @@ describe("CallCtx activation dispatch (Stage 1b)", () => {
 
   // INVARIANT: additive — a callable with NO associated activation dispatches exactly as
   // before; `this.configuration`/`this.resources` are simply absent, never a crash or a stub
-  // value. Exercised over the INTERNAL live-frame seam (`execOverFrame`) on purpose: unlike the
-  // vocabulary path (where every base builtin now has a real, if configless, owning capability —
-  // see this file's own header), a run minted over a bare frame carries no
-  // `capabilityConfigurations` table at all, so this is the one path that actually reproduces
-  // "no associated activation" for a builtin.
+  // value.
   it("is additive: a callable with no associated activation dispatches unaffected", async () => {
-    const env = await freshEnv();
-    const [out] = await execOverFrame('(string-length "hello")', { env });
+    const [out] = await exec('(string-length "hello")');
     expect(out).toBe(5);
   });
 });

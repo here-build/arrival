@@ -25,20 +25,16 @@ import { z } from "zod";
 
 import { EnvCapability } from "../../common/capability.js";
 import type { EvalPreludeInto, EvalSchemeInto } from "../../common/scheme-env.js";
-import { exec, execInFrame } from "../../eval/generator-exec.js";
+import { exec } from "../../eval/generator-exec.js";
 import { assembleRun } from "../../env/assemble-run.js";
-import { isAmbientRuntime } from "../../env/AmbientRuntime.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
 import { RunContext } from "../../run/RunContext.js";
 import { StaticValidationError } from "../../static-validation/validate-program.js";
 import { nil } from "../../values/primitives/ANil.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
-// The internal bake seam (Stage C Cut 3b) — never the public exec surface.
-const realEvalScheme: EvalSchemeInto = (env, src) => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(src, env);
-};
+// Stub `evalScheme` — `buildVocabulary` ignores it (Rust executes natively).
+const realEvalScheme: EvalSchemeInto = async () => undefined;
 
 describe("LAW 2 — runCtx reuse: the run is authoritative", () => {
   it("a supplied runCtx comes back verbatim; this call's capabilities are not consulted", async () => {

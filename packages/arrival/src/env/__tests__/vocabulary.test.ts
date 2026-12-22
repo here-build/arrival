@@ -9,7 +9,7 @@ import * as sz from "../../common/scheme-zod/index.js";
 import type { EvalSchemeInto } from "../../common/scheme-env.js";
 import { buildVocabulary } from "../vocabulary.js";
 import { assembleRun } from "../assemble-run.js";
-import { exec, execInFrame } from "../../eval/generator-exec.js";
+import { exec } from "../../eval/generator-exec.js";
 import { isAmbientRuntime } from "../AmbientRuntime.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { DoorProcedure } from "../../values/primitives/ACallable.js";
@@ -18,17 +18,8 @@ import { PurityError, SymbolKeyMismatchError } from "../../errors.js";
 import { nil } from "../../values/primitives/ANil.js";
 import type { DefineSymbolDef } from "../../common/symbols/_bake.js";
 
-/** A stub `evalScheme` for fixtures with no `symbol.define`/prelude BODY evaluation — B1 never
- *  invokes it in that case (prelude text is only COLLECTED; defines are the only bake-time
- *  eval), so a real interpreter isn't needed for most of this suite. */
+/** A stub `evalScheme` — `buildVocabulary` ignores it (Rust executes natively). */
 const noopEvalScheme: EvalSchemeInto = async () => undefined;
-
-/** The REAL evalScheme — required whenever a fixture declares a `symbol.define`, mirroring
- *  `generator-exec.ts`'s own private `capabilityEvalScheme` (the internal bake seam). */
-const realEvalScheme: EvalSchemeInto = (env, src) => {
-  if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-  return execInFrame(src, env);
-};
 
 describe("buildVocabulary — C3 precedence", () => {
   it("self overwrites dep on a shared name; a dep's own unique name survives", async () => {
@@ -150,7 +141,7 @@ describe("buildVocabulary — define bake products", () => {
         ),
       }),
     });
-    const vocab = await buildVocabulary([cap], undefined, realEvalScheme);
+    const vocab = await buildVocabulary([cap], undefined, noopEvalScheme);
     const bound = vocab.map.get("identity");
     expect(bound).toBeInstanceOf(ANativeProcedure);
     expect(((bound as ANativeProcedure).contract as DefineSymbolDef).kind).toBe("define");

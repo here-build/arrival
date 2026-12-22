@@ -18,7 +18,6 @@ import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { execInFrame } from "../../eval/generator-exec.js";
 import { buildVocabulary } from "../vocabulary.js";
 import { BASE_ROSTER } from "../base-roster.js";
 import type { EnvCapability } from "../../common/capability.js";
@@ -50,8 +49,8 @@ const polyglotClojure = loadRustCapability("scheme/polyglot-clojure");
 const polyglotLisp = loadRustCapability("scheme/polyglot-lisp");
 const polyglotRacket = loadRustCapability("scheme/polyglot-racket");
 
-/** Mirrors `_fresh-env.ts` evalScheme for standalone vocabulary builds. */
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
+/** Stub `evalScheme` — `buildVocabulary` ignores it (Rust executes natively). */
+const evalScheme = async (): Promise<undefined> => undefined;
 
 /**
  * Union of:

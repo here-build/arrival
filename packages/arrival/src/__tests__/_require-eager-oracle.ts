@@ -7,11 +7,11 @@
  * process: the flag rides the `RunContext` (P17-P19: no global state), so concurrent
  * runs with and without it never cross.
  *
- * - `execEager` / `execStateEager` / `execOverFrameEager` / `execStateOverFrameEager`:
+ * - `execEager` / `execStateEager`:
  *   the exec doors with `eagerStamps: true` merged into the options.
  * - `eagerRunCtx` / `eagerCallCtx()`: for direct native-op calls (`op.call(eagerCallCtx(), …)`).
  */
-import { exec, execOverFrame, execState, execStateOverFrame } from "../eval/generator-exec.js";
+import { exec, execState } from "../eval/generator-exec.js";
 import { type CallCtx, testCallCtx } from "../run/CallCtx.js";
 import { RunContext } from "../run/RunContext.js";
 
@@ -24,7 +24,3 @@ export const eagerCallCtx = (): CallCtx => testCallCtx({ runCtx: eagerRunCtx });
 export const execEager = ((code, options = {}) => exec(code, { ...options, eagerStamps: true })) as typeof exec;
 export const execStateEager = ((code, options = {}) =>
   execState(code, { ...options, eagerStamps: true })) as typeof execState;
-export const execOverFrameEager = ((code, options) =>
-  execOverFrame(code, { ...options, eagerStamps: true })) as typeof execOverFrame;
-export const execStateOverFrameEager = ((code, options) =>
-  execStateOverFrame(code, { ...options, eagerStamps: true })) as typeof execStateOverFrame;

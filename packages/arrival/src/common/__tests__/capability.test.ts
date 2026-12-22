@@ -29,10 +29,8 @@ import { z } from "zod";
 
 import { EnvCapability } from "../capability.js";
 import { buildVocabulary } from "../../env/vocabulary.js";
-import { execInFrame } from "../../eval/generator-exec.js";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
+const evalScheme = async (): Promise<undefined> => undefined;
 
 describe("EnvCapability — config validation (the vocabulary-build path)", () => {
   it("validates config through zod when the vocabulary builds — bad enum rejects", async () => {

@@ -21,8 +21,7 @@
 import { describe, expect, it } from "vitest";
 import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
-import { execOverFrame, execStateOverFrame, execOverFrame as gexec } from "../../eval/generator-exec.js";
-import { inferenceEnv } from "../../env/inference-env.js";
+import { exec } from "../../eval/generator-exec.js";
 import { INTEROP_BOUNDARY } from "../../well-known/symbols.js";
 import { accessMember, hasInheritedInteropStamp, isInteropBoundary, NOT_FOUND } from "../interop-access.js";
 import { InteropAccessError } from "../../errors.js";
@@ -59,11 +58,11 @@ describe("CRITICAL: sandbox escape vectors", () => {
    */
   // `eval` is gone; lookup throws Unbound. Regression guard that it stays gone.
   it("eval defaults to sandbox env, NOT global, when no env arg", async () => {
-    // `+` is NOT in inferenceEnv directly (sandbox uses scheme arithmetic).
+    // `+` is NOT exposed directly via eval (sandbox uses scheme arithmetic).
     // eval no longer exists at all — the host-language sweep deleted it from
     // wrappedOps — so the eval-escape path is closed at the source; the throw is
     // Unbound on `eval` itself, not on `+`.
-    await expect(execOverFrame("(eval (quote +))", { env: inferenceEnv })).rejects.toThrow(
+    await expect(exec("(eval (quote +))")).rejects.toThrow(
       /eval|Unbound|not available/i,
     );
   });
@@ -78,7 +77,7 @@ describe("CRITICAL: sandbox escape vectors", () => {
     // Historically returned 5 (eval-escape worked). Now: throws Unbound at the
     // eval site — eval no longer exists, so the very first form `(eval ...)`
     // fails to resolve.
-    await expect(execOverFrame(`((eval (quote +)) 2 3)`, { env: inferenceEnv })).rejects.toThrow(
+    await expect(exec(`((eval (quote +)) 2 3)`)).rejects.toThrow(
       /eval|Unbound|not available/i,
     );
   });
@@ -97,7 +96,7 @@ describe("CRITICAL: sandbox escape vectors", () => {
     // invariant ("host-language verb not reachable") holds doubly.
     for (const forbidden of ["load", "set-obj!", "new", "instanceof"]) {
       await expect(
-        execOverFrame(`(eval (quote ${forbidden}))`, { env: inferenceEnv }),
+        exec(`(eval (quote ${forbidden}))`),
         `${forbidden} must not be reachable via eval-escape`,
       ).rejects.toThrow(/eval|Unbound|not available/i);
     }
@@ -162,7 +161,7 @@ describe("CRITICAL: sandbox escape vectors", () => {
 // no-member-protocol door takes.
 async function pluck(src: string): Promise<unknown> {
   try {
-    const [v] = await execOverFrame(src, { env: inferenceEnv });
+    const [v] = await exec(src);
     return v;
   } catch (error) {
     return error; // a throw is a safe, non-leaking outcome too
@@ -227,7 +226,7 @@ describe("CRITICAL: resource exhaustion (DoS vectors)", () => {
    */
   // Cap-policy door (`assertAllocatable`): message names the op, requested length, and cap — not an engine RangeError.
   it("(make-string 1e8 ...) errors with the cap-policy TAUGHT message, not an engine RangeError", async () => {
-    await expect(execOverFrame(String.raw`(make-string 100000000 #\x)`, { env: inferenceEnv })).rejects.toThrow(
+    await expect(exec(String.raw`(make-string 100000000 #\x)`)).rejects.toThrow(
       /make-string: requested length \d+ exceeds allocation limit \d+/,
     );
   });
@@ -243,7 +242,7 @@ describe("CRITICAL: resource exhaustion (DoS vectors)", () => {
    */
   // Same `assertAllocatable` door as make-string: message names op, requested length, and cap.
   it("(make-vector 1e8 ...) errors with the cap-policy TAUGHT message, not an engine RangeError", async () => {
-    await expect(execOverFrame("(make-vector 100000000 #f)", { env: inferenceEnv })).rejects.toThrow(
+    await expect(exec("(make-vector 100000000 #f)")).rejects.toThrow(
       /make-vector: requested length \d+ exceeds allocation limit \d+/,
     );
   });
@@ -274,7 +273,7 @@ describe("CRITICAL: resource exhaustion (DoS vectors)", () => {
     // (whichever fires first wins). See evaluator.ts RunOptions.budgetMs.
     // `(let loop () (loop))` is now flat under TCO (task #46), so the budget
     // fires cleanly instead of the loop blowing the JS stack first.
-    await expect(gexec("(let loop () (loop))", { env: inferenceEnv, budgetMs: 150 })).rejects.toThrow(/budget/i);
+    await expect(exec("(let loop () (loop))", { budgetMs: 150 })).rejects.toThrow(/budget/i);
   }, 10_000);
 
   /**
@@ -309,7 +308,7 @@ describe("CRITICAL: resource exhaustion (DoS vectors)", () => {
     const deep = `${"(".repeat(10_000)}1${")".repeat(10_000)}`;
     let err: Error | undefined;
     try {
-      await execOverFrame(deep, { env: inferenceEnv });
+      await exec(deep);
     } catch (error) {
       err = error as Error;
     }
@@ -352,7 +351,7 @@ describe("registry poisoning vectors", () => {
    * land without also wrapping it.
    */
   it("AValue is NOT reachable from sandbox via direct lookup", async () => {
-    await expect(execOverFrame("AValue", { env: inferenceEnv })).rejects.toThrow(/eval|Unbound|not available/i);
+    await expect(exec("AValue")).rejects.toThrow(/eval|Unbound|not available/i);
   });
 
   /**
@@ -360,7 +359,7 @@ describe("registry poisoning vectors", () => {
    * this pin remains valid — AValue should never be exported.
    */
   it("AValue is NOT reachable from sandbox via (eval (quote AValue))", async () => {
-    await expect(execOverFrame("(eval (quote AValue))", { env: inferenceEnv })).rejects.toThrow(
+    await expect(exec("(eval (quote AValue))")).rejects.toThrow(
       /eval|Unbound|not available/i,
     );
   });

@@ -17,10 +17,7 @@
  *      authoring + provenance-as-data) V's minimal-surface ruling calls for. Root is the
  *      enumerated set in the full-set pin below (that list IS the contract).
  *   2. Glass byte-identity — DROPPED (Cut 3b): `ExecOptions.env` no longer exists at all, so
- *      there is nothing left to pin byte-identity against. The internal live-frame seam
- *      (`execStateOverFrame`/`execOverFrame`, generator-exec.ts) is the narrow, non-public
- *      replacement the internal `inference-env.ts` test harnesses use; it is not part of the
- *      environment-privatization census this file pins.
+ *      there is nothing left to pin byte-identity against.
  *   3. write-into-scope + override VALUE-INJECTION parity — the census's original claim
  *      (§II.1's table: `env.set(name, jsToScheme(ctx, dataValue))` → `override`) is re-pinned
  *      against the surviving mechanisms: a direct `env.bind` onto a `LexicalScope.fresh()`
@@ -36,9 +33,10 @@ import { describe, expect, it } from "vitest";
 import * as arrival from "../../index.js";
 import * as errorsSurface from "../../errors-surface/index.js";
 import { LexicalScope } from "../../eval/LexicalScope.js";
-import { inferenceEnv as sandboxedEnv } from "../../env/inference-env.js";
 // In-package test: internal-module access (AmbientRuntime is not barrel-exported).
-import { AmbientRuntime } from "../../env/AmbientRuntime.js";
+import { AmbientRuntime, ResolvingAmbient } from "../../env/AmbientRuntime.js";
+
+const sandboxedEnv = ResolvingAmbient.root("env-privatization-pin");
 
 describe("V0 pin — barrel surface", () => {
   it("global_env / env are no longer barrel-exported (V1 zero-consumer cut)", () => {

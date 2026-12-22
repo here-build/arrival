@@ -28,9 +28,7 @@
 import type { CallCtx } from "../../run/CallCtx.js";
 import { describe, expect, it } from "vitest";
 import { type ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { execStateOverFrame } from "../../eval/generator-exec.js";
 import { EvalTrace } from "../../provenance/trace.js";
-import { inferenceEnv } from "../../env/inference-env.js";
 import { toJS } from "../../membrane/rosetta.js";
 import type { RecordCoordinate } from "../../eval/provenance-hooks.js";
 import {

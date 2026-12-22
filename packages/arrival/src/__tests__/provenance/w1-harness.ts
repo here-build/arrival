@@ -35,7 +35,7 @@
  * on the pure-mux rows where the arms deliberately diverge.
  */
 import type { AmbientRuntime, ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { execStateOverFrame } from "../../eval/generator-exec.js";
+import { execState } from "../../eval/generator-exec.js";
 import { collapseProvenance } from "../../provenance/provenance-collapse.js";
 import { AString } from "../../values/primitives/AString.js";
 import { AValue } from "../../values/primitives/AValue.js";
@@ -131,9 +131,7 @@ export class SourceRegistry {
   }
 }
 
-/** Run `code` in a fresh env (inheriting the shared bootstrap `inferenceEnv`'s base —
- *  passed by the caller so this harness has no bootstrap-ordering opinion) with the
- *  given SOURCE bindings registered, and return the EAGER-ORACLE cone: the set of
+/** Run `code` with the given SOURCE bindings registered, and return the EAGER-ORACLE cone: the set of
  *  declared source op names reachable in the deep-collapsed provenance of the run's
  *  LAST top-level form (the egress value — mirrors the wireframe's own "main forms;
  *  the last one's value flows to the out-port" convention, builder.ts's
@@ -148,7 +146,7 @@ export async function runEagerCone(
   const env = baseEnv.child(`w1-agreement-${Math.random().toString(36).slice(2)}`);
   for (const [op, shape] of Object.entries(sources)) await registry.register(env, op, shape);
   // The eager side needs real accumulation: opt this run in.
-  const { values } = await execStateOverFrame(code, { env, eagerStamps: true });
+  const { values } = await execState(code, { eagerStamps: true });
   const last = values[values.length - 1];
   const ids = collapseProvenance(last);
   return registry.opsOf(ids);

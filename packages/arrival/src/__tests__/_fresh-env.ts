@@ -5,14 +5,14 @@
 // `initBridge`) this file used to ride. STAGE C CUT 4 retired `lower()`/`assembleEnv`
 // themselves — `envFromCapabilities` (below) is the replacement idiom: `buildVocabulary` a
 // capability closure, then flatly `.bind` its `.map` onto a fresh frame — the SAME idiom
-// `eval/generator-exec.ts`'s own `ensureInferenceEnvPopulated` uses to populate `inferenceEnv`.
+// `eval/generator-exec.ts` uses to populate the vocabulary chain.
 // Three flavors survive, all rebuilt over the self-hosted vocabulary (env/vocabulary.ts,
 // env/base-roster.ts):
 //
 //   • `freshEnv()` — a FRESH, ISOLATED env carrying the FULL base surface (`BASE_ROSTER`: every
 //     BASE_PACKS `.scm` capability + the two standalone native extras, transitively reaching
 //     every native cluster — env/base-roster.ts's own doc). A private child of the shared,
-//     lazily-populated `inferenceEnv` root (env/inference-env.ts) — isolation for the test's OWN
+//     lazily-populated test base root — isolation for the test's OWN
 //     `(define …)`s / directly-applied test capabilities, same as before this cut.
 //   • `nativeOnlyRoot()` — a FRESH env carrying ONLY the native (JS-implemented) clusters —
 //     chars/strings/vectors/bytevectors/equality/numeric/error-objects — and NOTHING from
@@ -31,10 +31,8 @@
 //     `assembleEnv(env, [cap.lower({evalScheme})])` fixture idiom.
 import { AmbientRuntime, type EnvWithInternals, ResolvingAmbient } from "../env/AmbientRuntime.js";
 import type { EnvCapability } from "../common/capability.js";
-import { buildVocabulary } from "../env/vocabulary.js";
+import { buildVocabulary, buildVocabularyMetadata } from "../env/vocabulary.js";
 import { BASE_ROSTER as BASE_PACKS } from "../env/base-roster.js";
-import { inferenceEnv } from "../env/inference-env.js";
-import { ensureInferenceEnvPopulated, execInFrame } from "../eval/generator-exec.js";
 import { loadRustCapability } from "../env/rust-capability-loader.js";
 const chars = loadRustCapability("scheme/chars");
 const strings = loadRustCapability("scheme/strings");
@@ -44,19 +42,25 @@ const equality = loadRustCapability("scheme/equality");
 const numeric = loadRustCapability("scheme/numeric");
 const errorObjects = loadRustCapability("scheme/exceptions");
 
-// The evaluator injected into pack preludes/define-bake in this file — the SAME internal bake
-// seam generator-exec.ts's own private `capabilityEvalScheme` uses, reached here because THIS
-// file builds its own scratch vocabularies directly (`buildVocabulary`), independent of
-// `execState`'s own tuple.
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as AmbientRuntime);
-
 let counter = 0;
 
-/** A fresh, fully-assembled capability env: a private child of the shared `inferenceEnv` root,
+let baseRootPromise: Promise<ResolvingAmbient> | undefined;
+function ensureBaseRoot(): Promise<ResolvingAmbient> {
+  if (baseRootPromise === undefined) {
+    baseRootPromise = (async () => {
+      const root = ResolvingAmbient.root("test-base") as EnvWithInternals<ResolvingAmbient>;
+      const vocabulary = await buildVocabularyMetadata(BASE_PACKS, undefined);
+      for (const [name, value] of vocabulary.map) root.bind(name, value);
+      return root;
+    })();
+  }
+  return baseRootPromise;
+}
+
+/** A fresh, fully-assembled capability env: a private child of a memoized test root,
  *  carrying the complete self-hosted `BASE_ROSTER` surface. Await once per test (or per file). */
 export async function freshEnv(): Promise<ResolvingAmbient> {
-  await ensureInferenceEnvPopulated();
-  return inferenceEnv.child(`test-env-${++counter}`);
+  return (await ensureBaseRoot()).child(`test-env-${++counter}`);
 }
 
 /** Bind `caps`' own `Vocabulary` directly ONTO an EXISTING frame (mutating it in place) — the
@@ -85,12 +89,14 @@ export async function applyCapability(
   caps: readonly EnvCapability[],
   config?: object,
 ): Promise<void> {
-  const vocabulary = await buildVocabulary(caps, config, evalScheme);
+  const vocabulary = await buildVocabulary(caps, config);
   const writable = env as EnvWithInternals<ResolvingAmbient>;
   for (const [name, value] of vocabulary.map) writable.bind(name, value);
   for (const [name, value] of vocabulary.preludeOnly) writable.bind(name, value);
-  for (const { text } of vocabulary.preludes) {
-    await evalScheme(env, text);
+  if (vocabulary.preludes.length > 0) {
+    throw new Error(
+      "applyCapability: prelude execution requires Rust/Wasm exec/execState (legacy execInFrame has been removed).",
+    );
   }
 }
 
@@ -120,8 +126,8 @@ export async function nativeOnlyRoot(): Promise<ResolvingAmbient> {
   );
 }
 
-/** A fresh env carrying the base-pack surface WITHOUT the native-only shortcut of `freshEnv`'s
- *  inferenceEnv parenting — a private, from-scratch assembly, for a suite that wants its OWN
+/** A fresh env carrying the base-pack surface WITHOUT the memoized root shortcut of `freshEnv()`
+ *  — a private, from-scratch assembly, for a suite that wants its OWN
  *  assembly (not a shared-root child) to apply a pack under test onto directly. Mirrors the
  *  pre-cut `freshEnv`'s own construction exactly: `BASE_PACKS`'s own declared `deps` already
  *  reach `chars`/`strings`/`vectors`/`equality`/`numeric` transitively (env/base-roster.ts's own

@@ -12,9 +12,8 @@
 import { describe, expect, it } from "vitest";
 import { EnvCapability } from "../../common/capability.js";
 import { RedefinitionError } from "../../errors.js";
-import { exec, execOverFrame, execState, parse } from "../../eval/generator-exec.js";
+import { exec, execState } from "../../eval/generator-exec.js";
 import { LexicalScope } from "../../eval/LexicalScope.js";
-import { inferenceEnv } from "../../env/inference-env.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { AJSArray } from "../../membrane/AJSArray.js";
 import { AJSObject } from "../../membrane/AJSObject.js";

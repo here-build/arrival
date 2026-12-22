@@ -16,7 +16,7 @@
 import { describe, expect, it } from "vitest";
 import * as symbol from "../../common/symbols/index.js";
 import { EnvCapability } from "../../common/capability.js";
-import { execInFrame, execOverFrame, execStateOverFrame, parse } from "../../eval/generator-exec.js";
+import { parse } from "../../eval/generator-exec.js";
 import { applyCapability, freshEnv } from "../_fresh-env.js";
 import { buildVocabulary } from "../../env/vocabulary.js";
 import { ContractPurityError, DefineForwardReferenceError, DefineLocalityError } from "../../errors.js";
@@ -27,7 +27,7 @@ import type { ANativeProcedure } from "../../values/primitives/ANativeProcedure.
 import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
+const evalScheme = async (): Promise<undefined> => undefined;
 
 describe("symbol.define — the §2.1 bake FV locality law (the drift door)", () => {
   it("a body referencing an undeclared free name throws DefineLocalityError at bake", async () => {

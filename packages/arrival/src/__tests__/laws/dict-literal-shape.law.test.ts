@@ -8,26 +8,19 @@
 // downgrade (P5b) the same migration closed in passing and the membrane-exit shape
 // (P6). The semantics probes that were ALREADY right (P1-P3, P9, P10, P12) live in
 // src/reader/__tests__/polyglot/curly-braces.spec.ts — not re-pinned here.
-import { describe, expect, it, beforeAll } from "vitest";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { execStateOverFrame as execState } from "../../eval/generator-exec.js";
+import { describe, expect, it } from "vitest";
+import { execState } from "../../eval/generator-exec.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { writeForm } from "../../provenance/slice.js";
 import { printValue } from "../../values/print.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { APair } from "../../values/primitives/APair.js";
-import { freshEnv } from "../_fresh-env.js";
 
 describe("dict-literal true shape — the P-table probes", () => {
-  let env: ResolvingAmbient;
-  beforeAll(async () => {
-    env = await freshEnv();
-  });
-
   /** Evaluate one top-level form, return its boxed (SchemeValue) result. */
   const evalOne = async (src: string) => {
-    const { values } = await execState(src, { env });
+    const { values } = await execState(src);
     return values.at(-1);
   };
 

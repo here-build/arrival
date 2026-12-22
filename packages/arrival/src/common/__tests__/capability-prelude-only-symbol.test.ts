@@ -21,11 +21,9 @@ import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "../../values/primitives/ARosettaProcedure.js";
 import * as symbol from "../../common/symbols/index.js";
 import * as z from "../scheme-zod/index.js";
-import { execInFrame } from "../../eval/generator-exec.js";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
+const evalScheme = async (): Promise<undefined> => undefined;
 
 describe("buildVocabulary — routing preludeOnly symbols onto Vocabulary.preludeOnly", () => {
   it("a preludeOnly rosetta binds onto Vocabulary.preludeOnly, NOT onto Vocabulary.map", async () => {

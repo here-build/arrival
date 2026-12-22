@@ -13,7 +13,6 @@ const srfi95Capability = loadRustCapability("scheme/srfi-95");
 const srfi128Capability = loadRustCapability("scheme/srfi-128");
 const srfi189Capability = loadRustCapability("scheme/srfi-189");
 import { buildVocabulary } from "../../env/vocabulary.js";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import {
   BudgetExceededError,
   ContractSlotKindError,
@@ -21,7 +20,6 @@ import {
   PurityError,
   SymbolKeyMismatchError,
 } from "../../errors.js";
-import { execInFrame } from "../../eval/generator-exec.js";
 import { deepProvenance, EMPTY_PROVENANCE, EnvCapability, exec, execState, parse, symbol } from "../../index.js";
 import { EvalTrace } from "../../provenance/index.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
@@ -36,7 +34,7 @@ import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { AValue } from "../../values/primitives/AValue.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
-const evalScheme = (env: unknown, src: unknown): unknown => execInFrame(src as string, env as ResolvingAmbient);
+const evalScheme = async (): Promise<undefined> => undefined;
 
 describe("Audit P0-4 Red: _bake, define, sequence, value, vocabulary, z.lambda, phantom hints", () => {
   it("topLevelSchemas & rosetta gates inspect inputRest (schemeValue/procedure/dynamic)", () => {

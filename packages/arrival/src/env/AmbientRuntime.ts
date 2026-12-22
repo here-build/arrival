@@ -262,7 +262,7 @@ export class AmbientRuntime {
  *     write — see P6).
  *   • assembly / chain seeding — capability assembly (symbol bind + define-bake Pass 2),
  *     `env/vocabulary.ts`'s bake-env mirror, `env/assemble-run.ts`'s prelude-seed /
- *     prelude-defines binds, `eval/generator-exec.ts`'s chain-frame / inference-env binds.
+ *     prelude-defines binds, `eval/generator-exec.ts`'s chain-frame binds.
  *   • replay / γ ingress — `provenance/hermetic-env.ts` and `provenance/gamma.ts` bind
  *     recorded ingress into a fresh hermetic scope under region discipline (the env ⇄
  *     provenance charter, `docs/strata.md` §5); `provenance/replay.ts` playback-frame

@@ -36,7 +36,7 @@
  */
 import { R7RSError, ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
 import { currentCallNode, currentClosureCall } from "../eval/dynamic-call-site.js";
-import { ensureInferenceEnvPopulated, execState } from "../eval/generator-exec.js";
+import { execState } from "../eval/generator-exec.js";
 import { type EvalTap } from "../eval-types.js";
 import { flushEmission, type ClosureSite } from "../eval/provenance-hooks.js";
 import { scopeId, siteIdOf } from "./scope-id.js";
@@ -51,7 +51,6 @@ import { Resolver } from "../eval/Resolver.js";
 import { Capabilities } from "../eval/Capabilities.js";
 import { buildVocabularyMetadata } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
-import { inferenceEnv } from "../env/inference-env.js";
 import { baseNamePredicate } from "./base-names.js";
 import { collapseProvenance } from "./provenance-collapse.js";
 import { AValue, EMPTY_PROVENANCE, pointProvenance, unionProvenance } from "../values/primitives/AValue.js";
@@ -1347,8 +1346,8 @@ export async function defaultWireframeBuildOptions(opts?: {
   readonly basePacks?: readonly EnvCapability[];
   readonly config?: object;
 }): Promise<WireframeBuildOptions> {
-  await ensureInferenceEnvPopulated();
-  const basePred = baseNamePredicate(inferenceEnv);
+  const baseVocab = await buildVocabularyMetadata(BASE_ROSTER, undefined);
+  const basePred = baseNamePredicate(baseVocab.map);
   const mintOps = opts?.mintOps === undefined ? undefined : new Set(opts.mintOps);
   const basePacks = opts?.basePacks;
   let vocabMap: ReadonlyMap<string, unknown> | undefined;
@@ -1359,7 +1358,7 @@ export async function defaultWireframeBuildOptions(opts?: {
   const entryOf = (
     op: string,
   ): { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue } | undefined =>
-    (vocabMap?.get(op) ?? inferenceEnv.get(op, { throwError: false })) as
+    (vocabMap?.get(op) ?? baseVocab.map.get(op)) as
       | { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue }
       | undefined;
 
@@ -1437,7 +1436,6 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     sourceName,
   } = opts;
 
-  await ensureInferenceEnvPopulated();
   const records = await sigma.provenance.readStream(regionId);
   const shouldSkipRaised = (id: RecordId): boolean => !sigma.isRaisedHandled(regionId, id);
   let recordsForSeed: readonly ProvenanceRecord[] = records;
@@ -1456,6 +1454,7 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     skipRaised: retryRaised ? shouldSkipRaised : false,
   });
 
+  const baseVocab = await buildVocabularyMetadata(BASE_ROSTER, undefined);
   const effectiveCapabilities = [...capabilities, ...BASE_ROSTER];
   const vocab = await buildVocabularyMetadata(effectiveCapabilities, config);
 
@@ -1463,7 +1462,7 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     classifier: {
       metaOf: (op) => (vocab.map.get(op) as { provenanceMeta?: SymbolProvenanceMeta } | undefined)?.provenanceMeta,
     },
-    isBaseName: baseNamePredicate(inferenceEnv),
+    isBaseName: baseNamePredicate(baseVocab.map),
     defineFormOf: (op) => (vocab.map.get(op) as { defineTemplateForm?: SchemeValue } | undefined)?.defineTemplateForm,
   };
 

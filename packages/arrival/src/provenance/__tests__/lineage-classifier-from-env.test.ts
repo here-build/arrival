@@ -7,16 +7,15 @@
  */
 import { describe, it, expect } from "vitest";
 import { PURE_PIPE_META, type SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
-import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
+import { ResolvingAmbient, type EnvWithInternals } from "../../env/AmbientRuntime.js";
 import { parse } from "../../eval/generator-exec.js";
-import { inferenceEnv } from "../../env/inference-env.js";
 import { classify, fullCone, type LineageNode } from "../../provenance/lineage.js";
 import { classifierFromEnv } from "./_helpers/lineage-classifier-from-env.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { theVoid } from "../../values/primitives/AVoid.js";
 
 let seq = 0;
-const env = () => inferenceEnv.child(`cfe-${seq++}`);
+const env = () => ResolvingAmbient.root(`cfe-${seq++}`);
 
 const SOURCE_META: SymbolProvenanceMeta = {
   effectful: true,

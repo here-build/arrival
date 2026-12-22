@@ -9,8 +9,9 @@
  */
 
 import { describe, expect, it, beforeAll } from "vitest";
-import { inferenceEnv } from "../../env/inference-env.js";
-import { ensureInferenceEnvPopulated, exec } from "../../eval/generator-exec.js";
+import { BASE_ROSTER } from "../../env/base-roster.js";
+import { buildVocabularyMetadata, type Vocabulary } from "../../env/vocabulary.js";
+import { exec } from "../../eval/generator-exec.js";
 import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { PurityError } from "../../errors.js";
 
@@ -20,19 +21,21 @@ const R7RS_SANDBOX_DOORS = ["eval", "load"] as const;
 /** Host-language verbs the sweep deleted — must stay non-existent. */
 const HOST_LANGUAGE_VERBS = ["set-obj!", "set-special!", "new", "instanceof"] as const;
 
+let baseVocab: Vocabulary;
+
 beforeAll(async () => {
   await import("../../index.js");
-  await ensureInferenceEnvPopulated();
+  baseVocab = await buildVocabularyMetadata(BASE_ROSTER, undefined);
 });
 
 describe("R7RS eval/load are doors (not unbound)", () => {
-  it.each(R7RS_SANDBOX_DOORS)("%s is bound as DoorProcedure in the inference env", (name) => {
-    const value = inferenceEnv.get(name, { throwError: false });
+  it.each(R7RS_SANDBOX_DOORS)("%s is bound as DoorProcedure in the base vocabulary", (name) => {
+    const value = baseVocab.map.get(name);
     expect(value, `'${name}' must be bound as a door`).toBeInstanceOf(DoorProcedure);
   });
 
-  it.each(R7RS_SANDBOX_DOORS)("%s appears in the env surface", (name) => {
-    const names = new Set(Object.keys(inferenceEnv.__env__));
+  it.each(R7RS_SANDBOX_DOORS)("%s appears in the vocabulary surface", (name) => {
+    const names = new Set(baseVocab.map.keys());
     expect(names.has(name), `'${name}' must appear in the surface`).toBe(true);
   });
 
@@ -51,13 +54,13 @@ describe("R7RS eval/load are doors (not unbound)", () => {
 });
 
 describe("non-R7RS host-language verbs remain non-existent", () => {
-  it.each(HOST_LANGUAGE_VERBS)("%s is genuinely Unbound in the inference env", (verb) => {
-    const value = inferenceEnv.get(verb, { throwError: false });
+  it.each(HOST_LANGUAGE_VERBS)("%s is genuinely Unbound in the base vocabulary", (verb) => {
+    const value = baseVocab.map.get(verb);
     expect(value, `'${verb}' must NOT be bound`).toBeUndefined();
   });
 
-  it("no host-language verb appears in the env's own surface", () => {
-    const names = new Set(Object.keys(inferenceEnv.__env__));
+  it("no host-language verb appears in the base vocabulary surface", () => {
+    const names = new Set(baseVocab.map.keys());
     for (const verb of HOST_LANGUAGE_VERBS) {
       expect(names.has(verb), `'${verb}' must not appear in the surface`).toBe(false);
     }

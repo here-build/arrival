@@ -1,9 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { encodeSchemeString } from "@here.build/arrival-syntax";
-import { EnvCapability } from "../../common/capability.js";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { inferenceEnv } from "../../env/inference-env.js";
-import { execStateOverFrame as execState, parse } from "../../eval/generator-exec.js";
+import { execState, parse } from "../../eval/generator-exec.js";
 import { notePotentialRosettaExit, type RecordCoordinate } from "../../eval/provenance-hooks.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
@@ -16,7 +13,6 @@ import { AVector } from "../../values/primitives/AVector.js";
 import { structuralEqual } from "../../values/structural-equal.js";
 import type { SchemeValue } from "../../values/types.js";
 import { gensym } from "../../values/values-repr.js";
-import { applyCapability, freshEnv } from "../../__tests__/_fresh-env.js";
 import { headOf } from "../scope-id.js";
 import { buildSlice, lastTopLevelForm, referencedSymbols, topLevelBindingNames, writeForm } from "../slice.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../store/fakes.js";
@@ -25,10 +21,7 @@ import { EvalTrace } from "../trace.js";
 import { peelSnapshotValue, snapshotTrace } from "../trace-snapshot.js";
 
 describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", () => {
-  let env: ResolvingAmbient;
-  beforeAll(async () => {
-    env = await freshEnv();
-  });
+  beforeAll(async () => {});
 
   it("serializes shared acyclic DAG containers (APair, AVector, ADict) without false cyclic-datum errors", async () => {
     const innerPair = new APair(new ASymbol("x"), nil);
@@ -45,7 +38,7 @@ describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", 
   });
 
   it("still throws /cyclic datum/ on real cycles", async () => {
-    const { values } = await execState("'(a . #0=(b . #0#))", { env });
+    const { values } = await execState("'(a . #0=(b . #0#))");
     expect(() => writeForm(values.at(-1))).toThrow(/cyclic datum/);
   });
 
@@ -98,10 +91,10 @@ describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", 
   });
 
   it("round-trips runtime ADict keys with spaces, empty key, leading/trailing colons", async () => {
-    const { values } = await execState('(dict "a" 1 "foo bar" 2 "" 3 ":lead" 4 "trail:" 5)', { env });
+    const { values } = await execState('(dict "a" 1 "foo bar" 2 "" 3 ":lead" 4 "trail:" 5)');
     const rt = values.at(-1) as ADict;
     const printed = writeForm(rt);
-    const { values: rerun } = await execState(printed, { env });
+    const { values: rerun } = await execState(printed);
     expect(structuralEqual(rerun.at(-1), rt)).toBe(true);
 
     const inspectPrint = rt["arrival/print"]();
@@ -178,13 +171,12 @@ describe("Wave 1 — trace-snapshot.ts & provenance-hooks.ts", () => {
   it("notePotentialRosettaExit settles async raw Uint8Array returns without unhandled rejection", async () => {
     const store = new ProvenanceStoreFake();
     const payloads = new PayloadStoreFake();
-    const env = inferenceEnv.child("wave1-hooks");
     const [pair] = await parse("(bin-src)");
     const trace = new EvalTrace();
     const inv = trace.enter(pair as APair<SchemeValue, SchemeValue>, null);
     trace.markProvenancePoint(inv);
     const coord: RecordCoordinate = { templateHash: "th-bin", ordinalPath: [0], regionEpoch: "e0" };
-    const { runCtx } = await execState("1", { env });
+    const { runCtx } = await execState("1");
     // attach emission onto a fresh runCtx shape via execState
     const unhandled: unknown[] = [];
     const onUnhandled = (err: unknown): void => {

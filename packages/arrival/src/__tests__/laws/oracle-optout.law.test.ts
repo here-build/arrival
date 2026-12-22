@@ -16,15 +16,11 @@
 // failure mode gone"): a REAL program through the REAL interpreter with default options
 // carries EMPTY provenance end-to-end.
 import { describe, it, expect } from "vitest";
-import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { withInputProvenance, mintVerdict } from "../../values/op-helpers.js";
 import { schemeTrue, schemeFalse } from "../../values/primitives/ABool.js";
 import { AValue } from "../../values/primitives/AValue.js";
 import { fromJs } from "../../membrane/boxing.js";
 import { CONSTANT_CTX, RunContext } from "../../run/RunContext.js";
-import { execStateOverFrame as execState } from "../../eval/generator-exec.js";
-import { inferenceEnv } from "../../env/inference-env.js";
-import { jsToScheme } from "../../membrane/rosetta.js";
 
 const stamped = (v: number, id: number): AValue => fromJs(CONSTANT_CTX, v, new Set([id])) as AValue;
 const OFF = new RunContext({});
@@ -59,19 +55,4 @@ describe("Q20b — eager-oracle demotion (@ledger: Q20b — LANDED)", () => {
     const out = withInputProvenance(SILENT, [stamped(1, 7)], 2);
     expect([...(out as unknown as AValue).provenance]).toEqual([7]);
   });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // W4 — the accumulation death, proven through a REAL exec (not a direct
-  // op-helpers.ts call), at the production default, no option touched.
-  // ─────────────────────────────────────────────────────────────────────────────
-  const PROGRAM = `(string-append "sum=" (number->string (+ a (* b 2))))`;
-  const runProgram = async (tag: string, eagerStamps: boolean): Promise<number[]> => {
-    const env = inferenceEnv.child(`oracle-${tag}`) as EnvWithInternals<ResolvingAmbient>;
-    env.bind("a", jsToScheme(CONSTANT_CTX, 10, {}, new Set([100])));
-    env.bind("b", jsToScheme(CONSTANT_CTX, 20, {}, new Set([200])));
-    const [result] = (await execState(PROGRAM, eagerStamps ? { env, eagerStamps } : { env })).values;
-    expect(result).toBeInstanceOf(AValue);
-    return [...(result as AValue).provenance].sort((x, y) => x - y);
-  };
-  void runProgram;
 });

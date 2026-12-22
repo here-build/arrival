@@ -27,10 +27,9 @@
  *   represent.
  */
 import { describe, expect, it } from "vitest";
-import { isAmbientRuntime, AmbientRuntime, ResolvingAmbient, type EnvWithInternals } from "../../env/AmbientRuntime.js";
+import { AmbientRuntime, ResolvingAmbient, type EnvWithInternals } from "../../env/AmbientRuntime.js";
 import { compileResolutionChain, sealResolutionChain } from "../../eval/CompiledResolutionChain.js";
-import { execInFrame } from "../../eval/generator-exec.js";
-import { buildVocabulary } from "../../env/vocabulary.js";
+import { buildVocabularyMetadata } from "../../env/vocabulary.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
 import { AExact } from "../../values/primitives/AExact.js";
 
@@ -60,11 +59,7 @@ describe("CompiledResolutionChain — LAW 2: merge-at-seal", () => {
     // vocabulary path exclusively now. Re-pinned here over the SAME shape `generator-exec.ts`'s
     // own `execState` builds: a null-rooted scratch frame flat-bound from the memoized
     // `Vocabulary.map`, then sealed — see that module's `sealedVocabularyChain`.
-    const evalScheme = (env: unknown, source: string): Promise<unknown[]> => {
-      if (!isAmbientRuntime(env)) throw new Error("expected a concrete AmbientRuntime");
-      return execInFrame(source, env);
-    };
-    const vocabulary = await buildVocabulary(BASE_ROSTER, undefined, evalScheme);
+    const vocabulary = await buildVocabularyMetadata(BASE_ROSTER, undefined);
     const chainFrame = ResolvingAmbient.root("resolution-chain-law-vocabulary") as EnvWithInternals<ResolvingAmbient>;
     for (const [name, value] of vocabulary.map) chainFrame.bind(name, value);
 

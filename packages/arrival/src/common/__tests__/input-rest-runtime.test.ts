@@ -16,10 +16,7 @@
 // Absent `inputRest`, behavior is untouched — see capability-rosetta-symbol.test.ts's
 // existing suite for that byte-identical-when-absent coverage; this file is additive-only.
 
-import { describe, expect, it, beforeAll } from "vitest";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
-import { execStateOverFrame as execState } from "../../eval/generator-exec.js";
-import { applyCapability, freshEnv } from "../../__tests__/_fresh-env.js";
+import { describe, expect, it } from "vitest";
 import { AString } from "../../values/primitives/AString.js";
 import { AInexact } from "../../values/primitives/AInexact.js";
 import * as symbol from "../../common/symbols/index.js";

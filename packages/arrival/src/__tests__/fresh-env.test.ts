@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { freshEnv } from "./_fresh-env.js";
-import { execOverFrame as exec, execStateOverFrame as execState } from "../eval/generator-exec.js";
+import { execState } from "../eval/generator-exec.js";
 import { toJS } from "../membrane/rosetta.js";
 
 /**
@@ -11,8 +11,11 @@ import { toJS } from "../membrane/rosetta.js";
 describe("freshEnv (capability-assembled test env)", () => {
   it("resolves native, BASE_PACK, cxr-kernel, AND still-inline builtins", async () => {
     const env = await freshEnv();
+    for (const name of ["+", "list", "map", "string-length", "dict", "find"]) {
+      expect(env.get(name, { throwError: false }), `${name} should be bound in freshEnv`).toBeDefined();
+    }
     // execState (COMPLEX tier): toJS wants the BOXED value — `exec` already unwraps.
-    const run = async (src: string): Promise<unknown> => toJS((await execState(src, { env })).values[0], {});
+    const run = async (src: string): Promise<unknown> => toJS((await execState(src)).values[0], {});
 
     expect(await run("(+ 1 2)")).toBe(3);
     expect(await run("(list 1 2 3)")).toEqual([1, 2, 3]);

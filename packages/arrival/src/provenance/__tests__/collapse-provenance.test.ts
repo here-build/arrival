@@ -8,10 +8,7 @@
  * carrier gets a pin. See provenance-collapse.ts.
  */
 import { describe, it, expect } from "vitest";
-import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { collapseProvenance } from "../../provenance/provenance-collapse.js";
-import { execStateOverFrameEager as execState } from "../../__tests__/_require-eager-oracle.js";
-import { inferenceEnv } from "../../env/inference-env.js";
 import { AString } from "../../values/primitives/AString.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { APair } from "../../values/primitives/APair.js";

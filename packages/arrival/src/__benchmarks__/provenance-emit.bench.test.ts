@@ -25,9 +25,8 @@ import { emitFanInstantiation, emitIngressBinding, emitMint, emitMuxDecision } f
 import { notePotentialRosettaExit } from "../eval/provenance-hooks.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../provenance/store/fakes.js";
 import type { RecordId } from "../provenance/store/ids.js";
-import { execStateOverFrame } from "../eval/generator-exec.js";
-import { inferenceEnv } from "../env/inference-env.js";
-import type { EnvWithInternals, ResolvingAmbient } from "../env/AmbientRuntime.js";
+import { execState } from "../eval/generator-exec.js";
+import { EnvCapability } from "../common/capability.js";
 import { CONSTANT_CTX, RunContext } from "../run/RunContext.js";
 import { withInputProvenance } from "../values/op-helpers.js";
 import { jsToScheme } from "../membrane/rosetta.js";
@@ -121,15 +120,18 @@ describe("Q20b — eager-oracle accumulation overhead: default-OFF vs forced-ON 
   const WARMUP_ITERATIONS = 500;
 
   async function runExecLoop(iterations: number, eagerStamps: boolean): Promise<number> {
-    const env = inferenceEnv.child(
-      // eslint-disable-next-line sonarjs/pseudo-random -- unique-name nonce for test isolation, not security-sensitive
-      `q20b-bench-${Math.random().toString(36).slice(2)}`,
-    ) as EnvWithInternals<ResolvingAmbient>;
-    env.bind("a", jsToScheme(CONSTANT_CTX, 10, {}, new Set([100])));
-    env.bind("b", jsToScheme(CONSTANT_CTX, 20, {}, new Set([200])));
+    const varsCap = EnvCapability.define("bench/q20b-vars", {
+      symbols: (symbol) => ({
+        a: symbol.value`a: stamped benchmark input`(10),
+        b: symbol.value`b: stamped benchmark input`(20),
+      }),
+    });
     const start = performance.now();
     for (let i = 0; i < iterations; i++) {
-      await execStateOverFrame(`(string-append "sum=" (number->string (+ a (* b 2) ${i})))`, { env, eagerStamps });
+      await execState(`(string-append "sum=" (number->string (+ a (* b 2) ${i})))`, {
+        capabilities: [varsCap],
+        eagerStamps,
+      });
     }
     return performance.now() - start;
   }

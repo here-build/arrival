@@ -25,8 +25,6 @@ import { AJSArray } from "../../membrane/AJSArray.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { AInexact } from "../../values/primitives/AInexact.js";
 import { jsToScheme } from "../../membrane/rosetta.js";
-import { inferenceEnv } from "../../env/inference-env.js";
-import { execOverFrame as exec } from "../../eval/generator-exec.js";
 import { nil } from "../../values/primitives/ANil.js";
 
 const PROV = new Set<number>([42]);

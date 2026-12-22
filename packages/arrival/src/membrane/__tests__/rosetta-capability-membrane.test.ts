@@ -16,10 +16,8 @@ import { describe, expect, it } from "vitest";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { AValue } from "../../values/primitives/AValue.js";
 import { AString } from "../../values/primitives/AString.js";
-import { inferenceEnv } from "../../env/inference-env.js";
-import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";
+import { ResolvingAmbient } from "../../env/AmbientRuntime.js";
 import { jsToScheme, toJS } from "../rosetta.js";
-import { execOverFrame } from "../../eval/generator-exec.js";
 import { type CallCtx, testCallCtx } from "../../run/CallCtx.js";
 import { EnvCapability } from "../../common/capability.js";
 import { applyCapability } from "../../__tests__/_fresh-env.js";
@@ -30,14 +28,9 @@ import type { SchemeValue } from "../../values/types.js";
 
 let capSeq = 0;
 async function withCap(caps: Parameters<typeof applyCapability>[1]): Promise<ResolvingAmbient> {
-  const env = inferenceEnv.child(`rosetta-cap-${++capSeq}`);
+  const env = ResolvingAmbient.root(`rosetta-cap-${++capSeq}`);
   await applyCapability(env, caps);
   return env;
-}
-
-async function execOne(expr: string, env: ResolvingAmbient): Promise<any> {
-  const results = await execOverFrame(expr, { env });
-  return results[0];
 }
 
 /** A bound value narrows to a callable rosetta verb — the honest shape of what
