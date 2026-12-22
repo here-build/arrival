@@ -3431,7 +3431,7 @@ export class RustExecSession {
     let unwinding = false;
     let finallyDeadline: number | undefined;
     let terminalBound: BoundHit | undefined;
-    const traceStepBudget = traceCap !== undefined ? Math.max(100, traceCap * 50) * 2 : undefined;
+    const traceStepBudget = traceCap !== undefined ? Math.max(200, traceCap * 4) : undefined;
     let traceSteps = 0;
 
     const checkBound = (): BoundHit | null => {
@@ -3828,7 +3828,7 @@ export class RustExecSession {
     const traceCap =
       activeTap instanceof EvalTrace && Number.isFinite(activeTap.maxEntries) ? activeTap.maxEntries : undefined;
     if (traceCap !== undefined && wireOpts.sliceSteps === undefined) {
-      wireOpts.sliceSteps = Math.max(100, traceCap * 50);
+      wireOpts.sliceSteps = Math.max(100, traceCap * 2);
     }
     const effectiveSliceSteps = typeof wireOpts.sliceSteps === "number" ? wireOpts.sliceSteps : undefined;
     const deadline = checkPreflightBound(signal, budgetMs);
@@ -3886,7 +3886,7 @@ export class RustExecSession {
     const traceCap =
       activeTap instanceof EvalTrace && Number.isFinite(activeTap.maxEntries) ? activeTap.maxEntries : undefined;
     if (traceCap !== undefined && wireOpts.sliceSteps === undefined) {
-      wireOpts.sliceSteps = Math.max(100, traceCap * 50);
+      wireOpts.sliceSteps = Math.max(100, traceCap * 2);
     }
     const effectiveSliceSteps = typeof wireOpts.sliceSteps === "number" ? wireOpts.sliceSteps : undefined;
     const deadline = checkPreflightBound(signal, budgetMs);
