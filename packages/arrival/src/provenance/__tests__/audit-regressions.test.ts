@@ -24,7 +24,7 @@ import { EvalTrace } from "../trace.js";
 import type { Classifier } from "../lineage.js";
 import { buildWireframe, type WireframeBuildOptions } from "../wireframe/builder.js";
 import { freeVars } from "../wireframe/free-vars.js";
-import { unboundSlots } from "../wireframe/validate.js";
+import { unboundSlots } from "./_helpers/validate-wireframe.js";
 import { replayGraphEgress, replayProgramWithPlayback } from "../replay.js";
 import { recordRun, playbackOf } from "../../__tests__/provenance/q16-harness.js";
 import { CORPUS_BASE_NAMES } from "../../__tests__/provenance/w1-corpus.js";

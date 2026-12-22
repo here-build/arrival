@@ -23,7 +23,7 @@ import {
   type SigmaStoreSnapshot,
 } from "../index.js";
 import { baseNamePredicate } from "../base-names.js";
-import { classifierFromEnv } from "../lineage-classifier-from-env.js";
+import { classifierFromEnv } from "./_helpers/lineage-classifier-from-env.js";
 import { expandProgram } from "../../eval/expand-program.js";
 import { applyCapability, freshEnv } from "../../__tests__/_fresh-env.js";
 

@@ -20,7 +20,7 @@ import { buildWireframe } from "../wireframe/builder.js";
 import { freeVars } from "../wireframe/free-vars.js";
 import { hashGraph } from "../wireframe/hash.js";
 import type { Wire, WireframeGraph, WireframeProgram } from "../wireframe/types.js";
-import { unboundSlots } from "../wireframe/validate.js";
+import { unboundSlots } from "./_helpers/validate-wireframe.js";
 
 const SOURCE_META: SymbolProvenanceMeta = {
   effectful: true,

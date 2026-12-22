@@ -30,10 +30,10 @@ import {
   validateCallbackEffects,
   type Classifier,
 } from "../../provenance/lineage.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "./_helpers/lineage-classifier-from-env.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
 import * as provSurface from "../../provenance/index.js";
-import { unboundSlots } from "../../provenance/wireframe/validate.js";
+import { unboundSlots } from "./_helpers/validate-wireframe.js";
 import { classifyProgramPrelude, assertPreludeEligible } from "../../provenance/prelude.js";
 import { defaultWireframeBuildOptions, resumeExec } from "../../provenance/replay.js";
 import { SigmaStore } from "../../provenance/store/sigma.js";

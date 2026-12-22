@@ -24,7 +24,7 @@ import {
 } from "../../host-internals/index.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { baseNamePredicate } from "../../provenance/base-names.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
 import { compareOrdinalPaths } from "../../provenance/store/ids.js";
 import {

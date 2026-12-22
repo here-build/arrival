@@ -14,7 +14,7 @@
  *
  * Findings, not throws: a law asserts `unboundSlots(program)` is empty.
  */
-import type { WireframeGraph, WireframeNode, WireframeProgram } from "./types.js";
+import type { WireframeGraph, WireframeNode, WireframeProgram } from "../../wireframe/types.js";
 
 export interface UnboundSlot {
   /** Path of the graph the finding sits in (`main`, `template:f`, `main/#3:closure`, …). */

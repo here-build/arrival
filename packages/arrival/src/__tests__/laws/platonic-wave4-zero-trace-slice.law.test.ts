@@ -15,7 +15,7 @@ import { ensureInferenceEnvPopulated, execStateOverFrame } from "../../eval/gene
 import { Resolver } from "../../eval/Resolver.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { baseNamePredicate } from "../../provenance/base-names.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import {
   buildSlice,
   buildSliceFromForms,

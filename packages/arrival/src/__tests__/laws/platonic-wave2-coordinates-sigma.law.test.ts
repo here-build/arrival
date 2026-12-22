@@ -13,7 +13,7 @@ import { ensureInferenceEnvPopulated, execStateOverFrame } from "../../eval/gene
 import { flushEmission } from "../../eval/provenance-hooks.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { baseNamePredicate } from "../../provenance/base-names.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import { FrozenMints, replayGraphEgress, replayProgramWithPlayback } from "../../provenance/replay.js";
 import { compareOrdinalPaths } from "../../provenance/store/ids.js";
 import type { MintRecord } from "../../provenance/store/records.js";

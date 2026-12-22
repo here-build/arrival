@@ -10,7 +10,7 @@ import { inferenceEnv } from "../../env/inference-env.js";
 import type { SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
 import type { Classifier } from "../lineage.js";
 import { buildWireframe } from "../wireframe/builder.js";
-import { unboundSlots } from "../wireframe/validate.js";
+import { unboundSlots } from "./_helpers/validate-wireframe.js";
 import { boxPayload, FrozenMints, replayGraphEgress, SENTINEL_BASE } from "../replay.js";
 import { walkGraphReplay } from "../replay-walk.js";
 import { freezeMints, recordRun, type RecordingShape } from "../../__tests__/provenance/q16-harness.js";

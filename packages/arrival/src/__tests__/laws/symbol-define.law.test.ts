@@ -21,7 +21,7 @@ import { applyCapability, freshEnv } from "../_fresh-env.js";
 import { buildVocabulary } from "../../env/vocabulary.js";
 import { ContractPurityError, DefineForwardReferenceError, DefineLocalityError } from "../../errors.js";
 import { PURE_PIPE_META, type SymbolProvenanceMeta } from "../../common/symbols/_bake.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
 import type { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import type { ResolvingAmbient } from "../../env/AmbientRuntime.js";

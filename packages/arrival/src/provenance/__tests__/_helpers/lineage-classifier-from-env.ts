@@ -7,9 +7,9 @@
  * Unbound / undeclared names (user lambdas, anything without `.provenanceMeta`) resolve
  * to `undefined` — classify default = pure pipe, same as a shadowing local.
  */
-import { AmbientRuntime } from "../env/AmbientRuntime.js";
-import type { SymbolProvenanceMeta } from "../common/symbols/_bake.js";
-import type { Classifier } from "./lineage.js";
+import { AmbientRuntime } from "../../../env/AmbientRuntime.js";
+import type { SymbolProvenanceMeta } from "../../../common/symbols/_bake.js";
+import type { Classifier } from "../../lineage.js";
 
 export function classifierFromEnv(env: AmbientRuntime): Classifier {
   return {

@@ -11,7 +11,7 @@ import type { EnvWithInternals, ResolvingAmbient } from "../../env/AmbientRuntim
 import { parse } from "../../eval/generator-exec.js";
 import { inferenceEnv } from "../../env/inference-env.js";
 import { classify, fullCone, type LineageNode } from "../../provenance/lineage.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "./_helpers/lineage-classifier-from-env.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { theVoid } from "../../values/primitives/AVoid.js";
 

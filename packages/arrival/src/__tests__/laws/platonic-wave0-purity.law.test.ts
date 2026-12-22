@@ -18,7 +18,7 @@ import { inferenceEnv } from "../../env/inference-env.js";
 import { toJS } from "../../membrane/rosetta.js";
 import { AJSArray } from "../../membrane/AJSArray.js";
 import { AJSObject } from "../../membrane/AJSObject.js";
-import { classifierFromEnv } from "../../provenance/lineage-classifier-from-env.js";
+import { classifierFromEnv } from "../../provenance/__tests__/_helpers/lineage-classifier-from-env.js";
 import { EvalTrace } from "../../provenance/trace.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
 import { eq, eqv } from "../../values/structural-equal.js";

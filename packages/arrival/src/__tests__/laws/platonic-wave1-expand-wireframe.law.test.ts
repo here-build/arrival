@@ -32,7 +32,7 @@ import { walkGraphReplay } from "../../provenance/replay-walk.js";
 import { siteIdOf } from "../../provenance/scope-id.js";
 import { buildWireframe, type WireframeBuildOptions } from "../../provenance/wireframe/builder.js";
 import type { EmittedWire, WireframeProgram } from "../../provenance/wireframe/types.js";
-import { unboundSlots } from "../../provenance/wireframe/validate.js";
+import { unboundSlots } from "../../provenance/__tests__/_helpers/validate-wireframe.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
 import { AExact } from "../../values/primitives/AExact.js";
 import { APair } from "../../values/primitives/APair.js";

@@ -1379,6 +1379,46 @@ export interface ResumeExecResult {
  * deterministically from coordinate history (verifying `argsHash`), then transition
  * cleanly to live execution and durable emission on history underflow.
  */
+function wireframeNeedsTsResume(program: WireframeProgram): boolean {
+  const hasUnsupportedNode = (graph: WireframeGraph): boolean => {
+    for (const node of graph.nodes) {
+      if (node.kind === "guard") return true;
+      if (node.kind === "source" && (node.op === "gensym" || node.op === "with-exception-handler")) return true;
+      if ((node.kind === "closure" || node.kind === "fan") && node.template !== undefined) {
+        if (hasUnsupportedNode(node.template)) return true;
+      }
+    }
+    return false;
+  };
+  if (hasUnsupportedNode(program.main)) return true;
+  for (const template of program.templates.values()) {
+    if (hasUnsupportedNode(template.graph)) return true;
+  }
+  return false;
+}
+
+function hasCallerNativeProcedure(capabilities: readonly EnvCapability[]): boolean {
+  const seen = new Set<EnvCapability>();
+  const visit = (cap: EnvCapability): boolean => {
+    if (seen.has(cap)) return false;
+    seen.add(cap);
+    if (
+      cap.name.startsWith("scheme/") ||
+      cap.name.startsWith("srfi/") ||
+      cap.name === "arrival/core" ||
+      cap.name === "arrival/overridable" ||
+      cap.name === "arrival/schema"
+    ) {
+      return false;
+    }
+    if (cap.spec.deps?.some((d) => visit(d))) return true;
+    const symbols = cap.spec.symbols;
+    if (typeof symbols === "function" || !symbols) return false;
+    return Object.values(symbols).some((def) => def instanceof ANativeProcedure);
+  };
+  return capabilities.some((c) => visit(c));
+}
+
 export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecResult> {
   const {
     source,
@@ -1460,13 +1500,28 @@ export async function resumeExec(opts: ResumeExecOptions): Promise<ResumeExecRes
     },
   };
 
+  // Keep `program: expanded` when Rust/Wasm lacks parity:
+  // - `tap`, `scope` (avoids TS/Rust split-brain across turns and snapshots), `sourceName` (dropped if re-parsed), `retryRaised`
+  // - non-empty `built.closureSites` (nested wireframe tracks)
+  // - `guard` / `try` / `with-exception-handler` (uncatchable `ReplayDivergenceError`, `markRaisedHandled`)
+  // - `gensym` (not emitted/replayed via SigmaStore on Rust VM)
+  // - caller `ANativeProcedure` caps (mixed ADict stamps, `ASymbol.is_gensym()`, multi-value tuple boxing)
+  const useRustResume =
+    tap === undefined &&
+    scope === undefined &&
+    sourceName === undefined &&
+    !retryRaised &&
+    typeof source === "string" &&
+    (built.closureSites?.size ?? 0) === 0 &&
+    !wireframeNeedsTsResume(built) &&
+    !hasCallerNativeProcedure(capabilities);
   let state;
   try {
     state = await execState(source, {
       capabilities,
       config,
       scope,
-      program: expanded,
+      ...(useRustResume ? {} : { program: expanded }),
       emission,
       playback,
       signal,

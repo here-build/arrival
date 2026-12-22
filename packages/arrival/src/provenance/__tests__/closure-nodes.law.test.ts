@@ -33,7 +33,7 @@ import type { Payload } from "../store/interfaces.js";
 import { EnvCapability } from "../../common/capability.js";
 import { applyCapability } from "../../__tests__/_fresh-env.js";
 import { walkGraphReplay } from "../replay-walk.js";
-import { unboundSlots } from "../wireframe/validate.js";
+import { unboundSlots } from "./_helpers/validate-wireframe.js";
 import type { WireframeGraph, WireframeNode, WireframeProgram } from "../wireframe/types.js";
 
 const SOURCE_META: SymbolProvenanceMeta = {

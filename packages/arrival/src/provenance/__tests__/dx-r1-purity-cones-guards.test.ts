@@ -9,7 +9,7 @@ import { resumeExec } from "../replay.js";
 import { foldRegionStream } from "../store/fold.js";
 import { SigmaStore } from "../store/sigma.js";
 import { buildWireframe } from "../wireframe/builder.js";
-import { unboundSlots } from "../wireframe/validate.js";
+import { unboundSlots } from "./_helpers/validate-wireframe.js";
 
 const SOURCE_META: SymbolProvenanceMeta = {
   effectful: true,
