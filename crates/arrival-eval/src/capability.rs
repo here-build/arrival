@@ -59,14 +59,62 @@ pub enum NativeOutcome {
     },
 }
 
+/// One `(left, right, verdict)` triple recorded by an order-dependent selector (e.g. `srfi/95` `sort`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostScheduleTriple {
+    pub left: Vec<i32>,
+    pub right: Vec<i32>,
+    pub verdict: i32,
+}
+
+/// Per-evaluator buffer accumulating active comparator verdicts and completed `host-schedule` batches.
+#[derive(Debug, Clone, Default)]
+pub struct HostScheduleBuf {
+    active: Vec<HostScheduleTriple>,
+    completed: Vec<Vec<HostScheduleTriple>>,
+    next_ord: i32,
+}
+
+impl HostScheduleBuf {
+    pub fn record_verdict(&mut self, verdict: i32) {
+        let ord = self.next_ord;
+        self.next_ord = self.next_ord.wrapping_add(2);
+        self.active.push(HostScheduleTriple {
+            left: vec![ord],
+            right: vec![ord + 1],
+            verdict,
+        });
+    }
+
+    pub fn flush(&mut self) {
+        if !self.active.is_empty() {
+            let batch = std::mem::take(&mut self.active);
+            self.completed.push(batch);
+            self.next_ord = 0;
+        }
+    }
+
+    pub fn take_completed(&mut self) -> Vec<Vec<HostScheduleTriple>> {
+        std::mem::take(&mut self.completed)
+    }
+
+    pub fn clear(&mut self) {
+        self.active.clear();
+        self.completed.clear();
+        self.next_ord = 0;
+    }
+}
+
 /// Borrowed evaluator context passed to a [`NativeFn`].
 pub struct EvalContext<'a> {
     pub arena: &'a mut ValueArena,
     pub extensions: &'a ExtensionRegistry,
     pub prov_armed: bool,
+    pub emit_meta: bool,
     pub strict: bool,
     pub envs: &'a mut EnvStore,
     pub current_env: FrameId,
+    pub host_schedule: &'a mut HostScheduleBuf,
 }
 
 impl<'a> EvalContext<'a> {

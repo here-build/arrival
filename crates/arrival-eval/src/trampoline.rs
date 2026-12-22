@@ -11,7 +11,7 @@
 //! - Keyword accessors (`(:key dict-or-host-obj)`), `apply` tail-call bounce,
 //!   `ValueExtension` propagation, and provenance unioning (P10/P11).
 
-use crate::capability::{EvalContext, NativeOutcome, Vocabulary};
+use crate::capability::{EvalContext, HostScheduleBuf, HostScheduleTriple, NativeOutcome, Vocabulary};
 use crate::env::{
     BindError, CompiledResolutionChain, EnvStore, FastOp, FrameId, LexicalScope, LookupResult,
 };
@@ -21,6 +21,7 @@ use arrival_core::{
     HostHandle, LambdaValue, MAX_SAFE_INT, MIN_SAFE_INT, OriginId, ProvSetId, SymbolId,
     ValueArena, ValueFlags, ValueId, ValuePayload,
 };
+use arrival_syntax::Span;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -33,6 +34,9 @@ pub enum StepOutcome {
         args: Vec<ValueId>,
         region_id: RegionId,
         is_rosetta: bool,
+        call_site: Option<(Option<SymbolId>, Span)>,
+        root_site: Option<(SymbolId, Span)>,
+        branch_track: Vec<i32>,
     },
     YieldHostProcCall {
         realm_id: u16,
@@ -223,6 +227,7 @@ enum Frame {
         arg_list: ValueId,
         env: FrameId,
         tail: bool,
+        call_site: Option<(Option<SymbolId>, Span)>,
     },
     EvalCallArgs {
         callee: ValueId,
@@ -230,6 +235,8 @@ enum Frame {
         remaining_list: ValueId,
         env: FrameId,
         tail: bool,
+        call_site: Option<(Option<SymbolId>, Span)>,
+        fork_ord: Option<i32>,
     },
     EvalVector {
         evaluated: Vec<ValueId>,
@@ -387,6 +394,7 @@ enum Frame {
         acc: Vec<ValueId>,
         input_prov: ProvSetId,
         output_kind: MapOutputKind,
+        fork_ord: i32,
     },
     FilterStep {
         proc: ValueId,
@@ -875,6 +883,7 @@ pub struct Evaluator {
     extensions: Arc<ExtensionRegistry>,
     syms: WellKnownSymbols,
     prov_armed: bool,
+    emit_meta: bool,
     pub strict: bool,
     per_form_results: bool,
     frames: Vec<Frame>,
@@ -887,6 +896,11 @@ pub struct Evaluator {
     total_steps: u64,
     step_budget: Option<u64>,
     last_error_stack: Vec<String>,
+    last_call_site: Option<(Option<SymbolId>, Span)>,
+    current_root_site: Option<(SymbolId, Span)>,
+    user_ast_range: Option<(u32, u32)>,
+    next_fork_ord: i32,
+    host_schedule: HostScheduleBuf,
 }
 
 impl Evaluator {
@@ -907,6 +921,7 @@ impl Evaluator {
             extensions,
             syms,
             prov_armed,
+            emit_meta: false,
             strict: false,
             per_form_results: false,
             frames: Vec::new(),
@@ -918,6 +933,11 @@ impl Evaluator {
             total_steps: 0,
             step_budget: None,
             last_error_stack: Vec::new(),
+            last_call_site: None,
+            current_root_site: None,
+            user_ast_range: None,
+            next_fork_ord: 0,
+            host_schedule: HostScheduleBuf::default(),
         }
     }
 
@@ -942,6 +962,40 @@ impl Evaluator {
 
     pub fn set_prov_armed(&mut self, armed: bool) {
         self.prov_armed = armed;
+    }
+
+    pub fn with_emit_meta(mut self, enabled: bool) -> Self {
+        self.emit_meta = enabled;
+        self
+    }
+
+    pub fn emit_meta(&self) -> bool {
+        self.emit_meta
+    }
+
+    pub fn set_user_ast_range(&mut self, range: Option<(u32, u32)>) {
+        self.user_ast_range = range;
+    }
+
+    #[inline]
+    fn is_user_ast(&self, id: ValueId) -> bool {
+        match self.user_ast_range {
+            Some((start, end)) => id.0 >= start && id.0 < end,
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn track_meta(&self) -> bool {
+        self.prov_armed || self.emit_meta
+    }
+
+    #[inline]
+    fn is_compound_expr(&self, id: ValueId) -> bool {
+        matches!(
+            self.arena.slot(id).payload,
+            ValuePayload::Pair { .. } | ValuePayload::Vector { .. } | ValuePayload::Dict { .. }
+        )
     }
 
     pub fn with_strict(mut self, strict: bool) -> Self {
@@ -980,6 +1034,23 @@ impl Evaluator {
 
     pub fn last_error_stack(&self) -> &[String] {
         &self.last_error_stack
+    }
+
+    pub fn take_host_schedules(&mut self) -> Vec<Vec<HostScheduleTriple>> {
+        self.host_schedule.take_completed()
+    }
+
+    fn set_current_root_form(&mut self, form: ValueId) {
+        self.current_root_site = if self.track_meta() {
+            match (self.arena.slot(form).payload, self.arena.span(form)) {
+                (ValuePayload::Pair { car, .. }, Some(span)) => {
+                    self.arena.as_symbol(car).map(|sym| (sym, span))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
     }
 
     pub fn arena(&self) -> &ValueArena {
@@ -1055,6 +1126,10 @@ impl Evaluator {
         self.turn_ran_expr = false;
         self.turn_defines.clear();
         self.last_error_stack.clear();
+        self.last_call_site = None;
+        self.current_root_site = None;
+        self.next_fork_ord = 0;
+        self.host_schedule.clear();
         self.control = Control::Apply {
             callee,
             args: ArgBuf::from_vec(args),
@@ -1083,6 +1158,10 @@ impl Evaluator {
         self.turn_ran_expr = false;
         self.turn_defines.clear();
         self.last_error_stack.clear();
+        self.last_call_site = None;
+        self.current_root_site = None;
+        self.next_fork_ord = 0;
+        self.host_schedule.clear();
 
         if forms.is_empty() {
             let out = if self.per_form_results {
@@ -1095,6 +1174,7 @@ impl Evaluator {
         }
         let first = forms[0];
         let remaining = forms[1..].to_vec();
+        self.set_current_root_form(first);
         if !remaining.is_empty() || self.per_form_results {
             self.frames.push(Frame::TopLevelForms {
                 remaining,
@@ -1519,10 +1599,18 @@ impl Evaluator {
         }
 
         // Standard procedure call (zero heap allocation for AST slicing).
+        let call_site = if self.track_meta() && self.is_user_ast(expr) {
+            self.arena
+                .span(expr)
+                .map(|span| (self.arena.as_symbol(head), span))
+        } else {
+            None
+        };
         self.frames.push(Frame::EvalCallHead {
             arg_list,
             env,
             tail,
+            call_site,
         });
         Control::Eval {
             expr: head,
@@ -3058,9 +3146,11 @@ impl Evaluator {
                     arena: &mut self.arena,
                     extensions: &self.extensions,
                     prov_armed: self.prov_armed,
+                    emit_meta: self.emit_meta,
                     strict: self.strict,
                     envs: &mut self.envs,
                     current_env: self.turn_frame,
+                    host_schedule: &mut self.host_schedule,
                 };
                 match (func)(&mut ctx, arg_slice) {
                     Ok(NativeOutcome::Value(v)) => Control::Return(v.value()),
@@ -3386,11 +3476,36 @@ impl Evaluator {
             region_id,
             arg_prov,
         });
+        let mut branch_track = Vec::new();
+        if self.track_meta() {
+            for frame in &self.frames {
+                match frame {
+                    Frame::MapStep { fork_ord, idx, .. } => {
+                        branch_track.push(*fork_ord);
+                        branch_track.push(-1);
+                        branch_track.push(*idx as i32);
+                    }
+                    Frame::EvalCallArgs {
+                        fork_ord: Some(ord),
+                        evaluated,
+                        ..
+                    } => {
+                        branch_track.push(*ord);
+                        branch_track.push(-1);
+                        branch_track.push(evaluated.as_slice().len() as i32);
+                    }
+                    _ => {}
+                }
+            }
+        }
         Control::Idle(StepOutcome::YieldHostCall {
             host_fn_id,
             args,
             region_id,
             is_rosetta,
+            call_site: self.last_call_site,
+            root_site: self.current_root_site,
+            branch_track,
         })
     }
 
@@ -3590,6 +3705,8 @@ impl Evaluator {
                 let first = items[0];
                 let proc = args[0];
                 let cap = items.len();
+                let fork_ord = self.next_fork_ord;
+                self.next_fork_ord = self.next_fork_ord.wrapping_add(1);
                 self.frames.push(Frame::MapStep {
                     proc,
                     inputs: items,
@@ -3597,6 +3714,7 @@ impl Evaluator {
                     acc: Vec::with_capacity(cap),
                     input_prov,
                     output_kind,
+                    fork_ord,
                 });
                 Control::Apply {
                     callee: proc,
@@ -3909,6 +4027,7 @@ impl Evaluator {
                     return Control::Idle(StepOutcome::Done(if collect { results } else { vals }));
                 }
                 let next = remaining.remove(0);
+                self.set_current_root_form(next);
                 if !remaining.is_empty() || collect {
                     self.frames.push(Frame::TopLevelForms {
                         remaining,
@@ -3990,17 +4109,43 @@ impl Evaluator {
                 arg_list,
                 env,
                 tail,
+                call_site,
             } => {
                 let ValuePayload::Pair {
                     car: first_arg,
                     cdr: rest_list,
                 } = self.arena.slot(arg_list).payload
                 else {
+                    if call_site.is_some() {
+                        self.last_call_site = call_site;
+                    }
                     return Control::Apply {
                         callee: val,
                         args: ArgBuf::empty(),
                         tail,
                     };
+                };
+                let fork_ord = if self.track_meta() && call_site.is_some() {
+                    let mut compound = 0usize;
+                    let mut cur = arg_list;
+                    while let ValuePayload::Pair { car, cdr } = self.arena.slot(cur).payload {
+                        if self.is_compound_expr(car) {
+                            compound += 1;
+                            if compound >= 2 {
+                                break;
+                            }
+                        }
+                        cur = cdr;
+                    }
+                    if compound >= 2 {
+                        let ord = self.next_fork_ord;
+                        self.next_fork_ord = self.next_fork_ord.wrapping_add(1);
+                        Some(ord)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
                 self.frames.push(Frame::EvalCallArgs {
                     callee: val,
@@ -4008,6 +4153,8 @@ impl Evaluator {
                     remaining_list: rest_list,
                     env,
                     tail,
+                    call_site,
+                    fork_ord,
                 });
                 Control::Eval {
                     expr: first_arg,
@@ -4021,6 +4168,8 @@ impl Evaluator {
                 remaining_list,
                 env,
                 tail,
+                call_site,
+                fork_ord,
             } => {
                 evaluated.push(val);
                 let ValuePayload::Pair {
@@ -4028,6 +4177,9 @@ impl Evaluator {
                     cdr: next_rest,
                 } = self.arena.slot(remaining_list).payload
                 else {
+                    if call_site.is_some() {
+                        self.last_call_site = call_site;
+                    }
                     return Control::Apply {
                         callee,
                         args: evaluated,
@@ -4040,6 +4192,8 @@ impl Evaluator {
                     remaining_list: next_rest,
                     env,
                     tail,
+                    call_site,
+                    fork_ord,
                 });
                 Control::Eval {
                     expr: next,
@@ -4688,6 +4842,7 @@ impl Evaluator {
                 mut acc,
                 input_prov,
                 output_kind,
+                fork_ord,
             } => {
                 acc.push(val);
                 if idx + 1 < inputs.len() {
@@ -4699,6 +4854,7 @@ impl Evaluator {
                         acc,
                         input_prov,
                         output_kind,
+                        fork_ord,
                     });
                     return Control::Apply {
                         callee: proc,

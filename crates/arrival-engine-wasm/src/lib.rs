@@ -23,7 +23,7 @@ use arrival_core::{
 };
 use arrival_eval::{
     CapabilityNode, CompiledResolutionChain, EnvStore, Evaluator, HostCapabilitySpec, HostFnSpec,
-    RustCapability, SessionScope, StepOutcome, Vocabulary,
+    HostScheduleTriple, RustCapability, SessionScope, StepOutcome, Vocabulary,
 };
 use arrival_mercury::{
     CompileRegister, compile_model, compile_model_with_facts, decode_scheme_ident, emit_virtual_ts,
@@ -44,6 +44,7 @@ use arrival_stdlib::{
     OVERRIDABLE_MACRO_PRELUDE, assemble_base_vocabulary, base_macro_prelude, base_roster_manifest,
     base_roster_nodes, overridable_capability_with_params, seed_env_frames,
 };
+use arrival_syntax::LineIndex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::cell::RefCell;
@@ -157,6 +158,8 @@ struct ExecOptionsJson {
     #[serde(default)]
     prov_armed: bool,
     #[serde(default)]
+    emit_meta: bool,
+    #[serde(default)]
     strict: bool,
     #[serde(default)]
     per_form_results: bool,
@@ -252,10 +255,39 @@ struct ReadFieldHandleJson {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostScheduleTripleJson {
+    left: Vec<i32>,
+    right: Vec<i32>,
+    verdict: i32,
+}
+
+fn convert_host_schedules(
+    schedules: Vec<Vec<HostScheduleTriple>>,
+) -> Vec<Vec<HostScheduleTripleJson>> {
+    schedules
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|t| HostScheduleTripleJson {
+                    left: t.left,
+                    right: t.right,
+                    verdict: t.verdict,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum StepOutcomeJson {
+    #[serde(rename_all = "camelCase")]
     Done {
         values: Vec<JsonValue>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        host_schedules: Vec<Vec<HostScheduleTripleJson>>,
     },
     #[serde(rename_all = "camelCase")]
     YieldHostCall {
@@ -263,6 +295,14 @@ enum StepOutcomeJson {
         args: Vec<JsonValue>,
         region_id: u32,
         is_rosetta: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        site: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root_site: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        branch_track: Vec<i32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        host_schedules: Vec<Vec<HostScheduleTripleJson>>,
     },
     #[serde(rename_all = "camelCase")]
     YieldHostProcCall {
@@ -1665,6 +1705,7 @@ struct ActiveEval {
     boxed_results: bool,
     include_prov: bool,
     recording: Option<RecordingCursor>,
+    line_index: Option<LineIndex>,
     mode: EvalMode,
 }
 
@@ -1796,6 +1837,7 @@ impl EngineSessionCore {
             Arc::clone(&self.extensions),
             opts.prov_armed,
         )
+        .with_emit_meta(opts.emit_meta || opts.prov_armed)
         .with_strict(opts.strict)
         .with_per_form_results(opts.per_form_results);
         if let Some(budget) = opts.step_budget {
@@ -1844,6 +1886,7 @@ impl EngineSessionCore {
             strict: opts.strict,
             ..Default::default()
         };
+        let user_ast_start = eval.arena().slot_count() as u32;
         let raw_forms = match read_program_with_options(source, eval.arena_mut(), &read_opts) {
             Ok(f) => f,
             Err(err) => {
@@ -1866,6 +1909,8 @@ impl EngineSessionCore {
                 });
             }
         };
+        let user_ast_end = eval.arena().slot_count() as u32;
+        eval.set_user_ast_range(Some((user_ast_start, user_ast_end)));
         self.macros = turn_macros;
 
         let parent_frame = self.prelude_eval_frame.unwrap_or(seed_frame);
@@ -1880,6 +1925,7 @@ impl EngineSessionCore {
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
             recording: None,
+            line_index: (opts.prov_armed || opts.emit_meta).then(|| LineIndex::new(source)),
             mode: EvalMode::Prelude { commit_defines },
         });
         self.drive_active()
@@ -1940,6 +1986,7 @@ impl EngineSessionCore {
             Arc::clone(&self.extensions),
             opts.prov_armed,
         )
+        .with_emit_meta(opts.emit_meta || opts.prov_armed)
         .with_strict(opts.strict)
         .with_per_form_results(opts.per_form_results);
         if let Some(budget) = opts.step_budget {
@@ -1962,6 +2009,7 @@ impl EngineSessionCore {
             strict: opts.strict,
             ..Default::default()
         };
+        let user_ast_start = eval.arena().slot_count() as u32;
         let raw_forms = match read_program_with_options(source, eval.arena_mut(), &read_opts) {
             Ok(f) => f,
             Err(err) => {
@@ -1984,6 +2032,8 @@ impl EngineSessionCore {
                 });
             }
         };
+        let user_ast_end = eval.arena().slot_count() as u32;
+        eval.set_user_ast_range(Some((user_ast_start, user_ast_end)));
 
         if in_frame {
             self.macros = turn_macros;
@@ -2017,6 +2067,7 @@ impl EngineSessionCore {
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
             recording,
+            line_index: (opts.prov_armed || opts.emit_meta).then(|| LineIndex::new(source)),
             mode,
         });
         self.drive_active()
@@ -2085,6 +2136,7 @@ impl EngineSessionCore {
             boxed_results: opts.boxed_results,
             include_prov: opts.include_prov,
             recording: None,
+            line_index: None,
             mode: EvalMode::Call,
         });
         self.drive_active()
@@ -2119,7 +2171,6 @@ impl EngineSessionCore {
         };
 
         if let Some(pt) = provenance_point {
-            active.evaluator.set_prov_armed(true);
             let prov_id = active.evaluator.arena_mut().prov.mint(pt);
             val_id = active.evaluator.arena_mut().merge_provenance(val_id, prov_id);
         }
@@ -2244,7 +2295,10 @@ impl EngineSessionCore {
     ) -> Result<StepOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
         let Some(mut active) = self.eval_stack.pop() else {
-            return Ok(StepOutcomeJson::Done { values: Vec::new() });
+            return Ok(StepOutcomeJson::Done {
+                values: Vec::new(),
+                host_schedules: Vec::new(),
+            });
         };
         if let Some(rec) = active.recording.as_mut() {
             rec.pending = None;
@@ -2357,9 +2411,13 @@ impl EngineSessionCore {
                     }
                     EvalMode::Call => {}
                 }
+                let host_schedules = convert_host_schedules(active.evaluator.take_host_schedules());
                 let (a, e) = active.evaluator.into_arena_and_envs();
                 self.restore_live_state(a, e);
-                Ok(StepOutcomeJson::Done { values: js_values })
+                Ok(StepOutcomeJson::Done {
+                    values: js_values,
+                    host_schedules,
+                })
             }
             StepOutcome::Err(err) => {
                 let stack = active.evaluator.last_error_stack().to_vec();
@@ -2374,7 +2432,31 @@ impl EngineSessionCore {
                 args,
                 region_id,
                 is_rosetta,
+                call_site,
+                root_site,
+                branch_track,
             } => {
+                let host_schedules = convert_host_schedules(active.evaluator.take_host_schedules());
+                let site = if let Some((head_sym, span)) = call_site
+                    && let Some(li) = active.line_index.as_ref()
+                {
+                    let lc = li.offset_to_line1_col0(i64::from(span[0]));
+                    let head = head_sym
+                        .map(|sym| active.evaluator.arena().symbol_name(sym))
+                        .unwrap_or("?");
+                    Some(format!("{head}@{}:{}", lc.line, lc.col))
+                } else {
+                    None
+                };
+                let root_site = if let Some((sym, span)) = root_site
+                    && let Some(li) = active.line_index.as_ref()
+                {
+                    let lc = li.offset_to_line1_col0(i64::from(span[0]));
+                    let head = active.evaluator.arena().symbol_name(sym);
+                    Some(format!("{head}@{}:{}", lc.line, lc.col))
+                } else {
+                    None
+                };
                 let js_args: Vec<JsonValue> = args
                     .iter()
                     .map(|&v| {
@@ -2411,6 +2493,10 @@ impl EngineSessionCore {
                     args: js_args,
                     region_id: region_id.0,
                     is_rosetta,
+                    site,
+                    root_site,
+                    branch_track,
+                    host_schedules,
                 })
             }
             StepOutcome::YieldHostProcCall {
@@ -3366,7 +3452,7 @@ mod tests {
             )
             .expect("exec turn 1");
         match out1 {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!(30)]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3376,7 +3462,7 @@ mod tests {
             .start_exec("(+ base 12)", ExecOptionsJson::default())
             .expect("exec turn 2");
         match out2 {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!(22)]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3396,7 +3482,7 @@ mod tests {
             )
             .expect("exec overridable");
         match out {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!([42, "def"])]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3483,7 +3569,7 @@ mod tests {
             .resume_with_value(&json!(88), None, None)
             .expect("resume field");
         match step3 {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!([88, 88])]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3504,7 +3590,7 @@ mod tests {
             .resume_with_error("E-BOOM", "host exploded")
             .expect("resume error");
         match err_step2 {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!("E-BOOM")]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3586,7 +3672,7 @@ mod tests {
             )
             .expect("resume path");
         match s3 {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 let arr = values[0].as_array().expect("list array");
                 assert_eq!(arr[0]["value"], json!(false));
                 assert_eq!(arr[0]["ext"]["typeName"], json!("JevBool"));
@@ -3669,7 +3755,7 @@ mod tests {
         let out1 = s1
             .start_exec("(define secret 1234) secret", ExecOptionsJson::default())
             .expect("s1 exec");
-        assert!(matches!(out1, StepOutcomeJson::Done { values } if values == vec![json!(1234)]));
+        assert!(matches!(out1, StepOutcomeJson::Done { values, .. } if values == vec![json!(1234)]));
 
         let out2 = s2
             .start_exec("secret", ExecOptionsJson::default())
@@ -3681,7 +3767,7 @@ mod tests {
         let out3 = s3
             .start_exec("(define secret 99) (+ secret 1)", ExecOptionsJson::default())
             .expect("s3 exec");
-        assert!(matches!(out3, StepOutcomeJson::Done { values } if values == vec![json!(100)]));
+        assert!(matches!(out3, StepOutcomeJson::Done { values, .. } if values == vec![json!(100)]));
 
         // Verify hot-loop evaluation through cached session.
         let mut fa: i64 = 0;
@@ -3697,7 +3783,7 @@ mod tests {
                 ExecOptionsJson::default(),
             )
             .expect("fib 50k");
-        assert!(matches!(fib, StepOutcomeJson::Done { values } if values == vec![json!(fa)]));
+        assert!(matches!(fib, StepOutcomeJson::Done { values, .. } if values == vec![json!(fa)]));
 
         let hof = s3
             .start_exec(
@@ -3706,7 +3792,7 @@ mod tests {
             )
             .expect("hof pipeline");
         // sum of 2..=1000 step 2 is 500 * 501 = 250500; * 3 = 751500
-        assert!(matches!(hof, StepOutcomeJson::Done { values } if values == vec![json!(751500)]));
+        assert!(matches!(hof, StepOutcomeJson::Done { values, .. } if values == vec![json!(751500)]));
     }
 
     #[test]
@@ -3780,7 +3866,7 @@ mod tests {
             StepOutcomeJson::YieldHostCall { host_fn_id: 0, .. }
         ));
         let cap_done = session.resume_with_value(&json!(999), None, None).expect("resume cap");
-        assert!(matches!(cap_done, StepOutcomeJson::Done { values } if values == vec![json!(999)]));
+        assert!(matches!(cap_done, StepOutcomeJson::Done { values, .. } if values == vec![json!(999)]));
 
         // HostProc with realm_id: 1, handle_id: 0 yields YieldHostProcCall (never collides with host_fn_id: 0).
         let s1 = session
@@ -3819,7 +3905,7 @@ mod tests {
         let s3 = session
             .resume_with_value(&json!(30), None, None)
             .expect("resume proc result");
-        assert!(matches!(s3, StepOutcomeJson::Done { values } if values == vec![json!([true, 30])]));
+        assert!(matches!(s3, StepOutcomeJson::Done { values, .. } if values == vec![json!([true, 30])]));
 
         // Error returned from HostProc is catchable by Scheme guard.
         let e1 = session
@@ -3829,7 +3915,7 @@ mod tests {
         let e2 = session.resume_with_value(&cb_handle, None, None).expect("resume cb");
         assert!(matches!(e2, StepOutcomeJson::YieldHostProcCall { realm_id: 1, handle_id: 0, .. }));
         let e3 = session.resume_with_error("E-CB-FAIL", "callback boom").expect("resume err");
-        assert!(matches!(e3, StepOutcomeJson::Done { values } if values == vec![json!("E-CB-FAIL")]));
+        assert!(matches!(e3, StepOutcomeJson::Done { values, .. } if values == vec![json!("E-CB-FAIL")]));
     }
 
     #[test]
@@ -3844,7 +3930,7 @@ mod tests {
             .start_exec("(define x 10) (+ x 5)", per_form.clone())
             .expect("per-form");
         match out {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!({ "__void": true }), json!(15)]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3854,7 +3940,7 @@ mod tests {
             .start_exec("(begin (define y 2) (+ y 3)) (+ y 10)", per_form.clone())
             .expect("begin per-form");
         match begin_out {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!(5), json!(12)]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3862,7 +3948,7 @@ mod tests {
 
         let empty_out = session.start_exec("", per_form).expect("empty per-form");
         match empty_out {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert!(values.is_empty());
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3873,7 +3959,7 @@ mod tests {
             .start_exec("(define z 4) (+ z 6)", ExecOptionsJson::default())
             .expect("compat");
         match compat_out {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values, vec![json!(10)]);
             }
             other => panic!("expected Done, got {other:?}"),
@@ -3896,7 +3982,7 @@ mod tests {
             )
             .expect("boxed exec");
         match out {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(
                     values,
                     vec![
@@ -4075,7 +4161,7 @@ mod tests {
             .start_exec("(lambda (x) (+ x 1))", ExecOptionsJson::default())
             .expect("export lambda");
         let handle_id = match exported {
-            StepOutcomeJson::Done { values } => {
+            StepOutcomeJson::Done { values, .. } => {
                 assert_eq!(values[0]["__schemeCallable"]["kind"], json!("lambda"));
                 values[0]["__schemeCallable"]["handleId"]
                     .as_u64()
@@ -4086,7 +4172,7 @@ mod tests {
         let called = session
             .start_call_callable(handle_id, &json!([41]), ExecOptionsJson::default())
             .expect("call lambda");
-        assert!(matches!(called, StepOutcomeJson::Done { values } if values == vec![json!(42)]));
+        assert!(matches!(called, StepOutcomeJson::Done { values, .. } if values == vec![json!(42)]));
 
         // 2. Re-entrant call: outer YieldHostCall -> inner start_call_callable (which itself
         //    yields YieldHostCall!) -> inner completes and pops -> outer resumes and completes.
@@ -4132,21 +4218,21 @@ mod tests {
             .resume_with_value(&json!(21), None, None)
             .expect("resume inner");
         assert_eq!(session.eval_stack.len(), 1);
-        assert!(matches!(s3, StepOutcomeJson::Done { values } if values == vec![json!(42)]));
+        assert!(matches!(s3, StepOutcomeJson::Done { values, .. } if values == vec![json!(42)]));
 
         // Resume outer-call with 42 -> outer computes (+ 100 42) = 142 and pops!
         let s4 = session
             .resume_with_value(&json!(42), None, None)
             .expect("resume outer");
         assert_eq!(session.eval_stack.len(), 0);
-        assert!(matches!(s4, StepOutcomeJson::Done { values } if values == vec![json!(142)]));
+        assert!(matches!(s4, StepOutcomeJson::Done { values, .. } if values == vec![json!(142)]));
 
         // 3. Re-admission via `__schemeCallableRef` passes the exact ValueId back without double-wrapping.
         let readmit = session
             .start_exec("(lambda (f x) (f x))", ExecOptionsJson::default())
             .expect("export applier");
         let applier_id = match readmit {
-            StepOutcomeJson::Done { values } => values[0]["__schemeCallable"]["handleId"]
+            StepOutcomeJson::Done { values, .. } => values[0]["__schemeCallable"]["handleId"]
                 .as_u64()
                 .expect("applier handleId") as u32,
             other => panic!("expected Done, got {other:?}"),
@@ -4158,7 +4244,7 @@ mod tests {
                 ExecOptionsJson::default(),
             )
             .expect("readmit call");
-        assert!(matches!(applied, StepOutcomeJson::Done { values } if values == vec![json!(100)]));
+        assert!(matches!(applied, StepOutcomeJson::Done { values, .. } if values == vec![json!(100)]));
     }
 
     #[test]
@@ -4268,7 +4354,7 @@ mod tests {
         let check1 = session
             .start_exec("(add-one (base-fn 5))", ExecOptionsJson::default())
             .expect("check standalone");
-        assert!(matches!(check1, StepOutcomeJson::Done { values } if values == vec![json!(16)]));
+        assert!(matches!(check1, StepOutcomeJson::Done { values, .. } if values == vec![json!(16)]));
 
         // 2. Re-entrant spill during suspended YieldHostCall.
         let outer = session
@@ -4296,13 +4382,13 @@ mod tests {
             .resume_with_value(&json!(true), None, None)
             .expect("resume outer");
         assert_eq!(session.eval_stack.len(), 0);
-        assert!(matches!(resumed, StepOutcomeJson::Done { values } if values == vec![json!(15)]));
+        assert!(matches!(resumed, StepOutcomeJson::Done { values, .. } if values == vec![json!(15)]));
 
         // Subsequent turn also sees `helper` because spilled define was adopted into outer's turn.
         let after = session
             .start_exec("(helper 20)", ExecOptionsJson::default())
             .expect("after turn");
-        assert!(matches!(after, StepOutcomeJson::Done { values } if values == vec![json!(30)]));
+        assert!(matches!(after, StepOutcomeJson::Done { values, .. } if values == vec![json!(30)]));
     }
 
     #[test]
@@ -4476,7 +4562,7 @@ mod tests {
         let t1_done = session
             .resume_with_value(&json!(10), None, Some(101))
             .expect("turn 1 resume");
-        assert!(matches!(t1_done, StepOutcomeJson::Done { values } if values == vec![json!(10)]));
+        assert!(matches!(t1_done, StepOutcomeJson::Done { values, .. } if values == vec![json!(10)]));
 
         // Turn 2: extended program hits first-op from Sigma and yields live miss on second-op.
         let prog2 = "(list (first-op \"a\") (second-op \"b\"))";

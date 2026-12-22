@@ -656,6 +656,7 @@ fn drive_playback(
                 args,
                 region_id: eval_region_id,
                 is_rosetta,
+                ..
             } => {
                 let op = chain
                     .host_fn(host_fn_id)

@@ -339,6 +339,7 @@ fn host_yield_async_suspend_resume_and_field_read_memoization() {
             args,
             region_id,
             is_rosetta: true,
+            ..
         } => {
             assert_eq!(eval.arena().as_exact(args[0]), Some(AExact::from_int(10).unwrap()));
             assert!(eval.regions().scope(region_id).unwrap().open);

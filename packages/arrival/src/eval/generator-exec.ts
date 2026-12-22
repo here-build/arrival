@@ -1078,20 +1078,12 @@ function hasMixedOutputPlanCapability(capabilities: readonly EnvCapability[] | u
   return capabilities.some((c) => visit(c));
 }
 
-function needsTsEmission(emission: RunEmission | undefined, silent: boolean): boolean {
-  // Non-silent `emission` stays on TS until Rust `YieldHostCall` carries AST `site`/`siteId`/`rootSite`
-  // (required by `ResultHandle.fromSigma`, `buildUneval`, `buildSliceFromForms`, `SigmaProgressProjector`),
-  // P18 `[-1, i]` parallel branch markers, and `srfi/95` `sort` `host-schedule` records.
-  // `silent: true` with `emission` (and standalone `playback` / `eagerStamps`) run on Rust.
-  return emission !== undefined && !silent;
-}
-
-function isRunCtxRustCompatible(runCtx: RunContext | undefined, silentOverride?: boolean): boolean {
+function isRunCtxRustCompatible(runCtx: RunContext | undefined): boolean {
   if (runCtx === undefined) return true;
   if (runCtx.bound.armed) return false;
   if (rustSessionByRunCtx.has(runCtx)) return true;
   if (vocabularyOf(runCtx) !== undefined) return false;
-  if (needsTsEmission(runCtx.emission, silentOverride ?? runCtx.silent) || runCtx.signal !== undefined) {
+  if (runCtx.signal !== undefined) {
     return false;
   }
   return true;
@@ -1102,7 +1094,6 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boo
   if (engine === "ts") return false;
   const src = rustSourceOf(code, options);
   if (src === undefined) return false;
-  const isSilent = options.silent ?? options.runCtx?.silent ?? false;
   const hasEmission = options.emission !== undefined || options.runCtx?.emission !== undefined;
   const hasProv =
     hasEmission ||
@@ -1115,9 +1106,8 @@ function canUseRustEngine(code: string | SchemeValue, options: ExecOptions): boo
     options.tap === undefined &&
     options.nodeFilter === undefined &&
     isScopeRustCompatible(options.scope) &&
-    isRunCtxRustCompatible(options.runCtx, options.silent) &&
+    isRunCtxRustCompatible(options.runCtx) &&
     options.resolver === undefined &&
-    !needsTsEmission(options.emission, isSilent) &&
     options.resourcePaths === undefined &&
     // Rust `resume_with_value` carries one `Option<u32>` stamp, so mixed `z.pipe` outputs stay on TS.
     !(hasProv && hasMixedOutputPlanCapability(options.capabilities)) &&

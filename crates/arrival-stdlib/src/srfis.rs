@@ -435,7 +435,7 @@ const SRFI_95_PRELUDE: &str = r#"
   (let loop ((a left) (b right) (acc '()))
     (cond ((null? a) (append (reverse acc) b))
           ((null? b) (append (reverse acc) a))
-          ((less? (key-fn (car b)) (key-fn (car a)))
+          ((%srfi95-record-verdict (less? (key-fn (car b)) (key-fn (car a))))
            (loop a (cdr b) (cons (car b) acc)))
           (else
            (loop (cdr a) b (cons (car a) acc))))))
@@ -463,9 +463,10 @@ const SRFI_95_PRELUDE: &str = r#"
         (key-fn (if (or (null? opts) (null? (cdr opts)))
                     (lambda (x) x)
                     (cadr opts))))
-    (if (vector? seq)
-        (list->vector (%srfi95-mergesort (vector->list seq) less? key-fn))
-        (%srfi95-mergesort seq less? key-fn))))
+    (%srfi95-flush-schedule
+     (if (vector? seq)
+         (list->vector (%srfi95-mergesort (vector->list seq) less? key-fn))
+         (%srfi95-mergesort seq less? key-fn)))))
 "#;
 
 const SRFI_189_PRELUDE: &str = r#"
@@ -1774,6 +1775,29 @@ pub fn srfi_28_capability() -> RustCapability {
 pub fn srfi_95_capability(deps: Vec<CapabilityNode>) -> RustCapability {
     RustCapability::define("scheme/srfi-95")
         .deps(deps)
+        .native_pure(
+            "%srfi95-record-verdict",
+            1,
+            Some(1),
+            Arc::new(|ctx, args| {
+                if ctx.prov_armed || ctx.emit_meta {
+                    let verdict = if ctx.is_truthy(args[0]) { -1 } else { 1 };
+                    ctx.host_schedule.record_verdict(verdict);
+                }
+                Ok(NativeOutcome::Value(StampedValue::unstamped(args[0])))
+            }),
+        )
+        .native_pure(
+            "%srfi95-flush-schedule",
+            1,
+            Some(1),
+            Arc::new(|ctx, args| {
+                if ctx.prov_armed || ctx.emit_meta {
+                    ctx.host_schedule.flush();
+                }
+                Ok(NativeOutcome::Value(StampedValue::unstamped(args[0])))
+            }),
+        )
         .prelude(SRFI_95_PRELUDE)
         .build()
 }

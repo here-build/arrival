@@ -65,6 +65,7 @@ import {
   emitCrossingMint,
   mintId,
 } from "../eval/provenance-hooks.js";
+import { emitHostSchedule, trackEmission } from "../provenance/store/emit.js";
 import { appendOrdinal, type OrdinalPath } from "../provenance/store/ids.js";
 import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
 import { is_promise } from "../values/value-guards.js";
@@ -223,6 +224,9 @@ export interface RustExecSessionOptions {
 interface HostFnStampBox {
   stampId?: number;
   internObjects?: boolean;
+  site?: string;
+  rootSite?: string;
+  branchTrack?: readonly number[];
 }
 
 interface CompiledHostFn {
@@ -235,9 +239,16 @@ interface CompiledHostFn {
   readonly invoke: (args: unknown[], stampOut?: HostFnStampBox) => unknown;
 }
 
+interface HostScheduleTripleWire {
+  readonly left: readonly number[];
+  readonly right: readonly number[];
+  readonly verdict: number;
+}
+
 interface StepOutcomeDone {
   readonly kind: "done";
   readonly values: unknown[];
+  readonly hostSchedules?: readonly (readonly HostScheduleTripleWire[])[];
 }
 
 interface StepOutcomeYieldHostCall {
@@ -246,6 +257,10 @@ interface StepOutcomeYieldHostCall {
   readonly args: unknown[];
   readonly regionId: number;
   readonly isRosetta: boolean;
+  readonly site?: string;
+  readonly rootSite?: string;
+  readonly branchTrack?: readonly number[];
+  readonly hostSchedules?: readonly (readonly HostScheduleTripleWire[])[];
 }
 
 interface StepOutcomeYieldHostProcCall {
@@ -1056,7 +1071,10 @@ async function invokeRosettaThroughMembrane(
     : undefined;
   const emission = runCtx.emission;
   const emitActive = emission !== undefined && !runCtx.silent && !membrane.forwards;
-  const rootSite = runCtx.observation.rootSite;
+  const site = stampOut?.site;
+  const rootSite = stampOut?.rootSite ?? runCtx.observation.rootSite;
+  const branchTrack = stampOut?.branchTrack;
+  const hasBranchTrack = branchTrack !== undefined && branchTrack.length > 0;
   let argsHash: string | undefined;
   let startedId: ReturnType<typeof mintId> | undefined;
   let wasCached = false;
@@ -1111,12 +1129,19 @@ async function invokeRosettaThroughMembrane(
 
     if (runCtx.playback !== undefined && !membrane.forwards) {
       const pb = runCtx.playback;
-      const track: readonly number[] = [];
+      const track: readonly number[] = hasBranchTrack ? branchTrack : [];
       argsHash = safeArgsHash(name, decodedArgs);
-      const lookedUp = pb.consume({ op: name, track, argsHash });
+      const lookedUp = pb.consume({
+        op: name,
+        track,
+        ...(site === undefined ? {} : { site }),
+        argsHash,
+      });
       if (lookedUp.hit) {
         const step = advanceLogicalStep(runCtx, undefined);
-        const replayCoord: OrdinalPath = appendOrdinal(runCtx.emission?.coordinate.ordinalPath ?? [0], step);
+        const replayCoord: OrdinalPath = hasBranchTrack
+          ? [...(runCtx.emission?.coordinate.ordinalPath ?? [0]), ...branchTrack, step]
+          : appendOrdinal(runCtx.emission?.coordinate.ordinalPath ?? [0], step);
         if (membrane.queries !== undefined || membrane.effects !== undefined) {
           const produced = applyResourcePathCqs({
             verbName: name,
@@ -1159,7 +1184,14 @@ async function invokeRosettaThroughMembrane(
     let crossingCoord: OrdinalPath | undefined;
     if (emitActive) {
       argsHash ??= safeArgsHash(name, decodedArgs);
-      startedId = mintId(emission, undefined, runCtx);
+      const rawId = mintId(emission, undefined, runCtx);
+      startedId = hasBranchTrack
+        ? {
+            templateHash: rawId.templateHash,
+            ordinalPath: [...emission.coordinate.ordinalPath, ...branchTrack, rawId.ordinalPath.at(-1)!],
+            regionEpoch: rawId.regionEpoch,
+          }
+        : rawId;
       crossingCoord = startedId.ordinalPath;
     } else if (
       runCtx.resourcePaths !== undefined ||
@@ -1188,6 +1220,7 @@ async function invokeRosettaThroughMembrane(
         phase: "start",
         id: startedId,
         op: name,
+        ...(site === undefined ? {} : { site }),
         ...(rootSite === undefined ? {} : { rootSite }),
         args: decodedArgs,
       });
@@ -1244,6 +1277,7 @@ async function invokeRosettaThroughMembrane(
             runCtx,
             id: startedId,
             op: name,
+            ...(site === undefined ? {} : { site }),
             ...(rootSite === undefined ? {} : { rootSite }),
             argsHash,
             value: raiseMessage(error),
@@ -1256,6 +1290,7 @@ async function invokeRosettaThroughMembrane(
           phase: "reject",
           id: startedId,
           op: name,
+          ...(site === undefined ? {} : { site }),
           ...(rootSite === undefined ? {} : { rootSite }),
           error,
         });
@@ -1326,6 +1361,7 @@ async function invokeRosettaThroughMembrane(
           phase: "reject",
           id: startedId,
           op: name,
+          ...(site === undefined ? {} : { site }),
           ...(rootSite === undefined ? {} : { rootSite }),
           error,
         });
@@ -1339,6 +1375,7 @@ async function invokeRosettaThroughMembrane(
       runCtx,
       id: startedId,
       op: name,
+      ...(site === undefined ? {} : { site }),
       ...(rootSite === undefined ? {} : { rootSite }),
       argsHash,
       value: peeledValue,
@@ -1348,6 +1385,7 @@ async function invokeRosettaThroughMembrane(
       phase: "resolve",
       id: startedId,
       op: name,
+      ...(site === undefined ? {} : { site }),
       ...(rootSite === undefined ? {} : { rootSite }),
       value: peeledValue,
       stampIds,
@@ -2862,6 +2900,26 @@ export class RustExecSession {
     }
   }
 
+  private async emitHostSchedules(
+    schedules: readonly (readonly HostScheduleTripleWire[])[] | undefined,
+  ): Promise<void> {
+    if (schedules === undefined || schedules.length === 0) return;
+    const emission = this.runCtx.emission;
+    if (emission === undefined || this.runCtx.silent) return;
+    for (const triples of schedules) {
+      if (triples.length === 0) continue;
+      const id = mintId(emission, undefined, this.runCtx);
+      const p = emitHostSchedule({
+        store: emission.store,
+        regionId: emission.regionId,
+        id,
+        triples,
+      });
+      trackEmission(emission, p);
+      await p;
+    }
+  }
+
   private async driveOutcome(
     initialOutcome: StepOutcome,
     sourceCode?: string,
@@ -2949,6 +3007,7 @@ export class RustExecSession {
 
       const activeDeadline = unwinding ? finallyDeadline : deadline;
       if (outcome.kind === "yieldHostCall") {
+        await this.emitHostSchedules(outcome.hostSchedules);
         const fnEntry = this.hostFns.get(outcome.hostFnId);
         if (!fnEntry) {
           outcome = this.wasmSession.resume_with_error(
@@ -2966,7 +3025,13 @@ export class RustExecSession {
             hostFnId: fnEntry.hostFnId,
           });
         }
-        const stampBox: HostFnStampBox = {};
+        const stampBox: HostFnStampBox = {
+          ...(outcome.site === undefined ? {} : { site: outcome.site }),
+          ...(outcome.rootSite === undefined ? {} : { rootSite: outcome.rootSite }),
+          ...(outcome.branchTrack === undefined || outcome.branchTrack.length === 0
+            ? {}
+            : { branchTrack: outcome.branchTrack }),
+        };
         let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
         try {
           const decodedArgs = fnEntry.isRemote
@@ -3160,18 +3225,24 @@ export class RustExecSession {
       }
       throw rustErrorToArrivalError(outcome.error, sourceCode);
     }
+    await this.emitHostSchedules(outcome.hostSchedules);
     return outcome.values;
   }
 
   private applyProvWireOpts(wireOpts: Record<string, unknown>, opts: ExecOptions): void {
-    const wantsProv =
-      this.runCtx.emission !== undefined ||
-      this.runCtx.playback !== undefined ||
-      this.runCtx.eagerStamps ||
-      this.runCtx.silent;
-    if (wantsProv) {
-      if (opts.provArmed === undefined) wireOpts.provArmed = true;
-      if (opts.includeProv === undefined && opts.boxedResults) wireOpts.includeProv = true;
+    const propagateProv = Boolean(
+      this.runCtx.eagerStamps || this.runCtx.silent || this.runCtx.playback !== undefined,
+    );
+    const wantsEmitMeta =
+      (this.runCtx.emission !== undefined && !this.runCtx.silent) || this.runCtx.playback !== undefined;
+    if (propagateProv && opts.provArmed === undefined) {
+      wireOpts.provArmed = true;
+    }
+    if (wantsEmitMeta) {
+      wireOpts.emitMeta = true;
+    }
+    if ((propagateProv || wantsEmitMeta) && opts.includeProv === undefined && opts.boxedResults) {
+      wireOpts.includeProv = true;
     }
   }
 

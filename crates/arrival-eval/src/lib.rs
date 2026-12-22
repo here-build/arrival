@@ -14,8 +14,9 @@ pub mod trampoline;
 
 pub use capability::{
     CapabilityNode, EvalContext, HostCapabilityBuilder, HostCapabilitySpec, HostFnSpec,
-    LinearizedDag, NativeDef, NativeFn, NativeOutcome, RustCapability, RustCapabilityBuilder,
-    StampedValue, Vocabulary, c3_linearize, c3_linearize_capabilities,
+    HostScheduleBuf, HostScheduleTriple, LinearizedDag, NativeDef, NativeFn, NativeOutcome,
+    RustCapability, RustCapabilityBuilder, StampedValue, Vocabulary, c3_linearize,
+    c3_linearize_capabilities,
 };
 pub use env::{
     BindError, BindingCell, CompiledResolutionChain, EnvFrame, EnvStore, FastOp, FrameId,

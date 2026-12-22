@@ -1424,7 +1424,7 @@ pub fn core_capability() -> RustCapability {
                 i += 2;
             }
             let d = ctx.arena.alloc_dict(&entries, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, d)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(d)))
         }),
     );
     b = b.native_pure(

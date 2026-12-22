@@ -245,7 +245,19 @@ pub fn strings_capability() -> RustCapability {
             if args.len() == 2 {
                 ctx.propagate_binary_ext("string-append", args[0], args[1], res);
             }
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            let mut combined = ctx.arena.prov(res);
+            for &arg in args {
+                let p = ctx.arena.prov(arg);
+                if p != arrival_core::EMPTY_PROVENANCE {
+                    combined = ctx.arena.prov.union(combined, p);
+                }
+            }
+            let out_id = if combined == ctx.arena.prov(res) {
+                res
+            } else {
+                ctx.arena.merge_provenance(res, combined)
+            };
+            Ok(NativeOutcome::Value(StampedValue::unstamped(out_id)))
         }),
     );
 
