@@ -243,6 +243,22 @@ async function acquireRustSession(
     const baseScope = options.scope ?? LexicalScope.fresh();
     const runCtx =
       options.runCtx ?? runCtxByRustSession.get(existing) ?? new RunContext({ strict: options.strict ?? false });
+    if (options.runCtx === undefined) {
+      const mutable = runCtx as {
+        emission?: RunEmission;
+        playback?: RunPlayback;
+        notes?: NoteSink;
+        display?: DisplaySink;
+        silent?: boolean;
+        eagerStamps?: boolean;
+      };
+      if (options.emission !== undefined) mutable.emission = options.emission;
+      if (options.playback !== undefined) mutable.playback = options.playback;
+      if (options.notes !== undefined) mutable.notes = options.notes;
+      if (options.display !== undefined) mutable.display = options.display;
+      if (options.silent !== undefined) mutable.silent = options.silent;
+      if (options.eagerStamps !== undefined) mutable.eagerStamps = options.eagerStamps;
+    }
     if (options.scope !== undefined) {
       rustSessionByScope.set(baseScope, existing);
     }

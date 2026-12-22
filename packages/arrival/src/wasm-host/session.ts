@@ -48,7 +48,7 @@ import {
   VocabularyCapabilityConflictError,
   WorldFlipError,
 } from "../errors.js";
-import { applyMembraneClosure, CONSTANT_CTX, RunContext } from "../run/RunContext.js";
+import { applyMembraneClosure, CONSTANT_CTX, RunContext, type RunEmission } from "../run/RunContext.js";
 import { makeCallCtx, type CallCtx } from "../run/CallCtx.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";
@@ -66,6 +66,7 @@ import {
   claimRunStampId,
   emitCrossingMint,
   mintId,
+  type ClosureCallWindow,
 } from "../eval/provenance-hooks.js";
 import { emitHostSchedule, trackEmission } from "../provenance/store/emit.js";
 import { appendOrdinal, type OrdinalPath } from "../provenance/store/ids.js";
@@ -605,17 +606,50 @@ function isBaseRosterCapabilityName(name: string): boolean {
   return name.startsWith("scheme/") || name.startsWith("srfi/") || name === "arrival/core";
 }
 
+const branchWindowsByEmission = new WeakMap<RunEmission, Map<string, ClosureCallWindow>>();
+
+function getBranchWindow(
+  emission: RunEmission | undefined,
+  branchTrack: readonly number[] | undefined,
+): ClosureCallWindow | undefined {
+  if (emission === undefined || branchTrack === undefined || branchTrack.length === 0) return undefined;
+  let byKey = branchWindowsByEmission.get(emission);
+  if (byKey === undefined) {
+    byKey = new Map();
+    branchWindowsByEmission.set(emission, byKey);
+  }
+  const key = branchTrack.join(",");
+  let win = byKey.get(key);
+  if (win === undefined) {
+    const ordinalPath: OrdinalPath = [...emission.coordinate.ordinalPath, ...branchTrack];
+    win = {
+      coordinate: {
+        templateHash: emission.coordinate.templateHash,
+        ordinalPath,
+        regionEpoch: emission.coordinate.regionEpoch,
+      },
+      calls: new Map(),
+      instance: 0,
+      logicalStep: 0,
+    };
+    byKey.set(key, win);
+  }
+  return win;
+}
+
 function makeHostCallCtx(
   runCtx: RunContext,
   configuration: Record<string, unknown>,
   resources: unknown,
   currentInvocation?: Invocation,
+  closureCall?: ClosureCallWindow,
 ): unknown {
   return {
     runCtx,
     invocation: { currentInvocation },
     configuration,
     resources,
+    ...(closureCall === undefined ? {} : { closureCall }),
   };
 }
 
@@ -1230,6 +1264,7 @@ async function invokeRosettaThroughMembrane(
 
     let producedQueries: readonly ResourcePath[] = [];
     let producedEffects: readonly ResourcePath[] = [];
+    const branchWindow = getBranchWindow(emission, branchTrack);
 
     if (!suppressEmission && runCtx.playback !== undefined && !membrane.forwards) {
       const pb = runCtx.playback;
@@ -1242,7 +1277,7 @@ async function invokeRosettaThroughMembrane(
         argsHash,
       });
       if (lookedUp.hit) {
-        const step = advanceLogicalStep(runCtx, undefined);
+        const step = advanceLogicalStep(runCtx, branchWindow);
         const replayCoord: OrdinalPath = hasBranchTrack
           ? [...(runCtx.emission?.coordinate.ordinalPath ?? [0]), ...branchTrack, step]
           : appendOrdinal(runCtx.emission?.coordinate.ordinalPath ?? [0], step);
@@ -1288,21 +1323,14 @@ async function invokeRosettaThroughMembrane(
     let crossingCoord: OrdinalPath | undefined;
     if (emitActive) {
       argsHash ??= safeArgsHash(name, decodedArgs);
-      const rawId = mintId(emission, undefined, runCtx);
-      startedId = hasBranchTrack
-        ? {
-            templateHash: rawId.templateHash,
-            ordinalPath: [...emission.coordinate.ordinalPath, ...branchTrack, rawId.ordinalPath.at(-1)!],
-            regionEpoch: rawId.regionEpoch,
-          }
-        : rawId;
+      startedId = mintId(emission, branchWindow, runCtx);
       crossingCoord = startedId.ordinalPath;
     } else if (
       runCtx.resourcePaths !== undefined ||
       runCtx.effects !== undefined ||
       runCtx.reads !== undefined
     ) {
-      crossingCoord = claimCrossingCoordinate(runCtx, undefined);
+      crossingCoord = claimCrossingCoordinate(runCtx, branchWindow);
     }
 
     if (membrane.queries !== undefined || membrane.effects !== undefined) {
@@ -1335,7 +1363,7 @@ async function invokeRosettaThroughMembrane(
       trace.markProvenancePoint(traceInv);
     }
 
-    const callCtx = makeHostCallCtx(runCtx, configuration, resources, traceInv);
+    const callCtx = makeHostCallCtx(runCtx, configuration, resources, traceInv, branchWindow);
     const runCache = runCtx.cache;
     const burstLog = runCtx.effects;
     const runReads = runCtx.reads;
@@ -1796,7 +1824,7 @@ function compileCapabilities(
               try {
                 const rawResult = await def["arrival/tagless-final/apply"](
                   args as never,
-                  makeHostCallCtx(runCtx, cfg, resources, traceInv) as never,
+                  makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack)) as never,
                 );
                 if (traceInv !== undefined && trace !== undefined) {
                   if (stampOut !== undefined && stampOut.stampId === undefined) {
@@ -1852,7 +1880,7 @@ function compileCapabilities(
               const tap = runCtx.observation.tap;
               const trace = tap instanceof EvalTrace ? tap : undefined;
               const traceInv = trace?.enterCrossing(key, stampOut?.site);
-              const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv);
+              const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack));
               try {
                 const inSchema = contract && "in" in contract ? contract.in : undefined;
                 const boxedArgs = args.map((arg, i) =>
@@ -3176,6 +3204,80 @@ export class RustExecSession {
     this.hostFns = hostFns;
     this.runtimePreludes = runtimePreludes;
     this.preludeOnlyHostFns = preludeOnlyHostFns;
+
+    if (this.runCtx.emission !== undefined || this.runCtx.playback !== undefined) {
+      const overridableHostFnId = 1_000_000;
+      const paramsBag = overridableParams ?? {};
+      hostFns.set(overridableHostFnId, {
+        hostFnId: overridableHostFnId,
+        capName: "arrival/overridable",
+        name: "overridable/resolve",
+        isRosetta: true,
+        invoke: async (args, stampOut) => {
+          const rawName = args[0];
+          const bindingName = typeof rawName === "string" ? rawName.replace(/^'/, "") : String(rawName);
+          const defaultVal = args[2];
+          const runCtx = this.runCtx;
+          const emission = runCtx.emission;
+          const branchTrack = stampOut?.branchTrack;
+          const hasBranchTrack = branchTrack !== undefined && branchTrack.length > 0;
+          const branchWindow = getBranchWindow(emission, branchTrack);
+          const site = stampOut?.site;
+          const rootSite = stampOut?.rootSite ?? runCtx.observation.rootSite;
+          const argsHash = safeArgsHash("overridable/resolve", [bindingName, defaultVal]);
+          if (!this.inPrelude && runCtx.playback !== undefined) {
+            const lookedUp = runCtx.playback.consume({
+              op: "overridable/resolve",
+              track: hasBranchTrack ? branchTrack : [],
+              ...(site === undefined ? {} : { site }),
+              argsHash,
+            });
+            if (lookedUp.hit) {
+              advanceLogicalStep(runCtx, branchWindow);
+              bumpRunStampCounter(runCtx, lookedUp.payload.stampIds);
+              if (stampOut !== undefined && lookedUp.payload.stampIds.length > 0) {
+                stampOut.stampId = lookedUp.payload.stampIds[0];
+              }
+              return lookedUp.payload.value;
+            }
+          }
+          const resolved = Object.hasOwn(paramsBag, bindingName) ? paramsBag[bindingName] : defaultVal;
+          if (!this.inPrelude && emission !== undefined && !runCtx.silent) {
+            const id = mintId(emission, branchWindow, runCtx);
+            const stampId = claimRunStampId(runCtx);
+            if (stampOut !== undefined) stampOut.stampId = stampId;
+            emitCrossingMint({
+              runCtx,
+              id,
+              op: "overridable/resolve",
+              ...(site === undefined ? {} : { site }),
+              ...(rootSite === undefined ? {} : { rootSite }),
+              argsHash,
+              value: peelSnapshotValue(resolved),
+              stampIds: [stampId],
+            });
+          }
+          return resolved;
+        },
+      });
+      hostCapsWire.push({
+        name: "arrival/overridable-sigma",
+        hostFns: [
+          {
+            hostFnId: overridableHostFnId,
+            name: "overridable/resolve",
+            minArity: 3,
+            maxArity: 3,
+            isRosetta: true,
+            outOfTime: false,
+          },
+        ],
+        doors: [],
+        keywords: [],
+        preludes: [],
+        macroPreludes: [],
+      });
+    }
 
     const extSpecsWire = extensions.map((ext) => ext.toWasmSpec());
     this.wasmSession = new api.WasmEngineSession(hostCapsWire, extSpecsWire, overridableParams);
