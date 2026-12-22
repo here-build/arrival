@@ -91,9 +91,6 @@ const freshNode = (): MemoNode => ({ children: new WeakMap(), byConfig: new Weak
 const rootMetadataMemo: MemoNode = freshNode();
 /** Stands in for `config === undefined` in the terminal WeakMap (object keys only). */
 const NO_CONFIG_SENTINEL: object = {};
-const METADATA_ONLY_EVAL_SCHEME: EvalSchemeInto = () => {
-  throw new Error("buildVocabularyMetadata: evalScheme must never be called in metadata-only mode");
-};
 
 /** Locale-independent code-unit comparator — same rationale as
  *  `CompiledResolutionChain.ts` `byCodeUnit`. Names never equal here (`onRevisit`). */
@@ -166,8 +163,6 @@ async function processCapability(
   mainMap: Map<string, AmbientValue>,
   preludeOnlyMap: Map<string, AmbientValue>,
   bakeEnv: EnvWithInternals<ResolvingAmbient>,
-  evalScheme: EvalSchemeInto,
-  metadataOnly: boolean,
 ): Promise<{ configuration: Record<string, unknown>; degraded: DegradedCapability | undefined }> {
   const capabilityName = cap.name;
   const spec = cap.spec;
@@ -319,8 +314,6 @@ async function processCapability(
       env: bakeEnv,
       scope: bakeEnv,
       bindTarget: bind,
-      evalScheme,
-      metadataOnly,
     });
   }
 
@@ -371,17 +364,13 @@ export async function buildVocabularyMetadata(
   config: object | undefined,
 ): Promise<Vocabulary> {
   const { order, closureByName, sortedClosure } = linearizeCapabilities(capabilities);
-  return memoized(rootMetadataMemo, sortedClosure, config, () =>
-    buildFresh(order, closureByName, config, METADATA_ONLY_EVAL_SCHEME, true),
-  );
+  return memoized(rootMetadataMemo, sortedClosure, config, () => buildFresh(order, closureByName, config));
 }
 
 async function buildFresh(
   order: readonly string[],
   byNameMap: ReadonlyMap<string, EnvCapability>,
   config: object | undefined,
-  evalScheme: EvalSchemeInto,
-  metadataOnly: boolean,
 ): Promise<Vocabulary> {
   const mainMap = new Map<string, AmbientValue>();
   const preludeOnlyMap = new Map<string, AmbientValue>();
@@ -399,15 +388,7 @@ async function buildFresh(
   // Deps-first (self overwrites dep); each capability fully (Pass 1 + 2) before next.
   for (const name of [...order].toReversed()) {
     const cap = byNameMap.get(name)!;
-    const { configuration, degraded } = await processCapability(
-      cap,
-      config,
-      mainMap,
-      preludeOnlyMap,
-      bakeEnv,
-      evalScheme,
-      metadataOnly,
-    );
+    const { configuration, degraded } = await processCapability(cap, config, mainMap, preludeOnlyMap, bakeEnv);
     configsByCapability.set(cap, configuration);
     degradedByName.set(name, degraded);
     if (cap.spec.prelude !== undefined) preludes.push({ capability: cap, text: cap.spec.prelude });

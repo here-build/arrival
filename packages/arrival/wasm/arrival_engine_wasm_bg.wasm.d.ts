@@ -3,6 +3,7 @@
 export const memory: WebAssembly.Memory;
 export const __wbg_wasmenginesession_free: (a: number, b: number) => void;
 export const __wbg_wasmsemanticmodel_free: (a: number, b: number) => void;
+export const analyzeCapabilityDefines: (a: any) => [number, number, number];
 export const baseRosterManifest: () => [number, number, number];
 export const buildSlice: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const collapseMdl: (a: any, b: number) => [number, number, number];

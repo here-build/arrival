@@ -1,4 +1,5 @@
 pub mod coreform;
+pub mod define_bake;
 pub mod manifest;
 pub mod mercury_views;
 pub mod query_db;
@@ -8,6 +9,11 @@ pub mod wireframe;
 pub use coreform::{
     Binding, CoreForm, CoreFormKind, CoreProgram, DictEntry, LetKind, Literal, NodeId, ParamList,
     classify_forms, content_hash_form, free_vars, hash_value, render_core_form,
+};
+pub use define_bake::{
+    AnalyzeCapabilityDefinesErr, AnalyzeCapabilityDefinesInput, AnalyzeCapabilityDefinesOk,
+    AnalyzeCapabilityDefinesOutput, DefineBakeErrorJson, DefineCallableSlotMeta, DefineEntryInput,
+    DefineExistingMeta, KEYWORD_SYNTAX_BASELINE, analyze_capability_defines,
 };
 pub use manifest::{
     CacheClass, CallableSlotMeta, CallableTypeFacts, CapabilityManifest, DoorCategory, DoorMeta,

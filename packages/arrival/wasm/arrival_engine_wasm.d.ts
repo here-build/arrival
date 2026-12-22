@@ -145,6 +145,13 @@ export class WasmSemanticModel {
 }
 
 /**
+ * Statically analyze a capability's `symbol.define` / `symbol.defineSyntax` declarations
+ * (parse, FV locality, eager forward-ref, wireframe membership, transitive effectfulness,
+ * contract purity, and callback purity).
+ */
+export function analyzeCapabilityDefines(input: any): any;
+
+/**
  * Return the merged static `CapabilityManifest` covering all of `BASE_ROSTER`.
  */
 export function baseRosterManifest(): any;
@@ -215,6 +222,7 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_wasmenginesession_free: (a: number, b: number) => void;
     readonly __wbg_wasmsemanticmodel_free: (a: number, b: number) => void;
+    readonly analyzeCapabilityDefines: (a: any) => [number, number, number];
     readonly baseRosterManifest: () => [number, number, number];
     readonly buildSlice: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly collapseMdl: (a: any, b: number) => [number, number, number];

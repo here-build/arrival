@@ -37,8 +37,9 @@ use arrival_provenance::{
     strip_branch_track_segments, wireframe_to_flow_graph,
 };
 use arrival_semantic_model::{
-    CapabilityManifest, DoorCategory, DoorMeta, EmittedWire, NodeId, SchemeSemanticModel,
-    SymbolContractManifest, TypeFacts, scan_oracle_prefix,
+    AnalyzeCapabilityDefinesInput, CapabilityManifest, DoorCategory, DoorMeta, EmittedWire,
+    NodeId, SchemeSemanticModel, SymbolContractManifest, TypeFacts, analyze_capability_defines,
+    scan_oracle_prefix,
 };
 use arrival_stdlib::{
     OVERRIDABLE_MACRO_PRELUDE, assemble_base_vocabulary, base_macro_prelude, base_roster_manifest,
@@ -3621,6 +3622,17 @@ pub fn wasm_grounding_verdict_from_sigma(
         &RegionId::new(region_id),
     );
     to_js(&verdict)
+}
+
+/// Statically analyze a capability's `symbol.define` / `symbol.defineSyntax` declarations
+/// (parse, FV locality, eager forward-ref, wireframe membership, transitive effectfulness,
+/// contract purity, and callback purity).
+#[wasm_bindgen(js_name = "analyzeCapabilityDefines")]
+pub fn wasm_analyze_capability_defines(input: JsValue) -> Result<JsValue, JsValue> {
+    let parsed: AnalyzeCapabilityDefinesInput = serde_wasm_bindgen::from_value(input)
+        .map_err(|e| JsValue::from_str(&format!("invalid analyzeCapabilityDefines input: {e}")))?;
+    let output = analyze_capability_defines(&parsed);
+    to_js(&output)
 }
 
 // ---------------------------------------------------------------------------

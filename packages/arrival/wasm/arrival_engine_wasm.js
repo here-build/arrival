@@ -469,6 +469,21 @@ export class WasmSemanticModel {
 if (Symbol.dispose) WasmSemanticModel.prototype[Symbol.dispose] = WasmSemanticModel.prototype.free;
 
 /**
+ * Statically analyze a capability's `symbol.define` / `symbol.defineSyntax` declarations
+ * (parse, FV locality, eager forward-ref, wireframe membership, transitive effectfulness,
+ * contract purity, and callback purity).
+ * @param {any} input
+ * @returns {any}
+ */
+export function analyzeCapabilityDefines(input) {
+    const ret = wasm.analyzeCapabilityDefines(input);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Return the merged static `CapabilityManifest` covering all of `BASE_ROSTER`.
  * @returns {any}
  */
