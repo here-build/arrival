@@ -233,6 +233,11 @@ export class Invocation {
     this.isProvenancePoint = true;
   }
 
+  /** Named seam for rosetta duck-type write of {@link metadata}. */
+  setMetadata(meta: unknown): void {
+    this.metadata = meta;
+  }
+
   ancestors(): Invocation[] {
     const out: Invocation[] = [];
     let cur: Invocation | null = this;

@@ -33,6 +33,9 @@ import { jsToScheme } from "../membrane/rosetta.js";
 import { ADict } from "../values/primitives/ADict.js";
 import { APair } from "../values/primitives/APair.js";
 import { AValue, mergeProvenance } from "../values/primitives/AValue.js";
+import { ABytevector } from "../values/primitives/ABytevector.js";
+import { AString } from "../values/primitives/AString.js";
+import { printValue } from "../values/print.js";
 import { AVector } from "../values/primitives/AVector.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { getArrivalWasmSync, initArrivalWasm, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
@@ -292,6 +295,33 @@ async function acquireRustSession(
   return { session, baseScope, runCtx, runCtxOwned };
 }
 
+function datumToSchemeSource(value: unknown): string {
+  if (value instanceof AString) return JSON.stringify(value.valueOf());
+  if (value instanceof APair) {
+    const parts: string[] = [];
+    let cur: unknown = value;
+    while (cur instanceof APair) {
+      parts.push(datumToSchemeSource(cur.car));
+      cur = cur.cdr;
+    }
+    if (cur instanceof AValue && cur.kind === "nil") {
+      return `(${parts.join(" ")})`;
+    }
+    return `(${parts.join(" ")} . ${datumToSchemeSource(cur)})`;
+  }
+  if (value instanceof AVector) {
+    return `#(${Array.from(value, (el) => datumToSchemeSource(el)).join(" ")})`;
+  }
+  if (value instanceof ABytevector) {
+    return `#u8(${Array.from(value.__bytevector__).join(" ")})`;
+  }
+  if (value instanceof ADict) {
+    const parts = value.keys().map((k) => `:${k} ${datumToSchemeSource(value.get(k))}`);
+    return `(dict${parts.length > 0 ? ` ${parts.join(" ")}` : ""})`;
+  }
+  return printValue(value);
+}
+
 function requireRustSource(code: string | SchemeValue, options: ExecOptions, fnName: string): string {
   if (options.resolver !== undefined) {
     throw new Error(`${fnName}: legacy \`resolver\` option is unsupported; the TS evaluator has been removed.`);
@@ -309,6 +339,7 @@ function requireRustSource(code: string | SchemeValue, options: ExecOptions, fnN
     throw new Error(`${fnName}: pre-parsed \`program\` without \`.source\` is unsupported on the Rust/Wasm engine.`);
   }
   if (typeof code === "string") return code;
+  if (code instanceof AValue) return datumToSchemeSource(code);
   throw new Error(`${fnName}: executing pre-parsed SchemeValue ASTs directly is unsupported; pass source string.`);
 }
 

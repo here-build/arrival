@@ -48,7 +48,8 @@ import {
   VocabularyCapabilityConflictError,
   WorldFlipError,
 } from "../errors.js";
-import { applyMembraneClosure, RunContext } from "../run/RunContext.js";
+import { applyMembraneClosure, CONSTANT_CTX, RunContext } from "../run/RunContext.js";
+import { makeCallCtx, type CallCtx } from "../run/CallCtx.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";
 import type { ResourcePath } from "../run/path-algebra.js";
@@ -72,13 +73,19 @@ import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
 import { SITE_ID } from "../provenance/scope-id.js";
 import { EvalTrace, type Invocation } from "../provenance/trace.js";
 import type { EvalTap } from "../eval-types.js";
-import { is_promise } from "../values/value-guards.js";
-import { closeRegionScope, openRegionScope, withRegionScope, withRegionScopeCall } from "../membrane/region-scope.js";
+import { is_callable_value, is_promise } from "../values/value-guards.js";
+import {
+  closeRegionScope,
+  currentRegionScope,
+  openRegionScope,
+  withRegionScope,
+  withRegionScopeCall,
+} from "../membrane/region-scope.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { ABool, schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
 import { ABytevector } from "../values/primitives/ABytevector.js";
 import { ACharacter } from "../values/primitives/ACharacter.js";
-import { DoorProcedure, hostFnToCallable } from "../values/primitives/ACallable.js";
+import { DoorProcedure, hostFnToCallable, type ACallable } from "../values/primitives/ACallable.js";
 import { ADict, foldKeyName, type DictKey } from "../values/primitives/ADict.js";
 import { AExact } from "../values/primitives/AExact.js";
 import { AInexact } from "../values/primitives/AInexact.js";
@@ -780,13 +787,68 @@ function schemaMayExpectCallable(schema: unknown, seen = new WeakSet<object>()):
   if (seen.has(schema)) return false;
   seen.add(schema);
   const name = schemeZod.lookupName(schema);
-  if (name === "procedure" || name === "lambda") return true;
+  if (name === "procedure" || name === "lambda" || name === "schemeValue") return true;
   const def = schemeZod.defOf(schema);
   if (!def) return false;
   if (def.innerType !== undefined && schemaMayExpectCallable(def.innerType, seen)) return true;
   if (def.out !== undefined && schemaMayExpectCallable(def.out, seen)) return true;
   if (def.options !== undefined && def.options.some((opt) => schemaMayExpectCallable(opt, seen))) return true;
   return false;
+}
+
+function collectSchemaArrayKinds(
+  schema: unknown,
+  state: { hasList: boolean; hasVector: boolean },
+  seen: WeakSet<object>,
+): void {
+  if (!schema || typeof schema !== "object" || seen.has(schema)) return;
+  seen.add(schema);
+  const name = schemeZod.lookupName(schema);
+  if (name === "list") {
+    state.hasList = true;
+    return;
+  }
+  if (name === "vector") {
+    state.hasVector = true;
+    return;
+  }
+  const def = schemeZod.defOf(schema);
+  if (!def) return;
+  if (def.type === "array" || def.type === "tuple") {
+    state.hasVector = true;
+    return;
+  }
+  if (def.type === "lazy" && typeof def.getter === "function") {
+    collectSchemaArrayKinds(def.getter(), state, seen);
+  }
+  if (def.innerType !== undefined) collectSchemaArrayKinds(def.innerType, state, seen);
+  if (def.out !== undefined) collectSchemaArrayKinds(def.out, state, seen);
+  if (def.options !== undefined) {
+    for (const opt of def.options) collectSchemaArrayKinds(opt, state, seen);
+  }
+}
+
+function schemaAcceptsListOnly(schema: unknown, seen = new WeakSet<object>()): boolean {
+  const state = { hasList: false, hasVector: false };
+  collectSchemaArrayKinds(schema, state, seen);
+  return state.hasList && !state.hasVector;
+}
+
+function wrapSchemeCallableForSlab(
+  callable: ACallable,
+  runCtx: RunContext,
+  callCtx?: CallCtx,
+): (...callArgs: unknown[]) => Promise<unknown> {
+  return async (...callArgs: unknown[]) => {
+    const effectiveCallCtx = callCtx ?? makeCallCtx(runCtx, undefined);
+    const schemeCallArgs = callArgs.map((x) => jsToScheme(effectiveCallCtx.runCtx, x) as SchemeValue);
+    const out = await callable["arrival/tagless-final/apply"](schemeCallArgs, effectiveCallCtx);
+    if (out instanceof AOpaqueHandle) return out.instance;
+    if (out instanceof AJSObject) return out.source;
+    if (is_callable_value(out)) return wrapSchemeCallableForSlab(out, effectiveCallCtx.runCtx, effectiveCallCtx);
+    if (out instanceof AValue) return out["arrival/toJS"]();
+    return out;
+  };
 }
 
 function findArrayElementSchema(
@@ -860,11 +922,12 @@ function boxWireValue(
   schema: unknown,
   seen = new WeakSet<object>(),
   strictMembrane = false,
+  slab?: HostSlab,
 ): unknown {
   if (value instanceof AValue || value instanceof R7RSError) return value;
   if (typeof value === "function") {
     const ref = getSchemeCallableRef(value);
-    if (ref !== undefined && schemaMayExpectCallable(schema)) {
+    if (ref !== undefined && (schema === undefined || schemaMayExpectCallable(schema))) {
       const wrapped = new ANativeProcedure({
         name: value.name || "scheme-lambda",
         arity: {
@@ -876,6 +939,7 @@ function boxWireValue(
           const jsArgs = schemeArgs.map((a) => {
             if (a instanceof AOpaqueHandle) return a.instance;
             if (a instanceof AJSObject) return a.source;
+            if (is_callable_value(a)) return wrapSchemeCallableForSlab(a, callCtx.runCtx, callCtx);
             if (a instanceof AValue) return a["arrival/toJS"]();
             return a;
           });
@@ -916,6 +980,11 @@ function boxWireValue(
     if (schemaName === "instance") {
       return AOpaqueHandle.for(runCtx, value);
     }
+    if (schemaName === "dynamic" && Array.isArray(value) && !slab?.byRef.has(value)) {
+      seen.add(value);
+      const items = value.map((el) => boxWireValue(runCtx, el, schema, seen, strictMembrane, slab) as SchemeValue);
+      return APair.fromArray(runCtx, items, false);
+    }
     if (schemaName === "dynamic" && (!strictMembrane || (!Array.isArray(value) && !isPlainObject(value)))) {
       return AOpaqueHandle.for(runCtx, value);
     }
@@ -953,7 +1022,7 @@ function boxWireValue(
       ) {
         return new ABytevector(Uint8Array.from(value as number[]));
       }
-      if (schemaName === "list") {
+      if (schemaName === "list" || schemaAcceptsListOnly(schema)) {
         const items = value.map((el, i) => {
           const sub = findArrayElementSchema(schema, i);
           return boxWireValue(runCtx, el, sub, seen, strictMembrane) as SchemeValue;
@@ -1079,12 +1148,14 @@ async function invokeRosettaThroughMembrane(
   resources: unknown,
   strictMembrane: boolean,
   stampOut?: HostFnStampBox,
+  suppressEmission = false,
+  slab?: HostSlab,
 ): Promise<unknown> {
   const scope = membrane.carriesCallable
     ? openRegionScope({ runCtx, dynSite: undefined, outOfTime: membrane.outOfTime })
     : undefined;
   const emission = runCtx.emission;
-  const emitActive = emission !== undefined && !runCtx.silent && !membrane.forwards;
+  const emitActive = !suppressEmission && emission !== undefined && !runCtx.silent && !membrane.forwards;
   const tap = runCtx.observation.tap;
   const trace = tap instanceof EvalTrace ? tap : undefined;
   let traceInv: Invocation | undefined;
@@ -1104,7 +1175,7 @@ async function invokeRosettaThroughMembrane(
         const boxedArgs = rawArgs.map((arg, i) => {
           if (i % 2 === 0) return arg;
           const key = String(rawArgs[i - 1]).replace(/^:/, "");
-          return boxWireValue(runCtx, arg, kwargsShape[key], undefined, strictMembrane);
+          return boxWireValue(runCtx, arg, kwargsShape[key], undefined, strictMembrane, slab);
         });
         boxedForLog = boxedArgs;
         const decoded = decodeKwargsStrict(name, kwargsShape, collectKwargsObject(boxedArgs));
@@ -1116,7 +1187,7 @@ async function invokeRosettaThroughMembrane(
         return [decoded];
       }
       const boxedArgs = rawArgs.map((arg, i) =>
-        boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i), undefined, strictMembrane),
+        boxWireValue(runCtx, arg, slotSchemaAt(membrane.inSchema, i), undefined, strictMembrane, slab),
       );
       boxedForLog = boxedArgs;
       try {
@@ -1144,7 +1215,7 @@ async function invokeRosettaThroughMembrane(
     let producedQueries: readonly ResourcePath[] = [];
     let producedEffects: readonly ResourcePath[] = [];
 
-    if (runCtx.playback !== undefined && !membrane.forwards) {
+    if (!suppressEmission && runCtx.playback !== undefined && !membrane.forwards) {
       const pb = runCtx.playback;
       const track: readonly number[] = hasBranchTrack ? branchTrack : [];
       argsHash = safeArgsHash(name, decodedArgs);
@@ -1533,6 +1604,8 @@ function compileCapabilities(
   getRunCtx: () => RunContext,
   getCapResources: (cap: EnvCapability, cfg: Record<string, unknown>) => unknown,
   strictMembrane: boolean,
+  isInPrelude: () => boolean,
+  slab?: HostSlab,
 ): {
   hostCapsWire: HostCapabilitySpecWire[];
   hostFns: Map<number, CompiledHostFn>;
@@ -1694,6 +1767,8 @@ function compileCapabilities(
                   resources,
                   strictMembrane,
                   stampOut,
+                  isInPrelude(),
+                  slab,
                 );
               }
               const tap = runCtx.observation.tap;
@@ -2005,11 +2080,24 @@ function encodePlainOrHandle(
     }
     return out;
   }
+  if (value instanceof ABytevector) {
+    return { __bv: Array.from(value.__bytevector__) };
+  }
+  if (value instanceof Uint8Array && !internObjects) {
+    return { __bv: Array.from(value) };
+  }
   if (value instanceof AValue) {
     if (value.kind === "void") return { __void: true };
     const ref = getSchemeCallableRef(value);
     if (ref && schemeCallableOwner !== undefined && ref.owner === schemeCallableOwner) {
       return { __schemeCallableRef: ref.handleId };
+    }
+    if (is_callable_value(value)) {
+      const runCtx =
+        currentRegionScope()?.runCtx ??
+        (schemeCallableOwner !== undefined ? sessionRunCtxByOwner.get(schemeCallableOwner) : undefined) ??
+        CONSTANT_CTX;
+      return slab.internWire(wrapSchemeCallableForSlab(value, runCtx), "proc");
     }
     const jsVal = value["arrival/toJS"]();
     if (typeof jsVal === "function") {
@@ -2159,6 +2247,14 @@ export function decodeValueFromWasm(
       acc = new APair(jsToScheme(runCtx, decodedItems[i]) as SchemeValue, acc);
     }
     return acc;
+  }
+  if (
+    "__bv" in obj &&
+    Object.keys(obj).length === 1 &&
+    Array.isArray(obj.__bv) &&
+    obj.__bv.every((x) => typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 255)
+  ) {
+    return Uint8Array.from(obj.__bv as number[]);
   }
   if ("__void" in obj && Object.keys(obj).length === 1) {
     return undefined;
@@ -2981,6 +3077,7 @@ export type RustExecInFrameFn = (
 ) => Promise<unknown[]>;
 
 const rustExecInFrameByRunCtx = new WeakMap<RunContext, RustExecInFrameFn>();
+const sessionRunCtxByOwner = new WeakMap<object, RunContext>();
 
 /** Return the `execInFrame` callback for the `RustExecSession` bound to `runCtx`, if any. */
 export function rustExecInFrameOf(runCtx: RunContext): RustExecInFrameFn | undefined {
@@ -3008,6 +3105,8 @@ export class RustExecSession {
   private readonly exportSignal?: AbortSignal;
   private readonly execInFrameEntry: RustExecInFrameFn;
   private callQueue: Promise<unknown> = Promise.resolve();
+  private activeCallableDepth = 0;
+  private inPrelude = false;
   private disposed = false;
 
   constructor(options: RustExecSessionOptions = {}) {
@@ -3032,6 +3131,7 @@ export class RustExecSession {
     this.strictMembrane = Boolean(options.strictMembrane);
     this.ownRunCtx = options.runCtx === undefined;
     this.runCtx = options.runCtx ?? new RunContext({ strict: false });
+    sessionRunCtxByOwner.set(this, this.runCtx);
     this.execInFrameEntry = (code, opts) => this.execInFrame(code, opts);
     rustExecInFrameByRunCtx.set(this.runCtx, this.execInFrameEntry);
 
@@ -3056,6 +3156,8 @@ export class RustExecSession {
       () => this.runCtx,
       (cap, cfg) => this.resolveCapResources(cap, cfg),
       Boolean(options.strictMembrane),
+      () => this.inPrelude,
+      this.slab,
     );
     this.hostFns = hostFns;
     this.runtimePreludes = runtimePreludes;
@@ -3124,16 +3226,21 @@ export class RustExecSession {
     this.assertAlive();
     const wireOpts: Record<string, unknown> =
       signal !== undefined ? { sliceSteps: DEFAULT_SLICE_STEPS } : {};
-    for (const entry of this.runtimePreludes) {
-      const outcome = this.wasmSession.startExecPrelude(
-        entry.text,
-        this.preludeOnlyHostFns,
-        entry.commitDefines,
-        wireOpts,
-      ) as StepOutcome;
-      await this.driveOutcome(outcome, entry.text, this.onCrossing, signal);
+    this.inPrelude = true;
+    try {
+      for (const entry of this.runtimePreludes) {
+        const outcome = this.wasmSession.startExecPrelude(
+          entry.text,
+          this.preludeOnlyHostFns,
+          entry.commitDefines,
+          wireOpts,
+        ) as StepOutcome;
+        await this.driveOutcome(outcome, entry.text, this.onCrossing, signal);
+      }
+      this.wasmSession.commitPreludes();
+    } finally {
+      this.inPrelude = false;
     }
-    this.wasmSession.commitPreludes();
   }
 
   private assertAlive(): void {
@@ -3145,7 +3252,7 @@ export class RustExecSession {
   private async emitHostSchedules(
     schedules: readonly (readonly HostScheduleTripleWire[])[] | undefined,
   ): Promise<void> {
-    if (schedules === undefined || schedules.length === 0) return;
+    if (this.inPrelude || schedules === undefined || schedules.length === 0) return;
     const emission = this.runCtx.emission;
     if (emission === undefined || this.runCtx.silent) return;
     for (const triples of schedules) {
@@ -3622,19 +3729,27 @@ export class RustExecSession {
       if (this.disposed) {
         throw new RunDisposedError();
       }
-      const encodedArgs = args.map((arg) => {
-        const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
-        return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
-      });
-      const signal = this.exportSignal;
-      const sliceSteps = signal !== undefined ? DEFAULT_SLICE_STEPS : undefined;
-      const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
-        perFormResults: false,
-        ...(sliceSteps === undefined ? {} : { sliceSteps }),
-      }) as StepOutcome;
-      const values = await this.driveOutcome(outcome, undefined, undefined, signal);
-      return values.length > 0 ? values[0] : undefined;
+      this.activeCallableDepth += 1;
+      try {
+        const encodedArgs = args.map((arg) => {
+          const encoded = encodeValueForWasm(arg, this.slab, this.extensionsByName, true, this);
+          return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
+        });
+        const signal = this.exportSignal;
+        const sliceSteps = signal !== undefined ? DEFAULT_SLICE_STEPS : undefined;
+        const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
+          perFormResults: false,
+          ...(sliceSteps === undefined ? {} : { sliceSteps }),
+        }) as StepOutcome;
+        const values = await this.driveOutcome(outcome, undefined, undefined, signal);
+        return values.length > 0 ? values[0] : undefined;
+      } finally {
+        this.activeCallableDepth -= 1;
+      }
     };
+    if (this.activeCallableDepth > 0) {
+      return run();
+    }
     const next = this.callQueue.then(run, run);
     this.callQueue = next.catch(() => {});
     return next;

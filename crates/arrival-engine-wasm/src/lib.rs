@@ -512,7 +512,9 @@ fn value_to_wire_json_inner(
         ValuePayload::String(_) => JsonValue::String(arena.as_string(id).unwrap_or_default().to_owned()),
         ValuePayload::Bytevector { .. } => {
             let bytes = arena.as_bytevector(id).unwrap_or(&[]);
-            JsonValue::Array(bytes.iter().map(|&b| JsonValue::from(u64::from(b))).collect())
+            serde_json::json!({
+                "__bv": bytes.iter().map(|&b| JsonValue::from(u64::from(b))).collect::<Vec<_>>()
+            })
         }
         ValuePayload::Pair { .. } => {
             if !active.insert(slot.origin) {
@@ -1421,6 +1423,31 @@ fn try_parse_list_wire(value: &JsonValue) -> Option<&[JsonValue]> {
     obj.get("__list")?.as_array().map(Vec::as_slice)
 }
 
+fn try_parse_bytevector_wire(value: &JsonValue) -> Option<Vec<u8>> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let arr = obj.get("__bv")?.as_array()?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item.as_number()?;
+        let byte = if let Some(u) = n.as_u64() {
+            u8::try_from(u).ok()?
+        } else if let Some(f) = n.as_f64() {
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=255.0).contains(&f) {
+                f as u8
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        bytes.push(byte);
+    }
+    Some(bytes)
+}
+
 fn try_parse_scheme_callable_ref(value: &JsonValue) -> Option<u32> {
     let obj = value.as_object()?;
     if obj.len() != 1 {
@@ -1464,6 +1491,9 @@ fn js_json_to_value(
             elems.push(js_json_to_value(arena, item, false)?);
         }
         return Ok(arena.alloc_list(&elems));
+    }
+    if let Some(bytes) = try_parse_bytevector_wire(value) {
+        return Ok(arena.alloc_bytevector(&bytes));
     }
     if let Some(handle_id) = try_parse_scheme_callable_ref(value) {
         return validate_callable_id(arena, handle_id);
