@@ -1,6 +1,6 @@
 {
   "name": "@here.build/arrival-mercury",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "Lookahead-only Arrival Scheme -> TypeScript compiler, wireframe builder, and virtual TS emitter backed by arrival_engine_wasm",
   "keywords": [
     "arrival",
