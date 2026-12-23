@@ -53,8 +53,7 @@
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*",
-    "!**/*.map"
+    "!**/*.stories.*"
   ],
   "scripts": {
     "build": "npm run generate:bundles && tsc -p tsconfig.build.json && vite build",

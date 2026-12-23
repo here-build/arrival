@@ -37,8 +37,7 @@
     "dist",
     "!**/__tests__",
     "!**/*.test.*",
-    "!**/*.stories.*",
-    "!**/*.map"
+    "!**/*.stories.*"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

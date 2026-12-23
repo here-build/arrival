@@ -52,8 +52,7 @@
   "files": [
     "dist",
     "!**/__tests__",
-    "!**/*.test.*",
-    "!**/*.map"
+    "!**/*.test.*"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

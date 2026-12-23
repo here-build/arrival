@@ -38,8 +38,7 @@
     "src/prelude",
     "!**/__tests__",
     "!**/*.test.*",
-    "!**/*.cases.ts",
-    "!**/*.map"
+    "!**/*.cases.ts"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && vite build",

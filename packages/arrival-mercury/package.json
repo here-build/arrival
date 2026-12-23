@@ -54,8 +54,7 @@
     "!**/__custdev__",
     "!**/__visual__",
     "!**/*.test.*",
-    "!**/*.stories.*",
-    "!**/*.map"
+    "!**/*.stories.*"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
