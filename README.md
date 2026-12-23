@@ -17,8 +17,9 @@ Shared floor packages (`@here.build/tsconfig`, `collections`, `editor-theme`, �
 Agents are good at intent and bad at materialization. Arrival is a faithful R7RS sandbox
 without `set!` or `call/cc`, so the executed output is predictable. Syntax is extended toward
 Clojure, Racket, and Common Lisp only where R7RS is silent; attempts to violate the spec get a
-classified diagnostic that names the intended form. Language, `exec` API, and capabilities:
-[`packages/arrival`](./packages/arrival/README.md).
+classified diagnostic that names the intended form. The interpreter is a Rust engine compiled
+to WebAssembly ([`crates/`](./crates)); JavaScript hosts capabilities and IO at the membrane.
+Language, `exec` API, and capabilities: [`packages/arrival`](./packages/arrival/README.md).
 
 ## Install
 
@@ -89,6 +90,14 @@ All names are `@here.build/<dir>`.
 
 - [`arrival-provenance`](./packages/arrival-provenance/README.md) — forest, slicer, grounding seal over a finished `EvalTrace`. MIT
 - [`arrival-execution-graph`](./packages/arrival-execution-graph/README.md) — React execution graph component (potential plan and live trace progress). MIT
+- [`arrival-mercury`](./packages/arrival-mercury/README.md) — lookahead-only Scheme→TS compiler and wireframe builder, backed by the Rust/WASM engine. MIT
+
+**Rust engine (`crates/`)**
+
+The interpreter and its analysis passes are Rust, compiled to WASM by `arrival-engine-wasm`
+(the `exec` engine) and `arrival-wasm` (sugarcoat). Workspace crates: `arrival-syntax`,
+`arrival-core`, `arrival-sugarcoat`, `arrival-semantic-model`, `arrival-eval`, `arrival-stdlib`,
+`arrival-provenance`, `arrival-mercury`.
 
 ## Status
 

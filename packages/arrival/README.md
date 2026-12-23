@@ -164,6 +164,25 @@ do not add a reader macro, literal, or borrowing that conflicts with that rule.
 [`docs/llm-agent-card.md`](./docs/llm-agent-card.md) (minimal, custdev-measured). Human inventory
 and preferred-vs-compat map: [`docs/llm-language-guide.md`](./docs/llm-language-guide.md).
 
+## Engine — Rust/WASM inside, JS at the membrane
+
+Every run executes on the Rust engine compiled to WebAssembly
+([`crates/arrival-engine-wasm`](../../crates/arrival-engine-wasm)); the legacy TS evaluator has
+been removed. JS is the host, not the interpreter: capabilities, IO, and UI stay in plain JS,
+and the engine reaches them only through explicit crossings. That seam is load-bearing:
+
+- **Identity without cloning** — live JS objects cross as `HostSlab` handles (integer
+  realm/object ids), so `===` identity survives the WASM boundary and Worker hops, and the
+  engine holds references it can only use by asking the host.
+- **Stackless host trampoline** — the engine suspends at each host call, JS performs the
+  async effect, the run resumes. Every effect is an explicit yield point, which is what makes
+  recorded replay and `resumeExec` (resume a run against its recorded crossings) possible.
+- **`ValueExtension`** — domain value types cross with declared propagation laws and a
+  `sigmaCodec` instead of degrading to plain JSON.
+
+`RustExecSession`, `initArrivalWasm`, and `ValueExtension` are exported from the package root
+and from `@here.build/arrival/wasm-host` (plus `/wasm-host/worker` and `/wasm-host/client`).
+
 ## Membrane, provenance, uneval, seal
 
 JS ↔ Scheme interop is a recursive wrapper membrane: every value crosses faithfully or is refused
@@ -345,7 +364,8 @@ re-exported from `@here.build/arrival` root) for `instanceof` matching.
 authoritative list): `/reflect-internals`, `/lsp-internals`, `/host-internals`, `/capability`,
 `/capabilities`, `/capabilities/overridable`, `/capabilities/schema`,
 `/resources`, `/emit`, `/schema-tag`, `/attestation`, `/provenance`, `/provenance/store`,
-`/type-layer`, `/errors`. `/grammar.ebnf` is the reader eBNF (raw text, not JS). `(require …)` lives in
+`/type-layer`, `/errors`, `/wasm-host` (+ `/wasm-host/worker`, `/wasm-host/client`).
+`/grammar.ebnf` is the reader eBNF (raw text, not JS). `(require …)` lives in
 `@here.build/arrival-modules`.
 
 **Decomposed processing** — for cases the three declared doors (`capabilities` / `config` /
