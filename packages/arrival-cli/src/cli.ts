@@ -54,6 +54,8 @@ options:
   --export                  (run) emit the run introspection as one versioned JSON object
                             on stdout (forms + counts + states + total invocations) — the
                             machine/agent contract; suppresses the normal value output
+  --banner <kind>           (repl) greeting banner: quote | wordmark | off
+  --sugarcoat               (repl) start with sugarcoat display lens enabled (default: scheme)
   --with <module>           arm a capability module (repeatable) — an npm package,
                             package subpath, or ./relative path exporting
                             EnvCapability instance(s)
@@ -286,6 +288,7 @@ async function main(argv: string[]): Promise<number> {
     form?: string;
     export?: boolean;
     banner?: string;
+    sugarcoat?: boolean;
   };
   let positionals: string[];
   try {
@@ -302,6 +305,7 @@ async function main(argv: string[]): Promise<number> {
         form: { type: "string" },
         export: { type: "boolean" },
         banner: { type: "string" },
+        sugarcoat: { type: "boolean" },
       },
     }));
   } catch (error) {
@@ -367,7 +371,7 @@ async function main(argv: string[]): Promise<number> {
     }
     case "repl": {
       const armed = await armCapabilities(values.with ?? [], values.config, process.cwd());
-      return repl(armed, { banner: values.banner });
+      return repl(armed, { banner: values.banner, sugarcoat: values.sugarcoat === true });
     }
     case undefined:
       process.stderr.write(USAGE);

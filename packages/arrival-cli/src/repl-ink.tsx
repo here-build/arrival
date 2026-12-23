@@ -308,6 +308,8 @@ export interface ReplAppProps {
   readonly notifyAfterMs?: number;
   /** Path for persistent history file (`null` disables disk persistence, e.g. in tests). */
   readonly historyPath?: string | null;
+  /** Initial display lens (`"scheme"` by default; `"sugarcoat"` via `--sugarcoat`). */
+  readonly initialLens?: Lens;
 }
 
 function ReplApp({
@@ -319,6 +321,7 @@ function ReplApp({
   now = Date.now,
   notifyAfterMs = NOTIFY_MS,
   historyPath = null,
+  initialLens = "scheme",
 }: ReplAppProps): React.ReactElement {
   const { exit, waitUntilRenderFlush } = useApp();
   const { write: writeStdout, stdout } = useStdout();
@@ -327,7 +330,7 @@ function ReplApp({
   const [running, setRunning] = useState<ReplFoldModel | null>(null);
   const [runningStartedAt, setRunningStartedAt] = useState<number | null>(null);
   const [spinnerTick, setSpinnerTick] = useState(0);
-  const [lens, setLens] = useState<Lens>("sugarcoat");
+  const [lens, setLens] = useState<Lens>(initialLens);
   const [lensEpoch, setLensEpoch] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const menuRef = useRef<CompletionMenuState | null>(null);

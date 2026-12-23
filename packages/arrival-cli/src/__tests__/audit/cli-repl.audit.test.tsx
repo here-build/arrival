@@ -52,19 +52,42 @@ describe("Audit 14.1: arrival-cli Ink REPL (,lens, ? help)", () => {
     await disposeRunContext(session.runCtx);
   });
 
-  it("positive: ReplApp renders settled define in Sugarcoat by default", async () => {
+  it("positive: ReplApp renders settled define verbatim in canonical Scheme by default and in Sugarcoat with initialLens='sugarcoat'", async () => {
     const { stdin, lastFrame, unmount } = render(
       <ReplApp session={session} budgetMs={30_000} capabilityCount={0} version="test" mode="none" />,
     );
     stdin.write("(define (sq n) (* n n))\r");
-    const frame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("{n * n}"));
-    expect(stripAnsi(frame)).toContain("{n * n}");
+    const frame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("(* n n)"));
+    expect(stripAnsi(frame)).toContain("(* n n)");
+    expect(stripAnsi(frame)).not.toContain("{n * n}");
     unmount();
+
+    const { stdin: s2, lastFrame: f2, unmount: u2 } = render(
+      <ReplApp
+        session={session}
+        budgetMs={30_000}
+        capabilityCount={0}
+        version="test"
+        mode="none"
+        initialLens="sugarcoat"
+      />,
+    );
+    s2.write("(define (cb n) (* n n n))\r");
+    const sugarFrame = await waitUntil(f2, (f) => stripAnsi(f).includes("{n * n * n}"));
+    expect(stripAnsi(sugarFrame)).toContain("{n * n * n}");
+    u2();
   });
 
-  it("negative: ,lens should repaint settled scrollback from Sugarcoat back to canonical Scheme", async () => {
+  it("negative: ,lens should repaint settled scrollback from Scheme to Sugarcoat and back", async () => {
     const { stdin, lastFrame, unmount } = render(
-      <ReplApp session={session} budgetMs={30_000} capabilityCount={0} version="test" mode="none" />,
+      <ReplApp
+        session={session}
+        budgetMs={30_000}
+        capabilityCount={0}
+        version="test"
+        mode="none"
+        initialLens="sugarcoat"
+      />,
     );
     stdin.write("(define (sq n) (* n n))\r");
     await waitUntil(lastFrame, (f) => stripAnsi(f).includes("{n * n}"), 5000);

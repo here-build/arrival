@@ -119,10 +119,10 @@ async function replay(history: readonly (readonly ReplBlock[])[], lens: Lens, ca
  *  then a frozen scrollback record — `,lens` replays the whole record in the other lens. */
 async function replInteractive(
   session: LoaderSession,
-  opts: { capabilityCount: number; banner: BannerKind; version: string },
+  opts: { capabilityCount: number; banner: BannerKind; version: string; initialLens: Lens },
 ): Promise<number> {
   const { capabilities, config, runCtx, scope } = session;
-  let lens: Lens = "sugarcoat"; // D3: sugarcoat ON by default — it's the marketing surface
+  let lens: Lens = opts.initialLens;
   const { capabilityCount, banner, version } = opts;
   const history: ReplBlock[][] = []; // settled turns, oldest → newest
 
@@ -209,7 +209,7 @@ async function replInteractive(
  */
 export async function replFromSession(
   session: LoaderSession,
-  opts: { version?: string; capabilityCount?: number; banner?: string } = {},
+  opts: { version?: string; capabilityCount?: number; banner?: string; sugarcoat?: boolean } = {},
 ): Promise<number> {
   const interactive = process.stdin.isTTY === true;
   if (!interactive) return replPlain(session);
@@ -217,10 +217,11 @@ export async function replFromSession(
   const version = opts.version ?? (await readOwnVersion());
   const capabilityCount = opts.capabilityCount ?? 0;
   const banner = resolveBanner(process.env, opts.banner);
+  const initialLens: Lens = opts.sugarcoat === true ? "sugarcoat" : "scheme";
   // `ARRIVAL_REPL=classic` keeps the pre-Ink painter path — the escape hatch if the TUI
   // misbehaves on some terminal.
   if (process.env.ARRIVAL_REPL === "classic") {
-    return replInteractive(session, { capabilityCount, banner, version });
+    return replInteractive(session, { capabilityCount, banner, version, initialLens });
   }
   // Default TTY: quote/wordmark above the Ink region (identity rides the prompt).
   const measure = Math.min(Math.max(40, (process.stdout.columns ?? 72) - 4), 68);
@@ -237,6 +238,7 @@ export async function replFromSession(
       ...budgets(),
       capabilityCount,
       version,
+      initialLens,
     });
   } finally {
     await disposeRunContext(session.runCtx);
@@ -247,7 +249,14 @@ export async function replFromSession(
 /** `armed` — the host-armed capability set (`--with` / config file), assembled into
  *  the session ambient at start; the whole session sees one vocabulary. The `arrival`
  *  bin's own repl: assemble the loader session here, then render via the host seam. */
-export async function repl(armed?: ArmedCapabilities, opts: { banner?: string } = {}): Promise<number> {
+export async function repl(
+  armed?: ArmedCapabilities,
+  opts: { banner?: string; sugarcoat?: boolean } = {},
+): Promise<number> {
   const session = await loaderSession(process.cwd(), "arrival-repl", armed);
-  return replFromSession(session, { capabilityCount: armed?.capabilities.length ?? 0, banner: opts.banner });
+  return replFromSession(session, {
+    capabilityCount: armed?.capabilities.length ?? 0,
+    banner: opts.banner,
+    sugarcoat: opts.sugarcoat,
+  });
 }
