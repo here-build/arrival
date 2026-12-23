@@ -281,6 +281,11 @@ pub(crate) fn require_proper_list(
     id: ValueId,
     op: &str,
 ) -> Result<Vec<ValueId>, ArrivalError> {
+    if (arena.slot(id).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
+        if let Some(elems) = arena.as_vector(id) {
+            return Ok(elems.to_vec());
+        }
+    }
     if is_circular_list(arena, id) {
         return Err(circular_list_error(op));
     }
@@ -497,13 +502,14 @@ pub(crate) fn apply_cxr(
                 cur = ctx.arena.nil();
             }
             ValuePayload::Vector { .. } if !ctx.strict => {
+                let flags = ctx.arena.slot(cur).flags;
                 let elems = ctx.arena.as_vector(cur).unwrap_or(&[]).to_vec();
                 cur = if ch == 'a' {
                     elems.first().copied().unwrap_or_else(|| ctx.arena.nil())
-                } else if elems.is_empty() {
+                } else if elems.len() <= 1 {
                     ctx.arena.nil()
                 } else {
-                    ctx.arena.alloc_vector(&elems[1..], ValueFlags::NONE)
+                    ctx.arena.alloc_vector(&elems[1..], flags)
                 };
                 sources.push(cur);
             }

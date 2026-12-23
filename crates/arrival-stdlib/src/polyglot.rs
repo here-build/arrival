@@ -84,6 +84,7 @@ const POLYGLOT_CORE_PRELUDE: &str = r#"
 (define null '())
 (define true #t)
 (define false #f)
+(define NaN +nan.0)
 
 (define (compose . fns)
   (if (null? fns)
@@ -209,6 +210,24 @@ const CLOJURE_PRELUDE: &str = r#"
   (if (null? vecs)
       (error "vector-map: expected at least one vector")
       (list->vector (apply map (cons f (map vector->list vecs))))))
+
+(define (vector-for-each f . vecs)
+  (if (null? vecs)
+      (error "vector-for-each: expected at least one vector")
+      (let loop ((lists (map vector->list vecs)))
+        (if (any null? lists)
+            (void)
+            (begin
+              (apply f (map car lists))
+              (loop (map cdr lists)))))))
+
+(define (@values obj)
+  (let ((ks (@keys obj)))
+    (list->vector (map (lambda (k) (@ obj k)) (vector->list ks)))))
+
+(define (@entries obj)
+  (let ((ks (@keys obj)))
+    (list->vector (map (lambda (k) (cons k (@ obj k))) (vector->list ks)))))
 "#;
 
 const LISP_PRELUDE: &str = r#"
@@ -268,6 +287,9 @@ pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
     "null",
     "true",
     "false",
+    "NaN",
+    "@values",
+    "@entries",
     "compose",
     "pipe",
     "flow",
@@ -286,6 +308,7 @@ pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
     "string-map",
     "string-for-each",
     "vector-map",
+    "vector-for-each",
     // lisp
     "mapcar",
     "remove-if",

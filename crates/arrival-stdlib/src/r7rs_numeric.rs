@@ -957,5 +957,21 @@ pub fn numeric_capability() -> RustCapability {
         );
     }
 
+    const COMPLEX_DOOR: &str = "complex numbers are not supported — arrival implements the real numeric tower only (exact integers, rationals, and inexact IEEE-754 reals); represent 2D/complex values explicitly as pairs, vectors, or dicts";
+    for name in [
+        "complex?",
+        "real-part",
+        "imag-part",
+        "magnitude",
+        "angle",
+        "make-rectangular",
+        "make-polar",
+    ] {
+        b = b.door(
+            name,
+            owned_door("scheme/numeric", &format!("{name}: {COMPLEX_DOOR}")),
+        );
+    }
+
     b.build()
 }

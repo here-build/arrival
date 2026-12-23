@@ -1138,6 +1138,18 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
+            if (ctx.arena.slot(args[0]).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
+                if let Some(elems) = ctx.arena.as_vector(args[0]) {
+                    if let Some(&val) = elems.last() {
+                        return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)));
+                    }
+                    return Err(ArrivalError::type_error(
+                        "non-empty list",
+                        "vector",
+                        "last: expected non-empty list",
+                    ));
+                }
+            }
             let mut cur = args[0];
             let Some((mut car, mut cdr)) = ctx.arena.as_pair(cur) else {
                 return Err(ArrivalError::type_error(

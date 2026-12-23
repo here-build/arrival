@@ -199,13 +199,14 @@ fn apply_cxr(
                 cur = ctx.arena.nil();
             }
             ValuePayload::Vector { .. } if !ctx.strict => {
+                let flags = ctx.arena.slot(cur).flags;
                 let elems = ctx.arena.as_vector(cur).unwrap_or(&[]).to_vec();
                 cur = if ch == 'a' {
                     elems.first().copied().unwrap_or_else(|| ctx.arena.nil())
-                } else if elems.is_empty() {
+                } else if elems.len() <= 1 {
                     ctx.arena.nil()
                 } else {
-                    ctx.arena.alloc_vector(&elems[1..], ValueFlags::NONE)
+                    ctx.arena.alloc_vector(&elems[1..], flags)
                 };
                 sources.push(cur);
             }

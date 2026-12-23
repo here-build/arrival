@@ -1359,3 +1359,91 @@ fn srfi_235_combinators_runtime_and_boundaries() {
     let _ = eval_err_msg(r#"(complement "not-a-procedure")"#);
     let _ = eval_err_msg("(curry 5)");
 }
+
+// ---------------------------------------------------------------------------
+// 21. Metadata ↔ Runtime ↔ Manifest parity gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn base_roster_metadata_matches_runtime_and_manifest() {
+    let mut arena = ValueArena::new();
+    let mut envs = EnvStore::new();
+    let exts = ExtensionRegistry::new();
+    let chain = assemble_base_vocabulary(&[], &mut arena, &mut envs, &exts)
+        .expect("assemble_base_vocabulary");
+    let runtime_bound: BTreeSet<String> = chain
+        .bindings()
+        .keys()
+        .map(|s| arena.symbol_name(*s).to_owned())
+        .collect();
+    let runtime_doors: BTreeSet<String> = chain
+        .doors()
+        .keys()
+        .map(|s| arena.symbol_name(*s).to_owned())
+        .collect();
+    let manifest = arrival_stdlib::base_roster_manifest();
+
+    let mut missing_live = Vec::new();
+    let mut missing_doors = Vec::new();
+    let mut missing_manifest = Vec::new();
+
+    for cap_name in list_base_capability_names() {
+        let cap = get_capability_metadata(cap_name).expect("metadata");
+        let symbols = cap["symbols"].as_array().expect("symbols array");
+        for sym in symbols {
+            let name = sym["name"].as_str().expect("symbol name");
+            let arm = sym["arm"].as_str().expect("symbol arm");
+            if name.starts_with('%') {
+                continue;
+            }
+            match arm {
+                "keyword" | "define-syntax" => continue,
+                "door" => {
+                    if !runtime_doors.contains(name) && !runtime_bound.contains(name) {
+                        missing_doors.push(format!("{cap_name}/{name}"));
+                    }
+                    if !manifest.symbols.contains_key(name) && !manifest.keywords.contains(name) {
+                        missing_manifest.push(format!("{cap_name}/{name} (door)"));
+                    }
+                }
+                _ => {
+                    if !runtime_bound.contains(name) {
+                        missing_live.push(format!("{cap_name}/{name} ({arm})"));
+                    }
+                    if !manifest.symbols.contains_key(name) && !manifest.keywords.contains(name) {
+                        missing_manifest.push(format!("{cap_name}/{name} ({arm})"));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        missing_live.is_empty() && missing_doors.is_empty() && missing_manifest.is_empty(),
+        "metadata/runtime/manifest parity drift:\n  missing live: {missing_live:?}\n  missing doors: {missing_doors:?}\n  missing manifest: {missing_manifest:?}"
+    );
+
+    // Spot-check the 7 newly added live symbols and complex-number doors.
+    assert_eq!(eval_str("(nan? NaN)"), "#t");
+    assert_eq!(eval_str("(repr '(1 2))"), "\"(1 2)\"");
+    assert_eq!(eval_str("(vector-for-each (lambda (x) x) #(1 2 3))"), "#<void>");
+    assert_eq!(eval_str("(read-error? 42)"), "#f");
+    assert_eq!(eval_str("(file-error? 42)"), "#f");
+    assert_eq!(eval_str(r#"(@values (dict :a 1 :b 2))"#), "#(1 2)");
+    assert_eq!(eval_str(r#"(@entries (dict :a 1 :b 2))"#), r#"#(("a" . 1) ("b" . 2))"#);
+    for complex_op in [
+        "(complex? 1)",
+        "(real-part 1)",
+        "(imag-part 1)",
+        "(magnitude 1)",
+        "(angle 1)",
+        "(make-rectangular 1 2)",
+        "(make-polar 1 0)",
+    ] {
+        let msg = eval_err_msg(complex_op);
+        assert!(
+            msg.contains("complex numbers are not supported"),
+            "expected complex door for `{complex_op}`, got: {msg}"
+        );
+    }
+}

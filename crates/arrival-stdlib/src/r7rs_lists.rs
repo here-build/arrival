@@ -278,6 +278,19 @@ pub fn lists_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let k = as_exact_index(ctx.arena, args[1], "list-tail")?;
+            if (ctx.arena.slot(args[0]).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
+                if let Some(elems) = ctx.arena.as_vector(args[0]).map(|v| v.to_vec()) {
+                    if k <= elems.len() {
+                        let tail = ctx.arena.alloc_list(&elems[k..]);
+                        return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
+                    }
+                    return Err(ArrivalError::type_error(
+                        "pair",
+                        "vector",
+                        format!("list-tail: index {k} out of bounds"),
+                    ));
+                }
+            }
             let mut cur = args[0];
             for _ in 0..k {
                 let Some((_, cdr)) = ctx.arena.as_pair(cur) else {
@@ -299,6 +312,18 @@ pub fn lists_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let idx = as_exact_index(ctx.arena, args[1], "list-ref")?;
+            if (ctx.arena.slot(args[0]).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
+                if let Some(elems) = ctx.arena.as_vector(args[0]) {
+                    if let Some(&val) = elems.get(idx) {
+                        return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)));
+                    }
+                    return Err(ArrivalError::type_error(
+                        format!("list of length > {idx}"),
+                        format!("length {}", elems.len()),
+                        format!("list-ref: index {idx} out of bounds"),
+                    ));
+                }
+            }
             let (items, tail) = ctx.arena.split_list(args[0]);
             if idx < items.len() {
                 let val = items[idx];

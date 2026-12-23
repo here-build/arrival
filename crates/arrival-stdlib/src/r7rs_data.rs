@@ -1270,6 +1270,17 @@ pub fn equality_capability() -> RustCapability {
     );
 
     b = b.native_pure(
+        "repr",
+        1,
+        Some(1),
+        Arc::new(|ctx, args| {
+            let s = ctx.arena.format_datum(args[0]);
+            let res = ctx.arena.alloc_string(s);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
         "procedure?",
         1,
         Some(1),
@@ -1576,11 +1587,23 @@ pub fn equality_capability() -> RustCapability {
     );
 
     // Origin-agnostic member access primitives (`@`, `@?`, `@keys`)
+    let array_key_index = |arena: &arrival_core::ValueArena, key: ValueId, op: &str| -> Option<usize> {
+        if let Ok(idx) = as_exact_index(arena, key, op) {
+            return Some(idx);
+        }
+        if let Some(name) = dict_key_name(arena, key) {
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                return name.parse::<usize>().ok();
+            }
+        }
+        None
+    };
+
     b = b.native_pure(
         "@",
         2,
         Some(2),
-        Arc::new(|ctx, args| {
+        Arc::new(move |ctx, args| {
             let target = args[0];
             let key = args[1];
             let val = match ctx.arena.slot(target).payload {
@@ -1596,7 +1619,7 @@ pub fn equality_capability() -> RustCapability {
                     })
                     .unwrap_or_else(|| ctx.arena.nil()),
                 ValuePayload::Vector { .. } => {
-                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@") {
+                    if let Some(idx) = array_key_index(ctx.arena, key, "@") {
                         ctx.arena
                             .as_vector(target)
                             .and_then(|v| v.get(idx).copied())
@@ -1617,14 +1640,14 @@ pub fn equality_capability() -> RustCapability {
                         let sym = ctx.arena.intern_symbol(&name);
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
-                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@") {
+                    if let Some(idx) = array_key_index(ctx.arena, key, "@") {
                         let sym = ctx.arena.intern_symbol(&format!("\0__elem__:{idx}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
                     ctx.arena.nil()
                 }
                 ValuePayload::HostArray(handle) => {
-                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@") {
+                    if let Some(idx) = array_key_index(ctx.arena, key, "@") {
                         let sym = ctx.arena.intern_symbol(&format!("\0__elem__:{idx}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
@@ -1640,7 +1663,7 @@ pub fn equality_capability() -> RustCapability {
         "@?",
         2,
         Some(2),
-        Arc::new(|ctx, args| {
+        Arc::new(move |ctx, args| {
             let target = args[0];
             let key = args[1];
             let ok = match ctx.arena.slot(target).payload {
@@ -1648,8 +1671,8 @@ pub fn equality_capability() -> RustCapability {
                     .arena
                     .as_dict(target)
                     .is_some_and(|entries| entries.iter().any(|(k, _)| dict_key_matches(ctx.arena, *k, key))),
-                ValuePayload::Vector { len, .. } => as_exact_index(ctx.arena, key, "@?")
-                    .is_ok_and(|idx| idx < len as usize),
+                ValuePayload::Vector { len, .. } => array_key_index(ctx.arena, key, "@?")
+                    .is_some_and(|idx| idx < len as usize),
                 ValuePayload::HostObject(handle) => {
                     if let Some(name) = dict_key_name(ctx.arena, key) {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
@@ -1662,14 +1685,14 @@ pub fn equality_capability() -> RustCapability {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
-                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@?") {
+                    if let Some(idx) = array_key_index(ctx.arena, key, "@?") {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{idx}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
                     false
                 }
                 ValuePayload::HostArray(handle) => {
-                    if let Ok(idx) = as_exact_index(ctx.arena, key, "@?") {
+                    if let Some(idx) = array_key_index(ctx.arena, key, "@?") {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{idx}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
@@ -1700,7 +1723,10 @@ pub fn equality_capability() -> RustCapability {
                             .collect()
                     })
                     .unwrap_or_default(),
-                ValuePayload::HostObject(handle) | ValuePayload::OpaqueHandle(handle) => {
+                ValuePayload::Vector { len, .. } => (0..len).map(|i| i.to_string()).collect(),
+                ValuePayload::HostObject(handle)
+                | ValuePayload::HostArray(handle)
+                | ValuePayload::OpaqueHandle(handle) => {
                     let key = ctx.arena.intern_symbol("\0__keys__");
                     return Ok(NativeOutcome::YieldReadField { handle, key });
                 }
@@ -1798,6 +1824,38 @@ pub fn exceptions_capability() -> RustCapability {
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );
+
+    for (pred_name, kind_a, kind_b) in [
+        ("read-error?", "read", "read-error"),
+        ("file-error?", "file", "file-error"),
+    ] {
+        b = b.native_pure(
+            pred_name,
+            1,
+            Some(1),
+            Arc::new(move |ctx, args| {
+                let ok = ctx.arena.as_dict(args[0]).is_some_and(|entries| {
+                    let is_err = entries.iter().any(|(k, v)| {
+                        ctx.arena
+                            .as_keyword(*k)
+                            .is_some_and(|s| ctx.arena.symbol_name(s) == "error")
+                            && ctx.arena.as_bool(*v) == Some(true)
+                    });
+                    is_err
+                        && entries.iter().any(|(k, v)| {
+                            ctx.arena
+                                .as_keyword(*k)
+                                .is_some_and(|s| ctx.arena.symbol_name(s) == "kind")
+                                && ctx
+                                    .arena
+                                    .as_string(*v)
+                                    .is_some_and(|s| s == kind_a || s == kind_b)
+                        })
+                });
+                Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
+            }),
+        );
+    }
 
     b = b.native_pure(
         "error-object-message",
