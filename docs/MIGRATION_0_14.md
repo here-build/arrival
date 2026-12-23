@@ -1,6 +1,12 @@
 # Migration Guide — Arrival `0.14.0`
 
-Minor release adding five core capabilities extracted from real production consumers (`kley` and `inhuman-harness-public`). All additions are backwards-compatible; existing code continues to work unchanged, while new APIs let you delete ad-hoc TS/Scheme workarounds.
+Minor release adding five core capabilities extracted from real production consumers (`kley` and `inhuman-harness-public`), plus a major `@here.build/arrival-cli` REPL upgrade.
+
+## Upgrading from `0.13.x`
+
+- **Bump all `@here.build/arrival*` packages together to `^0.14.0`.** Because packages are `0.x`, `^0.13.x` does not satisfy `0.14.0`; upgrading only one package can install duplicate copies of `@here.build/arrival`.
+- **Behavioral change in `arrival repl`:** the default display lens changed from `sugarcoat` to canonical `scheme`. Pass `--sugarcoat` (or run `,lens` inside the REPL) to restore sugarcoat output.
+- All engine and stdlib additions below are backwards-compatible; existing code continues to work unchanged while new APIs let you remove ad-hoc TS/Scheme workarounds.
 
 ---
 
@@ -18,9 +24,9 @@ eval.reset_host_calls();
 ```
 
 ### TypeScript / Wasm (`ExecOptionsJson`)
-Pass `host_call_budget` alongside `step_budget`:
+Pass `host_call_budget` alongside `step_budget` on `WasmEngineSession.start_exec` (also accepted by `startExecInFrame`, `startExecPrelude`, and `startApply`):
 ```ts
-const outcome = session.startExec(source, {
+const outcome = wasmSession.start_exec(source, {
   step_budget: 100_000,
   host_call_budget: 20,
 });
@@ -141,3 +147,32 @@ Added directly to `scheme/polyglot-clojure` (included in `BASE_ROSTER`) as nativ
 
 **Before:** shipping Scheme source strings for `deep-merge`, `join-by`, and `expand-batches` inside each host capability pack.  
 **After:** remove the custom prelude definitions; the built-in Rust versions are available automatically in `BASE_ROSTER`.
+
+---
+
+## 6. CLI REPL (`@here.build/arrival-cli`)
+
+### Default Lens & Flags
+- **Default lens is now `scheme`** (previously `sugarcoat`). Use `--sugarcoat` to start in sugarcoat mode, or toggle live with `,lens`.
+- Added `--banner <quote|wordmark|off>` to control the startup greeting.
+
+```sh
+# Canonical Scheme (default in 0.14.0)
+arrival repl
+
+# Opt into sugarcoat display
+arrival repl --sugarcoat
+```
+
+### Interactive Completion & Inspection
+- **Interactive `Tab` menu:** shows signatures and kinds, supports kebab-case acronym matching (`dm` → `deep-merge`), and live-filters as you type.
+- **Type-driven argument completion:** inside a call like `(deep-merge `, `Tab` ranks matching session bindings first, then shows a `── functions returning <type> ──` section with callables formatted as `(<name> …)`. Accepting a callable automatically inserts `(<name> ` (without duplicating `(` if already typed).
+- **Inline empty-argument placeholders:** unfilled parameter slots render dimmed inline hints (e.g. `extra:coll key`) directly after the cursor.
+- **New REPL commands & controls:** `,env` (session bindings), `,caps` (armed capabilities), `,prov` (provenance of last result), `,reset` (fresh lexical scope), `,clear` / `Ctrl-L` (clear screen), and `Ctrl-C` (abort running evaluation or dismiss completion menu).
+- **Terminal polish:** OSC 10/11 background probing now runs in raw mode so terminal replies no longer echo onto the prompt.
+
+---
+
+## Reference Example
+
+A complete durable-execution ("Temporal on Arrival") example backed by Redis is included at `crates/arrival-provenance/examples/temporal_redis.rs`.
