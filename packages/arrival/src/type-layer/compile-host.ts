@@ -4,9 +4,31 @@
 // against the real `lib.es2022.d.ts` (strict, skipLibCheck). `createDiagnoseLens` reads
 // `getSemanticDiagnostics` off this program.
 
-import { createFileSystemWithLib } from "typescript/fs";
-import { API, ScriptTarget, type Checker, type Program, type Snapshot } from "typescript/sync";
+import { createRequire } from "node:module";
+import type { createFileSystemWithLib as CreateFileSystemWithLib } from "typescript/fs";
+import type { API, Checker, Program, ScriptTarget, Snapshot } from "typescript/sync";
 import type { SourceFile } from "typescript/ast";
+
+type Ts7CompileModules = {
+  readonly createFileSystemWithLib: typeof CreateFileSystemWithLib;
+  readonly API: typeof API;
+  readonly ScriptTarget: typeof ScriptTarget;
+};
+
+let cachedTs7: Ts7CompileModules | undefined;
+function loadTs7(): Ts7CompileModules {
+  if (cachedTs7 === undefined) {
+    const req = createRequire(import.meta.url);
+    const fsMod = req("typescript/fs") as { createFileSystemWithLib: typeof CreateFileSystemWithLib };
+    const syncMod = req("typescript/sync") as { API: typeof API; ScriptTarget: typeof ScriptTarget };
+    cachedTs7 = {
+      createFileSystemWithLib: fsMod.createFileSystemWithLib,
+      API: syncMod.API,
+      ScriptTarget: syncMod.ScriptTarget,
+    };
+  }
+  return cachedTs7;
+}
 
 export const PROBE_FILE = "/__query.ts";
 
@@ -14,7 +36,8 @@ const sharedApiBox: { api?: API } = {};
 
 function getSharedApi(): API {
   if (sharedApiBox.api === undefined) {
-    sharedApiBox.api = new API();
+    const { API: TsApi } = loadTs7();
+    sharedApiBox.api = new TsApi();
     if (typeof process !== "undefined" && typeof process.once === "function") {
       process.once("exit", () => {
         try {
@@ -42,6 +65,7 @@ export interface CompiledProbe {
 /** Type-check one in-memory probe file against the real lib, keeping the program + checker.
  *  Returns `null` when the source file fails to materialize (corrupt probe / host failure). */
 export function compile(source: string): CompiledProbe | null {
+  const { createFileSystemWithLib, ScriptTarget } = loadTs7();
   const api = getSharedApi();
   const fs = createFileSystemWithLib([[PROBE_FILE, source]]);
   const snapshot = api.createSnapshot({

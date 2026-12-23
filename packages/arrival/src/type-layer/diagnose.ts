@@ -14,18 +14,43 @@
 // re-lowered each call (homoiconicity → deterministic types). Diagnostics inside the
 // context region fall outside the current-program span-map and drop as unmappable.
 
+import { createRequire } from "node:module";
 import type { Expression, Node, ObjectLiteralExpression, SourceFile } from "typescript/ast";
-import {
-  isCallExpression,
-  isElementAccessExpression,
-  isExpression,
-  isNoSubstitutionTemplateLiteral,
-  isObjectLiteralExpression,
-  isPropertyAccessExpression,
-  isStatement,
-  isStringLiteral,
-} from "typescript/ast/is";
-import { SignatureKind, type Checker, type Diagnostic, type Type } from "typescript/sync";
+import type * as TsAstIs from "typescript/ast/is";
+import type { Checker, Diagnostic, SignatureKind, Type } from "typescript/sync";
+
+type Ts7DiagnoseModules = {
+  readonly isCallExpression: typeof TsAstIs.isCallExpression;
+  readonly isElementAccessExpression: typeof TsAstIs.isElementAccessExpression;
+  readonly isExpression: typeof TsAstIs.isExpression;
+  readonly isNoSubstitutionTemplateLiteral: typeof TsAstIs.isNoSubstitutionTemplateLiteral;
+  readonly isObjectLiteralExpression: typeof TsAstIs.isObjectLiteralExpression;
+  readonly isPropertyAccessExpression: typeof TsAstIs.isPropertyAccessExpression;
+  readonly isStatement: typeof TsAstIs.isStatement;
+  readonly isStringLiteral: typeof TsAstIs.isStringLiteral;
+  readonly SignatureKind: typeof SignatureKind;
+};
+
+let cachedAst: Ts7DiagnoseModules | undefined;
+function tsAst(): Ts7DiagnoseModules {
+  if (cachedAst === undefined) {
+    const req = createRequire(import.meta.url);
+    const isMod = req("typescript/ast/is") as typeof TsAstIs;
+    const syncMod = req("typescript/sync") as { SignatureKind: typeof SignatureKind };
+    cachedAst = {
+      isCallExpression: isMod.isCallExpression,
+      isElementAccessExpression: isMod.isElementAccessExpression,
+      isExpression: isMod.isExpression,
+      isNoSubstitutionTemplateLiteral: isMod.isNoSubstitutionTemplateLiteral,
+      isObjectLiteralExpression: isMod.isObjectLiteralExpression,
+      isPropertyAccessExpression: isMod.isPropertyAccessExpression,
+      isStatement: isMod.isStatement,
+      isStringLiteral: isMod.isStringLiteral,
+      SignatureKind: syncMod.SignatureKind,
+    };
+  }
+  return cachedAst;
+}
 
 import { compile } from "./compile-host.js";
 import { lower, type LoweredStatement } from "./lower.js";
@@ -162,7 +187,7 @@ function extractPayload(
       case 2551: // property doesn't exist on a typo'd READ (TS's actual code for this, not 2339)
       case 2339: {
         const propertyName =
-          isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)
+          tsAst().isStringLiteral(node) || tsAst().isNoSubstitutionTemplateLiteral(node)
             ? node.text
             : sourceFile.text.slice(node.getStart(sourceFile), node.getEnd());
         const candidateProperties = candidatePropertiesFor(checker, node);
@@ -203,7 +228,7 @@ function nodeAt(sourceFile: SourceFile, start: number, length: number): Node | u
 /** The expected (contextual) type at an expression node — the parameter/slot type a mismatch
  *  is measured against. `undefined` when the node is not an expression or has no contextual type. */
 function expectedTypeAt(checker: Checker, node: Node): string | undefined {
-  if (!isExpression(node)) return undefined;
+  if (!tsAst().isExpression(node)) return undefined;
   const contextual = checker.getContextualType(node);
   return contextual === undefined ? undefined : checker.typeToString(contextual);
 }
@@ -232,16 +257,16 @@ function namesOf(checker: Checker, t: Type): readonly string[] | undefined {
 
 function enclosingObjectLiteral(node: Node): ObjectLiteralExpression | undefined {
   for (let p: Node | undefined = node; p !== undefined; p = p.parent) {
-    if (isObjectLiteralExpression(p)) return p;
-    if (isCallExpression(p) || isStatement(p)) return undefined; // don't escape the call/statement
+    if (tsAst().isObjectLiteralExpression(p)) return p;
+    if (tsAst().isCallExpression(p) || tsAst().isStatement(p)) return undefined; // don't escape the call/statement
   }
   return undefined;
 }
 
 function accessedObject(node: Node): Expression | undefined {
   for (let p: Node | undefined = node; p !== undefined; p = p.parent) {
-    if (isPropertyAccessExpression(p) || isElementAccessExpression(p)) return p.expression;
-    if (isStatement(p)) return undefined;
+    if (tsAst().isPropertyAccessExpression(p) || tsAst().isElementAccessExpression(p)) return p.expression;
+    if (tsAst().isStatement(p)) return undefined;
   }
   return undefined;
 }
@@ -250,12 +275,12 @@ function accessedObject(node: Node): Expression | undefined {
  *  pre-renders to scheme. Walks to the enclosing call and reads its callee's signature. */
 function calleeSignatureText(checker: Checker, node: Node): string | undefined {
   for (let p: Node | undefined = node; p !== undefined; p = p.parent) {
-    if (isCallExpression(p)) {
+    if (tsAst().isCallExpression(p)) {
       const calleeType = checker.getTypeAtLocation(p.expression);
-      const sig = checker.getSignaturesOfType(calleeType, SignatureKind.Call)[0];
+      const sig = checker.getSignaturesOfType(calleeType, tsAst().SignatureKind.Call)[0];
       return sig === undefined ? undefined : checker.signatureToString(sig);
     }
-    if (isStatement(p)) return undefined;
+    if (tsAst().isStatement(p)) return undefined;
   }
   return undefined;
 }

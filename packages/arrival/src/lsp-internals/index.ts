@@ -32,11 +32,11 @@ export { contractOf, collectPrelude, collectSymbolDefines } from "../common/capa
 export { BASE_ROSTER } from "../env/base-roster.js";
 
 // Type-layer: the Σ∩T narrow's flatten (so a hand-rolled `declare const` prints
-// identically to a harvested signature), the diagnose lens, and the harvested-prelude
-// assembly-from-signatures path (also reachable via `/type-layer` — additive, granular).
+// identically to a harvested signature) and the harvested-prelude assembly path.
+// `createDiagnoseLens` lives exclusively on `@here.build/arrival/type-layer` so
+// browser/Node consumers of `tokenize` / `parseProgram` never pull in TypeScript.
 export { sTagToTsType } from "../type-layer/schema-to-ts.js";
 export { harvestPlaneHost, type HarvestedPlaneHost } from "../type-layer/harvest-plane-host.js";
-export { createDiagnoseLens, type DiagnoseLens, type RawMappedDiagnostic } from "../type-layer/diagnose.js";
 export { assemblePreludeFromSignatures, type HarvestedPrelude } from "../type-layer/prelude.js";
 
 // Oracle doors — the constraint-kernel oracle's Layer-S structural reader
