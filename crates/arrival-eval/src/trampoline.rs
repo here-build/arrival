@@ -920,6 +920,8 @@ pub struct Evaluator {
     turn_defines: HashSet<SymbolId>,
     total_steps: u64,
     step_budget: Option<u64>,
+    host_calls: u64,
+    host_call_budget: Option<u64>,
     last_error_stack: Vec<String>,
     last_call_site: Option<(Option<SymbolId>, Span)>,
     current_root_site: Option<(SymbolId, Span)>,
@@ -958,6 +960,8 @@ impl Evaluator {
             turn_defines: HashSet::new(),
             total_steps: 0,
             step_budget: None,
+            host_calls: 0,
+            host_call_budget: None,
             last_error_stack: Vec::new(),
             last_call_site: None,
             current_root_site: None,
@@ -1006,6 +1010,22 @@ impl Evaluator {
 
     pub fn step_budget(&self) -> Option<u64> {
         self.step_budget
+    }
+
+    pub fn host_call_budget(&self) -> Option<u64> {
+        self.host_call_budget
+    }
+
+    pub fn host_calls(&self) -> u64 {
+        self.host_calls
+    }
+
+    pub fn set_host_call_budget(&mut self, budget: Option<u64>) {
+        self.host_call_budget = budget;
+    }
+
+    pub fn reset_host_calls(&mut self) {
+        self.host_calls = 0;
     }
 
     pub fn set_user_ast_range(&mut self, range: Option<(u32, u32)>) {
@@ -1332,6 +1352,8 @@ impl Evaluator {
             turn_defines: HashSet::new(),
             total_steps: self.total_steps,
             step_budget: self.step_budget,
+            host_calls: self.host_calls,
+            host_call_budget: self.host_call_budget,
             last_error_stack: Vec::new(),
             last_call_site: self.last_call_site,
             current_root_site: self.current_root_site,
@@ -3780,6 +3802,14 @@ impl Evaluator {
         is_rosetta: bool,
         out_of_time: bool,
     ) -> Control {
+        if let Some(limit) = self.host_call_budget
+            && self.host_calls >= limit
+        {
+            return Control::Raise(RaisedValue::Host(ArrivalError::host_call_budget_exceeded(
+                limit,
+            )));
+        }
+        self.host_calls += 1;
         let region_id = self.regions.enter_region(out_of_time);
         let arg_prov = if self.prov_armed {
             let ids: Vec<ProvSetId> = args.iter().map(|&v| self.arena.prov(v)).collect();
@@ -3830,6 +3860,14 @@ impl Evaluator {
         handle_id: u32,
         args: Vec<ValueId>,
     ) -> Control {
+        if let Some(limit) = self.host_call_budget
+            && self.host_calls >= limit
+        {
+            return Control::Raise(RaisedValue::Host(ArrivalError::host_call_budget_exceeded(
+                limit,
+            )));
+        }
+        self.host_calls += 1;
         let region_id = self.regions.enter_region(false);
         let arg_prov = if self.prov_armed {
             let ids: Vec<ProvSetId> = args.iter().map(|&v| self.arena.prov(v)).collect();

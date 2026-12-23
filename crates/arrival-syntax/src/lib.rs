@@ -20,6 +20,6 @@ pub use lexer::{
 pub use line_index::{LineCol, LineIndex, SpanLineCols};
 pub use normalize::{NormalizePolyglotOptions, flip_suffix_key, normalize_polyglot_scheme};
 pub use parse_syntax::{
-    AtomNode, ListNode, ListOpen, Node, ParseSyntaxOptions, ParseSyntaxResult, parse_sexprs,
-    parse_sexprs_tolerant, parse_syntax,
+    AtomNode, ListNode, ListOpen, Node, ParseSyntaxOptions, ParseSyntaxResult, TopLevelFormSlice,
+    parse_sexprs, parse_sexprs_tolerant, parse_syntax, split_top_level_forms,
 };

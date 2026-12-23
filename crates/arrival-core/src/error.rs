@@ -202,6 +202,27 @@ impl ArrivalError {
         }
     }
 
+    pub fn host_call_budget_exceeded(limit: u64) -> Self {
+        Self::Door {
+            door_code: "E-HOST-CALL-BUDGET".to_string(),
+            message: format!("host call budget exceeded ({limit} live call(s))"),
+            span: None,
+            hint: Some(
+                "reduce live host/tool calls in this step, batch lookups, or raise host_call_budget"
+                    .to_string(),
+            ),
+        }
+    }
+
+    pub fn symbol(&self) -> Option<&str> {
+        match self {
+            Self::UnboundVariable { name, .. } | Self::RedefinitionError { name, .. } => {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub fn budget_exceeded(message: impl Into<String>) -> Self {
         Self::BudgetExceeded {
             message: message.into(),

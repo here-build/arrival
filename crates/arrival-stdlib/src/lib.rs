@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+pub mod clock;
 mod helpers;
 pub mod metadata;
 pub mod polyglot;
@@ -13,6 +14,7 @@ pub mod r7rs_lists;
 pub mod r7rs_numeric;
 pub mod srfis;
 
+pub use clock::clock_capability;
 pub use metadata::{
     get_capability_metadata, list_all_capability_names, list_base_capability_names,
 };

@@ -797,3 +797,53 @@ fn provenance_preserved_on_empty_list_map_filter_fold() {
     let folded = eval_turn(&mut eval, &mut scope, "(fold + 0 (tagged-empty))").unwrap();
     assert_eq!(eval.arena().prov.members(eval.arena().prov(folded)), vec![9]);
 }
+
+#[test]
+fn host_call_budget_limits_live_yields_and_error_exposes_symbol() {
+    let mut arena = ValueArena::new();
+    let core = CapabilityNode::rust(core_capability());
+    let host_cap = CapabilityNode::host(
+        HostCapabilitySpec::define("test/host-budget")
+            .host_fn(HostFnSpec::new(
+                1,
+                "ping",
+                0,
+                Some(0),
+                false,
+                SymbolContractManifest::source_fn("ping", true),
+            ))
+            .build(),
+    );
+    let vocab = Vocabulary::assemble(
+        &[core, host_cap],
+        &mut arena,
+        Arc::new(ExtensionRegistry::new()),
+    )
+    .expect("assemble");
+    let (mut eval, mut scope) = Evaluator::from_vocabulary(&vocab, arena, false);
+
+    // Structured `symbol()` accessor on UnboundVariable (no regex parsing needed).
+    let err = eval_turn(&mut eval, &mut scope, "missing-var").unwrap_err();
+    assert_eq!(err.symbol(), Some("missing-var"));
+
+    // Allow at most 2 host calls; the 3rd must raise E-HOST-CALL-BUDGET.
+    eval.set_host_call_budget(Some(2));
+    let raw = read_program("(begin (ping) (ping) (ping))", eval.arena_mut()).unwrap();
+    let exp = expand_program(&raw, eval.arena_mut()).unwrap();
+    eval.start_turn(&scope, &exp.forms);
+
+    for expected_calls in 1..=2 {
+        match eval.step_until_yield(None) {
+            StepOutcome::YieldHostCall { host_fn_id: 1, .. } => {
+                assert_eq!(eval.host_calls(), expected_calls);
+                let ok = eval.arena_mut().alloc_exact(AExact::from_int(1).unwrap());
+                eval.resume_with_value(ok).unwrap();
+            }
+            other => panic!("expected YieldHostCall #{expected_calls}, got {other:?}"),
+        }
+    }
+    match eval.step_until_yield(None) {
+        StepOutcome::Err(err) => assert_eq!(err.code(), "E-HOST-CALL-BUDGET"),
+        other => panic!("expected E-HOST-CALL-BUDGET on 3rd call, got {other:?}"),
+    }
+}

@@ -6,7 +6,7 @@
 use crate::arena::ValueArena;
 use crate::error::ArrivalError;
 use crate::numbers::{SchemeNumber, looks_like_number, parse_scheme_number};
-use crate::value::{ValueFlags, ValueId};
+use crate::value::{ValueFlags, ValueId, ValuePayload};
 use arrival_syntax::{
     DecodeResult, Dialect, LexOptions, Span, Token, TokenFlags, TokenKind,
     decode_composed_symbol, decode_composed_symbol_segments, decode_hex_scalar,
@@ -100,6 +100,69 @@ pub fn read_datum(source: &str, arena: &mut ValueArena) -> Result<ValueId, Arriv
             "expected a single datum, got multiple top-level forms",
         )),
     }
+}
+
+/// Spelling of a top-level wrapper spliced by [`unwrap_top_level_forms`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopLevelSpliceKind {
+    Begin,
+    List,
+    Vector,
+}
+
+/// Result of splicing top-level `(begin ...)`, `(list ...)`, and `[...]` wrappers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopLevelUnwrap {
+    pub forms: Vec<ValueId>,
+    pub kinds: Vec<TopLevelSpliceKind>,
+}
+
+fn top_level_splice_body(
+    form: ValueId,
+    arena: &ValueArena,
+) -> Option<(TopLevelSpliceKind, Vec<ValueId>)> {
+    match arena.slot(form).payload {
+        ValuePayload::Vector { .. } => {
+            let elems = arena.as_vector(form)?.to_vec();
+            Some((TopLevelSpliceKind::Vector, elems))
+        }
+        ValuePayload::Pair { car, cdr } => {
+            let head_sym = arena.as_symbol(car)?;
+            let kind = match arena.symbol_name(head_sym) {
+                "begin" => TopLevelSpliceKind::Begin,
+                "list" => TopLevelSpliceKind::List,
+                _ => return None,
+            };
+            let (body, tail) = arena.split_list(cdr);
+            if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+                // Improper `(begin . x)` / `(list . x)` is not a splice; leave it for eval.
+                return None;
+            }
+            Some((kind, body))
+        }
+        _ => None,
+    }
+}
+
+/// Recursively splice top-level `(begin ...)`, `(list ...)`, and `[...]` wrappers into a
+/// flat statement list while preserving inner `ValueId`s (and their spans/flags).
+pub fn unwrap_top_level_forms(forms: &[ValueId], arena: &ValueArena) -> TopLevelUnwrap {
+    let mut out = Vec::with_capacity(forms.len());
+    let mut kinds = Vec::new();
+    let mut stack: Vec<ValueId> = forms.iter().rev().copied().collect();
+    while let Some(form) = stack.pop() {
+        if let Some((kind, body)) = top_level_splice_body(form, arena) {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+            for inner in body.into_iter().rev() {
+                stack.push(inner);
+            }
+        } else {
+            out.push(form);
+        }
+    }
+    TopLevelUnwrap { forms: out, kinds }
 }
 
 struct Reader<'a> {
@@ -1484,5 +1547,24 @@ mod tests {
         // `#;` discard suppresses dict container doors.
         let discarded = read_program("#; {a * b} 42", &mut arena).unwrap();
         assert_eq!(discarded.len(), 1);
+    }
+
+    #[test]
+    fn unwrap_top_level_forms_splices_begin_list_vector_and_preserves_improper() {
+        let mut arena = ValueArena::new();
+        let forms = read_program("(begin 1 (list 2 [3 4])) (begin . 5)", &mut arena).unwrap();
+        let unwrapped = unwrap_top_level_forms(&forms, &arena);
+        assert_eq!(unwrapped.forms.len(), 5);
+        assert_eq!(
+            unwrapped.kinds,
+            vec![
+                TopLevelSpliceKind::Begin,
+                TopLevelSpliceKind::List,
+                TopLevelSpliceKind::Vector
+            ]
+        );
+        assert_eq!(arena.as_exact(unwrapped.forms[0]), Some(AExact::from_int(1).unwrap()));
+        assert_eq!(arena.as_exact(unwrapped.forms[3]), Some(AExact::from_int(4).unwrap()));
+        assert_eq!(arena.format_datum(unwrapped.forms[4]), "(begin . 5)");
     }
 }

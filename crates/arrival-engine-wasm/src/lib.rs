@@ -154,6 +154,8 @@ struct ExecOptionsJson {
     #[serde(default)]
     step_budget: Option<u64>,
     #[serde(default)]
+    host_call_budget: Option<u64>,
+    #[serde(default)]
     max_steps: Option<u64>,
     #[serde(default)]
     slice_steps: Option<u64>,
@@ -213,6 +215,14 @@ struct WasmErrorJson {
     span: Option<[u32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    got: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    op: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stack: Vec<String>,
 }
@@ -239,12 +249,26 @@ impl WasmErrorJson {
             ArrivalError::SchemeRaise { .. } => "schemeRaise",
             ArrivalError::Door { .. } => "door",
         };
+        let (expected, got) = match err {
+            ArrivalError::TypeError { expected, got, .. } => {
+                (Some(expected.clone()), Some(got.clone()))
+            }
+            _ => (None, None),
+        };
+        let op = match err {
+            ArrivalError::NumericOverflow { op, .. } => Some(op.clone()),
+            _ => None,
+        };
         Self {
             code: err.code().to_string(),
             message: err.message().to_string(),
             kind: kind.to_string(),
             span: err.span(),
             hint: err.hint().map(str::to_string),
+            symbol: err.symbol().map(str::to_string),
+            expected,
+            got,
+            op,
             stack,
         }
     }
@@ -2119,6 +2143,9 @@ impl EngineSessionCore {
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
         }
+        if let Some(host_budget) = opts.host_call_budget {
+            eval.set_host_call_budget(Some(host_budget));
+        }
 
         if let Err(err) = ensure_macros_seeded(
             &mut self.macros,
@@ -2279,6 +2306,9 @@ impl EngineSessionCore {
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
         }
+        if let Some(host_budget) = opts.host_call_budget {
+            eval.set_host_call_budget(Some(host_budget));
+        }
 
         if let Err(err) = ensure_macros_seeded(
             &mut self.macros,
@@ -2417,6 +2447,9 @@ impl EngineSessionCore {
         .with_per_form_results(false);
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
+        }
+        if let Some(host_budget) = opts.host_call_budget {
+            eval.set_host_call_budget(Some(host_budget));
         }
 
         eval.start_apply(proc_id, arg_ids);
@@ -3122,6 +3155,9 @@ impl EngineSessionCore {
         .with_per_form_results(opts.per_form_results);
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
+        }
+        if let Some(host_budget) = opts.host_call_budget {
+            eval.set_host_call_budget(Some(host_budget));
         }
 
         let mut prelude = base_macro_prelude();

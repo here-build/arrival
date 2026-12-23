@@ -774,3 +774,65 @@ pub fn parse_sexprs_tolerant(src: &str) -> ParseSyntaxResult {
     )
     .expect("tolerant parse_syntax never returns Err")
 }
+
+/// One top-level Scheme form sliced directly from source text with its exact UTF-16 `span`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopLevelFormSlice {
+    pub span: Span,
+    pub text: String,
+}
+
+fn utf16_to_byte_offsets(src: &str) -> Vec<usize> {
+    let mut map = Vec::with_capacity(src.len() + 1);
+    for (byte_idx, ch) in src.char_indices() {
+        let units = ch.len_utf16();
+        for _ in 0..units {
+            map.push(byte_idx);
+        }
+    }
+    map.push(src.len());
+    map
+}
+
+/// Split `src` into its top-level forms with exact UTF-16 spans and trimmed source slices.
+///
+/// Uses the real tolerant parser so line comments, `#|...|#` block comments, `#;` datum
+/// comments, strings, bar-quoted symbols, quote prefixes, and UTF-16 surrogate pairs are
+/// handled accurately without ad-hoc bracket counting.
+pub fn split_top_level_forms(src: &str) -> Vec<TopLevelFormSlice> {
+    let parsed = parse_sexprs_tolerant(src);
+    if parsed.forms.is_empty() {
+        return Vec::new();
+    }
+    let utf16_map = utf16_to_byte_offsets(src);
+    let max_u16 = utf16_map.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(parsed.forms.len());
+    for node in &parsed.forms {
+        if let Some(span) = node.span() {
+            let s = (span[0] as usize).min(max_u16);
+            let e = (span[1] as usize).min(max_u16);
+            if s <= e {
+                let text = src[utf16_map[s]..utf16_map[e]].trim().to_string();
+                if !text.is_empty() {
+                    out.push(TopLevelFormSlice { span, text });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn split_top_level_forms_skips_comments_and_handles_utf16_spans() {
+        let src = "; leading comment\n(define x \"🚀\") #;(ignored form)\n(+ 1 2)\n";
+        let forms = split_top_level_forms(src);
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[0].text, "(define x \"🚀\")");
+        assert_eq!(forms[1].text, "(+ 1 2)");
+        assert!(forms[0].span[1] < forms[1].span[0]);
+    }
+}

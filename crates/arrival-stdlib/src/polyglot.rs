@@ -807,9 +807,123 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         }),
     );
 
+    b = b.native_pure(
+        "deep-merge",
+        0,
+        None,
+        Arc::new(|ctx, args| {
+            if args.is_empty() {
+                let empty = ctx.arena.alloc_dict(&[], ValueFlags::NONE);
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(empty)));
+            }
+            let mut acc = args[0];
+            for &next in &args[1..] {
+                acc = deep_merge_values(ctx.arena, acc, next);
+            }
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, acc)))
+        }),
+    );
+
+    b = b.native_pure(
+        "join-by",
+        3,
+        Some(3),
+        Arc::new(|ctx, args| {
+            let base_is_vec = matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Vector { .. });
+            let base_rows = collection_to_vec(ctx.arena, args[0], "join-by")?;
+            let extra_rows = collection_to_vec(ctx.arena, args[1], "join-by")?;
+            let match_key = args[2];
+
+            let mut index: HashMap<String, ValueId> = HashMap::with_capacity(extra_rows.len());
+            for &other in &extra_rows {
+                if let Some(key_text) = extract_join_key(ctx.arena, other, match_key) {
+                    index.insert(key_text, other);
+                }
+            }
+
+            let mut merged = Vec::with_capacity(base_rows.len());
+            for &row in &base_rows {
+                if let Some(key_text) = extract_join_key(ctx.arena, row, match_key)
+                    && let Some(&other) = index.get(&key_text)
+                {
+                    merged.push(deep_merge_values(ctx.arena, row, other));
+                } else {
+                    merged.push(row);
+                }
+            }
+
+            let res = if base_is_vec {
+                ctx.arena.alloc_vector(&merged, ValueFlags::NONE)
+            } else {
+                ctx.arena.alloc_list(&merged)
+            };
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
+    b = b.native_pure(
+        "vector-chunk",
+        2,
+        Some(2),
+        Arc::new(|ctx, args| {
+            let items = collection_to_vec(ctx.arena, args[0], "vector-chunk")?;
+            let size = as_exact_index(ctx.arena, args[1], "vector-chunk")?;
+            if size == 0 {
+                return Err(ArrivalError::type_error(
+                    "positive integer",
+                    "0",
+                    "vector-chunk: chunk size must be >= 1",
+                ));
+            }
+            let mut chunks = Vec::with_capacity(items.len().div_ceil(size));
+            for slice in items.chunks(size) {
+                chunks.push(ctx.arena.alloc_vector(slice, ValueFlags::NONE));
+            }
+            let res = ctx.arena.alloc_vector(&chunks, ValueFlags::NONE);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
+
     b = b.prelude(CLOJURE_MACRO_PRELUDE);
     b = b.prelude(CLOJURE_PRELUDE);
     b.build()
+}
+
+fn deep_merge_values(arena: &mut ValueArena, left: ValueId, right: ValueId) -> ValueId {
+    let (Some(l_entries), Some(r_entries)) = (
+        arena.as_dict(left).map(|s| s.to_vec()),
+        arena.as_dict(right).map(|s| s.to_vec()),
+    ) else {
+        return right;
+    };
+
+    let mut out = l_entries;
+    for (rk, rv) in r_entries {
+        if let Some(pos) = out.iter().position(|(lk, _)| arena.equal(*lk, rk)) {
+            let merged_val = deep_merge_values(arena, out[pos].1, rv);
+            out[pos] = (rk, merged_val);
+        } else {
+            out.push((rk, rv));
+        }
+    }
+    arena.alloc_dict(&out, ValueFlags::NONE)
+}
+
+fn extract_join_key(arena: &ValueArena, row: ValueId, key: ValueId) -> Option<String> {
+    let entries = arena.as_dict(row)?;
+    let val = entries
+        .iter()
+        .find(|&&(k, _)| dict_key_matches(arena, k, key) || arena.equal(k, key))
+        .map(|&(_, v)| v)?;
+
+    match arena.slot(val).payload {
+        ValuePayload::String(_) => {
+            let s = arena.as_string(val)?;
+            (!s.is_empty()).then(|| s.to_owned())
+        }
+        ValuePayload::Exact(_) | ValuePayload::Inexact(_) => Some(arena.format_datum(val)),
+        _ => None,
+    }
 }
 
 /// `scheme/polyglot-racket` — Racket threading macros and numeric/dict conveniences.

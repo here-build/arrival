@@ -29,7 +29,10 @@ pub use numbers::{
     parse_scheme_number, parse_scheme_number_with_radix,
 };
 pub use provenance::{EMPTY_PROVENANCE, ProvSetId, ProvTable};
-pub use reader::{ReadOptions, read_datum, read_program, read_program_with_options};
+pub use reader::{
+    ReadOptions, TopLevelSpliceKind, TopLevelUnwrap, read_datum, read_program,
+    read_program_with_options, unwrap_top_level_forms,
+};
 pub use value::{
     LambdaValue, NativeProcValue, OriginId, SymbolId, ValueFlags, ValueId, ValueKind, ValuePayload,
     ValueSlot,
