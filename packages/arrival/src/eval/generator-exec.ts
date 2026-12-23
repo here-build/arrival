@@ -13,7 +13,12 @@ import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledRes
 import { StaticValidationError, type Diagnostic } from "../static-validation/validate-program.js";
 import { EnvCapability } from "../common/capability.js";
 import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
-import { parseProgram, validateAgainstResolution, type ParsedProgram } from "./exec-phases.js";
+import {
+  parseProgram,
+  validateAgainstResolution,
+  type ParsedProgram,
+  type SourceParsedProgram,
+} from "./exec-phases.js";
 import {
   RunContext,
   type MembraneClosure,
@@ -90,7 +95,7 @@ export interface ExecOptions {
   /** REUSE an existing RunContext (REPL continuity) instead of minting a fresh one. */
   runCtx?: RunContext;
   /** Pre-parsed program carrying `.source`. */
-  program?: ParsedProgram;
+  program?: SourceParsedProgram;
   /** Retired legacy TS module-eval resolver passthrough. */
   resolver?: unknown;
   tap?: EvalTap;

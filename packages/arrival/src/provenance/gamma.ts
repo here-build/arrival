@@ -16,7 +16,7 @@
  */
 import { formatBarSymbol } from "@here.build/arrival-syntax";
 import { exec, execWireApplication, parseSync } from "../eval/generator-exec.js";
-import type { ParsedProgram } from "../eval/exec-phases.js";
+import type { SourceParsedProgram } from "../eval/exec-phases.js";
 import type { EnvCapability } from "../common/capability.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import type { SchemeValue } from "../values/types.js";
@@ -173,7 +173,7 @@ function wireApplication(wire: EmittedWire): string {
 }
 
 const MAX_WIRE_AST_CACHE = 4096;
-const WIRE_AST_CACHE = new Map<string, ParsedProgram>();
+const WIRE_AST_CACHE = new Map<string, SourceParsedProgram>();
 
 /** Content digest for the closed wire application `(wire.source ...wire.params)`. */
 function wireLensHash(wire: EmittedWire): string {
@@ -181,7 +181,7 @@ function wireLensHash(wire: EmittedWire): string {
 }
 
 /** Cached parsed AST for `wireApplication(wire)` keyed by `wireLensHash(wire)` (bounded LRU). */
-function getCachedWireAst(wire: EmittedWire): ParsedProgram {
+function getCachedWireAst(wire: EmittedWire): SourceParsedProgram {
   const key = wireLensHash(wire);
   const hit = WIRE_AST_CACHE.get(key);
   if (hit !== undefined) {
@@ -190,7 +190,7 @@ function getCachedWireAst(wire: EmittedWire): ParsedProgram {
     return hit;
   }
   const source = wireApplication(wire);
-  const program: ParsedProgram = { forms: parseSync(source), source, strict: false };
+  const program: SourceParsedProgram = { forms: parseSync(source), source, strict: false };
   if (WIRE_AST_CACHE.size >= MAX_WIRE_AST_CACHE) {
     const oldest = WIRE_AST_CACHE.keys().next().value;
     if (oldest !== undefined) WIRE_AST_CACHE.delete(oldest);

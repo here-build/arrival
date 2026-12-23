@@ -906,7 +906,12 @@ pub fn vectors_capability() -> RustCapability {
         1,
         Some(3),
         Arc::new(|ctx, args| {
-            let elems = require_vector(ctx.arena, args[0], "vector->list")?;
+            let elems = if !ctx.strict && matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil)
+            {
+                Vec::new()
+            } else {
+                require_vector(ctx.arena, args[0], "vector->list")?
+            };
             let (start, end) =
                 optional_slice_bounds(ctx.arena, args, elems.len(), 1, "vector->list")?;
             let res = ctx.arena.alloc_list(&elems[start..end]);
@@ -1327,7 +1332,10 @@ pub fn equality_capability() -> RustCapability {
             .with_narrows(true)
             .with_ref_policy(RefPolicy::Eta),
         Arc::new(|ctx, args| {
-            let ok = matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Dict { .. });
+            let ok = matches!(
+                ctx.arena.slot(args[0]).payload,
+                ValuePayload::Dict { .. } | ValuePayload::HostObject(_)
+            );
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );

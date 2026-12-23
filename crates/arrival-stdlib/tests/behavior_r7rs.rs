@@ -184,6 +184,33 @@ fn cleanup_vector_slice_ranges() {
 }
 
 #[test]
+fn vector_to_list_nil_loose_vs_strict() {
+    assert_eq!(eval_str("(vector->list '())"), "()");
+    assert_eq!(eval_str("(vector->list '() 0 0)"), "()");
+
+    let mut arena = ValueArena::new();
+    let mut envs = EnvStore::new();
+    let exts = ExtensionRegistry::new();
+    let chain = assemble_base_vocabulary(&[], &mut arena, &mut envs, &exts)
+        .expect("assemble_base_vocabulary");
+    let raw = read_program("(vector->list '())", &mut arena).expect("read");
+    let expanded = expand_program(&raw, &mut arena).expect("expand");
+    let root = envs.alloc_frame(Some(arrival_eval::FrameId(0)));
+    let mut eval = Evaluator::with_state(arena, envs, Arc::new(chain), Arc::new(exts), false)
+        .with_strict(true);
+    eval.eval_forms_in_frame(&expanded.forms, root);
+    match eval.step_until_yield(None) {
+        StepOutcome::Err(err) => {
+            assert!(
+                err.to_string().contains("expected vector"),
+                "expected vector type error in strict mode, got: {err}"
+            );
+        }
+        other => panic!("expected strict-mode error for (vector->list '()), got: {other:?}"),
+    }
+}
+
+#[test]
 fn cleanup_list_to_vector_improper_and_circular() {
     assert_err_contains_any("(list->vector '(1 2 . 3))", &["improper", "proper list"]);
     assert_err_contains_any("(list->vector '#0=(1 2 . #0#))", &["circular", "cycle", "tail pair", "proper list"]);

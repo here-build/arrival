@@ -1128,7 +1128,10 @@ pub fn core_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let ok = matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Dict { .. });
+            let ok = matches!(
+                ctx.arena.slot(args[0]).payload,
+                ValuePayload::Dict { .. } | ValuePayload::HostObject(_)
+            );
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );
@@ -1363,6 +1366,10 @@ pub fn core_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
+            if !ctx.strict && matches!(ctx.arena.slot(args[0]).payload, ValuePayload::Nil) {
+                let nil = ctx.arena.nil();
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, nil)));
+            }
             let Some(elems) = ctx.arena.as_vector(args[0]).map(|s| s.to_vec()) else {
                 return Err(ArrivalError::type_error("vector", ctx.arena.kind(args[0]).as_str(), "vector->list: expected vector"));
             };

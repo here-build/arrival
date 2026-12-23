@@ -3493,7 +3493,7 @@ impl Evaluator {
                                 .iter()
                                 .copied()
                                 .find(|&id| self.arena.kind(id).as_str() == got.as_str())
-                                .or_else(|| (arg_slice.len() == 1).then_some(arg_slice[0]));
+                                .or_else(|| (arg_slice.len() == 1).then(|| arg_slice[0]));
                         }
                         let op_name = self.arena.symbol_name(np_name);
                         let rewritten = if matches!(op_name, "+" | "-" | "*" | "/")

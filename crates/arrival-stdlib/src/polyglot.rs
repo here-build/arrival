@@ -127,6 +127,21 @@ const CLOJURE_PRELUDE: &str = r#"
             (loop (cdr xs)
                   (dict-assoc acc k (append existing (list item)))))))))
 
+(define (get-in m ks . default)
+  (when (> (length default) 1)
+    (error "get-in: expected 2 to 3 arguments"))
+  (let ((not-found (if (null? default) '() (car default)))
+        (keys (cond ((vector? ks) (vector->list ks))
+                    ((or (null? ks) (pair? ks)) ks)
+                    (else (error "get-in: expected list or vector for path")))))
+    (let loop ((cur m) (rest keys))
+      (if (null? rest)
+          cur
+          (let ((k (car rest)))
+            (if (@? cur k)
+                (loop (@ cur k) (cdr rest))
+                not-found))))))
+
 (define (assoc-in m ks v)
   (cond ((null? ks) v)
         ((null? (cdr ks))
@@ -262,6 +277,7 @@ pub(crate) const POLYGLOT_PRELUDE_SYMBOLS: &[&str] = &[
     "partial",
     "juxt",
     "group-by",
+    "get-in",
     "assoc-in",
     "update-in",
     "into",
@@ -408,49 +424,6 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
                 ValuePayload::Nil | ValuePayload::Bool(false)
             );
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
-        }),
-    );
-
-    b = b.native_pure(
-        "get-in",
-        2,
-        Some(3),
-        Arc::new(|ctx, args| {
-            let keys = collection_to_vec(ctx.arena, args[1], "get-in")?;
-            let not_found = if args.len() == 3 {
-                args[2]
-            } else {
-                ctx.arena.nil()
-            };
-            let mut cur = args[0];
-            for key in keys {
-                match ctx.arena.slot(cur).payload {
-                    ValuePayload::Dict { .. } => {
-                        let found = ctx.arena.as_dict(cur).and_then(|entries| {
-                            entries
-                                .iter()
-                                .rev()
-                                .find(|(k, _)| dict_key_matches(ctx.arena, *k, key))
-                                .map(|(_, v)| *v)
-                        });
-                        match found {
-                            Some(v) => cur = v,
-                            None => return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found))),
-                        }
-                    }
-                    ValuePayload::Vector { .. } => {
-                        let Ok(idx) = as_exact_index(ctx.arena, key, "get-in") else {
-                            return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found)));
-                        };
-                        match ctx.arena.as_vector(cur).and_then(|v| v.get(idx).copied()) {
-                            Some(v) => cur = v,
-                            None => return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found))),
-                        }
-                    }
-                    _ => return Ok(NativeOutcome::Value(ctx.merge_prov(args, not_found))),
-                }
-            }
-            Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], cur], cur)))
         }),
     );
 

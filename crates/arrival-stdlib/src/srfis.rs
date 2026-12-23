@@ -3,7 +3,7 @@
 
 use crate::helpers::{
     alloc_number, as_exact_index, as_number, format_datum_display, format_datum_write,
-    owned_door, require_char, require_string,
+    optional_slice_bounds, owned_door, require_char, require_string,
 };
 use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability, StampedValue};
@@ -1414,6 +1414,31 @@ pub fn srfi_13_capability(deps: Vec<CapabilityNode>) -> RustCapability {
     ] {
         b = b.door(name, owned_door("scheme/srfi-13", &format!("{name}: {reason}")));
     }
+
+    b = b.native_pure(
+        "string-contains?",
+        2,
+        Some(6),
+        Arc::new(|ctx, args| {
+            let haystack = require_string(ctx.arena, args[0], "string-contains?")?;
+            let needle = require_string(ctx.arena, args[1], "string-contains?")?;
+            let h_chars: Vec<char> = haystack.chars().collect();
+            let n_chars: Vec<char> = needle.chars().collect();
+            let (start1, end1) =
+                optional_slice_bounds(ctx.arena, args, h_chars.len(), 2, "string-contains?")?;
+            let (start2, end2) =
+                optional_slice_bounds(ctx.arena, args, n_chars.len(), 4, "string-contains?")?;
+            let h_slice = &h_chars[start1..end1];
+            let n_slice = &n_chars[start2..end2];
+            let found = if n_slice.is_empty() {
+                true
+            } else {
+                h_slice.windows(n_slice.len()).any(|w| w == n_slice)
+            };
+            let res = ctx.arena.bool_val(found);
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+        }),
+    );
 
     b = b.native_pure(
         "string-null?",

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { exec } from "../../eval/generator-exec.js";
 import { RunDisposedError } from "../../errors.js";
 import { EnvCapability } from "../../common/capability.js";
 import { CONSTANT_CTX } from "../../run/RunContext.js";
@@ -1546,6 +1547,80 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       } finally {
         session.dispose();
       }
+    });
+
+    it("get-in traverses foreign/membrane AJSObject and AJSArray values via @/@?", async () => {
+      const payload = {
+        user: {
+          name: "Ada",
+          active: false,
+          tags: [{ id: 1, label: "core" }, { id: 2, label: "rust" }],
+        },
+      };
+      const cap = EnvCapability.define("interop/get-in-foreign", {
+        symbols: (symbol, z) => ({
+          "get-payload": symbol.rosetta`get-payload: return foreign JSON object`(
+            { input: [], output: [z.dynamic] },
+            () => payload,
+          ),
+        }),
+      });
+
+      const [res] = await exec(
+        `(let ((d (get-payload)))
+           (list
+             (get-in d '(:user :name))
+             (get-in d '(:user :active) :fallback)
+             (get-in d '(:user :tags 1 :label))
+             (get-in d '(:user :missing :deep))
+             (get-in d '(:user :missing :deep) :fallback)
+             (get-in d #(:user :name))))`,
+        { capabilities: [cap] },
+      );
+
+      expect(res).toEqual(["Ada", false, "rust", [], ":fallback", "Ada"]);
+    });
+
+    it("dict? returns #t for AJSObject and #f for AJSArray and opaque handles", async () => {
+      const plainObj = { a: 1 };
+      const plainArr = [1, 2, 3];
+      const opaquePtr = { secret: true };
+      const cap = EnvCapability.define("interop/dict-predicate-foreign", {
+        symbols: (symbol, z) => ({
+          "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, () => plainObj),
+          "get-arr": symbol.rosetta`get-arr`({ input: [], output: [z.dynamic] }, () => plainArr),
+          "get-opaque": symbol.native`get-opaque`(
+            { input: [], output: [z.schemeValue] },
+            () => AOpaqueHandle.for(CONSTANT_CTX, opaquePtr),
+          ),
+        }),
+      });
+
+      const [res] = await exec(
+        `(list
+           (dict? (dict :a 1))
+           (dict? (get-obj))
+           (dict? (get-arr))
+           (dict? (get-opaque)))`,
+        { capabilities: [cap] },
+      );
+
+      expect(res).toEqual([true, true, false, false]);
+    });
+
+    it("string-contains? passes staticValidation: on and executes in Rust/Wasm", async () => {
+      const [res] = await exec(
+        `(let ((has-a? (lambda (x) (string-contains? x "a"))))
+           (list (has-a? "banana") (has-a? "xyz")))`,
+        { staticValidation: "on" },
+      );
+      expect(res).toEqual([true, false]);
+    });
+
+    it("vector->list accepts nil in loose mode and rejects nil in strict mode", async () => {
+      const [looseRes] = await exec(`(vector->list '())`, { strict: false });
+      expect(looseRes).toEqual([]);
+      await expect(exec(`(vector->list '())`, { strict: true })).rejects.toThrow(/expected vector/);
     });
   });
 });

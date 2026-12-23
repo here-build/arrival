@@ -161,6 +161,14 @@ describe("parse-once-run-many (§3.5)", () => {
     expect(first).toEqual([3, 12]);
     expect(second).toEqual([3, 12]);
   });
+
+  it("ExecOptions.program rejects a ParsedProgram without .source at typecheck time", async () => {
+    const parsed = await parseProgram(`(+ 1 2)`);
+    const astProgram = await parseProgram(parsed.forms[0]!);
+    expect(astProgram.source).toBeUndefined();
+    // @ts-expect-error — pre-parsed AST ParsedProgram lacks `.source` required by execState
+    await expect(execState("", { program: astProgram })).rejects.toThrow(/without `\.source`/);
+  });
 });
 
 describe("validation without execution (§3.5) — the complete diagnostic list, zero side effects", () => {

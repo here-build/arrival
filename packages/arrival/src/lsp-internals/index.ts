@@ -15,7 +15,12 @@ export { vocabularyFromChain, type ProgramVocabulary, type VocabularyEntry } fro
 
 // Exec-phases products — phase 1 (parse) and phase 2.5 (pure resolution-soundness pass
 // over a sealed chain).
-export { parseProgram, validateAgainstResolution, type ParsedProgram } from "../eval/exec-phases.js";
+export {
+  parseProgram,
+  validateAgainstResolution,
+  type ParsedProgram,
+  type SourceParsedProgram,
+} from "../eval/exec-phases.js";
 export { validateSource, type ValidateSourceOptions } from "../eval/generator-exec.js";
 
 // Rosetta-type registry side-table harvest seam — an editor derives its lens roster

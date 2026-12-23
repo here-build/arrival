@@ -34,9 +34,27 @@ export interface ParsedProgram {
   readonly programHash?: string;
 }
 
+/** A {@link ParsedProgram} parsed from source text (carries `.source`),
+ *  required by `exec` / `execState` on the Rust/Wasm engine. */
+export interface SourceParsedProgram extends ParsedProgram {
+  readonly source: string;
+}
+
 /** Phase 1, callable: parse `code` into a ParsedProgram. A pre-parsed
- *  SchemeValue wraps as a one-form program. `source` stamps every produced
- *  location, as with `parse`. */
+ *  SchemeValue wraps as a one-form program (without `.source`). `source`
+ *  stamps every produced location, as with `parse`. */
+export async function parseProgram(
+  code: string,
+  opts?: { strict?: boolean; source?: string },
+): Promise<SourceParsedProgram>;
+export async function parseProgram(
+  code: SchemeValue,
+  opts?: { strict?: boolean; source?: string },
+): Promise<ParsedProgram>;
+export async function parseProgram(
+  code: string | SchemeValue,
+  opts?: { strict?: boolean; source?: string },
+): Promise<ParsedProgram>;
 export async function parseProgram(
   code: string | SchemeValue,
   opts: { strict?: boolean; source?: string } = {},

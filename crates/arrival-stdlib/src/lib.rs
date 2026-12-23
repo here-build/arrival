@@ -147,6 +147,7 @@ pub fn base_roster() -> Vec<Arc<RustCapability>> {
         n(&lists),
     ]));
     let polyglot_clojure = Arc::new(polyglot_clojure_capability(vec![
+        n(&host),
         n(&polyglot),
         n(&srfi_1),
         n(&equality),
