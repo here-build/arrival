@@ -40,7 +40,9 @@ export interface FormEmitterOptions {
   readonly runCtx: RunContext;
   readonly scope: LexicalScope;
   readonly budgetMs: number;
+  readonly signal?: AbortSignal;
   readonly onEvent: (event: ReplEvent) => void;
+  readonly onValues?: (values: readonly SchemeValue[]) => void;
 }
 
 /** The next form (from `fromIndex` onward) that carries `[LOCATION]` metadata — a
@@ -83,7 +85,7 @@ function doorText(e: unknown): string {
  *  or a form's runtime error both resolve as a terminal statement event, matching the
  *  aggregate law (the block model IS the result). */
 export async function emitForms(source: string, opts: FormEmitterOptions): Promise<void> {
-  const { capabilities, config, runCtx, scope, budgetMs, onEvent } = opts;
+  const { capabilities, config, runCtx, scope, budgetMs, signal, onEvent, onValues } = opts;
   const started = Date.now();
   const remaining = (): number => Math.max(0, budgetMs - (Date.now() - started));
 
@@ -111,8 +113,27 @@ export async function emitForms(source: string, opts: FormEmitterOptions): Promi
 
   for (const [index] of forms.entries()) {
     const formStarted = Date.now();
+    if (signal?.aborted) {
+      const msg = "cancelled by user (Ctrl-C)";
+      onEvent({
+        kind: "statement",
+        index,
+        content: [{ type: "text", text: `(error ${JSON.stringify(msg)})` }],
+        counters: { elapsedMs: 0, budgetMsRemaining: remaining() },
+        error: msg,
+      });
+      return;
+    }
     try {
-      const state = await execState(sources[index]!, { capabilities, config, runCtx, scope, budgetMs });
+      const state = await execState(sources[index]!, {
+        capabilities,
+        config,
+        runCtx,
+        scope,
+        budgetMs,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      onValues?.(state.values);
       const texts: string[] = [];
       for (const boxed of state.values) {
         const value = toJS(boxed);
@@ -130,7 +151,7 @@ export async function emitForms(source: string, opts: FormEmitterOptions): Promi
         },
       });
     } catch (error) {
-      const message = doorText(error);
+      const message = signal?.aborted ? "cancelled by user (Ctrl-C)" : doorText(error);
       onEvent({
         kind: "statement",
         index,

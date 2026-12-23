@@ -311,3 +311,45 @@ describe("replInk markdown value rendering", () => {
     unmount();
   });
 });
+
+describe("replInk power commands and Tab completion", () => {
+  it("Tab completes a unique prefix and ,env lists defined bindings", async () => {
+    const { stdin, lastFrame, unmount } = mount();
+    stdin.write("(define my-unique-var 99)\r");
+    await waitUntil(lastFrame, (f) => stripAnsi(f).includes("✓") && stripAnsi(f).includes("my-unique-var"));
+
+    // Type prefix then press Tab → completes to `my-unique-var`
+    stdin.write("my-uni");
+    await waitUntil(lastFrame, (f) => promptLine(f).includes("my-uni"));
+    stdin.write("\t");
+    const completed = await waitUntil(lastFrame, (f) => promptLine(f).includes("my-unique-var"));
+    expect(promptLine(completed)).toContain("my-unique-var");
+
+    // Clear line (Ctrl-U) and check `,env`
+    stdin.write("\x15");
+    await waitUntil(lastFrame, (f) => !promptLine(f).includes("my-unique-var"));
+    stdin.write(",env\r");
+    const envFrame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("env ("));
+    expect(stripAnsi(envFrame)).toContain("my-unique-var");
+    unmount();
+  });
+
+  it(",caps, ,prov, and ,reset work cleanly with immediate feedback", async () => {
+    const { stdin, lastFrame, unmount } = mount();
+    stdin.write("(+ 1 2)\r");
+    await waitUntil(lastFrame, (f) => /\b3\b/.test(f));
+
+    stdin.write(",caps\r");
+    const capsFrame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("caps ("));
+    expect(stripAnsi(capsFrame)).toContain("caps (");
+
+    stdin.write(",prov\r");
+    const provFrame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("provenance:"));
+    expect(stripAnsi(provFrame)).toContain("result:");
+
+    stdin.write(",reset\r");
+    const resetFrame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("scope reset"));
+    expect(stripAnsi(resetFrame)).toContain("scope reset");
+    unmount();
+  });
+});

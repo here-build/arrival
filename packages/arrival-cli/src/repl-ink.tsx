@@ -13,7 +13,8 @@
  * Input state lives in a ref (not useState) so the keystroke handler never reads a stale
  * line/cursor — a terminal editor cannot afford React's async-state lag mid-word.
  */
-import React, { useCallback, useReducer, useRef, useState } from "react";
+import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { LexicalScope, type SchemeValue, type SessionScope } from "@here.build/arrival";
 import { scan } from "@here.build/arrival/lsp-internals";
 import {
   EMPTY_REPL_MODEL,
@@ -31,6 +32,18 @@ import { pushHistory, recallNext, recallPrev, type NavState } from "./history-na
 import { toLens, type Lens } from "./lens.js";
 import { looksLikeMarkdown, renderMarkdown, topLevelString } from "./markdown.js";
 import { clipboardSet, COMMAND_START, commandDone, notify } from "./osc.js";
+import {
+  appendHistoryFile,
+  collectCompletions,
+  completeAtCursor,
+  defaultHistoryPath,
+  extractDefinedNames,
+  formatCapsReport,
+  formatEnvReport,
+  formatProvReport,
+  ghostSuffix,
+  loadHistoryFile,
+} from "./repl-helpers.js";
 import type { LoaderSession } from "./session.js";
 import { colorizeSexpr } from "./sexpr-color.js";
 import { paint, colorMode, type TintName } from "./tints.js";
@@ -48,6 +61,7 @@ const TINT: Record<ReplBlockState, TintName> = {
 
 const PROMPT = "> ";
 const CONTINUE = ". ";
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 
 /** A turn slower than this fires an OSC 9 desktop notification — long enough that a run you'd
  *  look away from (a slow `infer`, heavy compute) pings you back, short enough to catch it. */
@@ -107,7 +121,11 @@ function BlockView({
   const rows: React.ReactElement[] = [
     <Box key="s0" width={width} justifyContent="space-between">
       <Text>{`${glyph} ${srcLines[0] ?? ""}`}</Text>
-      {elapsed === "" ? null : <Text>{elapsed}</Text>}
+      {elapsed === "" ? null : (
+        <Box flexShrink={0} marginLeft={1}>
+          <Text>{elapsed}</Text>
+        </Box>
+      )}
     </Box>,
   ];
   for (const [i, l] of srcLines.slice(1).entries()) rows.push(<Text key={`s${i + 1}`}>{`  ${l}`}</Text>);
@@ -116,6 +134,21 @@ function BlockView({
     rows.push(
       <Text key="skip">{paint("  (skipped — an earlier form in this submission crashed)", "skipped", mode)}</Text>,
     );
+  } else if (block.state === "error") {
+    // Paint error text directly (never wrap `colorizeSexpr`, whose inner SGR resets cancel the
+    // outer error tint). Separate recovery hints into the quieter `gutter` tier.
+    const errText =
+      block.error ??
+      block.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text)
+        .join("\n");
+    let ci = 0;
+    for (const line of errText.split("\n")) {
+      const trimmed = line.trimStart();
+      const isHint = trimmed.startsWith("hint:") || trimmed.startsWith("→") || trimmed.startsWith("try:");
+      rows.push(<Text key={`e${ci++}`}>{`  ${paint(line, isHint ? "gutter" : "error", mode)}`}</Text>);
+    }
   } else {
     let ci = 0;
     for (const c of block.content) {
@@ -128,9 +161,7 @@ function BlockView({
       const contentLines =
         md !== null && looksLikeMarkdown(md)
           ? renderMarkdown(md, mode)
-          : colorizeSexpr(toLens(c.text, lens), mode)
-              .split("\n")
-              .map((line) => (block.state === "error" ? paint(line, "error", mode) : line));
+          : colorizeSexpr(toLens(c.text, lens), mode).split("\n");
       for (const line of contentLines) rows.push(<Text key={`c${ci++}`}>{`  ${line}`}</Text>);
     }
   }
@@ -142,14 +173,16 @@ function TurnView({
   lens,
   mode,
   width,
+  settled = false,
 }: {
   blocks: readonly ReplBlock[];
   lens: Lens;
   mode: ColorMode;
   width: number;
+  settled?: boolean;
 }): React.ReactElement {
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" marginBottom={settled ? 1 : 0}>
       {blocks.map((b, i) => (
         <BlockView key={i} block={b} lens={lens} mode={mode} width={width} />
       ))}
@@ -188,6 +221,13 @@ const REPL_HELP = [
   "arrival repl help:",
   "  ,lens          flip display between sugarcoat and canonical scheme",
   "  ,copy          copy last result to clipboard (OSC 52)",
+  "  ,env           list session bindings defined in this repl",
+  "  ,caps          list armed capabilities",
+  "  ,prov          inspect provenance stamps of the last result",
+  "  ,clear         clear screen and scrollback (also Ctrl-L)",
+  "  ,reset         start a fresh lexical scope",
+  "  Tab            complete symbols and ,commands",
+  "  Ctrl-C         cancel running form / clear current line",
   "  ?  or  ,help   show this help",
   "  Ctrl-D         exit",
 ].join("\n");
@@ -202,6 +242,8 @@ export interface ReplAppProps {
   readonly now?: () => number;
   /** Elapsed-ms after which a settled turn fires OSC 9. Default 4000. */
   readonly notifyAfterMs?: number;
+  /** Path for persistent history file (`null` disables disk persistence, e.g. in tests). */
+  readonly historyPath?: string | null;
 }
 
 function ReplApp({
@@ -212,34 +254,51 @@ function ReplApp({
   mode = colorMode(),
   now = Date.now,
   notifyAfterMs = NOTIFY_MS,
+  historyPath = null,
 }: ReplAppProps): React.ReactElement {
   const { exit, waitUntilRenderFlush } = useApp();
-  // The raw stream Ink itself writes to (the real terminal in production, the fake capture
-  // stream under ink-testing-library) — `write` is Ink's blessed side-channel for external
-  // content that must land in the SAME stream without disturbing the live region (it
-  // clears/restores the live frame around the write). OSC 133 marks (§ TASK 2) can't ride
-  // inside a `<Text>` child: Ink's renderer tokenizes text through `@alcalzone/ansi-tokenize`,
-  // which keeps SGR color codes and OSC-8 hyperlinks but silently DROPS every other OSC
-  // control sequence (verified empirically — a `<Text>` containing nothing but an OSC 133
-  // mark renders as empty). So the marks go out via `write`, not the render tree.
   const { write: writeStdout, stdout } = useStdout();
-  const width = stdout.columns ?? 80;
+  const [width, setWidth] = useState<number>(stdout.columns ?? 80);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [running, setRunning] = useState<ReplFoldModel | null>(null);
+  const [runningStartedAt, setRunningStartedAt] = useState<number | null>(null);
+  const [spinnerTick, setSpinnerTick] = useState(0);
   const [lens, setLens] = useState<Lens>("sugarcoat");
   const [lensEpoch, setLensEpoch] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
   const historyLenRef = useRef(0);
   historyLenRef.current = history.length;
+  const scopeRef = useRef<SessionScope>(session.scope);
   const input = useRef<InputBuffer>({ line: "", cursor: 0, pending: "" });
-  const cmdHistory = useRef<string[]>([]);
+  const cmdHistory = useRef<string[]>(loadHistoryFile(historyPath));
+  const userDefines = useRef<string[]>([]);
   const nav = useRef<NavState | null>(null);
-  /** The last SETTLED turn's plain value text — `,copy`'s source. `null` until one exists. */
   const lastValueText = useRef<string | null>(null);
-  /** Turns run one at a time, in submission order: the warm runCtx carries one call's
-   *  budget + signal at a time (a concurrent call doors), and a pasted batch must see
-   *  each prior form's defines. */
+  const lastBoxedValues = useRef<readonly SchemeValue[] | null>(null);
+  const activeAbort = useRef<AbortController | null>(null);
   const turnQueue = useRef<Promise<void>>(Promise.resolve());
   const [, redraw] = useReducer((x: number) => x + 1, 0);
+
+  // Track terminal resize events so right-aligned elapsed times and status stay aligned.
+  useEffect(() => {
+    if (typeof stdout.on !== "function" || typeof stdout.off !== "function") return;
+    const onResize = (): void => {
+      setWidth(stdout.columns ?? 80);
+    };
+    stdout.on("resize", onResize);
+    return () => {
+      stdout.off("resize", onResize);
+    };
+  }, [stdout]);
+
+  // Quiet progress indicator while a turn is evaluating.
+  useEffect(() => {
+    if (running === null) return;
+    const timer = setInterval(() => {
+      setSpinnerTick((t) => (t + 1) % SPINNER_FRAMES.length);
+    }, 100);
+    return () => clearInterval(timer);
+  }, [running !== null]);
 
   const reset = useCallback((): void => {
     input.current = { line: "", cursor: 0, pending: "" };
@@ -258,35 +317,46 @@ function ReplApp({
   const submit = useCallback(
     async (src: string): Promise<void> => {
       let model = EMPTY_REPL_MODEL;
-      setRunning(model);
+      const controller = new AbortController();
+      activeAbort.current = controller;
       const started = now();
-      await emitForms(src, {
-        capabilities: session.capabilities,
-        config: session.config,
-        runCtx: session.runCtx,
-        scope: session.scope,
-        budgetMs,
-        onEvent: (event) => {
-          model = foldReplEvent(model, event);
-          setRunning(model);
-        },
-      });
-      // A slow turn pings the desktop (OSC 9) — you can look away from a long run and get
-      // pulled back. One-shot escape via the same side-channel as the marks; no display effect.
+      setRunning(model);
+      setRunningStartedAt(started);
+      try {
+        await emitForms(src, {
+          capabilities: session.capabilities,
+          config: session.config,
+          runCtx: session.runCtx,
+          scope: scopeRef.current,
+          budgetMs,
+          signal: controller.signal,
+          onValues: (vals) => {
+            lastBoxedValues.current = vals;
+          },
+          onEvent: (event) => {
+            model = foldReplEvent(model, event);
+            setRunning(model);
+          },
+        });
+      } finally {
+        activeAbort.current = null;
+      }
+      if (!model.blocks.some((b) => b.state === "error")) {
+        const defined = extractDefinedNames(src);
+        if (defined.length > 0) {
+          userDefines.current = [...new Set([...userDefines.current, ...defined])];
+        }
+      }
       const elapsed = now() - started;
       if (elapsed >= notifyAfterMs) {
         const label = src.split("\n")[0]!.slice(0, 60);
         writeStdout(notify(`arrival — done in ${(elapsed / 1000).toFixed(1)}s · ${label}`));
       }
       lastValueText.current = turnValueText(model.blocks);
-      // OSC 133 command block (§ TASK 2): COMMAND_START goes out BEFORE the state flip that
-      // makes Ink append this turn to `<Static>` scrollback; `waitUntilRenderFlush` blocks
-      // until that append has actually reached the stream (flushing any pending throttled
-      // render), so `commandDone` lands strictly AFTER the turn's own text — never inside
-      // the live/re-rendered region, which never receives marks at all.
       writeStdout(COMMAND_START);
       setHistory((h) => [...h, { kind: "turn", blocks: [...model.blocks] }]);
       setRunning(null);
+      setRunningStartedAt(null);
       await waitUntilRenderFlush();
       writeStdout(commandDone(turnExitCode(model.blocks)));
     },
@@ -295,13 +365,19 @@ function ReplApp({
 
   const onEnter = useCallback(
     (full: string): void => {
-      if (full.trim() === "") {
+      const trimmed = full.trim();
+      setNotice(null);
+      if (trimmed === "") {
         reset();
         redraw();
         return;
       }
-      if (full.trim() === ",lens") {
-        setLens((l) => (l === "sugarcoat" ? "scheme" : "sugarcoat"));
+      if (trimmed === ",lens") {
+        setLens((l) => {
+          const next = l === "sugarcoat" ? "scheme" : "sugarcoat";
+          setNotice(`lens: ${next}`);
+          return next;
+        });
         setLensEpoch((e) => e + 1);
         if (historyLenRef.current > 0 && stdout.isTTY) {
           writeStdout(CLEAR_SCREEN + CURSOR_HOME);
@@ -310,17 +386,57 @@ function ReplApp({
         redraw();
         return;
       }
-      if (full.trim() === "?" || full.trim() === ",help") {
+      if (trimmed === "?" || trimmed === ",help") {
         setHistory((h) => [...h, { kind: "help", text: REPL_HELP }]);
         reset();
         redraw();
         return;
       }
-      if (full.trim() === ",copy") {
+      if (trimmed === ",copy") {
         const text = lastValueText.current;
         if (text !== null && text !== "") {
           process.stdout.write(clipboardSet(text));
+          setNotice(`copied ${text.length} char${text.length === 1 ? "" : "s"} to clipboard`);
+        } else {
+          setNotice("nothing to copy yet");
         }
+        reset();
+        redraw();
+        return;
+      }
+      if (trimmed === ",env") {
+        setHistory((h) => [...h, { kind: "help", text: formatEnvReport(scopeRef.current, userDefines.current) }]);
+        reset();
+        redraw();
+        return;
+      }
+      if (trimmed === ",caps") {
+        setHistory((h) => [...h, { kind: "help", text: formatCapsReport(session.capabilities) }]);
+        reset();
+        redraw();
+        return;
+      }
+      if (trimmed === ",prov") {
+        setHistory((h) => [...h, { kind: "help", text: formatProvReport(lastBoxedValues.current) }]);
+        reset();
+        redraw();
+        return;
+      }
+      if (trimmed === ",clear") {
+        setHistory([]);
+        setLensEpoch((e) => e + 1);
+        if (stdout.isTTY) {
+          writeStdout(CLEAR_SCREEN + CURSOR_HOME);
+        }
+        reset();
+        redraw();
+        return;
+      }
+      if (trimmed === ",reset") {
+        scopeRef.current = LexicalScope.fresh("repl");
+        userDefines.current = [];
+        lastBoxedValues.current = null;
+        setNotice("scope reset");
         reset();
         redraw();
         return;
@@ -331,26 +447,57 @@ function ReplApp({
         return;
       }
       cmdHistory.current = pushHistory(cmdHistory.current, full);
+      appendHistoryFile(historyPath, full);
       reset();
       redraw();
       const turn = (): Promise<void> => submit(full);
       turnQueue.current = turnQueue.current.then(turn, turn);
-      // emitForms already folds eval/parse faults into the turn; this is the host-side
-      // residue (render flush, stdout) — surfaced, never an unhandled rejection.
       turnQueue.current.catch((error: unknown) => {
         process.stderr.write(`arrival repl: turn failed: ${String(error)}\n`);
       });
     },
-    [reset, submit],
+    [reset, submit, session.capabilities, historyPath, stdout.isTTY, writeStdout],
   );
 
   useInput(
     (ch, key) => {
-      if (running !== null) return; // input is inert while a turn evaluates
+      if (running !== null) {
+        if (key.ctrl && ch === "c") {
+          activeAbort.current?.abort();
+        }
+        return;
+      }
       const st = input.current;
+      if (notice !== null) setNotice(null);
 
       if (key.ctrl && ch === "d") {
         exit();
+        return;
+      }
+      if (key.ctrl && ch === "l") {
+        setHistory([]);
+        setLensEpoch((e) => e + 1);
+        if (stdout.isTTY) {
+          writeStdout(CLEAR_SCREEN + CURSOR_HOME);
+        }
+        redraw();
+        return;
+      }
+      if (key.tab) {
+        const candidates = collectCompletions(session.capabilities, scopeRef.current, userDefines.current);
+        const res = completeAtCursor(st.line, st.cursor, candidates);
+        if (res !== null) {
+          if (res.nextLine !== st.line) {
+            st.line = res.nextLine;
+            st.cursor = res.nextCursor;
+            nav.current = null;
+          } else if (res.matches.length > 1) {
+            const preview = res.matches.slice(0, 8).join("  ");
+            const more = res.matches.length > 8 ? `  …+${res.matches.length - 8}` : "";
+            setNotice(preview + more);
+          }
+          redraw();
+        }
         return;
       }
       if (key.ctrl && ch === "c") {
@@ -500,54 +647,67 @@ function ReplApp({
 
   const st = input.current;
   const promptStr = st.pending === "" ? PROMPT : CONTINUE;
-  // The input line with a block cursor: highlight the whole line before slicing at cursor
-  // so multi-char tokens (strings, block comments) keep their tint across the cursor.
   const { before, atChar, after } = highlightSchemeWithCursor(st.line, st.cursor, mode);
   const pendingLines = st.pending === "" ? [] : st.pending.split("\n");
+  const candidates =
+    running === null && mode !== "none" && st.line.length >= 2 && st.cursor === st.line.length
+      ? collectCompletions(session.capabilities, scopeRef.current, userDefines.current)
+      : [];
+  const ghost = candidates.length > 0 ? ghostSuffix(st.line, st.cursor, candidates) : "";
 
-  // The far-right status — version · lens (· N caps). Shown only at a FRESH prompt (nothing
-  // typed, no continuation); it vanishes the moment the user starts typing, leaving a bare `>`.
   const caps = capabilityCount > 0 ? ` · ${capabilityCount} cap${capabilityCount === 1 ? "" : "s"}` : "";
-  const info = `arrival ${version} · ${lens}${caps}`;
+  const info = `arrival ${version} · ${lens}${caps} · ? help`;
   const showInfo = st.line === "" && st.pending === "";
+
+  const runningElapsed =
+    running !== null && runningStartedAt !== null ? Math.max(0, now() - runningStartedAt) : 0;
+  const spinner = SPINNER_FRAMES[spinnerTick] ?? "⠋";
+  const runningHint =
+    runningElapsed >= 300
+      ? `${spinner} running (${(runningElapsed / 1000).toFixed(1)}s) · Ctrl-C to cancel`
+      : `${spinner} running · Ctrl-C to cancel`;
 
   return (
     <Box flexDirection="column">
       <Static key={lensEpoch} items={history}>
         {(item, i) =>
           item.kind === "turn" ? (
-            <TurnView key={i} blocks={item.blocks} lens={lens} mode={mode} width={width} />
+            <TurnView key={i} blocks={item.blocks} lens={lens} mode={mode} width={width} settled />
           ) : (
-            <Text key={i}>{paint(item.text, "gutter", mode)}</Text>
+            <Box key={i} marginBottom={1}>
+              <Text>{paint(item.text, "gutter", mode)}</Text>
+            </Box>
           )
         }
       </Static>
-      {running !== null && <TurnView blocks={running.blocks} lens={lens} mode={mode} width={width} />}
+      {running !== null && (
+        <Box flexDirection="column">
+          <TurnView blocks={running.blocks} lens={lens} mode={mode} width={width} />
+          <Text>{paint(runningHint, "gutter", mode)}</Text>
+        </Box>
+      )}
       {pendingLines.map((l, i) => (
         <Text key={`p${i}`}>{paint(i === 0 ? PROMPT : CONTINUE, "gutter", mode) + highlightScheme(l, mode)}</Text>
       ))}
       {running === null && (
-        <Box justifyContent="space-between">
-          <Text>
-            {paint(promptStr, "gutter", mode)}
-            {before}
-            <Text inverse>{atChar}</Text>
-            {after}
-          </Text>
-          {showInfo ? <Text>{paint(info, "gutter", mode)}</Text> : null}
+        <Box flexDirection="column">
+          <Box justifyContent="space-between">
+            <Text>
+              {paint(promptStr, "gutter", mode)}
+              {before}
+              <Text inverse>{atChar}</Text>
+              {after}
+              {ghost === "" ? null : paint(ghost, "gutter", mode)}
+            </Text>
+            {showInfo ? <Text>{paint(info, "gutter", mode)}</Text> : null}
+          </Box>
+          {notice === null ? null : <Text>{paint(`  ${notice}`, "gutter", mode)}</Text>}
         </Box>
       )}
     </Box>
   );
 }
 
-/** Mount the Ink repl over a persistent loader session. No banner, no header — the version /
- *  lens status rides the far right of the prompt line and vanishes on the first keystroke.
- *  Resolves when the user exits (Ctrl-D). Caller disposes the session's `runCtx`.
- *
- *  Autowrap is disabled for the session (Ink owns line-width layout; the terminal's own
- *  autowrap adds a phantom newline when a line fills to the edge) and restored on exit — via
- *  `signal-exit` too, so a Ctrl-C / signal never leaves the user's terminal no-wrap. */
 export async function replInk(props: ReplAppProps): Promise<void> {
   const restore = (): void => {
     process.stdout.write(ENABLE_AUTOWRAP);
@@ -555,7 +715,7 @@ export async function replInk(props: ReplAppProps): Promise<void> {
   process.stdout.write(DISABLE_AUTOWRAP);
   process.once("exit", restore); // backstop for a signal that skips the finally
   try {
-    const app = render(<ReplApp {...props} />);
+    const app = render(<ReplApp historyPath={defaultHistoryPath()} {...props} />);
     await app.waitUntilExit();
   } finally {
     process.removeListener("exit", restore);

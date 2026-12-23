@@ -11,7 +11,7 @@
  * mid-keystroke) and only wraps whole tokens.
  */
 import { lexScheme, type Token, TokenFlags, TokenKind } from "@here.build/arrival-syntax";
-import { colorMode, DARCULA, paintHex } from "./tints.js";
+import { colorMode, DARCULA, paint, paintHex } from "./tints.js";
 
 type ColorMode = ReturnType<typeof colorMode>;
 
@@ -115,7 +115,64 @@ export function highlightScheme(src: string, mode: ColorMode = colorMode()): str
   return out;
 }
 
-/** Highlight one whole line with a block cursor at `cursor`, preserving strings/comments across the cursor split. */
+const OPEN_TO_CLOSE = new Map<TokenKind, TokenKind>([
+  [TokenKind.LParen, TokenKind.RParen],
+  [TokenKind.LBracket, TokenKind.RBracket],
+  [TokenKind.LBrace, TokenKind.RBrace],
+  [TokenKind.VectorOpen, TokenKind.RParen],
+  [TokenKind.BytevectorOpen, TokenKind.RParen],
+]);
+
+const CLOSE_KINDS = new Set<TokenKind>([TokenKind.RParen, TokenKind.RBracket, TokenKind.RBrace]);
+
+/**
+ * Find the matching delimiter token index for the delimiter at `cursor` (or immediately
+ * before `cursor`, the standard editor convention when standing just after `)`).
+ * Returns the character span `[start, end]` of the matching partner token, or `null`.
+ */
+export function findMatchingDelimiter(tokens: readonly Token[], cursor: number): readonly [number, number] | null {
+  const isDelim = (t: Token): boolean => OPEN_TO_CLOSE.has(t.kind) || CLOSE_KINDS.has(t.kind);
+  // Prefer a delimiter directly under the cursor; fall back to one ending right at the cursor.
+  let idx = tokens.findIndex((t) => isDelim(t) && t.span[0] <= cursor && cursor < t.span[1]);
+  if (idx === -1 && cursor > 0) {
+    idx = tokens.findIndex((t) => isDelim(t) && t.span[1] === cursor);
+  }
+  if (idx === -1) return null;
+
+  const tok = tokens[idx]!;
+  if (OPEN_TO_CLOSE.has(tok.kind)) {
+    const stack: TokenKind[] = [OPEN_TO_CLOSE.get(tok.kind)!];
+    for (let i = idx + 1; i < tokens.length; i++) {
+      const cur = tokens[i]!;
+      if (OPEN_TO_CLOSE.has(cur.kind)) {
+        stack.push(OPEN_TO_CLOSE.get(cur.kind)!);
+      } else if (CLOSE_KINDS.has(cur.kind)) {
+        const expected = stack.pop();
+        if (expected !== cur.kind) return null;
+        if (stack.length === 0) return cur.span;
+      }
+    }
+    return null;
+  }
+
+  // Closing delimiter: scan backwards.
+  const stack: TokenKind[] = [tok.kind];
+  for (let i = idx - 1; i >= 0; i--) {
+    const cur = tokens[i]!;
+    if (CLOSE_KINDS.has(cur.kind)) {
+      stack.push(cur.kind);
+    } else if (OPEN_TO_CLOSE.has(cur.kind)) {
+      const closes = OPEN_TO_CLOSE.get(cur.kind)!;
+      const expected = stack.pop();
+      if (expected !== closes) return null;
+      if (stack.length === 0) return cur.span;
+    }
+  }
+  return null;
+}
+
+/** Highlight one whole line with a block cursor at `cursor`, preserving strings/comments across
+ *  the cursor split and accent-highlighting the matching delimiter partner when present. */
 export function highlightSchemeWithCursor(
   line: string,
   cursor: number,
@@ -126,14 +183,17 @@ export function highlightSchemeWithCursor(
     return { before: line.slice(0, cursor), atChar, after: line.slice(cursor + 1) };
   }
   const { tokens } = lexScheme(line, { flatStream: true, tolerant: true });
+  const matchSpan = findMatchingDelimiter(tokens, cursor);
   let before = "";
   let after = "";
   const afterStart = cursor + 1;
   for (const tok of tokens) {
     const [start, end] = tok.span;
+    const isMatchedPartner = matchSpan !== null && start === matchSpan[0] && end === matchSpan[1];
     const hex = tokenHex(tok);
     const wrap = (text: string): string => {
       if (text === "") return "";
+      if (isMatchedPartner) return paint(text, "accent", mode);
       return hex === null ? text : tint(text, hex, mode);
     };
     if (end <= cursor) {
