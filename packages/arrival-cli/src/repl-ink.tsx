@@ -49,8 +49,8 @@ import {
   longestCommonPrefix,
   rankCompletions,
   tokenPrefixAtCursor,
-  type CompletionItem,
   type PrefixSpan,
+  type RankedCompletion,
   type ValueTypeTag,
 } from "./repl-helpers.js";
 import type { LoaderSession } from "./session.js";
@@ -225,7 +225,7 @@ interface InputBuffer {
 }
 
 interface CompletionMenuState {
-  readonly items: readonly CompletionItem[];
+  readonly items: readonly RankedCompletion[];
   readonly index: number;
   readonly span: PrefixSpan;
   readonly expectedType?: ValueTypeTag;
@@ -244,30 +244,55 @@ function CompletionMenuView({
   const visibleCount = Math.min(MENU_MAX_VISIBLE, total);
   const start = Math.max(0, Math.min(menu.index - Math.floor(visibleCount / 2), total - visibleCount));
   const slice = menu.items.slice(start, start + visibleCount);
-  const nameCol = Math.min(26, Math.max(12, ...slice.map((it) => it.name.length)) + 2);
+  const displayLabel = (entry: RankedCompletion): string =>
+    entry.insertMode === "call" ? `(${entry.item.name} …)` : entry.item.name;
+  const nameCol = Math.min(28, Math.max(12, ...slice.map((it) => displayLabel(it).length)) + 2);
   const expectedTag =
     menu.expectedType !== undefined && menu.expectedType !== "any" && menu.expectedType !== "expr"
       ? `expected ${menu.expectedType} · `
       : "";
+  const callHeader =
+    menu.expectedType !== undefined && menu.expectedType !== "any" && menu.expectedType !== "expr"
+      ? `── functions returning ${menu.expectedType} ──`
+      : "── functions returning matching value ──";
+
+  const rows: React.ReactElement[] = [];
+  for (let i = 0; i < slice.length; i++) {
+    const entry = slice[i]!;
+    const absIdx = start + i;
+    const prev = i > 0 ? slice[i - 1] : undefined;
+    const showCallDivider =
+      entry.insertMode === "call" && (prev === undefined || prev.insertMode !== "call");
+    const showOtherDivider =
+      entry.insertMode === "value" && prev !== undefined && prev.insertMode === "call";
+    if (showCallDivider) {
+      rows.push(
+        <Text key={`div-call-${absIdx}`}>{paint(`  ${callHeader}`, "gutter", mode)}</Text>,
+      );
+    } else if (showOtherDivider) {
+      rows.push(
+        <Text key={`div-other-${absIdx}`}>{paint("  ── other ──", "gutter", mode)}</Text>,
+      );
+    }
+    const { item } = entry;
+    const selected = absIdx === menu.index;
+    const label = displayLabel(entry).padEnd(nameCol, " ");
+    const kindCol = (entry.insertMode === "call" ? `→${item.returnType ?? "val"}` : item.kind).padEnd(6, " ");
+    const marker = selected ? paint("▸", "accent", mode) : " ";
+    const nameText = selected ? paint(label, "accent", mode) : label;
+    const metaText = paint(`${kindCol} ${item.detail}`, "gutter", mode);
+    rows.push(
+      <Text key={`${entry.insertMode}-${item.name}`}>
+        {`  ${marker} `}
+        {selected ? <Text bold>{nameText}</Text> : nameText}
+        {metaText}
+      </Text>,
+    );
+  }
 
   return (
     <Box flexDirection="column" marginTop={0}>
-      {slice.map((item, i) => {
-        const absIdx = start + i;
-        const selected = absIdx === menu.index;
-        const paddedName = item.name.padEnd(nameCol, " ");
-        const kindCol = item.kind.padEnd(5, " ");
-        const marker = selected ? paint("▸", "accent", mode) : " ";
-        const nameText = selected ? paint(paddedName, "accent", mode) : paddedName;
-        const metaText = paint(`${kindCol} ${item.detail}`, "gutter", mode);
-        return (
-          <Text key={item.name}>
-            {`  ${marker} `}
-            {selected ? <Text bold>{nameText}</Text> : nameText}
-            {metaText}
-          </Text>
-        );
-      })}
+      {rows}
       <Text>
         {paint(
           `    ${expectedTag}Tab/↑↓ select · Enter accept · Esc dismiss  (${menu.index + 1}/${total})`,
@@ -589,7 +614,8 @@ function ReplApp({
         const expectedType = hints?.expected?.type;
         const matches = rankCompletions(span.prefix, allItems, expectedType);
         if (matches.length === 1) {
-          const applied = applyCompletion(st.line, span, matches[0]!.name);
+          const only = matches[0]!;
+          const applied = applyCompletion(st.line, span, only.item.name, only.insertMode);
           st.line = applied.nextLine;
           st.cursor = applied.nextCursor;
           nav.current = null;
@@ -599,12 +625,12 @@ function ReplApp({
           let nextSpan = span;
           if (span.prefix !== "") {
             const prefixMatches = matches.filter((m) =>
-              m.name.toLowerCase().startsWith(span.prefix.toLowerCase()),
+              m.item.name.toLowerCase().startsWith(span.prefix.toLowerCase()),
             );
             if (prefixMatches.length === matches.length) {
-              const lcp = longestCommonPrefix(prefixMatches.map((m) => m.name));
+              const lcp = longestCommonPrefix(prefixMatches.map((m) => m.item.name));
               if (lcp.length > span.prefix.length) {
-                const applied = applyCompletion(st.line, span, lcp);
+                const applied = applyCompletion(st.line, span, lcp, "value");
                 st.line = applied.nextLine;
                 st.cursor = applied.nextCursor;
                 nav.current = null;
@@ -734,7 +760,7 @@ function ReplApp({
           const m = menuRef.current;
           const chosen = m.items[m.index];
           if (chosen !== undefined) {
-            const applied = applyCompletion(st.line, m.span, chosen.name);
+            const applied = applyCompletion(st.line, m.span, chosen.item.name, chosen.insertMode);
             st.line = applied.nextLine;
             st.cursor = applied.nextCursor;
             nav.current = null;

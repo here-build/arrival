@@ -414,44 +414,74 @@ function isAcronymMatch(name: string, query: string): boolean {
   return true;
 }
 
+export interface RankedCompletion {
+  readonly item: CompletionItem;
+  /** `"value"` = insert symbol directly; `"call"` = insert as `(name ` (callable returning the expected type). */
+  readonly insertMode: "value" | "call";
+}
+
+function classifyForExpectedType(
+  item: CompletionItem,
+  expectedType: ValueTypeTag,
+): "value" | "call" | null {
+  if (item.kind === "cmd") return null;
+  if (expectedType === "fn") {
+    // First-class procedures and `def`s of type `fn` pass directly as values;
+    // forms/fns whose returnType is `fn` (e.g. `lambda`) must be called to produce a fn.
+    if (item.kind === "def") {
+      return typeSatisfies(item.returnType, "fn") ? "value" : null;
+    }
+    if (item.kind === "fn" || item.kind === "cap") return "value";
+    if (item.kind === "form" && typeSatisfies(item.returnType, "fn")) return "call";
+    return null;
+  }
+  if (item.kind === "def") {
+    return typeSatisfies(item.returnType, expectedType) ? "value" : null;
+  }
+  if ((item.kind === "fn" || item.kind === "cap" || item.kind === "form") && typeSatisfies(item.returnType, expectedType)) {
+    return "call";
+  }
+  return null;
+}
+
 /**
  * Rank matching completion items with optional expected-type awareness.
- * When `prefix === ""` and `expectedType` is concrete (e.g. `fn`, `dict`, `coll`),
- * returns type-matching candidates directly so pressing `Tab` at an empty argument slot
- * offers smart, type-driven suggestions!
+ * Separates direct values (`insertMode: "value"`) from functions returning the expected
+ * type (`insertMode: "call"`), always placing direct values first.
  */
 export function rankCompletions(
   prefix: string,
   items: readonly CompletionItem[],
   expectedType?: ValueTypeTag,
-): CompletionItem[] {
+): RankedCompletion[] {
   const concreteType = expectedType !== undefined && expectedType !== "any" && expectedType !== "expr";
 
   if (prefix === "") {
     if (!concreteType) return [];
-    const typed: Array<{ item: CompletionItem; score: number }> = [];
+    const values: Array<{ item: CompletionItem; score: number }> = [];
+    const calls: Array<{ item: CompletionItem; score: number }> = [];
     for (const item of items) {
-      if (item.kind === "cmd" || item.kind === "form") continue;
-      // For `fn` slots, every `fn` / `cap` / `def(fn)` is a direct value; for data slots (`dict`, `coll`, `int`, ...),
-      // user `def` bindings of matching type come first, then constructors returning that type.
-      const valueType: ValueTypeTag | undefined =
-        item.kind === "fn" || item.kind === "cap"
-          ? expectedType === "fn"
-            ? "fn"
-            : item.returnType
-          : item.returnType;
-      if (!typeSatisfies(valueType, expectedType)) continue;
-      const tier = item.kind === "def" ? 0 : item.kind === "cap" ? 1 : 2;
-      typed.push({ item, score: tier * 100 + item.name.length });
+      const mode = classifyForExpectedType(item, expectedType);
+      if (mode === "value") {
+        const tier = item.kind === "def" ? 0 : item.kind === "cap" ? 1 : 2;
+        values.push({ item, score: tier * 100 + item.name.length });
+      } else if (mode === "call") {
+        const tier = item.kind === "cap" ? 0 : 1;
+        calls.push({ item, score: tier * 100 + item.name.length });
+      }
     }
-    typed.sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name));
-    return typed.map((t) => t.item);
+    values.sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name));
+    calls.sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name));
+    return [
+      ...values.map((v) => ({ item: v.item, insertMode: "value" as const })),
+      ...calls.map((c) => ({ item: c.item, insertMode: "call" as const })),
+    ];
   }
 
   const isCmd = prefix.startsWith(",");
   const q = prefix.toLowerCase();
 
-  const scored: Array<{ item: CompletionItem; score: number }> = [];
+  const scored: Array<{ entry: RankedCompletion; score: number }> = [];
   for (const item of items) {
     if (isCmd && item.kind !== "cmd") continue;
     if (!isCmd && item.kind === "cmd") continue;
@@ -468,23 +498,23 @@ export function rankCompletions(
     }
     if (matchScore === null) continue;
 
-    // Type-driven boost: matching the expected argument type promotes the item to the top!
+    let insertMode: "value" | "call" = "value";
     if (concreteType) {
-      const valueType: ValueTypeTag | undefined =
-        item.kind === "fn" || item.kind === "cap"
-          ? expectedType === "fn"
-            ? "fn"
-            : item.returnType
-          : item.returnType;
-      if (!typeSatisfies(valueType, expectedType)) {
-        matchScore += 5000;
+      const mode = classifyForExpectedType(item, expectedType);
+      if (mode === "value") {
+        // Direct value match: highest priority.
+      } else if (mode === "call") {
+        insertMode = "call";
+        matchScore += 3000;
+      } else {
+        matchScore += 8000;
       }
     }
 
-    scored.push({ item, score: matchScore });
+    scored.push({ entry: { item, insertMode }, score: matchScore });
   }
-  scored.sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name));
-  return scored.map((s) => s.item);
+  scored.sort((a, b) => a.score - b.score || a.entry.item.name.localeCompare(b.entry.item.name));
+  return scored.map((s) => s.entry);
 }
 
 export function longestCommonPrefix(items: readonly string[]): string {
@@ -500,13 +530,21 @@ export function longestCommonPrefix(items: readonly string[]): string {
   return prefix;
 }
 
+/**
+ * Apply a chosen completion into `line` at `span`.
+ * When `insertMode === "call"`, wraps in `(` + trailing space unless an opening `(` is
+ * already immediately before `span.start`, placing the cursor at the first argument slot.
+ */
 export function applyCompletion(
   line: string,
   span: PrefixSpan,
   chosen: string,
+  insertMode: "value" | "call" = "value",
 ): { nextLine: string; nextCursor: number } {
-  const nextLine = line.slice(0, span.start) + chosen + line.slice(span.end);
-  return { nextLine, nextCursor: span.start + chosen.length };
+  const alreadyOpen = span.start > 0 && line[span.start - 1] === "(";
+  const text = insertMode === "call" ? (alreadyOpen ? `${chosen} ` : `(${chosen} `) : chosen;
+  const nextLine = line.slice(0, span.start) + text + line.slice(span.end);
+  return { nextLine, nextCursor: span.start + text.length };
 }
 
 /** Best single inline ghost completion suffix for the current prefix, or `""`. */
@@ -520,8 +558,10 @@ export function ghostSuffix(
   const { prefix } = tokenPrefixAtCursor(line, cursor);
   if (prefix.length < 2) return "";
   const ranked = rankCompletions(prefix, items, expectedType);
-  const hit = ranked.find((c) => c.name.startsWith(prefix) && c.name.length > prefix.length);
-  return hit === undefined ? "" : hit.name.slice(prefix.length);
+  const hit = ranked.find(
+    (c) => c.insertMode === "value" && c.item.name.startsWith(prefix) && c.item.name.length > prefix.length,
+  );
+  return hit === undefined ? "" : hit.item.name.slice(prefix.length);
 }
 
 /** Format `,env` output listing user-defined bindings and their inferred types. */

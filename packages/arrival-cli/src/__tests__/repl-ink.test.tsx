@@ -385,23 +385,48 @@ describe("replInk power commands and Tab completion", () => {
     unmount();
   });
 
-  it("type-driven Tab completion on empty argument slots ranks matching session bindings first", async () => {
+  it("type-driven Tab completion separates direct values from functions returning the expected type and inserts opening paren for calls", async () => {
     const { stdin, lastFrame, unmount } = mount();
     stdin.write("(define my-cfg {:a 1})\r");
     await waitUntil(lastFrame, (f) => stripAnsi(f).includes("✓") && stripAnsi(f).includes("my-cfg"));
     stdin.write("(define my-fn (lambda (x) x))\r");
     await waitUntil(lastFrame, (f) => stripAnsi(f).includes("✓") && stripAnsi(f).includes("my-fn"));
 
-    // At `(deep-merge ` (expects dict), Tab offers `my-cfg` first with `expected dict`
+    // At `(deep-merge ` (expects dict), Tab offers `my-cfg` first, then a divider + callable `(dict …)`
     stdin.write("(deep-merge ");
     await waitUntil(lastFrame, (f) => promptLine(f).includes("(deep-merge"));
     stdin.write("\t");
     const dictMenu = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("expected dict"));
-    expect(stripAnsi(dictMenu)).toContain("▸ my-cfg");
+    const cleanDictMenu = stripAnsi(dictMenu);
+    expect(cleanDictMenu).toContain("▸ my-cfg");
+    expect(cleanDictMenu).toContain("── functions returning dict ──");
+    expect(cleanDictMenu).toContain("(dict …)");
 
-    // Dismiss (Ctrl-C), clear (Ctrl-U), try `(map ` (expects fn) -> offers `my-fn` first with `expected fn`
-    stdin.write("\x03");
-    await waitUntil(lastFrame, (f) => !stripAnsi(f).includes("expected dict"));
+    // Advance with Tab to the first callable `(dict …)` and accept with Enter -> inserts `(dict `
+    stdin.write("\t");
+    await waitUntil(lastFrame, (f) => stripAnsi(f).includes("▸ (dict …)"));
+    stdin.write("\r");
+    const insertedCall = await waitUntil(
+      lastFrame,
+      (f) => !stripAnsi(f).includes("expected dict") && promptLine(f).includes("(deep-merge (dict"),
+    );
+    expect(promptLine(insertedCall)).toContain("(deep-merge (dict");
+
+    // Clear (Ctrl-U), verify that typing `(` already does not double-insert `(` on Tab + Enter
+    stdin.write("\x15");
+    await waitUntil(lastFrame, (f) => !promptLine(f).includes("deep-merge"));
+    stdin.write("(deep-merge (as");
+    await waitUntil(lastFrame, (f) => promptLine(f).includes("(deep-merge (as"));
+    stdin.write("\t");
+    await waitUntil(lastFrame, (f) => stripAnsi(f).includes("Tab/↑↓ select"));
+    stdin.write("\r");
+    const noDoubleParen = await waitUntil(
+      lastFrame,
+      (f) => !stripAnsi(f).includes("Tab/↑↓ select") && promptLine(f).includes("(deep-merge (assoc"),
+    );
+    expect(promptLine(noDoubleParen)).not.toContain("((assoc");
+
+    // Clear (Ctrl-U), try `(map ` (expects fn) -> offers `my-fn` first with `expected fn`
     stdin.write("\x15");
     await waitUntil(lastFrame, (f) => !promptLine(f).includes("deep-merge"));
     stdin.write("(map ");
