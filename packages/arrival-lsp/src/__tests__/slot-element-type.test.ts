@@ -37,28 +37,29 @@ function elem(host: ReturnType<typeof assembleHostPrelude>, scheme: string) {
 
 describe("getSlotElementType — CUT A (array-element type recovery, both surfaces)", () => {
   // ── ENUM element: the closed string-literal union, recovered identically for (list …) and '(…). ──
+  // TS 7 canonically sorts string-literal union members alphabetically.
   it("(list …) enum element → enum members, not stringy", () => {
     expect(elem(DIET_HOST, `(set_diet (list `)).toEqual({
       isStringy: false,
-      enum: ["vegan", "vegetarian", "pescatarian"],
+      enum: ["pescatarian", "vegan", "vegetarian"],
     });
   });
   it("(list …) enum element AFTER a first element → still the enum members", () => {
     expect(elem(DIET_HOST, `(set_diet (list "vegan" `)).toEqual({
       isStringy: false,
-      enum: ["vegan", "vegetarian", "pescatarian"],
+      enum: ["pescatarian", "vegan", "vegetarian"],
     });
   });
   it("'(…) enum element → enum members (see-through the quote's array-literal lowering)", () => {
     expect(elem(DIET_HOST, `(set_diet '(`)).toEqual({
       isStringy: false,
-      enum: ["vegan", "vegetarian", "pescatarian"],
+      enum: ["pescatarian", "vegan", "vegetarian"],
     });
   });
   it("'(…) enum element AFTER a first element → still the enum members", () => {
     expect(elem(DIET_HOST, `(set_diet '("vegan" `)).toEqual({
       isStringy: false,
-      enum: ["vegan", "vegetarian", "pescatarian"],
+      enum: ["pescatarian", "vegan", "vegetarian"],
     });
   });
 

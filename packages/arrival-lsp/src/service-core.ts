@@ -13,7 +13,7 @@
 // browser too).
 import { PROGRAM_FILE } from "@here.build/arrival-internals-types-prelude/virtual-files";
 // The runtime-free reader (spans on every node) — the require scanner's truth.
-import { parseSexprs, tokenAtOffset, TokenKind, type Node } from "@here.build/arrival-syntax";
+import { parseSexprs, tokenAtOffset, TokenKind, type Node as SchemeNode } from "@here.build/arrival-syntax";
 import {
   emitRequireFaceModule,
   emitTypes,
@@ -21,10 +21,44 @@ import {
   decodeSchemeIdent,
   schemeifyTsText,
 } from "@here.build/arrival-types-bridge";
-import ts from "typescript";
+import {
+  NodeFlags,
+  type ArrowFunction,
+  type ConciseBody,
+  type Expression,
+  type Node,
+  type SourceFile,
+} from "typescript/ast";
+import {
+  isArrayLiteralExpression,
+  isArrowFunction,
+  isCallExpression,
+  isIdentifier,
+  isObjectLiteralExpression,
+  isPropertyAssignment,
+  isStringLiteral,
+  isVariableDeclaration,
+  isVariableDeclarationList,
+} from "typescript/ast/is";
+import {
+  DiagnosticCategory,
+  IndexKind,
+  ModuleKind,
+  ModuleResolutionKind,
+  ScriptTarget,
+  SignatureKind,
+  TypeFlags,
+  type Checker,
+  type CompilerOptions,
+  type StringLiteralType,
+  type Type,
+  type TypeReference,
+  type UnionType,
+} from "typescript/sync";
 
 import { balancePrefix, stringLiteralType } from "./balance.js";
 import { Mapper } from "./span-map.js";
+import { Ts7Session, toRootedPath } from "./ts7-backend.js";
 
 // balancePrefix lives in balance.ts (alternate backends import it without dragging
 // `typescript` into their chunk); re-exported here for consumers.
@@ -93,7 +127,7 @@ export interface SchemeDefinition {
 
 export interface SchemeLanguageServiceOptions {
   /** Override the tsc compiler options used for the virtual compilation. */
-  compilerOptions?: ts.CompilerOptions;
+  compilerOptions?: CompilerOptions;
   /**
    * `(require "path")` resolution — THE seam that keeps the lens filesystem-
    * blind (it runs in workers, browsers, tests): given the require string
@@ -175,28 +209,10 @@ export interface ServiceEnvironment {
   supportFiles?: ReadonlyMap<string, string>;
   /** Resolve the default-lib file name for the merged compiler options. Node:
    *  `ts.getDefaultLibFilePath`; browser: the bundled lib's virtual file name. */
-  getDefaultLibFileName: (options: ts.CompilerOptions) => string;
-  /** Optional real-fs fallback (Node: `ts.sys`) for files outside the maps —
-   *  the on-disk default-lib chain. Absent in the browser: maps are everything. */
-  sys?: Pick<ts.System, "readFile" | "fileExists" | "readDirectory" | "directoryExists" | "getDirectories">;
+  getDefaultLibFileName: (options: CompilerOptions) => string;
+  /** Optional real-fs fallback (unused under TS 7 virtual FS). */
+  sys?: unknown;
 }
-
-// tsc's 2020-format semantic token types, by index (the encoding packs
-// `(tokenType + 1) << 8`, so decode with `(classification >> 8) - 1`).
-const TOKEN_TYPES = [
-  "class",
-  "enum",
-  "interface",
-  "namespace",
-  "typeParameter",
-  "type",
-  "parameter",
-  "variable",
-  "enumMember",
-  "property",
-  "function",
-  "member",
-] as const;
 
 const SCHEME_ATOM = /^[\w\-!$%&*+./<=>?@^~:]+$/;
 
@@ -206,7 +222,7 @@ export interface RequireRef {
 }
 
 export function scanRequires(scheme: string): RequireRef[] {
-  let forest: Node[];
+  let forest: SchemeNode[];
   try {
     forest = parseSexprs(scheme);
   } catch {
@@ -229,14 +245,14 @@ export function scanRequires(scheme: string): RequireRef[] {
  *  closure); this finds the data-file requires whose VALUE is bound, so the lens
  *  can give each its precise shape. Deduped, order-preserving. */
 export function scanAllRequirePaths(scheme: string): string[] {
-  let forest: Node[];
+  let forest: SchemeNode[];
   try {
     forest = parseSexprs(scheme);
   } catch {
     return [];
   }
   const seen = new Set<string>();
-  const visit = (node: Node): void => {
+  const visit = (node: SchemeNode): void => {
     if (!("list" in node)) return;
     const [head, arg] = node.list;
     if (
@@ -274,14 +290,14 @@ const NOISY_SUGGESTION_TS_CODES = new Set([
  *  (checker.getContextualType per occurrence). Inner arrows re-binding the
  *  name shadow it (skipped). `null` = blocked: a site demanded a type the
  *  annotation gate rejects — conflicting/unprintable evidence, do not annotate. */
-function expectedTypesOf(name: string, body: ts.Node, checker: ts.TypeChecker): Set<string> | null {
+function expectedTypesOf(name: string, body: Node, checker: Checker): Set<string> | null {
   const expected = new Set<string>();
   let blocked = false;
-  const walk = (n: ts.Node): void => {
+  const walk = (n: Node): void => {
     if (blocked) return;
     // An inner arrow re-binding the name shadows it — stop descending.
-    if (ts.isArrowFunction(n) && n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === name)) return;
-    if (ts.isIdentifier(n) && n.text === name) {
+    if (isArrowFunction(n) && n.parameters.some((p) => isIdentifier(p.name) && p.name.text === name)) return;
+    if (isIdentifier(n) && n.text === name) {
       const t = checker.getContextualType(n);
       if (t !== undefined) {
         const rendered = checker.typeToString(t);
@@ -289,7 +305,7 @@ function expectedTypesOf(name: string, body: ts.Node, checker: ts.TypeChecker): 
         else if (rendered !== "any" && rendered !== "unknown") blocked = true;
       }
     }
-    ts.forEachChild(n, walk);
+    n.forEachChild(walk);
   };
   walk(body);
   return blocked ? null : expected;
@@ -317,16 +333,16 @@ function expectedTypesOf(name: string, body: ts.Node, checker: ts.TypeChecker): 
 function expectedTypesFromCallSites(
   fnName: string,
   paramIndex: number,
-  sf: ts.SourceFile,
-  checker: ts.TypeChecker,
+  sf: SourceFile,
+  checker: Checker,
 ): Set<string> | null {
   const expected = new Set<string>();
   let blocked = false;
-  const walk = (n: ts.Node): void => {
+  const walk = (n: Node): void => {
     if (blocked) return;
     if (
-      ts.isCallExpression(n) &&
-      ts.isIdentifier(n.expression) &&
+      isCallExpression(n) &&
+      isIdentifier(n.expression) &&
       n.expression.text === fnName &&
       n.arguments[paramIndex] !== undefined
     ) {
@@ -339,7 +355,7 @@ function expectedTypesFromCallSites(
       // any/unknown at a call site is "no evidence", not a block — skip.
       else if (rendered !== "any" && rendered !== "unknown" && rendered !== "never") blocked = true;
     }
-    ts.forEachChild(n, walk);
+    n.forEachChild(walk);
   };
   walk(sf);
   return blocked ? null : expected;
@@ -349,15 +365,15 @@ function expectedTypesFromCallSites(
  * If `arrow` is the initializer of a `const name = (params) => …` binding,
  * return `name`. Only direct const binding — reassignments / exports skipped.
  */
-function constBindingNameOfArrow(arrow: ts.ArrowFunction): string | undefined {
+function constBindingNameOfArrow(arrow: ArrowFunction): string | undefined {
   const parent = arrow.parent;
-  if (!ts.isVariableDeclaration(parent)) return undefined;
+  if (!isVariableDeclaration(parent)) return undefined;
   if (parent.initializer !== arrow) return undefined;
-  if (!ts.isIdentifier(parent.name)) return undefined;
+  if (!isIdentifier(parent.name)) return undefined;
   // Prefer const — let/var reassignment would make call-site types lie.
   const list = parent.parent;
-  if (!ts.isVariableDeclarationList(list)) return undefined;
-  if ((list.flags & ts.NodeFlags.Const) === 0) return undefined;
+  if (!isVariableDeclarationList(list)) return undefined;
+  if ((list.flags & NodeFlags.Const) === 0) return undefined;
   return parent.name.text;
 }
 
@@ -427,11 +443,11 @@ function commonDenominatorType(types: ReadonlySet<string>): string | null {
  */
 function inferRestParamAnnotation(
   restName: string,
-  body: ts.ConciseBody,
+  body: ConciseBody,
   boundName: string | undefined,
   restParamIndex: number,
-  sf: ts.SourceFile,
-  checker: ts.TypeChecker,
+  sf: SourceFile,
+  checker: Checker,
 ): string | null {
   const bodyTypes = expectedTypesOf(restName, body, checker);
   if (bodyTypes !== null && bodyTypes.size > 0) {
@@ -462,14 +478,14 @@ function inferRestParamAnnotation(
 function expectedRestElementTypesFromCallSites(
   fnName: string,
   restParamIndex: number,
-  sf: ts.SourceFile,
-  checker: ts.TypeChecker,
+  sf: SourceFile,
+  checker: Checker,
 ): Set<string> | null {
   const expected = new Set<string>();
   let blocked = false;
-  const walk = (n: ts.Node): void => {
+  const walk = (n: Node): void => {
     if (blocked) return;
-    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === fnName) {
+    if (isCallExpression(n) && isIdentifier(n.expression) && n.expression.text === fnName) {
       for (let i = restParamIndex; i < n.arguments.length; i++) {
         const raw = checker.getTypeAtLocation(n.arguments[i]!);
         const t = checker.getBaseTypeOfLiteralType(raw);
@@ -478,7 +494,7 @@ function expectedRestElementTypesFromCallSites(
         else if (rendered !== "any" && rendered !== "unknown" && rendered !== "never") blocked = true;
       }
     }
-    ts.forEachChild(n, walk);
+    n.forEachChild(walk);
   };
   walk(sf);
   return blocked ? null : expected;
@@ -505,30 +521,26 @@ function atomBoundsAt(scheme: string, offset: number): [number, number] {
   return [offset, offset];
 }
 
-const DEFAULT_OPTIONS: ts.CompilerOptions = {
+const DEFAULT_OPTIONS: CompilerOptions = {
   noEmit: true,
   strict: true,
-  target: ts.ScriptTarget.ES2022,
-  // ES modules so `import x from "__req__/….ts"` (require-as-import faces) resolve.
-  module: ts.ModuleKind.ESNext,
-  moduleResolution: ts.ModuleResolutionKind.Bundler,
-  lib: ["lib.es2022.d.ts"],
+  target: ScriptTarget.ES2022,
+  // ES modules so `import x from "./__req__/….ts"` (require-as-import faces) resolve.
+  module: ModuleKind.ESNext,
+  moduleResolution: ModuleResolutionKind.Bundler,
+  allowImportingTsExtensions: true,
   types: [],
   skipLibCheck: false,
-  // Default export of virtual data/prompt modules is a declare const — allow
-  // synthetic defaults if a face ever ships as CJS-shaped text.
-  allowSyntheticDefaultImports: true,
-  esModuleInterop: true,
 };
 
 /** Map a tsc `DiagnosticCategory` to the LSP/CodeMirror severity vocabulary. */
-function severityOf(category: ts.DiagnosticCategory): SchemeDiagnostic["severity"] {
+function severityOf(category: DiagnosticCategory): SchemeDiagnostic["severity"] {
   switch (category) {
-    case ts.DiagnosticCategory.Error:
+    case DiagnosticCategory.Error:
       return "error";
-    case ts.DiagnosticCategory.Warning:
+    case DiagnosticCategory.Warning:
       return "warning";
-    case ts.DiagnosticCategory.Suggestion:
+    case DiagnosticCategory.Suggestion:
       return "suggestion";
     default:
       return "message";
@@ -683,7 +695,7 @@ export function createSchemeLanguageServiceCore(
   env: ServiceEnvironment,
   opts?: SchemeLanguageServiceOptions,
 ): SchemeLanguageService {
-  const options: ts.CompilerOptions = { ...DEFAULT_OPTIONS, ...opts?.compilerOptions };
+  const options: CompilerOptions = { ...DEFAULT_OPTIONS, ...opts?.compilerOptions };
   const preludeFiles = env.rootFiles;
   const supportFiles = env.supportFiles ?? new Map<string, string>();
   // Host-injected ambient declare functions (host tool declarations).
@@ -763,89 +775,12 @@ export function createSchemeLanguageServiceCore(
   // not derived by inverting the emitted name).
   let programDeclaredNames: ReadonlyMap<string, string> = new Map();
 
-  /** Normalize paths TS resolves (often `/__req__/…` or `./__req__/…`) to map keys. */
-  const normPath = (fn: string): string => {
-    if (fn === PROGRAM_FILE || fn.endsWith(`/${PROGRAM_FILE}`)) return PROGRAM_FILE;
-    return fn.replace(/^\.\//, "").replace(/^\//, "");
+  const programRootedPath = toRootedPath(PROGRAM_FILE);
+  const ts7 = new Ts7Session(preludeFiles, supportFiles, PROGRAM_FILE, options);
+  const syncProgram = (text: string): void => {
+    programText = text;
+    ts7.setProgram(text);
   };
-
-  const inMemory = (fn: string): string | undefined => {
-    const key = normPath(fn);
-    return (
-      preludeFiles.get(key) ??
-      preludeFiles.get(fn) ??
-      supportFiles.get(key) ??
-      supportFiles.get(fn) ??
-      dataModules.get(key) ??
-      dataModules.get(fn)
-    );
-  };
-
-  /** Resolve `import … from "__req__/path"` / `./__req__/path` to our virtual module. */
-  const resolveDataModule = (moduleName: string): string | undefined => {
-    const raw = normPath(moduleName);
-    const candidates = [raw, raw.endsWith(".ts") ? raw : `${raw}.ts`, `__req__/${raw}`, `__req__/${raw}.ts`];
-    for (const c of candidates) {
-      if (dataModules.has(c)) return c;
-    }
-    // Import specifier is the full virt key without leading junk.
-    for (const key of dataModules.keys()) {
-      if (key === raw || key === `${raw}.ts` || key.endsWith(`/${raw}`) || key.endsWith(`/${raw}.ts`)) return key;
-    }
-    return undefined;
-  };
-
-  const host: ts.LanguageServiceHost = {
-    getScriptFileNames: () => [...preludeFiles.keys(), ...dataModules.keys(), PROGRAM_FILE],
-    getScriptVersion: (fn) => {
-      const key = normPath(fn);
-      if (key === PROGRAM_FILE) return String(programVersion);
-      if (dataModules.has(key) || dataModules.has(fn)) return String(dataModuleVersion);
-      return "1";
-    },
-    getScriptSnapshot: (fn) => {
-      const key = normPath(fn);
-      if (key === PROGRAM_FILE) return ts.ScriptSnapshot.fromString(programText);
-      const inMem = inMemory(fn);
-      if (inMem !== undefined) return ts.ScriptSnapshot.fromString(inMem);
-      try {
-        const onDisk = env.sys?.readFile(fn);
-        return onDisk === undefined ? undefined : ts.ScriptSnapshot.fromString(onDisk);
-      } catch {
-        return undefined;
-      }
-    },
-    getCurrentDirectory: () => "/",
-    getCompilationSettings: () => options,
-    getDefaultLibFileName: (o) => env.getDefaultLibFileName(o),
-    fileExists: (fn) => {
-      const key = normPath(fn);
-      return key === PROGRAM_FILE || inMemory(fn) !== undefined || (env.sys?.fileExists(fn) ?? false);
-    },
-    readFile: (fn) => {
-      const key = normPath(fn);
-      if (key === PROGRAM_FILE) return programText;
-      return inMemory(fn) ?? env.sys?.readFile(fn);
-    },
-    readDirectory: (path, extensions, exclude, include, depth) =>
-      env.sys?.readDirectory(path, extensions, exclude, include, depth) ?? [],
-    directoryExists: (dir) => env.sys?.directoryExists(dir) ?? true,
-    getDirectories: (dir) => env.sys?.getDirectories(dir) ?? [],
-    resolveModuleNameLiterals: (literals) =>
-      literals.map((lit) => {
-        const resolved = resolveDataModule(lit.text);
-        if (resolved === undefined) return { resolvedModule: undefined };
-        return {
-          resolvedModule: {
-            resolvedFileName: resolved,
-            extension: ts.Extension.Ts,
-            isExternalLibraryImport: false,
-          },
-        };
-      }),
-  };
-
-  const service = ts.createLanguageService(host, ts.createDocumentRegistry());
 
   // Completion-vocabulary caches (lazy, constant for the service's lifetime —
   // all depend only on the prelude + host, never on the program).
@@ -955,6 +890,7 @@ export function createSchemeLanguageServiceCore(
     }
     dataModules = nextData;
     dataModuleVersion += 1;
+    ts7.setDataModules(nextData);
     const importBlock = importLines.length > 0 ? `${importLines.join("\n")}\n` : "";
 
     // Emit scheme deps (with requireBindings so nested data requires stay imports).
@@ -997,7 +933,7 @@ export function createSchemeLanguageServiceCore(
       requireBindings,
     });
     const programBase = prefix.length + importBlock.length + depsText.length;
-    programText = prefix + importBlock + depsText + emitted;
+    syncProgram(prefix + importBlock + depsText + emitted);
     programVersion += 1;
     // The main program's OWN names win on collision (a local shadowing a required name is
     // legal scheme — same precedence the completion subtraction/dedup elsewhere gives locals).
@@ -1019,7 +955,7 @@ export function createSchemeLanguageServiceCore(
         next += programText.slice(at, ins.pos) + ins.text;
         at = ins.pos;
       }
-      programText = next + programText.slice(at);
+      syncProgram(next + programText.slice(at));
       programVersion += 1;
       const shiftAt = (p: number): number =>
         p + insertions.reduce((s, ins) => s + (ins.pos <= p ? ins.text.length : 0), 0);
@@ -1072,16 +1008,15 @@ export function createSchemeLanguageServiceCore(
    * of call-site *element* types. See {@link inferRestParamAnnotation}.
    */
   function inferParamInsertions(): { pos: number; text: string }[] {
-    const program = service.getProgram();
-    const sf = program?.getSourceFile(PROGRAM_FILE);
-    if (!sf || !program) return [];
-    const checker = program.getTypeChecker();
+    const sf = ts7.getProgramSourceFile();
+    if (!sf) return [];
+    const checker = ts7.getChecker();
     const insertions: { pos: number; text: string }[] = [];
-    const visit = (node: ts.Node): void => {
-      if (ts.isArrowFunction(node)) {
+    const visit = (node: Node): void => {
+      if (isArrowFunction(node)) {
         const boundName = constBindingNameOfArrow(node);
         node.parameters.forEach((param, paramIndex) => {
-          if (param.type !== undefined || !ts.isIdentifier(param.name)) return;
+          if (param.type !== undefined || !isIdentifier(param.name)) return;
           if (param.dotDotDotToken !== undefined) {
             const restAnn = inferRestParamAnnotation(param.name.text, node.body, boundName, paramIndex, sf, checker);
             if (restAnn !== null) {
@@ -1103,7 +1038,7 @@ export function createSchemeLanguageServiceCore(
           }
         });
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
     visit(sf);
     return insertions.toSorted((a, b) => a.pos - b.pos);
@@ -1122,26 +1057,26 @@ export function createSchemeLanguageServiceCore(
       // Problems INSIDE required files don't belong on this buffer's spans —
       // they roll up into one summary per require form (provenance, not noise).
       const depProblems = new Map<string, number>();
-      for (const d of service.getSemanticDiagnostics(PROGRAM_FILE)) {
-        if (d.start === undefined) continue;
+      for (const d of ts7.getSemanticDiagnostics()) {
+        if (d.pos === undefined) continue;
         // Scheme-legal redefinition (in-file or program-shadows-required) —
         // never an error in scheme, only in the flat const emit.
         if (SCHEME_LEGAL_TS_CODES.has(d.code)) continue;
-        const dep = depAt(d.start);
+        const dep = depAt(d.pos);
         if (dep !== null) {
-          if (d.category === ts.DiagnosticCategory.Error)
+          if (d.category === DiagnosticCategory.Error)
             depProblems.set(dep.path, (depProblems.get(dep.path) ?? 0) + 1);
           continue;
         }
         // Lift the TS diagnostic span OUT to Scheme. Drop diagnostics that don't
         // lift (unmapped prelude/infrastructure spans) — never surface a
         // wrong-positioned error.
-        const span = mapper.toScheme(d.start);
+        const span = mapper.toScheme(d.pos);
         if (span === null) continue;
         const { line, character } = mapper.schemeOffsetToLineCol(span.start);
         const lifted = scheme.slice(span.start, span.start + span.length);
         let severity = severityOf(d.category);
-        let messageText = ts.flattenDiagnosticMessageText(d.messageText, "\n");
+        let messageText = d.text;
         // ── speak SCHEME, and never cry wolf on what the lens can't know ──
         // 2304/2552 "Cannot find name": an unknown free name may live outside
         // the lens's sight (no resolveModule → any required file; with it →
@@ -1195,11 +1130,11 @@ export function createSchemeLanguageServiceCore(
       const mapper = loadSource(balancePrefix(scheme)); // cursor query → balance the mid-edit prefix
       const tsOffset = mapper.toTs(schemeOffset);
       if (tsOffset === null) return null;
-      const info = service.getQuickInfoAtPosition(PROGRAM_FILE, tsOffset);
-      if (info === undefined) return null;
+      const info = ts7.getQuickInfoAtPosition(tsOffset);
+      if (info === null) return null;
       return {
-        displayText: schemeifyTsText(ts.displayPartsToString(info.displayParts)),
-        documentation: schemeifyTsText(ts.displayPartsToString(info.documentation)),
+        displayText: schemeifyTsText(info.displayText),
+        documentation: schemeifyTsText(info.documentation),
         span: mapper.toScheme(info.textSpan.start),
       };
     },
@@ -1285,11 +1220,10 @@ export function createSchemeLanguageServiceCore(
       const mapper = loadSource(scheme);
       const tsOffset = mapper.toTs(schemeOffset);
       if (tsOffset === null) return [];
-      const defs = service.getDefinitionAtPosition(PROGRAM_FILE, tsOffset);
-      if (defs === undefined) return [];
+      const defs = ts7.getDefinitionAtPosition(tsOffset);
       const out: SchemeDefinition[] = [];
       for (const d of defs) {
-        if (d.fileName !== PROGRAM_FILE) {
+        if (d.fileName !== programRootedPath && d.fileName !== PROGRAM_FILE) {
           // A builtin's `.d.ts` definition — no scheme source anywhere.
           out.push({ name: schemeifyTsText(d.name), kind: d.kind, span: null });
           continue;
@@ -1319,27 +1253,14 @@ export function createSchemeLanguageServiceCore(
 
     getSemanticClassifications(scheme): SchemeClassifiedSpan[] {
       const mapper = loadSource(scheme);
-      const encoded = service.getEncodedSemanticClassifications(
-        PROGRAM_FILE,
-        { start: 0, length: programText.length },
-        ts.SemanticClassificationFormat.TwentyTwenty,
-      );
+      const tokens = ts7.getSemanticClassifications();
       const out: SchemeClassifiedSpan[] = [];
-      for (let i = 0; i < encoded.spans.length; i += 3) {
-        const tsStart = encoded.spans[i]!;
-        const classification = encoded.spans[i + 2]!;
-        // 2020 format packs (tokenType + 1) << 8 | modifierSet.
-        const kind = TOKEN_TYPES[(classification >> 8) - 1];
-        if (kind === undefined) continue;
-        const span = mapper.toScheme(tsStart);
+      for (const tok of tokens) {
+        const span = mapper.toScheme(tok.start);
         if (span === null) continue;
-        // Token-faithful lifts only: the lifted text must be a single atom.
-        // Binder positions and `__arr` infrastructure lift to their WHOLE form
-        // (no token mapping yet) — painting `(define names …)` as "variable"
-        // would be wrong+noisy, so they are dropped, not approximated.
         const text = scheme.slice(span.start, span.start + span.length);
         if (!SCHEME_ATOM.test(text)) continue;
-        out.push({ start: span.start, length: span.length, kind });
+        out.push({ start: span.start, length: span.length, kind: tok.kind });
       }
       return out;
     },
@@ -1560,34 +1481,33 @@ export function createSchemeLanguageServiceCore(
   function probeElementType(sentinelScheme: string): { isStringy: boolean | null; enum: string[] | null } {
     const NONE = { isStringy: null, enum: null } as const;
     loadSource(sentinelScheme);
-    const program = service.getProgram();
-    const sf = program?.getSourceFile(PROGRAM_FILE);
-    if (!sf || !program) return NONE;
-    const checker = program.getTypeChecker();
+    const sf = ts7.getProgramSourceFile();
+    if (!sf) return NONE;
+    const checker = ts7.getChecker();
     // Find the sentinel node in the emitted TS. CRITICAL: inside a `'(…)` quote-list the sentinel lowers to
     // a STRING LITERAL (`emitQuoteDatum` renders a bare symbol as `JSON.stringify(atom)` → `"qzcursorzq"`),
     // whereas inside `(list …)` it stays a bare IDENTIFIER. Match both spellings so both surfaces resolve.
-    let sentinel: ts.Node | null = null;
-    const find = (n: ts.Node): void => {
+    let sentinel: Node | null = null;
+    const find = (n: Node): void => {
       if (sentinel) return;
-      if ((ts.isIdentifier(n) && n.text === SENTINEL) || (ts.isStringLiteral(n) && n.text === SENTINEL)) sentinel = n;
-      else ts.forEachChild(n, find);
+      if ((isIdentifier(n) && n.text === SENTINEL) || (isStringLiteral(n) && n.text === SENTINEL)) sentinel = n;
+      else n.forEachChild(find);
     };
     find(sf);
     if (sentinel === null) return NONE;
-    const s = (sentinel as ts.Node).getStart(sf);
-    const e = (sentinel as ts.Node).getEnd();
+    const s = (sentinel as Node).getStart(sf);
+    const e = (sentinel as Node).getEnd();
     // Walk up to the INNERMOST array-producing expression directly containing the sentinel: a TS array
     // literal (the `'(…)` lowering), or a `list(…)` materializer CALL whose argument is the sentinel.
-    let producer: ts.Expression | null = null;
-    for (let p: ts.Node | undefined = (sentinel as ts.Node).parent; p; p = p.parent) {
-      if (ts.isArrayLiteralExpression(p)) {
+    let producer: Expression | null = null;
+    for (let p: Node | undefined = (sentinel as Node).parent; p; p = p.parent) {
+      if (isArrayLiteralExpression(p)) {
         producer = p;
         break;
       }
       if (
-        ts.isCallExpression(p) &&
-        isListMaterializerCallee(p.expression.getText(sf)) && // Only when the sentinel is one of the call's ARGUMENTS (an element), not its callee.
+        isCallExpression(p) &&
+        isListMaterializerCallee(sf.text.slice(p.expression.getStart(sf), p.expression.getEnd())) &&
         p.arguments.some((a) => a.getStart(sf) <= s && e <= a.end)
       ) {
         producer = p;
@@ -1595,14 +1515,14 @@ export function createSchemeLanguageServiceCore(
       }
       // A non-materializer CallExpression that encloses the sentinel as an argument means the cursor is an
       // argument of a REGULAR call (its own param type governs) — stop: this is not an array element.
-      if (ts.isCallExpression(p) && p.arguments.some((a) => a.getStart(sf) <= s && e <= a.end)) return NONE;
+      if (isCallExpression(p) && p.arguments.some((a) => a.getStart(sf) <= s && e <= a.end)) return NONE;
     }
     if (producer === null) return NONE;
     const arrayCtx = checker.getContextualType(producer);
     if (arrayCtx === undefined) return NONE;
     // The element type = the array's number-index type. (No number-index ⇒ the contextual type is not an
     // array here — e.g. an inner literal sitting at a scalar element slot — so there is no element to force.)
-    const elem = checker.getIndexTypeOfType(arrayCtx, ts.IndexKind.Number);
+    const elem = checker.getIndexTypeOfType(arrayCtx, IndexKind.Number);
     if (elem === undefined) return NONE;
     return deriveElementVerdict(checker, elem);
   }
@@ -1614,34 +1534,25 @@ export function createSchemeLanguageServiceCore(
     return calleeText === "list" || calleeText === encodeSchemeIdent("list");
   }
 
-  /** From the resolved ELEMENT `ts.Type`, derive the array-element verdict:
-   *   - `enum` — the element's string-literal-union MEMBERS (each a `StringLiteral` type's value), or `null`
-   *     when the element is not a pure finite union of string literals.
-   *   - `isStringy` — `true` iff the element is a free-form `string`/`any`/`unknown` (NOT an array, NOT a
-   *     number/boolean/object, NOT a closed string-literal union): the force-quote case. A string-literal
-   *     union is `false` (it is the `enum` case — its members are bound value-symbols). */
   function deriveElementVerdict(
-    _checker: ts.TypeChecker,
-    elem: ts.Type,
+    _checker: Checker,
+    elem: Type,
   ): { isStringy: boolean | null; enum: string[] | null } {
     // ENUM — a string-literal, or a union all of whose members are string literals.
     const members = stringLiteralMembers(elem);
     if (members !== null && members.length > 0) return { isStringy: false, enum: members };
-    // STRINGY — `string`/`any`/`unknown` element accepts a bare value-word → force-quote. (Array / number /
-    // boolean / object element ⇒ not stringy ⇒ no force-quote.)
-    if (elem.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return { isStringy: true, enum: null };
-    if (elem.flags & ts.TypeFlags.String) return { isStringy: true, enum: null };
+    // STRINGY — `string`/`any`/`unknown` element accepts a bare value-word → force-quote.
+    if (elem.flags & (TypeFlags.Any | TypeFlags.Unknown)) return { isStringy: true, enum: null };
+    if (elem.flags & TypeFlags.String) return { isStringy: true, enum: null };
     return { isStringy: false, enum: null };
   }
 
-  /** The members of a string-literal-union element type (`"a" | "b"` → `["a","b"]`, `"a"` → `["a"]`), or
-   *  `null` when `elem` is not a pure union of string literals (it has any non-string-literal constituent). */
-  function stringLiteralMembers(elem: ts.Type): string[] | null {
-    const consts = elem.isUnion() ? elem.types : [elem];
+  function stringLiteralMembers(elem: Type): string[] | null {
+    const consts = (elem.flags & TypeFlags.Union) !== 0 ? (elem as UnionType).getTypes() : [elem];
     const out: string[] = [];
     for (const t of consts) {
-      if (t.isStringLiteral()) out.push(t.value);
-      else return null; // a non-string-literal constituent ⇒ not a closed string-literal domain
+      if ((t.flags & TypeFlags.StringLiteral) !== 0) out.push((t as StringLiteralType).value);
+      else return null;
     }
     return out;
   }
@@ -1657,7 +1568,7 @@ export function createSchemeLanguageServiceCore(
     const mapper = loadSource(balancePrefix(scheme));
     const tsOffset = mapper.toTs(atomBoundsAt(scheme, schemeOffset)[0]);
     if (tsOffset === null) return [];
-    const completions = service.getCompletionsAtPosition(PROGRAM_FILE, tsOffset, undefined);
+    const completions = ts7.getCompletionsAtPosition(tsOffset);
     // Answer in SCHEME terms, not virtual-TS terms (the raw tsc list is the
     // whole JS global scope — console, Array, the lens's own __arr/sexpr —
     // none of which is a scheme symbol; pure emission substrate):
@@ -1712,11 +1623,11 @@ export function createSchemeLanguageServiceCore(
       // undoing the backport for that request.
       const saved = { text: programText, declaredNames: programDeclaredNames, depUnits };
       loadSource("");
-      const c = service.getCompletionsAtPosition(PROGRAM_FILE, 0, undefined);
+      const c = ts7.getCompletionsAtPosition(0);
       // Keyed `name kind` so the subtraction is exact: a program VALUE binding
       // may legally share a name with a substrate TYPE (see the caller).
       baselineNames = new Set((c?.entries ?? []).map((e) => `${e.name} ${e.kind}`));
-      programText = saved.text;
+      syncProgram(saved.text);
       programDeclaredNames = saved.declaredNames;
       depUnits = saved.depUnits;
       programVersion += 1;
@@ -1780,29 +1691,28 @@ export function createSchemeLanguageServiceCore(
     | { kind: "operator" }
     | { kind: "top" } {
     loadSource(sentinelScheme);
-    const program = service.getProgram();
-    const sf = program?.getSourceFile(PROGRAM_FILE);
+    const sf = ts7.getProgramSourceFile();
     if (!sf) return { kind: "top" };
     let found: ReturnType<typeof findCursorRole> | null = null;
-    const visit = (node: ts.Node): void => {
+    const visit = (node: Node): void => {
       if (found) return;
-      if (ts.isIdentifier(node) && node.text === SENTINEL) {
+      if (isIdentifier(node) && node.text === SENTINEL) {
         const s = node.getStart(sf);
         const e = node.getEnd();
-        for (let p: ts.Node | undefined = node.parent; p; p = p.parent) {
-          if (ts.isCallExpression(p)) {
+        for (let p: Node | undefined = node.parent; p; p = p.parent) {
+          if (isCallExpression(p)) {
             const argIndex = p.arguments.findIndex((a) => a.getStart(sf) <= s && e <= a.end);
             if (argIndex !== -1) {
               const argNode = p.arguments[argIndex]!;
               let kwargProp: string | undefined;
-              if (ts.isObjectLiteralExpression(argNode)) {
+              if (isObjectLiteralExpression(argNode)) {
                 for (const prop of argNode.properties) {
                   if (
-                    ts.isPropertyAssignment(prop) &&
+                    isPropertyAssignment(prop) &&
                     prop.initializer.getStart(sf) <= s &&
                     e <= prop.initializer.end
                   ) {
-                    if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) {
+                    if (isIdentifier(prop.name) || isStringLiteral(prop.name)) {
                       kwargProp = prop.name.text;
                     }
                     break;
@@ -1811,7 +1721,7 @@ export function createSchemeLanguageServiceCore(
               }
               found = {
                 kind: "argument",
-                calleeText: p.expression.getText(sf),
+                calleeText: sf.text.slice(p.expression.getStart(sf), p.expression.getEnd()),
                 argIndex,
                 ...(kwargProp === undefined ? {} : { kwargProp }),
               };
@@ -1825,7 +1735,7 @@ export function createSchemeLanguageServiceCore(
         }
         found = { kind: "top" };
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
     visit(sf);
     return found ?? { kind: "top" };
@@ -1834,29 +1744,28 @@ export function createSchemeLanguageServiceCore(
   /** Resolve a probe module and read the tuple type of `declare const <name>: […]`
    *  element by element off the checker — never through a whole-tuple
    *  `typeToString`, which truncates past ~160 chars. */
-  function readProbeTuple(probeProgramText: string, name: string): readonly ts.Type[] | null {
-    programText = probeProgramText;
+  function readProbeTuple(probeProgramText: string, name: string): readonly Type[] | null {
+    syncProgram(probeProgramText);
     programVersion += 1;
-    const program = service.getProgram();
-    const sf = program?.getSourceFile(PROGRAM_FILE);
-    if (!sf || !program) return null;
-    const checker = program.getTypeChecker();
-    let probeNode: ts.Node | null = null;
-    const find = (n: ts.Node): void => {
+    const sf = ts7.getProgramSourceFile();
+    if (!sf) return null;
+    const checker = ts7.getChecker();
+    let probeNode: Node | null = null;
+    const find = (n: Node): void => {
       if (probeNode) return;
-      if (ts.isIdentifier(n) && n.text === name && ts.isVariableDeclaration(n.parent)) probeNode = n;
-      else ts.forEachChild(n, find);
+      if (isIdentifier(n) && n.text === name && isVariableDeclaration(n.parent)) probeNode = n;
+      else n.forEachChild(find);
     };
     find(sf);
     if (!probeNode) return null;
     const tupleType = checker.getTypeAtLocation(probeNode);
-    if (!(tupleType.flags & ts.TypeFlags.Object)) return null;
-    return checker.getTypeArguments(tupleType as ts.TypeReference);
+    if (!(tupleType.flags & TypeFlags.Object)) return null;
+    return checker.getTypeArguments(tupleType as TypeReference);
   }
 
   /** The current checker (valid until the next program load). */
-  function checkerNow(): ts.TypeChecker | null {
-    return service.getProgram()?.getTypeChecker() ?? null;
+  function checkerNow(): Checker | null {
+    return ts7.getChecker();
   }
 
   /** The TYPE EXPRESSION a candidate contributes to `__ok<…>`. THREE cases:
@@ -1914,17 +1823,17 @@ export function createSchemeLanguageServiceCore(
     });
     // The expected parameter type, rendered — the slot's "what goes here".
     let paramType: string | undefined;
-    const sf = service.getProgram()?.getSourceFile(PROGRAM_FILE);
+    const sf = ts7.getProgramSourceFile();
     if (sf !== undefined) {
-      let paramNode: ts.Node | null = null;
-      const find = (n: ts.Node): void => {
+      let paramNode: Node | null = null;
+      const find = (n: Node): void => {
         if (paramNode) return;
-        if (ts.isIdentifier(n) && n.text === "__param" && ts.isVariableDeclaration(n.parent)) paramNode = n;
-        else ts.forEachChild(n, find);
+        if (isIdentifier(n) && n.text === "__param" && isVariableDeclaration(n.parent)) paramNode = n;
+        else n.forEachChild(find);
       };
       find(sf);
       if (paramNode !== null) {
-        const t = checker.getTypeArguments(checker.getTypeAtLocation(paramNode) as ts.TypeReference)[0];
+        const t = checker.getTypeArguments(checker.getTypeAtLocation(paramNode) as TypeReference)[0];
         if (t !== undefined) {
           const text = checker.typeToString(t);
           if (text !== "any" && text !== "unknown") paramType = text;
@@ -1953,7 +1862,7 @@ export function createSchemeLanguageServiceCore(
           if (el !== undefined) {
             builtinSigs!.set(n, {
               detail: schemeifyTsText(checker.typeToString(el)),
-              callable: checker.getSignaturesOfType(el, ts.SignatureKind.Call).length > 0,
+              callable: checker.getSignaturesOfType(el, SignatureKind.Call).length > 0,
             });
           }
         }
@@ -1990,7 +1899,7 @@ export function createSchemeLanguageServiceCore(
       if (text !== "any") {
         out.set(n, {
           detail: schemeifyTsText(text),
-          callable: checker.getSignaturesOfType(el, ts.SignatureKind.Call).length > 0,
+          callable: checker.getSignaturesOfType(el, SignatureKind.Call).length > 0,
         });
       }
     }

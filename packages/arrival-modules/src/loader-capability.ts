@@ -216,7 +216,7 @@ function loaderRegistryOf(runCtx: RunContext): ExtensionResolverRegistry {
 // without referencing internal AmbientRuntime across the package boundary. External use
 // goes through exec({ capabilities, config }), generic-erased; symbols body still checked
 // against real shapes at the define call site.
-export const arrivalLoaderCapability = EnvCapability.define("arrival/loader", {
+export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arrival/loader", {
   configuration: {
     /** PRIMARY: the raw read-capable filesystem arming `(require …)`. The capability derives its own
      *  `Loader` from this (`makeFsLoader`) — no host `makeFsLoader` step. */

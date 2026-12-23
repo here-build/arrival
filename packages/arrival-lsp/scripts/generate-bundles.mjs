@@ -41,10 +41,11 @@ const HEADER = (what) =>
 // the same files, and we stay in sync with the pinned typescript dep).
 // No huge strings or per-file re-export barrels are generated.
 const require = createRequire(import.meta.url);
-const tsLibDir = path.dirname(require.resolve("typescript"));
+const tsLibDir = path.dirname(require.resolve("@typescript/typescript-wasip1-wasm/lib/libFiles.json"));
 const ROOT_LIB = "lib.es2022.d.ts";
 
 const libNamesInOrder = [];
+const libContents = new Map();
 const seen = new Set();
 const queue = [ROOT_LIB];
 while (queue.length > 0) {
@@ -54,6 +55,7 @@ while (queue.length > 0) {
   seen.add(name);
   libNamesInOrder.push(name);
   const text = readFileSync(path.join(tsLibDir, name), "utf8");
+  libContents.set(name, text);
   for (const m of text.matchAll(/\/\/\/\s*<reference\s+lib="([^"]+)"\s*\/>/g)) {
     queue.push(`lib.${m[1]}.d.ts`);
   }
@@ -62,28 +64,19 @@ while (queue.length > 0) {
 writeFileSync(
   path.join(srcDir, "ts-libs.generated.ts"),
   `${HEADER(
-    `The ${ROOT_LIB} reference-chain closure of the workspace's pinned typescript (${require("typescript").version}). Contents are loaded directly from the typescript package (Node: fs; browser: Vite ?raw) and stripped of JS globals. Regenerate if you change the root lib or the TS version.`,
+    `The ${ROOT_LIB} reference-chain closure of the workspace's pinned typescript (${require("typescript").version}). Contents are loaded from @typescript/typescript-wasip1-wasm/lib and stripped of JS globals. Regenerate if you change the root lib or the TS version.`,
   )}export const TS_DEFAULT_LIB = ${JSON.stringify(ROOT_LIB)};\n\n` +
     `export const TS_LIB_FILE_NAMES: readonly string[] = [\n${libNamesInOrder.map((n) => `  ${JSON.stringify(n)},`).join("\n")}\n];\n`,
 );
 
-// ── TS lib explicit-?raw barrel.
-//
-// One import per closure file. Vite resolves each through node resolution and
-// (because this package's own `vite build` bundles the browser/worker entries)
-// inlines the content — dist ships strings, no `?raw` specifiers, no glob.
-const ident = (name) => `raw_${name.replaceAll(/[^a-z0-9]+/gi, "_")}`;
-
+// ── TS lib inlined raw map (plain strings — no bare `?raw` imports needed under TS 7).
 writeFileSync(
   path.join(srcDir, "ts-libs-raw.generated.ts"),
-  `${
-    HEADER(
-      `Explicit \`typescript/lib/*?raw\` imports for the ${ROOT_LIB} closure (Vite 7 bans bare-package GLOBS everywhere; bare ?raw IMPORTS stay legal). Inlined by this package's vite build — consumers see plain strings.`,
-    ) + libNamesInOrder.map((n) => `import ${ident(n)} from "typescript/lib/${n}?raw";`).join("\n")
-  }\n\n` +
-    `export const TS_LIB_RAW: Readonly<Record<string, string>> = {\n${libNamesInOrder
-      .map((n) => `  ${JSON.stringify(n)}: ${ident(n)},`)
-      .join("\n")}\n};\n`,
+  `${HEADER(
+    `Inlined lib.*.d.ts contents for the ${ROOT_LIB} closure (TypeScript ${require("typescript").version}).`,
+  )}export const TS_LIB_RAW: Readonly<Record<string, string>> = {\n${libNamesInOrder
+    .map((n) => `  ${JSON.stringify(n)}: ${JSON.stringify(libContents.get(n))},`)
+    .join("\n")}\n};\n`,
 );
 
-console.log(`generated ts lib manifest + ?raw barrel (${libNamesInOrder.length} files, root ${ROOT_LIB})`);
+console.log(`generated ts lib manifest + inlined raw map (${libNamesInOrder.length} files, root ${ROOT_LIB})`);

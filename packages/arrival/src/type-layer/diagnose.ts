@@ -14,7 +14,18 @@
 // re-lowered each call (homoiconicity → deterministic types). Diagnostics inside the
 // context region fall outside the current-program span-map and drop as unmappable.
 
-import * as ts from "typescript";
+import type { Expression, Node, ObjectLiteralExpression, SourceFile } from "typescript/ast";
+import {
+  isCallExpression,
+  isElementAccessExpression,
+  isExpression,
+  isNoSubstitutionTemplateLiteral,
+  isObjectLiteralExpression,
+  isPropertyAccessExpression,
+  isStatement,
+  isStringLiteral,
+} from "typescript/ast/is";
+import { SignatureKind, type Checker, type Diagnostic, type Type } from "typescript/sync";
 
 import { compile } from "./compile-host.js";
 import { lower, type LoweredStatement } from "./lower.js";
@@ -92,28 +103,33 @@ export function createDiagnoseLens(harvested: HarvestedPrelude): DiagnoseLens {
 
       const compiled = compile(probe);
       if (compiled === null) return { unit, diagnostics: [] };
-      const { program, checker, sourceFile } = compiled;
+      const { fileName, program, checker, sourceFile } = compiled;
 
-      const diagnostics: RawMappedDiagnostic[] = [];
-      for (const d of program.getSemanticDiagnostics(sourceFile)) {
-        if (d.start === undefined) continue;
-        const local = d.start - tsProgramStart;
-        if (local < 0 || local >= programTs.length) continue; // prelude/context region → unmappable, drop
+      try {
+        const diagnostics: RawMappedDiagnostic[] = [];
+        for (const d of program.getSemanticDiagnostics(fileName)) {
+          const start = d.pos;
+          if (start === undefined) continue;
+          const local = start - tsProgramStart;
+          if (local < 0 || local >= programTs.length) continue; // prelude/context region → unmappable, drop
 
-        const stmtIndex = statements.findIndex((s) => s.tsRange[0] <= local && local < s.tsRange[1]);
-        if (stmtIndex === -1) continue; // between statements (a separator) → unmappable, drop
-        const span = statementSpans[stmtIndex]!;
+          const stmtIndex = statements.findIndex((s) => s.tsRange[0] <= local && local < s.tsRange[1]);
+          if (stmtIndex === -1) continue; // between statements (a separator) → unmappable, drop
+          const span = statementSpans[stmtIndex]!;
 
-        const tsMessage = ts.flattenDiagnosticMessageText(d.messageText, " ");
-        // Whitelist gate: keep the diagnostic, but skip payload extraction
-        // for non-whitelisted codes (select.ts re-filters by whitelist downstream).
-        if (codes !== undefined && !codes.includes(d.code)) {
-          diagnostics.push({ code: d.code, span, tsMessage });
-          continue;
+          const tsMessage = d.text;
+          // Whitelist gate: keep the diagnostic, but skip payload extraction
+          // for non-whitelisted codes (select.ts re-filters by whitelist downstream).
+          if (codes !== undefined && !codes.includes(d.code)) {
+            diagnostics.push({ code: d.code, span, tsMessage });
+            continue;
+          }
+          diagnostics.push({ code: d.code, span, tsMessage, ...extractPayload(checker, sourceFile, d) });
         }
-        diagnostics.push({ code: d.code, span, tsMessage, ...extractPayload(checker, sourceFile, d) });
+        return { unit, diagnostics };
+      } finally {
+        compiled.dispose();
       }
-      return { unit, diagnostics };
     },
   };
 }
@@ -122,12 +138,15 @@ export function createDiagnoseLens(harvested: HarvestedPrelude): DiagnoseLens {
  *  or a checker miss yields no payload (the diagnostic still carries code + span + message) —
  *  never a crash (payload extraction failure never propagates). */
 function extractPayload(
-  checker: ts.TypeChecker,
-  sourceFile: ts.SourceFile,
-  d: ts.Diagnostic,
+  checker: Checker,
+  sourceFile: SourceFile,
+  d: Diagnostic,
 ): Partial<RawMappedDiagnostic> {
   try {
-    const node = nodeAt(sourceFile, d.start!, d.length ?? 0);
+    const start = d.pos;
+    if (start === undefined) return {};
+    const length = d.end !== undefined ? Math.max(0, d.end - start) : 0;
+    const node = nodeAt(sourceFile, start, length);
     if (node === undefined) return {};
     switch (d.code) {
       case 2345: // argument type mismatch
@@ -142,12 +161,10 @@ function extractPayload(
       case 2561: // … with a did-you-mean suggestion
       case 2551: // property doesn't exist on a typo'd READ (TS's actual code for this, not 2339)
       case 2339: {
-        // property does not exist. lower.ts's ONLY property-read shape is bracket access
-        // (`(:key obj)` → `obj["key"]`) — the diagnostic node is then the STRING LITERAL
-        // itself, whose `.getText()` includes the quotes; `.text` gives the unescaped bare
-        // name (matching the identifier-node case's plain text, e.g. an object-literal
-        // kwargs key).
-        const propertyName = ts.isStringLiteralLike(node) ? node.text : node.getText(sourceFile);
+        const propertyName =
+          isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)
+            ? node.text
+            : sourceFile.text.slice(node.getStart(sourceFile), node.getEnd());
         const candidateProperties = candidatePropertiesFor(checker, node);
         return candidateProperties === undefined ? { propertyName } : { propertyName, candidateProperties };
       }
@@ -167,16 +184,16 @@ function extractPayload(
 
 /** The innermost node whose range covers the diagnostic's start (preferring the tightest
  *  span that contains `[start, start+length)`). A parse-walk, no checker. */
-function nodeAt(sourceFile: ts.SourceFile, start: number, length: number): ts.Node | undefined {
+function nodeAt(sourceFile: SourceFile, start: number, length: number): Node | undefined {
   const end = start + length;
-  let best: ts.Node | undefined;
-  const visit = (node: ts.Node): void => {
+  let best: Node | undefined;
+  const visit = (node: Node): void => {
     const ns = node.getStart(sourceFile);
     const ne = node.getEnd();
     if (ns <= start && end <= ne) {
       // A tighter (or equal-and-deeper) containing node wins.
       if (best === undefined || ne - ns <= best.getEnd() - best.getStart(sourceFile)) best = node;
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     }
   };
   visit(sourceFile);
@@ -185,8 +202,8 @@ function nodeAt(sourceFile: ts.SourceFile, start: number, length: number): ts.No
 
 /** The expected (contextual) type at an expression node — the parameter/slot type a mismatch
  *  is measured against. `undefined` when the node is not an expression or has no contextual type. */
-function expectedTypeAt(checker: ts.TypeChecker, node: ts.Node): string | undefined {
-  if (!ts.isExpression(node)) return undefined;
+function expectedTypeAt(checker: Checker, node: Node): string | undefined {
+  if (!isExpression(node)) return undefined;
   const contextual = checker.getContextualType(node);
   return contextual === undefined ? undefined : checker.typeToString(contextual);
 }
@@ -194,7 +211,7 @@ function expectedTypeAt(checker: ts.TypeChecker, node: ts.Node): string | undefi
 /** The closed key set a mismatched/unknown property is measured against: the members of the
  *  target OBJECT type (a property node's containing object literal's contextual type, or the
  *  object an access reads). `undefined` when no object type is resolvable. */
-function candidatePropertiesFor(checker: ts.TypeChecker, node: ts.Node): readonly string[] | undefined {
+function candidatePropertiesFor(checker: Checker, node: Node): readonly string[] | undefined {
   // Excess/unknown property in an object literal: node is the property name; walk to the
   // object literal and read ITS contextual (expected) type's members.
   const objectLiteral = enclosingObjectLiteral(node);
@@ -208,37 +225,37 @@ function candidatePropertiesFor(checker: ts.TypeChecker, node: ts.Node): readonl
   return undefined;
 }
 
-function namesOf(checker: ts.TypeChecker, t: ts.Type): readonly string[] | undefined {
-  const props = checker.getPropertiesOfType(t).map((s) => s.getName());
+function namesOf(checker: Checker, t: Type): readonly string[] | undefined {
+  const props = checker.getPropertiesOfType(t).map((s) => s.name);
   return props.length > 0 ? props : undefined;
 }
 
-function enclosingObjectLiteral(node: ts.Node): ts.ObjectLiteralExpression | undefined {
-  for (let p: ts.Node | undefined = node; p !== undefined; p = p.parent) {
-    if (ts.isObjectLiteralExpression(p)) return p;
-    if (ts.isCallExpression(p) || ts.isStatement(p)) return undefined; // don't escape the call/statement
+function enclosingObjectLiteral(node: Node): ObjectLiteralExpression | undefined {
+  for (let p: Node | undefined = node; p !== undefined; p = p.parent) {
+    if (isObjectLiteralExpression(p)) return p;
+    if (isCallExpression(p) || isStatement(p)) return undefined; // don't escape the call/statement
   }
   return undefined;
 }
 
-function accessedObject(node: ts.Node): ts.Expression | undefined {
-  for (let p: ts.Node | undefined = node; p !== undefined; p = p.parent) {
-    if (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) return p.expression;
-    if (ts.isStatement(p)) return undefined;
+function accessedObject(node: Node): Expression | undefined {
+  for (let p: Node | undefined = node; p !== undefined; p = p.parent) {
+    if (isPropertyAccessExpression(p) || isElementAccessExpression(p)) return p.expression;
+    if (isStatement(p)) return undefined;
   }
   return undefined;
 }
 
 /** The callee's first call signature as a TS signature string — the arity payload the adapter
  *  pre-renders to scheme. Walks to the enclosing call and reads its callee's signature. */
-function calleeSignatureText(checker: ts.TypeChecker, node: ts.Node): string | undefined {
-  for (let p: ts.Node | undefined = node; p !== undefined; p = p.parent) {
-    if (ts.isCallExpression(p)) {
+function calleeSignatureText(checker: Checker, node: Node): string | undefined {
+  for (let p: Node | undefined = node; p !== undefined; p = p.parent) {
+    if (isCallExpression(p)) {
       const calleeType = checker.getTypeAtLocation(p.expression);
-      const sig = checker.getSignaturesOfType(calleeType, ts.SignatureKind.Call)[0];
+      const sig = checker.getSignaturesOfType(calleeType, SignatureKind.Call)[0];
       return sig === undefined ? undefined : checker.signatureToString(sig);
     }
-    if (ts.isStatement(p)) return undefined;
+    if (isStatement(p)) return undefined;
   }
   return undefined;
 }

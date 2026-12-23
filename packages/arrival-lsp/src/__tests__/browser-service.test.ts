@@ -10,57 +10,38 @@
 // Per `.claude/rules/tests.md` this is a `__tests__/` verdict (boolean pass/fail).
 
 import { getPreludeFiles, PROGRAM_FILE } from "@here.build/arrival-internals-types-prelude";
-import ts from "typescript";
+import { ScriptTarget } from "typescript/sync";
 import { describe, expect, it } from "vitest";
 
 import { createBrowserSchemeLanguageService, TS_LIB_FILES } from "../browser.js";
 import { stripGlobalValues } from "../ts-lib-strip.js";
 import { TS_DEFAULT_LIB, TS_LIB_FILE_NAMES } from "../ts-libs.generated.js";
-
-// The prelude-loader drift guard (glob map == disk map) now lives in the
-// type-prelude package (both loaders are its own); here we only prove the browser
-// SERVICE answers with no fs.
+import { Ts7Session } from "../ts7-backend.js";
 
 describe("stripped-lib world — internal coherence guard", () => {
-  // The value-strip must leave the lib chain SELF-CONSISTENT: dropping a value
-  // (e.g. `Symbol`, which computed properties like `[Symbol.iterator]()` resolve
-  // through) can silently degrade type relations elsewhere in the chain —
-  // invisible through the program-file-only public API. This walks EVERY file
-  // of the world and demands zero internal diagnostics.
   it("the prelude + stripped libs compile with zero internal diagnostics", () => {
     const files = getPreludeFiles();
     const libs = new Map(TS_LIB_FILES);
-    files.set(PROGRAM_FILE, "export {};\n");
-    const host: ts.LanguageServiceHost = {
-      getScriptFileNames: () => [...files.keys()],
-      getScriptVersion: () => "1",
-      getScriptSnapshot: (fn) => {
-        const t = files.get(fn) ?? libs.get(fn);
-        return t === undefined ? undefined : ts.ScriptSnapshot.fromString(t);
-      },
-      getCurrentDirectory: () => "/",
-      getCompilationSettings: () => ({
-        noEmit: true,
-        strict: true,
-        target: ts.ScriptTarget.ES2022,
-        lib: ["lib.es2022.d.ts"],
-        types: [],
-        skipLibCheck: false,
-      }),
-      getDefaultLibFileName: () => TS_DEFAULT_LIB,
-      fileExists: (fn) => files.has(fn) || libs.has(fn),
-      readFile: (fn) => files.get(fn) ?? libs.get(fn),
-    };
-    const svc = ts.createLanguageService(host, ts.createDocumentRegistry());
-    const program = svc.getProgram()!;
-    const offenders: string[] = [];
-    for (const sf of program.getSourceFiles()) {
-      const ds = [...program.getSemanticDiagnostics(sf), ...program.getSyntacticDiagnostics(sf)];
-      if (ds.length > 0)
-        offenders.push(`${sf.fileName}: ${ts.flattenDiagnosticMessageText(ds[0]!.messageText, " ").slice(0, 80)}`);
+    const session = new Ts7Session(files, libs, PROGRAM_FILE, {
+      noEmit: true,
+      strict: true,
+      target: ScriptTarget.ES2022,
+      types: [],
+      skipLibCheck: false,
+    });
+    try {
+      session.setProgram("export {};\n");
+      const program = session.getProgram();
+      const offenders: string[] = [];
+      for (const fileName of program.getSourceFileNames()) {
+        const ds = [...program.getSemanticDiagnostics(fileName), ...program.getSyntacticDiagnostics(fileName)];
+        if (ds.length > 0) offenders.push(`${fileName}: ${ds[0]!.text.slice(0, 80)}`);
+      }
+      expect(offenders).toEqual([]);
+      expect(program.getGlobalDiagnostics()).toEqual([]);
+    } finally {
+      session.dispose();
     }
-    expect(offenders).toEqual([]);
-    expect(program.getGlobalDiagnostics()).toEqual([]);
   });
 });
 

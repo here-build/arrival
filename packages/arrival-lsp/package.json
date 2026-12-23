@@ -71,7 +71,8 @@
     "@here.build/arrival-internals-types-prelude": "workspace:^",
     "@here.build/arrival-syntax": "workspace:^",
     "@here.build/arrival-types-bridge": "workspace:^",
-    "typescript": "6.0.3"
+    "@typescript/typescript-wasip1-wasm": "7.1.2",
+    "typescript": "7.1.2"
   },
   "devDependencies": {
     "@here.build/arrival": "workspace:^",

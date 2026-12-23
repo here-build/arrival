@@ -25,176 +25,238 @@
 //        output z.tuple([R]) → "R"; z.tuple([A,B]) → "[A, B]"; z.array(T) → "T[]"
 //        rosetta is implicitly ASYNC (bake awaits) → Promise<…>; native is sync.
 
-import { zodToTs, printNode, createAuxiliaryTypeStore, type OptionalTypeOverrideFunction } from "zod-to-ts";
 import * as z from "../common/scheme-zod/index.js";
 import { tagToJsonSchema } from "../common/schema-tag.js";
 import type { AEntity } from "../common/symbols/_bake.js";
 
-// Scheme primitive → its PLAIN-TS IMAGE (Scheme is a TS subset; see carriers.ts).
-//
-// Harvest re-presents each scheme primitive as the TS type the lens narrows against:
-// membrane makes a boundary value its plain JS type; list/pair/vector project to the
-// carrier vocabulary. Keyed by SCHEMA IDENTITY. `z.pair` is `cons(schemeValue, schemeValue)`
-// (scheme-zod.ts on `pair`) — named "cons", not "pair" — so it prints via the named-
-// generic pre-check as `Tuple<SchemeValue, SchemeValue>`, not this table. Unmapped
-// custom/instanceof primitives degrade to `unknown` (total-harvest; never throw).
-type Ts = typeof import("typescript");
-type NodeBuilder = (ts: Ts) => import("typescript").TypeNode;
-
-const unknownNode: NodeBuilder = (ts) => ts.factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword);
-const stringNode: NodeBuilder = (ts) => ts.factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword);
-const numberNode: NodeBuilder = (ts) => ts.factory.createKeywordTypeNode(ts.SyntaxKind.NumberKeyword);
-const booleanNode: NodeBuilder = (ts) => ts.factory.createKeywordTypeNode(ts.SyntaxKind.BooleanKeyword);
-const nullNode: NodeBuilder = (ts) => ts.factory.createLiteralTypeNode(ts.factory.createNull());
-const uint8ArrayNode: NodeBuilder = (ts) => ts.factory.createTypeReferenceNode("Uint8Array", undefined);
-const voidNode: NodeBuilder = (ts) => ts.factory.createKeywordTypeNode(ts.SyntaxKind.VoidKeyword);
-/** `SchemeValue` — the honest top type `z.schemeValue` prints (carriers.ts's own
- *  declaration, ambient in the lens's prelude — see prelude.ts's `carrierVocabulary`), NOT
- *  the bare `unknown` keyword: distinct from an unmapped/unregistered schema's `unknown`
- *  DEFAULT, this is a DELIBERATE unconstrained slot. */
-const schemeValueNode: NodeBuilder = (ts) => ts.factory.createTypeReferenceNode("SchemeValue", undefined);
-/** `(...args: unknown[]) => unknown` — z.lambda's callable image. */
-const lambdaNode: NodeBuilder = (ts) => {
-  const restParam = ts.factory.createParameterDeclaration(
-    undefined,
-    ts.factory.createToken(ts.SyntaxKind.DotDotDotToken),
-    ts.factory.createIdentifier("args"),
-    undefined,
-    ts.factory.createArrayTypeNode(unknownNode(ts)),
-    undefined,
-  );
-  return ts.factory.createFunctionTypeNode(undefined, [restParam], unknownNode(ts));
-};
-
 // Keyed by the canonical NAME `lookupName()` returns — NOT class-name-string, NOT
-// schema-object-identity. Keying on either would need a second recognition table here,
-// hand-synced on every new scheme-zod primitive. scheme-zod.ts owns identity; this file
-// only knows how to PRINT a given name.
-const IMAGE_BY_NAME: ReadonlyMap<string, NodeBuilder> = new Map<string, NodeBuilder>([
+// schema-object-identity. scheme-zod.ts owns identity; this file only knows how to PRINT
+// a given name.
+const IMAGE_BY_NAME: ReadonlyMap<string, string> = new Map<string, string>([
   // no "pair" — `z.pair` is named "cons"; prints via named-generic pre-check as Tuple<…>
-  ["string", stringNode],
-  ["foldName", stringNode],
-  ["exact", numberNode],
-  ["inexact", numberNode],
-  // number/exact/bigint are UNIONS of two same-output codecs; without an image they'd
-  // print `number | number`. Image is the carrier, once. `bigint`'s face is `number` too
-  // (exact is a safe-integer ratio
-  // of `number`s; z.bigint is retired and never decodes to a real JS bigint).
-  ["number", numberNode],
-  ["bigint", numberNode],
-  // looseNumber / looseAnyNumber CODECs: OUT is bare z.custom so NaN/±Inf stay legal.
-  // Without an image the OUT custom leaf prints as unknown. Teach the names; do NOT
-  // rewrite OUT to z.number() (rejects non-finites).
-  ["looseNumber", numberNode],
-  ["looseAnyNumber", numberNode],
-  ["symbol", stringNode],
-  // bytevector CODEC out = z.instanceof(Uint8Array) (custom leaf → `unknown`); image
-  // restores Uint8Array carrier.
-  ["bytevector", uint8ArrayNode],
-  ["nil", nullNode],
-  ["boolean", booleanNode],
-  ["char", stringNode],
-  // "schemeValue" (honest top, native/contour) → named `SchemeValue` alias; "dynamic"
-  // (rosetta escape hatch) → bare `unknown` — same runtime shape, deliberately NOT the
-  // named alias (a rosetta `z.dynamic` slot is genuinely unknowable, not "any scheme value").
-  ["schemeValue", schemeValueNode],
-  ["dynamic", unknownNode],
-  ["lambda", lambdaNode],
-  ["undefinedResult", voidNode], // R7RS "unspecified" → void
-  // "error" omitted on purpose: unmapped NAME → unknownNode default (never throw).
-  // R7RSError has no ambient carrier type; "unknown" is the honest print.
+  ["string", "string"],
+  ["foldName", "string"],
+  ["exact", "number"],
+  ["inexact", "number"],
+  ["number", "number"],
+  ["bigint", "number"],
+  ["looseNumber", "number"],
+  ["looseAnyNumber", "number"],
+  ["symbol", "string"],
+  ["bytevector", "Uint8Array"],
+  ["nil", "null"],
+  ["boolean", "boolean"],
+  ["char", "string"],
+  ["schemeValue", "SchemeValue"],
+  ["dynamic", "unknown"],
+  ["lambda", "(...args: unknown[]) => unknown"],
+  ["undefinedResult", "void"], // R7RS "unspecified" → void
 ]);
 
-/** The zod-to-ts override: scheme-zod vocabulary schema → plain-TS image via `lookupName`
- *  (identity-based, owned by scheme-zod.ts); UNMAPPED name → `unknown`, never throw
- *  (total-harvest). Non-vocabulary schemas (object/array/union/literal/… and codecs via
- *  `io:"output"`) defer to zod-to-ts (return undefined).
- *
- *  Registered name WITH image prints that image (including CODECS — most primitives are
- *  pipes, not leaf customs). Registered name WITHOUT image (`schemeNumber`/`vector`/`dict`/
- *  `list`/`cons`, and unions whose members carry their own image) returns undefined so
- *  zod-to-ts composes per-member — `z.schemeNumber` prints "number | number" undeduped
- *  (same known gap as `z.vector`). Unregistered leaf custom → `unknown`; compound defers. */
-const instanceofOverride: OptionalTypeOverrideFunction = (schema, typescript) => {
-  // Named-generic pre-check — MUST fire before the leaf guard: `list`/`cons` are CODECS
-  // (`_zod.def.type === "pipe"`), so that guard would early-return them to zod-to-ts, which
-  // decomposes structurally (`list` → `Cons<T> | null`, `cons` → `[A, B]`) and loses the name.
-  // Scoped to the two registered collection names via COLLECTION_ELEMENT — only homogeneous
-  // `list`/`cons` register an element; a `schemeNumber`-style union has no element
-  // registration → skips this, reaching per-member composition below.
+const VALID_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function formatPropKey(key: string): string {
+  return VALID_IDENT.test(key) ? key : JSON.stringify(key);
+}
+
+function wrapForArray(t: string): string {
+  return t.includes(" | ") || t.includes(" & ") || t.includes(" => ") ? `(${t})` : t;
+}
+
+function descriptionOf(schema: unknown): string | undefined {
+  if (!schema || typeof schema !== "object") return undefined;
+  const s = schema as { description?: unknown; meta?: () => { description?: unknown } | undefined };
+  if (typeof s.description === "string" && s.description.length > 0) return s.description;
+  const m = typeof s.meta === "function" ? s.meta() : undefined;
+  return typeof m?.description === "string" && m.description.length > 0 ? m.description : undefined;
+}
+
+interface RawZodDef {
+  readonly type?: string;
+  readonly innerType?: z.ZodTypeAny;
+  readonly in?: z.ZodTypeAny;
+  readonly out?: z.ZodTypeAny;
+  readonly element?: z.ZodTypeAny;
+  readonly items?: readonly z.ZodTypeAny[];
+  readonly rest?: z.ZodTypeAny | null;
+  readonly options?: readonly z.ZodTypeAny[];
+  readonly left?: z.ZodTypeAny;
+  readonly right?: z.ZodTypeAny;
+  readonly shape?: Record<string, z.ZodTypeAny>;
+  readonly catchall?: z.ZodTypeAny;
+  readonly keyType?: z.ZodTypeAny;
+  readonly valueType?: z.ZodTypeAny;
+  readonly values?: readonly unknown[];
+  readonly entries?: Record<string, unknown>;
+  readonly getter?: () => z.ZodTypeAny;
+}
+
+function rawDefOf(schema: unknown): RawZodDef | undefined {
+  return (schema as { _zod?: { def?: RawZodDef } } | undefined)?._zod?.def;
+}
+
+function formatLiteral(v: unknown): string {
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "bigint") return `${v}n`;
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  return String(v);
+}
+
+function renderZodType(schema: z.ZodTypeAny, seen: WeakSet<object>): string {
+  // Named-generic pre-check — MUST fire before pipe/codec unwrapping.
   const element = z.lookupCollectionElement(schema);
   if (element !== undefined) {
     const name = z.lookupName(schema);
     if (name === "list" && !Array.isArray(element)) {
-      return typescript.factory.createTypeReferenceNode("List", [harvestNode(element as z.ZodTypeAny)]);
+      return `List<${renderZodType(element as z.ZodTypeAny, seen)}>`;
     }
     if (name === "cons" && Array.isArray(element)) {
-      // Fixed 2-product — Tuple, not a Pair brand. List generalizes pair spines;
-      // a cons of two arbitrary slots is just a native 2-tuple.
       const [carE, cdrE] = element as readonly [z.ZodTypeAny, z.ZodTypeAny];
-      return typescript.factory.createTypeReferenceNode("Tuple", [harvestNode(carE), harvestNode(cdrE)]);
+      return `Tuple<${renderZodType(carE, seen)}, ${renderZodType(cdrE, seen)}>`;
     }
   }
-  // Registered vocabulary name → its image. MUST run before the leaf guard: primitives are
-  // CODECS (pipe), so the guard would defer to zod-to-ts and print the raw OUT schema
-  // (undefinedResult→undefined, bytevector→unknown, number→number|number) instead of the
-  // carrier image (void / Uint8Array / number). Name with NO image → undefined → composed
-  // per-member (schemeNumber → number | number; vector/dict/list/cons → structural).
+
+  // Registered vocabulary name → its image.
   const name = z.lookupName(schema);
   if (name !== undefined) {
-    const builder = IMAGE_BY_NAME.get(name);
-    return builder ? builder(typescript) : undefined;
+    const image = IMAGE_BY_NAME.get(name);
+    if (image !== undefined) return image;
   }
-  // Unregistered: leaf custom → unknown (never throw); compound → zod-to-ts.
-  const s = schema as { _zod?: { def?: { type?: string } } };
-  if (s?._zod?.def?.type !== "custom") return undefined;
-  return unknownNode(typescript);
-};
 
-/** Collapse zod-to-ts's pretty-printed (multi-line, indented) output to a single
- *  readable line: runs of whitespace → one space, no space before ; } ] , and a
- *  trailing-member-separator tidy so an object reads "{ k: T; n: U }" (no dangling
- *  semicolon before the close brace). */
-function flatten(printed: string): string {
-  return printed
-    .replaceAll(/\s+/g, " ")
-    .replaceAll(/\(\s+/g, "(")
-    .replaceAll(/\s+\)/g, ")")
-    .replaceAll(/\[\s+/g, "[")
-    .replaceAll(/\s+\]/g, "]")
-    .replaceAll(/\{\s+/g, "{ ")
-    .replaceAll(/\s+\}/g, " }")
-    .replaceAll(/\s+;/g, ";")
-    .replaceAll(/\s+,/g, ",")
-    .replaceAll(/;\s*\}/g, " }") // drop the trailing member separator: "; }" → " }"
-    .replaceAll(/\{\s+\}/g, "{}")
-    .replaceAll(/\[\s*\]/g, "[]")
-    .trim();
+  const def = rawDefOf(schema);
+  if (!def?.type) return "unknown";
+
+  switch (def.type) {
+    case "pipe":
+      return def.out ? renderZodType(def.out, seen) : "unknown";
+    case "string":
+    case "string_format":
+      return "string";
+    case "number":
+    case "int":
+    case "nan":
+      return "number";
+    case "bigint":
+      return "bigint";
+    case "boolean":
+      return "boolean";
+    case "symbol":
+      return "symbol";
+    case "undefined":
+      return "undefined";
+    case "void":
+      return "void";
+    case "null":
+      return "null";
+    case "any":
+      return "any";
+    case "unknown":
+    case "custom":
+    case "transform":
+      return "unknown";
+    case "never":
+      return "never";
+    case "date":
+      return "Date";
+    case "literal":
+      return (def.values ?? []).map(formatLiteral).join(" | ") || "never";
+    case "enum": {
+      const vals = def.entries ? Object.values(def.entries) : [];
+      return vals.map(formatLiteral).join(" | ") || "never";
+    }
+    case "optional": {
+      if (!def.innerType) return "undefined";
+      const inner = renderZodType(def.innerType, seen);
+      return `${inner.includes(" | ") ? `(${inner})` : inner} | undefined`;
+    }
+    case "nullable": {
+      if (!def.innerType) return "null";
+      const inner = renderZodType(def.innerType, seen);
+      return `${inner.includes(" | ") ? `(${inner})` : inner} | null`;
+    }
+    case "default":
+    case "prefault":
+    case "catch":
+    case "nonoptional":
+    case "readonly":
+    case "branded":
+      return def.innerType ? renderZodType(def.innerType, seen) : "unknown";
+    case "promise":
+      return def.innerType ? `Promise<${renderZodType(def.innerType, seen)}>` : "Promise<unknown>";
+    case "array":
+      return def.element ? `${wrapForArray(renderZodType(def.element, seen))}[]` : "unknown[]";
+    case "tuple": {
+      const parts = (def.items ?? []).map((item) => renderZodType(item, seen));
+      if (def.rest != null) {
+        parts.push(`...${wrapForArray(renderZodType(def.rest, seen))}[]`);
+      }
+      return `[${parts.join(", ")}]`;
+    }
+    case "union":
+    case "discriminatedUnion":
+      return (def.options ?? []).map((opt) => renderZodType(opt, seen)).join(" | ") || "never";
+    case "intersection": {
+      const l = def.left ? renderZodType(def.left, seen) : "unknown";
+      const r = def.right ? renderZodType(def.right, seen) : "unknown";
+      const wl = l.includes(" | ") ? `(${l})` : l;
+      const wr = r.includes(" | ") ? `(${r})` : r;
+      return `${wl} & ${wr}`;
+    }
+    case "record": {
+      const k = def.keyType ? renderZodType(def.keyType, seen) : "string";
+      const v = def.valueType ? renderZodType(def.valueType, seen) : "unknown";
+      return `Record<${k}, ${v}>`;
+    }
+    case "map": {
+      const k = def.keyType ? renderZodType(def.keyType, seen) : "unknown";
+      const v = def.valueType ? renderZodType(def.valueType, seen) : "unknown";
+      return `Map<${k}, ${v}>`;
+    }
+    case "set": {
+      const v = def.valueType ? renderZodType(def.valueType, seen) : "unknown";
+      return `Set<${v}>`;
+    }
+    case "object": {
+      const shape = def.shape ?? {};
+      const members: string[] = [];
+      for (const [k, field] of Object.entries(shape)) {
+        const fDef = rawDefOf(field);
+        const isOpt = fDef?.type === "optional";
+        const desc = descriptionOf(field) ?? (isOpt ? descriptionOf(fDef?.innerType) : undefined);
+        const doc = desc !== undefined ? `/** ${desc.replaceAll("*/", "*\\/")} */ ` : "";
+        const fieldType = renderZodType(field, seen);
+        members.push(`${doc}${formatPropKey(k)}${isOpt ? "?" : ""}: ${fieldType}`);
+      }
+      if (def.catchall !== undefined) {
+        members.push(`[x: string]: ${renderZodType(def.catchall, seen)}`);
+      }
+      return members.length === 0 ? "{}" : `{ ${members.join("; ")} }`;
+    }
+    case "lazy": {
+      if (seen.has(schema)) return "unknown";
+      seen.add(schema);
+      try {
+        return def.getter ? renderZodType(def.getter(), seen) : "unknown";
+      } finally {
+        seen.delete(schema);
+      }
+    }
+    default:
+      return "unknown";
+  }
 }
 
 /**
  * Print one scheme-zod schema as a single-line TypeScript type-string.
  *
- * Codecs print their DECODED (output) side (io:"output"): z.string → "string",
+ * Codecs print their DECODED (output) side (`io: "output"`): z.string → "string",
  * z.exact → "number" (safe-integer ratio of `number`s — never a real bigint).
- * instanceof primitives print via the override (z.pair → "Tuple"). Compounds compose
- * (z.object → "{ k: T; … }", z.array → "T[]", z.tuple → "[A, B]", z.union → "A | B").
+ * instanceof primitives print via `IMAGE_BY_NAME` (`z.pair` → `Tuple<SchemeValue, SchemeValue>`).
+ * Compounds compose (`z.object` → `{ k: T; … }`, `z.array` → `T[]`, `z.tuple` → `[A, B]`, `z.union` → `A | B`).
  */
-// Raw zod-to-ts TypeNode (before flatten/print). Split so the named-generic pre-check
-// can nest an element's node as a type argument (`List<…>`) — a string can't be a
-// TypeReferenceNode's type arg.
-function harvestNode(schema: z.ZodTypeAny): import("typescript").TypeNode {
-  const { node } = zodToTs(schema as never, {
-    auxiliaryTypeStore: createAuxiliaryTypeStore(),
-    overrideFunction: instanceofOverride,
-    io: "output",
-    unrepresentable: "throw",
-  });
-  return node as import("typescript").TypeNode;
-}
-
 export function printType(schema: z.ZodTypeAny): string {
-  return flatten(printNode(harvestNode(schema)));
+  return renderZodType(schema, new WeakSet());
 }
 
 /**

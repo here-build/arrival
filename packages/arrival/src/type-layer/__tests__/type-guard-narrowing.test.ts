@@ -3,7 +3,10 @@
 // dual shapes for checker inference (not importing shared constants).
 import { schemeTrue } from "../../values/primitives/ABool.js";
 import { describe, expect, it } from "vitest";
-import ts from "typescript";
+import type { Node } from "typescript/ast";
+import { isTypeAliasDeclaration } from "typescript/ast/is";
+import { DiagnosticCategory, TypeFormatFlags } from "typescript/sync";
+import { compile } from "../compile-host.js";
 import dedent from "dedent";
 import { signatureOf } from "../schema-to-ts.js";
 const equality = loadRustCapability("scheme/equality");
@@ -51,41 +54,32 @@ function narrowedType(opts: { guardSig: string; inputType: string }): string {
     `if (guard(x)) { type __N = typeof x; }`,
   ].join("\n");
 
-  const file = "/virtual/guard-narrow.ts";
-  const host = ts.createCompilerHost({ strict: true, noEmit: true });
-  const origGetSourceFile = host.getSourceFile.bind(host);
-  const origFileExists = host.fileExists.bind(host);
-  const origReadFile = host.readFile.bind(host);
-  host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
-    if (fileName === file) {
-      return ts.createSourceFile(file, source, languageVersion, true, ts.ScriptKind.TS);
+  const compiled = compile(source);
+  if (compiled === null) throw new Error("virtual source missing");
+  try {
+    const { program: prog, checker, sourceFile: sf, fileName } = compiled;
+    let result: string | undefined;
+    const visit = (node: Node) => {
+      if (isTypeAliasDeclaration(node) && node.name.text === "__N") {
+        result = checker.typeToString(checker.getTypeFromTypeNode(node.type), node, TypeFormatFlags.NoTruncation);
+      }
+      node.forEachChild(visit);
+    };
+    visit(sf);
+
+    const diags = [
+      ...prog.getSyntacticDiagnostics(fileName),
+      ...prog.getSemanticDiagnostics(fileName),
+    ].filter((d) => d.category === DiagnosticCategory.Error);
+    if (diags.length > 0) {
+      const msgs = diags.map((d) => d.text).join("; ");
+      throw new Error(`probe failed for input ${opts.inputType}: ${msgs}`);
     }
-    return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
-  };
-  host.fileExists = (f) => f === file || origFileExists(f);
-  host.readFile = (f) => (f === file ? source : origReadFile(f));
-
-  const prog = ts.createProgram([file], { strict: true, noEmit: true, target: ts.ScriptTarget.ES2022 }, host);
-  const sf = prog.getSourceFile(file);
-  if (!sf) throw new Error("virtual source missing");
-  const checker = prog.getTypeChecker();
-
-  let result: string | undefined;
-  const visit = (node: ts.Node) => {
-    if (ts.isTypeAliasDeclaration(node) && node.name.text === "__N") {
-      result = checker.typeToString(checker.getTypeFromTypeNode(node.type), node, ts.TypeFormatFlags.NoTruncation);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-
-  const diags = ts.getPreEmitDiagnostics(prog).filter((d) => d.category === ts.DiagnosticCategory.Error);
-  if (diags.length > 0) {
-    const msgs = diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")).join("; ");
-    throw new Error(`probe failed for input ${opts.inputType}: ${msgs}`);
+    if (result === undefined) throw new Error("did not find __N");
+    return result;
+  } finally {
+    compiled.dispose();
   }
-  if (result === undefined) throw new Error("did not find __N");
-  return result;
 }
 
 describe("harvested list?/pair?/vector? signatures are dual guards (inline dedent)", () => {

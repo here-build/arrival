@@ -74,7 +74,7 @@
     "@types/node": "24.0.0",
     "@types/pluralize": "0.0.33",
     "eslint": "9.39.5",
-    "typescript": "6.0.3",
+    "typescript": "7.1.2",
     "vitest": "4.1.11"
   },
   "engines": {

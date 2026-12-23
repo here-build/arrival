@@ -29,10 +29,10 @@ export type {
 } from "./service-core.js";
 export { createSchemeLanguageServiceCore, schemeifyTsText } from "./service-core.js";
 
-// Direct from installed `typescript` (fs + strip) to match browser exactly.
+// Direct from installed `@typescript/typescript-wasip1-wasm/lib` (fs + strip) to match browser exactly.
 function loadNodeTsLibFiles(): readonly (readonly [string, string])[] {
   const require = createRequire(import.meta.url);
-  const tsLibDir = path.dirname(require.resolve("typescript"));
+  const tsLibDir = path.dirname(require.resolve("@typescript/typescript-wasip1-wasm/lib/libFiles.json"));
   return stripLibFiles(TS_LIB_FILE_NAMES, (name) => readFileSync(path.join(tsLibDir, name), "utf8"));
 }
 

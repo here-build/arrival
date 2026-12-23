@@ -18,7 +18,7 @@ import { readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import ts from "typescript";
+import { API, type Diagnostic } from "typescript/sync";
 import { describe, expect, it } from "vitest";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -27,27 +27,28 @@ const builtinsDir = path.join(here, "..", "prelude", "builtins");
 const casesConfig = path.join(pkgRoot, "tsconfig.cases.json");
 
 /** Parse tsconfig.cases.json and compile its file set into one program. */
-function compileCasesProgram(): ts.Diagnostic[] {
-  const parsed = ts.getParsedCommandLineOfConfigFile(
-    casesConfig,
-    {},
-    {
-      ...ts.sys,
-      onUnRecoverableConfigFileDiagnostic: (d) => {
-        throw new Error(ts.flattenDiagnosticMessageText(d.messageText, "\n"));
-      },
-    },
-  );
-  if (!parsed) throw new Error(`could not parse ${casesConfig}`);
-  const program = ts.createProgram(parsed.fileNames, parsed.options);
-  return [...ts.getPreEmitDiagnostics(program)];
+function compileCasesProgram(): Diagnostic[] {
+  const api = new API();
+  try {
+    const snap = api.createSnapshot({ openProjects: [casesConfig] });
+    try {
+      const proj = snap.getProjects()[0];
+      if (!proj) throw new Error(`could not open ${casesConfig}`);
+      return [
+        ...proj.program.getSyntacticDiagnostics(),
+        ...proj.program.getSemanticDiagnostics(),
+      ];
+    } finally {
+      snap.dispose();
+    }
+  } finally {
+    api.close();
+  }
 }
 
-const fmt = (d: ts.Diagnostic): string => {
-  const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
-  if (!d.file || d.start === undefined) return `TS${d.code}: ${msg}`;
-  const { line, character } = d.file.getLineAndCharacterOfPosition(d.start);
-  return `${path.basename(d.file.fileName)}:${line + 1}:${character + 1} TS${d.code}: ${msg}`;
+const fmt = (d: Diagnostic): string => {
+  if (!d.fileName || !d.startPosition) return `TS${d.code}: ${d.text}`;
+  return `${path.basename(d.fileName)}:${d.startPosition.line + 1}:${d.startPosition.character + 1} TS${d.code}: ${d.text}`;
 };
 
 const leafFiles = readdirSync(builtinsDir).filter((f) => f.endsWith(".d.ts") && !f.startsWith("_"));
@@ -76,7 +77,7 @@ describe("builtins — every leaf bites across the merged cases program", () => 
   for (const cf of caseFiles) {
     const slug = cf.replace(".cases.ts", "");
     it(`${slug}: assertions hold`, () => {
-      const mine = diagnostics.filter((d) => d.file?.fileName.endsWith(`/${cf}`)).map(fmt);
+      const mine = diagnostics.filter((d) => d.fileName?.endsWith(`/${cf}`)).map(fmt);
       expect(mine, mine.join("\n")).toEqual([]);
     });
   }

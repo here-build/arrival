@@ -1,35 +1,25 @@
 // prelude — proves the harvest chain: grant tool defs → ambient prelude → a lowered scheme
 // program type-checks against it (and a wrong program bites, so the Σ∩T narrow has teeth).
-import * as ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import * as z from "../../common/scheme-zod/index.js";
 import * as symbol from "../../common/symbols/index.js";
+import { compile } from "../compile-host.js";
 import { lower } from "../lower.js";
 import { assembleHarvestedPrelude } from "../prelude.js";
 
 /** Type-check `source` as one in-memory file; return the diagnostic messages (empty = clean). */
 function compileErrors(source: string): string[] {
-  const fileName = "/_virtual.ts";
-  const options: ts.CompilerOptions = {
-    strict: true,
-    target: ts.ScriptTarget.ES2022,
-    lib: ["lib.es2022.d.ts"],
-    noEmit: true,
-    skipLibCheck: true,
-  };
-  const host = ts.createCompilerHost(options);
-  const getSourceFile = host.getSourceFile.bind(host);
-  host.getSourceFile = (name, lang, onError, shouldCreate) =>
-    name === fileName
-      ? ts.createSourceFile(name, source, lang, true)
-      : getSourceFile(name, lang, onError, shouldCreate);
-  const fileExists = host.fileExists.bind(host);
-  host.fileExists = (name) => name === fileName || fileExists(name);
-  const readFile = host.readFile.bind(host);
-  host.readFile = (name) => (name === fileName ? source : readFile(name));
-  const program = ts.createProgram([fileName], options, host);
-  return ts.getPreEmitDiagnostics(program).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+  const compiled = compile(source);
+  if (compiled === null) return ["failed to compile probe"];
+  try {
+    return [
+      ...compiled.program.getSyntacticDiagnostics(compiled.fileName),
+      ...compiled.program.getSemanticDiagnostics(compiled.fileName),
+    ].map((d) => d.text);
+  } finally {
+    compiled.dispose();
+  }
 }
 
 describe("assembleHarvestedPrelude — grant tool defs → lens prelude", () => {
