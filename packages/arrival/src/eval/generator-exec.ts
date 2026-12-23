@@ -42,6 +42,7 @@ import { AVector } from "../values/primitives/AVector.js";
 import { theVoid } from "../values/primitives/AVoid.js";
 import { getArrivalWasmSync, initArrivalWasm, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
 import { getSchemeCallableRef } from "../wasm-host/session.js";
+import type { DefinedValueExtension } from "../wasm-host/value-extension.js";
 import { validateSourceViaWasm } from "../wasm-host/static-validate.js";
 import { EvalTrace } from "../provenance/trace.js";
 
@@ -80,6 +81,8 @@ export interface ExecOptions {
   display?: DisplaySink;
   /** EnvCapability packs assembled onto the self-hosted base (BASE_ROSTER). */
   capabilities?: readonly EnvCapability[];
+  /** First-class `ValueExtension` definitions registered on the Wasm session. */
+  extensions?: readonly DefinedValueExtension<any, any, any>[];
   /** Shared config bag for `capabilities`. */
   config?: object;
   /** Lexical root the run's top-level defines land in. */
@@ -346,6 +349,7 @@ async function acquireRustSession(
     });
   const session = await RustExecSession.create({
     capabilities: options.capabilities,
+    ...(options.extensions === undefined ? {} : { extensions: options.extensions }),
     config: options.config,
     runCtx,
     strictMembrane: true,
@@ -695,6 +699,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
     : undefined;
   const session = await RustExecSession.create({
     capabilities: options.capabilities,
+    ...(options.extensions === undefined ? {} : { extensions: options.extensions }),
     config: options.config,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(runCtx === undefined ? {} : { runCtx }),

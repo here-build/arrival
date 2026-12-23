@@ -114,6 +114,8 @@ export interface CapabilitySpec<C extends ZodMap, R extends Record<string, Resou
   prelude?: string;
   /** DAG edges = capability grants. */
   deps?: readonly EnvCapability[];
+  /** First-class `ValueExtension` definitions registered whenever this capability is assembled. */
+  extensions?: readonly unknown[];
   /** Verbs this capability exposes — baked `symbol.native`/`symbol.rosetta`/… declarations.
    *  Config-bearing packs use `EnvCapability.define` (impls read `this.configuration` at dispatch). */
   symbols?: SymbolsSpec<C, R>;
@@ -224,6 +226,8 @@ export interface DefineCapabilitySpec<Shape extends ZodMap, Resources> {
   readonly resources?: (config: InferCfg<Shape>) => Resources;
   readonly prelude?: string;
   readonly deps?: readonly EnvCapability[];
+  /** First-class `ValueExtension` definitions registered whenever this capability is assembled. */
+  readonly extensions?: readonly unknown[];
   /** Invoked EAGERLY, ONCE, at `define()` time — see the section header. */
   readonly symbols: (
     symbol: SymbolFactory<InferCfg<Shape>, Resources>,
@@ -315,6 +319,7 @@ export class EnvCapability<C extends ZodMap = any, R extends Record<string, Reso
         configuration: defSpec.configuration,
         prelude: defSpec.prelude,
         deps: defSpec.deps,
+        ...(defSpec.extensions === undefined ? {} : { extensions: defSpec.extensions }),
         symbols: symbolsRec,
       },
       defSpec.resources,

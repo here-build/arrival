@@ -923,6 +923,7 @@ pub struct Evaluator {
     host_calls: u64,
     host_call_budget: Option<u64>,
     last_error_stack: Vec<String>,
+    last_offending_value: Option<ValueId>,
     last_call_site: Option<(Option<SymbolId>, Span)>,
     current_root_site: Option<(SymbolId, Span)>,
     user_ast_range: Option<(u32, u32)>,
@@ -963,6 +964,7 @@ impl Evaluator {
             host_calls: 0,
             host_call_budget: None,
             last_error_stack: Vec::new(),
+            last_offending_value: None,
             last_call_site: None,
             current_root_site: None,
             user_ast_range: None,
@@ -1091,6 +1093,10 @@ impl Evaluator {
         &self.last_error_stack
     }
 
+    pub fn last_offending_value(&self) -> Option<ValueId> {
+        self.last_offending_value
+    }
+
     pub fn take_host_schedules(&mut self) -> Vec<Vec<HostScheduleTriple>> {
         self.host_schedule.take_completed()
     }
@@ -1181,6 +1187,7 @@ impl Evaluator {
         self.turn_ran_expr = false;
         self.turn_defines.clear();
         self.last_error_stack.clear();
+        self.last_offending_value = None;
         self.last_call_site = None;
         self.current_root_site = None;
         self.next_fork_ord = 0;
@@ -1213,6 +1220,7 @@ impl Evaluator {
         self.turn_ran_expr = false;
         self.turn_defines.clear();
         self.last_error_stack.clear();
+        self.last_offending_value = None;
         self.last_call_site = None;
         self.current_root_site = None;
         self.next_fork_ord = 0;
@@ -1355,6 +1363,7 @@ impl Evaluator {
             host_calls: self.host_calls,
             host_call_budget: self.host_call_budget,
             last_error_stack: Vec::new(),
+            last_offending_value: None,
             last_call_site: self.last_call_site,
             current_root_site: self.current_root_site,
             user_ast_range: self.user_ast_range,
@@ -3463,9 +3472,29 @@ impl Evaluator {
                         is_rosetta,
                     }) => self.yield_host_call(host_fn_id, args, is_rosetta, false),
                     Ok(NativeOutcome::YieldReadField { handle, key }) => {
-                        self.yield_read_field(handle, key)
+                        let origin = arg_slice
+                            .iter()
+                            .find_map(|&arg| match self.arena.slot(arg).payload {
+                                ValuePayload::HostObject(h)
+                                | ValuePayload::HostArray(h)
+                                | ValuePayload::OpaqueHandle(h)
+                                    if h == handle =>
+                                {
+                                    Some(self.arena.origin(arg))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(OriginId(handle.origin_id));
+                        self.yield_read_field_with_origin(handle, origin, key)
                     }
                     Err(err) => {
+                        if let ArrivalError::TypeError { ref got, .. } = err {
+                            self.last_offending_value = arg_slice
+                                .iter()
+                                .copied()
+                                .find(|&id| self.arena.kind(id).as_str() == got.as_str())
+                                .or_else(|| (arg_slice.len() == 1).then_some(arg_slice[0]));
+                        }
                         let op_name = self.arena.symbol_name(np_name);
                         let rewritten = if matches!(op_name, "+" | "-" | "*" | "/")
                             && matches!(err, ArrivalError::TypeError { .. })
@@ -3769,6 +3798,7 @@ impl Evaluator {
                 })
             }
             other => {
+                self.last_offending_value = Some(target);
                 let kind_name = match other {
                     ValuePayload::Exact(_) | ValuePayload::Inexact(_) => "number",
                     _ => other.kind().as_str(),
@@ -3886,8 +3916,12 @@ impl Evaluator {
         })
     }
 
-    fn yield_read_field(&mut self, handle: HostHandle, key: SymbolId) -> Control {
-        let origin = OriginId(handle.origin_id);
+    fn yield_read_field_with_origin(
+        &mut self,
+        handle: HostHandle,
+        origin: OriginId,
+        key: SymbolId,
+    ) -> Control {
         if let Some(cached) = self.arena.get_cached_origin_field(origin, key) {
             return Control::Return(cached);
         }

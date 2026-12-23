@@ -223,6 +223,8 @@ struct WasmErrorJson {
     got: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     op: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offending_value: Option<JsonValue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stack: Vec<String>,
 }
@@ -269,6 +271,7 @@ impl WasmErrorJson {
             expected,
             got,
             op,
+            offending_value: None,
             stack,
         }
     }
@@ -2943,10 +2946,20 @@ impl EngineSessionCore {
             }
             StepOutcome::Err(err) => {
                 let stack = active.evaluator.last_error_stack().to_vec();
+                let mut err_json = WasmErrorJson::from_arrival_with_stack(&err, stack);
+                if let Some(offending_id) = active.evaluator.last_offending_value() {
+                    err_json.offending_value = Some(value_to_boxed_wire_json_opts(
+                        active.evaluator.arena(),
+                        &self.extensions,
+                        offending_id,
+                        false,
+                        true,
+                        &[],
+                        Some(&self.attested_origins),
+                    ));
+                }
                 self.finish_run(run_id, active);
-                Ok(StepOutcomeJson::Error {
-                    error: WasmErrorJson::from_arrival_with_stack(&err, stack),
-                })
+                Ok(StepOutcomeJson::Error { error: err_json })
             }
             yield_outcome => {
                 if active.recording.is_none() && active.evaluator.has_parallel_map_frame()

@@ -24,6 +24,7 @@ import {
   ArrivalError,
   AssembleCycleError,
   AssembleLinearizationError,
+  attachOffendingValue,
   BudgetExceededError,
   ComplexNumberError,
   type ErrorClass,
@@ -328,6 +329,7 @@ interface StepOutcomeError {
     readonly kind: string;
     readonly span?: readonly [number, number];
     readonly hint?: string;
+    readonly offendingValue?: unknown;
     readonly stack?: readonly string[];
   };
 }
@@ -3265,10 +3267,32 @@ export class RustExecSession {
     this.execInFrameEntry = (code, opts) => this.execInFrame(code, opts);
     rustExecInFrameByRunCtx.set(this.runCtx, this.execInFrameEntry);
 
-    const extensions = options.extensions ?? [];
-    for (const ext of extensions) {
+    const collectedExtensions: DefinedValueExtension<any, any, any>[] = [];
+    const seenCapsForExt = new Set<EnvCapability>();
+    const visitCapForExt = (cap: EnvCapability): void => {
+      if (seenCapsForExt.has(cap)) return;
+      seenCapsForExt.add(cap);
+      if (cap.spec.deps) {
+        for (const dep of cap.spec.deps) visitCapForExt(dep);
+      }
+      if (cap.spec.extensions) {
+        for (const rawExt of cap.spec.extensions) {
+          const ext = rawExt as DefinedValueExtension<any, any, any>;
+          if (ext && typeof ext.name === "string" && !this.extensionsByName.has(ext.name)) {
+            this.extensionsByName.set(ext.name, ext);
+            collectedExtensions.push(ext);
+          }
+        }
+      }
+    };
+    for (const cap of options.capabilities ?? []) visitCapForExt(cap);
+    for (const ext of options.extensions ?? []) {
+      if (!this.extensionsByName.has(ext.name)) {
+        collectedExtensions.push(ext);
+      }
       this.extensionsByName.set(ext.name, ext);
     }
+    const extensions = collectedExtensions;
 
     const overridableParams = findOverridableParams(
       options.capabilities ?? [],
@@ -3936,15 +3960,30 @@ export class RustExecSession {
     }
 
     if (outcome.kind === "error") {
-      if (lastHostError !== undefined && outcome.error.message === lastHostError.message) {
-        if (outcome.error.code === "E-HOST-ERROR") {
+      const errPayload = outcome.error;
+      const attachOffending = (err: Error): Error => {
+        if (errPayload.offendingValue !== undefined) {
+          const decoded = decodeBoxedWireValue(
+            errPayload.offendingValue,
+            this.slab,
+            this.extensionsByName,
+            this.runCtx,
+            new Map(),
+            this.callableInvoker,
+          );
+          attachOffendingValue(err, decoded);
+        }
+        return err;
+      };
+      if (lastHostError !== undefined && errPayload.message === lastHostError.message) {
+        if (errPayload.code === "E-HOST-ERROR") {
           throw lastHostError.error;
         }
-        const wrapped = rustErrorToArrivalError(outcome.error, sourceCode);
+        const wrapped = attachOffending(rustErrorToArrivalError(errPayload, sourceCode));
         (wrapped as { cause?: unknown }).cause = lastHostError.error;
         throw wrapped;
       }
-      throw rustErrorToArrivalError(outcome.error, sourceCode);
+      throw attachOffending(rustErrorToArrivalError(errPayload, sourceCode));
     }
     await this.emitHostSchedules(outcome.hostSchedules);
     return outcome.values;
