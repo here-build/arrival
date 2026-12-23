@@ -34,8 +34,8 @@ import { looksLikeMarkdown, renderMarkdown, topLevelString } from "./markdown.js
 import { clipboardSet, COMMAND_START, commandDone, notify } from "./osc.js";
 import {
   appendHistoryFile,
-  collectCompletions,
-  completeAtCursor,
+  applyCompletion,
+  collectCompletionItems,
   defaultHistoryPath,
   extractDefinedNames,
   formatCapsReport,
@@ -43,6 +43,11 @@ import {
   formatProvReport,
   ghostSuffix,
   loadHistoryFile,
+  longestCommonPrefix,
+  rankCompletions,
+  tokenPrefixAtCursor,
+  type CompletionItem,
+  type PrefixSpan,
 } from "./repl-helpers.js";
 import type { LoaderSession } from "./session.js";
 import { colorizeSexpr } from "./sexpr-color.js";
@@ -215,6 +220,56 @@ interface InputBuffer {
   pending: string;
 }
 
+interface CompletionMenuState {
+  readonly items: readonly CompletionItem[];
+  readonly index: number;
+  readonly span: PrefixSpan;
+}
+
+const MENU_MAX_VISIBLE = 6;
+
+function CompletionMenuView({
+  menu,
+  mode,
+}: {
+  menu: CompletionMenuState;
+  mode: ColorMode;
+}): React.ReactElement {
+  const total = menu.items.length;
+  const visibleCount = Math.min(MENU_MAX_VISIBLE, total);
+  const start = Math.max(0, Math.min(menu.index - Math.floor(visibleCount / 2), total - visibleCount));
+  const slice = menu.items.slice(start, start + visibleCount);
+  const nameCol = Math.min(26, Math.max(12, ...slice.map((it) => it.name.length)) + 2);
+
+  return (
+    <Box flexDirection="column" marginTop={0}>
+      {slice.map((item, i) => {
+        const absIdx = start + i;
+        const selected = absIdx === menu.index;
+        const paddedName = item.name.padEnd(nameCol, " ");
+        const kindCol = item.kind.padEnd(5, " ");
+        const marker = selected ? paint("▸", "accent", mode) : " ";
+        const nameText = selected ? paint(paddedName, "accent", mode) : paddedName;
+        const metaText = paint(`${kindCol} ${item.detail}`, "gutter", mode);
+        return (
+          <Text key={item.name}>
+            {`  ${marker} `}
+            {selected ? <Text bold>{nameText}</Text> : nameText}
+            {metaText}
+          </Text>
+        );
+      })}
+      <Text>
+        {paint(
+          `    Tab/↑↓ select · Enter accept · Esc dismiss  (${menu.index + 1}/${total})`,
+          "gutter",
+          mode,
+        )}
+      </Text>
+    </Box>
+  );
+}
+
 type HistoryItem = { kind: "turn"; blocks: ReplBlock[] } | { kind: "help"; text: string };
 
 const REPL_HELP = [
@@ -266,6 +321,7 @@ function ReplApp({
   const [lens, setLens] = useState<Lens>("sugarcoat");
   const [lensEpoch, setLensEpoch] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const menuRef = useRef<CompletionMenuState | null>(null);
   const historyLenRef = useRef(0);
   historyLenRef.current = history.length;
   const scopeRef = useRef<SessionScope>(session.scope);
@@ -303,7 +359,21 @@ function ReplApp({
   const reset = useCallback((): void => {
     input.current = { line: "", cursor: 0, pending: "" };
     nav.current = null;
+    menuRef.current = null;
   }, []);
+
+  const refreshMenu = useCallback((): void => {
+    if (menuRef.current === null) return;
+    const st = input.current;
+    const span = tokenPrefixAtCursor(st.line, st.cursor);
+    if (span.prefix === "") {
+      menuRef.current = null;
+      return;
+    }
+    const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
+    const matches = rankCompletions(span.prefix, allItems);
+    menuRef.current = matches.length === 0 ? null : { items: matches, index: 0, span };
+  }, [session.capabilities]);
 
   /** Place a recalled entry into the buffer: a multi-line form restores its own
    *  pending/line split so the continuation state is faithful, cursor at end. */
@@ -475,6 +545,7 @@ function ReplApp({
         return;
       }
       if (key.ctrl && ch === "l") {
+        menuRef.current = null;
         setHistory([]);
         setLensEpoch((e) => e + 1);
         if (stdout.isTTY) {
@@ -483,24 +554,56 @@ function ReplApp({
         redraw();
         return;
       }
+      if (key.escape && menuRef.current !== null) {
+        menuRef.current = null;
+        redraw();
+        return;
+      }
       if (key.tab) {
-        const candidates = collectCompletions(session.capabilities, scopeRef.current, userDefines.current);
-        const res = completeAtCursor(st.line, st.cursor, candidates);
-        if (res !== null) {
-          if (res.nextLine !== st.line) {
-            st.line = res.nextLine;
-            st.cursor = res.nextCursor;
-            nav.current = null;
-          } else if (res.matches.length > 1) {
-            const preview = res.matches.slice(0, 8).join("  ");
-            const more = res.matches.length > 8 ? `  …+${res.matches.length - 8}` : "";
-            setNotice(preview + more);
+        const openMenu = menuRef.current;
+        if (openMenu !== null) {
+          const step = key.shift ? -1 : 1;
+          const nextIdx = (openMenu.index + step + openMenu.items.length) % openMenu.items.length;
+          menuRef.current = { ...openMenu, index: nextIdx };
+          redraw();
+          return;
+        }
+        const span = tokenPrefixAtCursor(st.line, st.cursor);
+        const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
+        const matches = rankCompletions(span.prefix, allItems);
+        if (matches.length === 1) {
+          const applied = applyCompletion(st.line, span, matches[0]!.name);
+          st.line = applied.nextLine;
+          st.cursor = applied.nextCursor;
+          nav.current = null;
+          redraw();
+        } else if (matches.length > 1) {
+          // If all matches share a longer prefix (for prefix-matched items), advance to it first.
+          const prefixMatches = matches.filter((m) =>
+            m.name.toLowerCase().startsWith(span.prefix.toLowerCase()),
+          );
+          let nextSpan = span;
+          if (prefixMatches.length === matches.length) {
+            const lcp = longestCommonPrefix(prefixMatches.map((m) => m.name));
+            if (lcp.length > span.prefix.length) {
+              const applied = applyCompletion(st.line, span, lcp);
+              st.line = applied.nextLine;
+              st.cursor = applied.nextCursor;
+              nav.current = null;
+              nextSpan = tokenPrefixAtCursor(st.line, st.cursor);
+            }
           }
+          menuRef.current = { items: matches, index: 0, span: nextSpan };
           redraw();
         }
         return;
       }
       if (key.ctrl && ch === "c") {
+        if (menuRef.current !== null) {
+          menuRef.current = null;
+          redraw();
+          return;
+        }
         if (st.line === "" && st.pending === "") exit();
         else {
           reset();
@@ -566,6 +669,12 @@ function ReplApp({
       // the typed line; Down walks forward, past-newest restores the draft. Cursor moves
       // don't reset nav; a content edit (below) does.
       if (key.upArrow) {
+        if (menuRef.current !== null) {
+          const m = menuRef.current;
+          menuRef.current = { ...m, index: (m.index - 1 + m.items.length) % m.items.length };
+          redraw();
+          return;
+        }
         const r = recallPrev(cmdHistory.current, nav.current, st.line);
         if (r !== null) {
           nav.current = r.nav;
@@ -575,6 +684,12 @@ function ReplApp({
         return;
       }
       if (key.downArrow) {
+        if (menuRef.current !== null) {
+          const m = menuRef.current;
+          menuRef.current = { ...m, index: (m.index + 1) % m.items.length };
+          redraw();
+          return;
+        }
         const r = recallNext(cmdHistory.current, nav.current);
         if (r !== null) {
           nav.current = r.nav;
@@ -585,19 +700,30 @@ function ReplApp({
       }
       if (key.backspace || key.delete) {
         if (st.cursor > 0) {
-          // Alt/Option+Backspace deletes the whole word before the cursor.
           const from = key.meta ? wordLeft(st.line, st.cursor) : st.cursor - 1;
           st.line = st.line.slice(0, from) + st.line.slice(st.cursor);
           st.cursor = from;
-          nav.current = null; // editing rebases the prefix
+          nav.current = null;
+          refreshMenu();
           redraw();
         }
         return;
       }
 
-      // An interactive single Enter arrives as `key.return` with no text — submit the
-      // current buffer as-is.
       if (key.return === true) {
+        if (menuRef.current !== null) {
+          const m = menuRef.current;
+          const chosen = m.items[m.index];
+          if (chosen !== undefined) {
+            const applied = applyCompletion(st.line, m.span, chosen.name);
+            st.line = applied.nextLine;
+            st.cursor = applied.nextCursor;
+            nav.current = null;
+          }
+          menuRef.current = null;
+          redraw();
+          return;
+        }
         onEnter(st.pending === "" ? st.line : `${st.pending}\n${st.line}`);
         return;
       }
@@ -639,6 +765,7 @@ function ReplApp({
         st.line = st.line.slice(0, st.cursor) + ch + st.line.slice(st.cursor);
         st.cursor += ch.length;
         nav.current = null; // typing rebases the prefix
+        refreshMenu();
       }
       redraw();
     },
@@ -649,9 +776,10 @@ function ReplApp({
   const promptStr = st.pending === "" ? PROMPT : CONTINUE;
   const { before, atChar, after } = highlightSchemeWithCursor(st.line, st.cursor, mode);
   const pendingLines = st.pending === "" ? [] : st.pending.split("\n");
+  const menu = menuRef.current;
   const candidates =
-    running === null && mode !== "none" && st.line.length >= 2 && st.cursor === st.line.length
-      ? collectCompletions(session.capabilities, scopeRef.current, userDefines.current)
+    running === null && menu === null && mode !== "none" && st.line.length >= 2 && st.cursor === st.line.length
+      ? collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current)
       : [];
   const ghost = candidates.length > 0 ? ghostSuffix(st.line, st.cursor, candidates) : "";
 
@@ -701,7 +829,8 @@ function ReplApp({
             </Text>
             {showInfo ? <Text>{paint(info, "gutter", mode)}</Text> : null}
           </Box>
-          {notice === null ? null : <Text>{paint(`  ${notice}`, "gutter", mode)}</Text>}
+          {menu !== null ? <CompletionMenuView menu={menu} mode={mode} /> : null}
+          {menu === null && notice !== null ? <Text>{paint(`  ${notice}`, "gutter", mode)}</Text> : null}
         </Box>
       )}
     </Box>

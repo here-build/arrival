@@ -352,4 +352,36 @@ describe("replInk power commands and Tab completion", () => {
     expect(stripAnsi(resetFrame)).toContain("scope reset");
     unmount();
   });
+
+  it("opens interactive Tab menu on multiple matches, cycles with Tab, and accepts with Enter", async () => {
+    const { stdin, lastFrame, unmount } = mount();
+    // Typing `,` + Tab opens the command completion menu
+    stdin.write(",");
+    await waitUntil(lastFrame, (f) => promptLine(f).includes(","));
+    stdin.write("\t");
+    const menuOpen = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("Tab/↑↓ select"));
+    expect(stripAnsi(menuOpen)).toContain(",env");
+    expect(stripAnsi(menuOpen)).toContain(",caps");
+
+    // Press Tab to advance from item 1 (,env) to item 2 (,caps), then Enter to accept
+    stdin.write("\t");
+    await waitUntil(lastFrame, (f) => stripAnsi(f).includes("(2/"));
+    stdin.write("\r");
+    const accepted = await waitUntil(
+      lastFrame,
+      (f) => !stripAnsi(f).includes("Tab/↑↓ select") && promptLine(f).includes(",caps"),
+    );
+    expect(promptLine(accepted)).toContain(",caps");
+    unmount();
+  });
+
+  it("supports kebab-case acronym completion (dm + Tab -> deep-merge)", async () => {
+    const { stdin, lastFrame, unmount } = mount();
+    stdin.write("(dm");
+    await waitUntil(lastFrame, (f) => promptLine(f).includes("(dm"));
+    stdin.write("\t");
+    const completed = await waitUntil(lastFrame, (f) => promptLine(f).includes("(deep-merge"));
+    expect(promptLine(completed)).toContain("(deep-merge");
+    unmount();
+  });
 });
