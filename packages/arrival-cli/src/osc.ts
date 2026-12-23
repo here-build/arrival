@@ -13,6 +13,10 @@
 /** Structural TTY stream shapes so public `.d.ts` files do not require `@types/node`. */
 export interface TtyReadableStream {
   readonly isTTY?: boolean;
+  readonly isRaw?: boolean;
+  setRawMode?(mode: boolean): unknown;
+  resume?(): unknown;
+  pause?(): unknown;
   on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
   off(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
 }
@@ -165,11 +169,21 @@ export async function probeCanvas(
   return new Promise((resolve) => {
     let buf = "";
     let settled = false;
+    const wasRaw = stdin.isRaw === true;
+    const canRaw = typeof stdin.setRawMode === "function";
     const finish = (): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       stdin.off("data", onData);
+      if (canRaw && !wasRaw) {
+        try {
+          stdin.setRawMode?.(false);
+        } catch {
+          // ignore if stream already closed
+        }
+      }
+      stdin.pause?.();
       const bgPayload = extractOsc11FromBuffer(buf);
       const fgPayload = extractOsc10FromBuffer(buf);
       resolve({
@@ -182,6 +196,15 @@ export async function probeCanvas(
       if (extractOsc11FromBuffer(buf) !== null && extractOsc10FromBuffer(buf) !== null) finish();
     };
     const timer = setTimeout(finish, timeoutMs);
+    if (canRaw && !wasRaw) {
+      try {
+        stdin.setRawMode?.(true);
+      } catch {
+        finish();
+        return;
+      }
+    }
+    stdin.resume?.();
     stdin.on("data", onData);
     try {
       stdout.write(OSC11_QUERY + OSC10_QUERY);

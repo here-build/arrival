@@ -693,7 +693,7 @@ function ReplApp({
         <Box flexDirection="column">
           <Box justifyContent="space-between">
             <Text>
-              {paint(promptStr, "gutter", mode)}
+              {paint(promptStr, st.pending === "" ? "accent" : "gutter", mode)}
               {before}
               <Text inverse>{atChar}</Text>
               {after}

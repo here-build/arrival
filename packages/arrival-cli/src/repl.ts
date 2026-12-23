@@ -39,7 +39,7 @@ import type { Lens } from "./lens.js";
 import { paintRegion, renderTurn } from "./painter.js";
 import { replInk } from "./repl-ink.js";
 import { budgets, loaderSession, printError, printSchemeValue, type LoaderSession } from "./session.js";
-import { attuneTerminal } from "./tints.js";
+import { attuneTerminal, colorMode, paint } from "./tints.js";
 
 const PROMPT = "arrival> ";
 const CONTINUE = "     ... ";
@@ -223,8 +223,14 @@ export async function replFromSession(
     return replInteractive(session, { capabilityCount, banner, version });
   }
   // Default TTY: quote/wordmark above the Ink region (identity rides the prompt).
-  const top = bannerLines({ kind: banner });
-  if (top.length > 0) process.stdout.write(`${top.join("\n")}\n\n`);
+  const measure = Math.min(Math.max(40, (process.stdout.columns ?? 72) - 4), 68);
+  const top = bannerLines({ kind: banner, width: measure });
+  if (top.length > 0) {
+    const mode = colorMode();
+    const rail = paint("│", "accent", mode);
+    const framed = banner === "quote" ? top.map((l) => `  ${rail} ${l}`) : top;
+    process.stdout.write(`\n${framed.join("\n")}\n\n`);
+  }
   try {
     await replInk({
       session,
