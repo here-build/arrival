@@ -438,8 +438,9 @@ function hydrateContract(sym: SymbolMetadataJson): Record<string, unknown> {
   return contract;
 }
 
-// Memoized by capability name (const Map — satisfies concurrent-runs law).
+// Memoized by capability name (const Maps — satisfies concurrent-runs law).
 const capabilityCache = new Map<string, EnvCapability>();
+const hydratedCache = new Map<string, EnvCapability>();
 
 function requireWasmApi() {
   const wasm = getArrivalWasmSync();
@@ -451,9 +452,8 @@ function requireWasmApi() {
   return wasm;
 }
 
-/** Load and memoize a core `EnvCapability` hydrated from Rust/Wasm `getCapabilityMetadata(name)`. */
-export function loadRustCapability(name: string): EnvCapability {
-  const cached = capabilityCache.get(name);
+function hydrateRustCapability(name: string): EnvCapability {
+  const cached = hydratedCache.get(name);
   if (cached !== undefined) return cached;
 
   const wasm = requireWasmApi();
@@ -573,8 +573,51 @@ export function loadRustCapability(name: string): EnvCapability {
     },
   });
 
-  capabilityCache.set(name, cap);
+  hydratedCache.set(name, cap);
   return cap;
+}
+
+/** Load and memoize a core `EnvCapability` hydrated from Rust/Wasm `getCapabilityMetadata(name)`. */
+export function loadRustCapability(name: string): EnvCapability {
+  const hydrated = hydrateRustCapability(name);
+  const existing = capabilityCache.get(name);
+  if (existing !== undefined) return existing;
+  capabilityCache.set(name, hydrated);
+  return hydrated;
+}
+
+/** Return a lazy `EnvCapability` proxy that defers Wasm metadata hydration until first
+ *  property access (beyond `.name` / `instanceof`), so module evaluation in browsers
+ *  never touches Wasm before `await initArrivalWasm()`. */
+export function lazyRustCapability(name: string): EnvCapability {
+  const existing = capabilityCache.get(name);
+  if (existing !== undefined) return existing;
+
+  const shell = new EnvCapability(name, {});
+  const proxy = new Proxy(shell, {
+    get(_target, prop) {
+      if (prop === "name") return name;
+      const real = hydrateRustCapability(name);
+      const value = Reflect.get(real, prop, real);
+      return typeof value === "function" ? value.bind(real) : value;
+    },
+    has(_target, prop) {
+      if (prop === "name") return true;
+      return Reflect.has(hydrateRustCapability(name), prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(hydrateRustCapability(name));
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(hydrateRustCapability(name), prop);
+    },
+    getPrototypeOf() {
+      return EnvCapability.prototype;
+    },
+  });
+
+  capabilityCache.set(name, proxy);
+  return proxy;
 }
 
 /** Load the full `BASE_ROSTER` in C3 linearization order from Rust/Wasm `listBaseCapabilityNames()`. */

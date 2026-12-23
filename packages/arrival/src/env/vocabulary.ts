@@ -43,7 +43,7 @@ import {
 import { buildDegradationInfo, collectDegraded, type DegradedCapability } from "../common/degradation.js";
 import { bindCapabilityDefines, KEYWORD_SYNTAX_BASELINE } from "../common/symbols/define-bake.js";
 import { loadRustCapability } from "./rust-capability-loader.js";
-const core = loadRustCapability("scheme/core");
+import { initArrivalWasm, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
 import type { AEntity, DefineSymbolDef, DefineSyntaxSymbolDef, RosettaSymbolDef } from "../common/symbols/_bake.js";
 import type { PreludeBindTarget } from "../common/kernel.js";
 import { linearizeDag } from "../common/dag-linearize.js";
@@ -382,6 +382,8 @@ async function buildFresh(
   // Pre-seed kernel baseline keywords and gensym before reversed-C3 bake so
   // dependent packs (and standalone packs without `core` in their transitive closure) bake cleanly.
   for (const kw of KEYWORD_SYNTAX_BASELINE) bakeEnv.bind(kw, new AKernelKeyword(kw));
+  if (!isArrivalWasmReady()) await initArrivalWasm();
+  const core = loadRustCapability("scheme/core");
   const coreGensym = (core.spec.symbols as Record<string, AmbientValue> | undefined)?.gensym;
   if (coreGensym !== undefined) bakeEnv.bind("gensym", coreGensym);
 

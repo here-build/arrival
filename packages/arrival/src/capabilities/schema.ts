@@ -1,3 +1,3 @@
-import { loadRustCapability } from "../env/rust-capability-loader.js";
+import { lazyRustCapability } from "../env/rust-capability-loader.js";
 
-export const schemaCapability = loadRustCapability("arrival/schema");
+export const schemaCapability = lazyRustCapability("arrival/schema");
