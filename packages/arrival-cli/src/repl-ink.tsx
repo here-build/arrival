@@ -33,13 +33,16 @@ import { toLens, type Lens } from "./lens.js";
 import { looksLikeMarkdown, renderMarkdown, topLevelString } from "./markdown.js";
 import { clipboardSet, COMMAND_START, commandDone, notify } from "./osc.js";
 import {
+  activeParamHints,
   appendHistoryFile,
   applyCompletion,
+  callContextAtCursor,
   collectCompletionItems,
   defaultHistoryPath,
-  extractDefinedNames,
+  extractDefinedTypes,
   formatCapsReport,
   formatEnvReport,
+  formatParamPlaceholder,
   formatProvReport,
   ghostSuffix,
   loadHistoryFile,
@@ -48,6 +51,7 @@ import {
   tokenPrefixAtCursor,
   type CompletionItem,
   type PrefixSpan,
+  type ValueTypeTag,
 } from "./repl-helpers.js";
 import type { LoaderSession } from "./session.js";
 import { colorizeSexpr } from "./sexpr-color.js";
@@ -224,6 +228,7 @@ interface CompletionMenuState {
   readonly items: readonly CompletionItem[];
   readonly index: number;
   readonly span: PrefixSpan;
+  readonly expectedType?: ValueTypeTag;
 }
 
 const MENU_MAX_VISIBLE = 6;
@@ -240,6 +245,10 @@ function CompletionMenuView({
   const start = Math.max(0, Math.min(menu.index - Math.floor(visibleCount / 2), total - visibleCount));
   const slice = menu.items.slice(start, start + visibleCount);
   const nameCol = Math.min(26, Math.max(12, ...slice.map((it) => it.name.length)) + 2);
+  const expectedTag =
+    menu.expectedType !== undefined && menu.expectedType !== "any" && menu.expectedType !== "expr"
+      ? `expected ${menu.expectedType} · `
+      : "";
 
   return (
     <Box flexDirection="column" marginTop={0}>
@@ -261,7 +270,7 @@ function CompletionMenuView({
       })}
       <Text>
         {paint(
-          `    Tab/↑↓ select · Enter accept · Esc dismiss  (${menu.index + 1}/${total})`,
+          `    ${expectedTag}Tab/↑↓ select · Enter accept · Esc dismiss  (${menu.index + 1}/${total})`,
           "gutter",
           mode,
         )}
@@ -327,7 +336,7 @@ function ReplApp({
   const scopeRef = useRef<SessionScope>(session.scope);
   const input = useRef<InputBuffer>({ line: "", cursor: 0, pending: "" });
   const cmdHistory = useRef<string[]>(loadHistoryFile(historyPath));
-  const userDefines = useRef<string[]>([]);
+  const userDefines = useRef<Map<string, ValueTypeTag>>(new Map());
   const nav = useRef<NavState | null>(null);
   const lastValueText = useRef<string | null>(null);
   const lastBoxedValues = useRef<readonly SchemeValue[] | null>(null);
@@ -366,13 +375,16 @@ function ReplApp({
     if (menuRef.current === null) return;
     const st = input.current;
     const span = tokenPrefixAtCursor(st.line, st.cursor);
-    if (span.prefix === "") {
+    const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
+    const callCtx = callContextAtCursor(st.line, st.cursor);
+    const hints = activeParamHints(callCtx, allItems);
+    const expectedType = hints?.expected?.type;
+    if (span.prefix === "" && (expectedType === undefined || expectedType === "any" || expectedType === "expr")) {
       menuRef.current = null;
       return;
     }
-    const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
-    const matches = rankCompletions(span.prefix, allItems);
-    menuRef.current = matches.length === 0 ? null : { items: matches, index: 0, span };
+    const matches = rankCompletions(span.prefix, allItems, expectedType);
+    menuRef.current = matches.length === 0 ? null : { items: matches, index: 0, span, expectedType };
   }, [session.capabilities]);
 
   /** Place a recalled entry into the buffer: a multi-line form restores its own
@@ -412,9 +424,8 @@ function ReplApp({
         activeAbort.current = null;
       }
       if (!model.blocks.some((b) => b.state === "error")) {
-        const defined = extractDefinedNames(src);
-        if (defined.length > 0) {
-          userDefines.current = [...new Set([...userDefines.current, ...defined])];
+        for (const { name, type } of extractDefinedTypes(src)) {
+          userDefines.current.set(name, type);
         }
       }
       const elapsed = now() - started;
@@ -504,7 +515,7 @@ function ReplApp({
       }
       if (trimmed === ",reset") {
         scopeRef.current = LexicalScope.fresh("repl");
-        userDefines.current = [];
+        userDefines.current = new Map();
         lastBoxedValues.current = null;
         setNotice("scope reset");
         reset();
@@ -570,7 +581,10 @@ function ReplApp({
         }
         const span = tokenPrefixAtCursor(st.line, st.cursor);
         const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
-        const matches = rankCompletions(span.prefix, allItems);
+        const callCtx = callContextAtCursor(st.line, st.cursor);
+        const hints = activeParamHints(callCtx, allItems);
+        const expectedType = hints?.expected?.type;
+        const matches = rankCompletions(span.prefix, allItems, expectedType);
         if (matches.length === 1) {
           const applied = applyCompletion(st.line, span, matches[0]!.name);
           st.line = applied.nextLine;
@@ -578,22 +592,24 @@ function ReplApp({
           nav.current = null;
           redraw();
         } else if (matches.length > 1) {
-          // If all matches share a longer prefix (for prefix-matched items), advance to it first.
-          const prefixMatches = matches.filter((m) =>
-            m.name.toLowerCase().startsWith(span.prefix.toLowerCase()),
-          );
+          // If all matches share a longer prefix (for non-empty prefix-matched items), advance to it first.
           let nextSpan = span;
-          if (prefixMatches.length === matches.length) {
-            const lcp = longestCommonPrefix(prefixMatches.map((m) => m.name));
-            if (lcp.length > span.prefix.length) {
-              const applied = applyCompletion(st.line, span, lcp);
-              st.line = applied.nextLine;
-              st.cursor = applied.nextCursor;
-              nav.current = null;
-              nextSpan = tokenPrefixAtCursor(st.line, st.cursor);
+          if (span.prefix !== "") {
+            const prefixMatches = matches.filter((m) =>
+              m.name.toLowerCase().startsWith(span.prefix.toLowerCase()),
+            );
+            if (prefixMatches.length === matches.length) {
+              const lcp = longestCommonPrefix(prefixMatches.map((m) => m.name));
+              if (lcp.length > span.prefix.length) {
+                const applied = applyCompletion(st.line, span, lcp);
+                st.line = applied.nextLine;
+                st.cursor = applied.nextCursor;
+                nav.current = null;
+                nextSpan = tokenPrefixAtCursor(st.line, st.cursor);
+              }
             }
           }
-          menuRef.current = { items: matches, index: 0, span: nextSpan };
+          menuRef.current = { items: matches, index: 0, span: nextSpan, expectedType };
           redraw();
         }
         return;
@@ -777,11 +793,33 @@ function ReplApp({
   const { before, atChar, after } = highlightSchemeWithCursor(st.line, st.cursor, mode);
   const pendingLines = st.pending === "" ? [] : st.pending.split("\n");
   const menu = menuRef.current;
-  const candidates =
-    running === null && menu === null && mode !== "none" && st.line.length >= 2 && st.cursor === st.line.length
+  const allItems =
+    running === null && mode !== "none" && st.line.length > 0
       ? collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current)
       : [];
-  const ghost = candidates.length > 0 ? ghostSuffix(st.line, st.cursor, candidates) : "";
+  const callCtx = running === null && mode !== "none" ? callContextAtCursor(st.line, st.cursor) : null;
+  const paramHints = activeParamHints(callCtx, allItems);
+  const ghost =
+    menu === null && allItems.length > 0 && st.cursor === st.line.length
+      ? ghostSuffix(st.line, st.cursor, allItems, paramHints?.expected?.type)
+      : "";
+  // Empty-argument type placeholders: when cursor is at end of line inside a call
+  // `(join-by rows `, render the active missing argument in `variant` tint and remaining ones in `gutter`.
+  const showParamPlaceholders =
+    mode !== "none" &&
+    ghost === "" &&
+    st.cursor === st.line.length &&
+    callCtx !== null &&
+    callCtx.atEmptySlot &&
+    paramHints !== null &&
+    paramHints.remaining.length > 0;
+  const activeParamLabel = showParamPlaceholders
+    ? formatParamPlaceholder(paramHints.remaining[0]!)
+    : "";
+  const restParamLabels =
+    showParamPlaceholders && paramHints.remaining.length > 1
+      ? " " + paramHints.remaining.slice(1).map(formatParamPlaceholder).join(" ")
+      : "";
 
   const caps = capabilityCount > 0 ? ` · ${capabilityCount} cap${capabilityCount === 1 ? "" : "s"}` : "";
   const info = `arrival ${version} · ${lens}${caps} · ? help`;
@@ -826,6 +864,8 @@ function ReplApp({
               <Text inverse>{atChar}</Text>
               {after}
               {ghost === "" ? null : paint(ghost, "gutter", mode)}
+              {activeParamLabel === "" ? null : paint(activeParamLabel, "variant", mode)}
+              {restParamLabels === "" ? null : paint(restParamLabels, "gutter", mode)}
             </Text>
             {showInfo ? <Text>{paint(info, "gutter", mode)}</Text> : null}
           </Box>

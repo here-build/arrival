@@ -384,4 +384,42 @@ describe("replInk power commands and Tab completion", () => {
     expect(promptLine(completed)).toContain("(deep-merge");
     unmount();
   });
+
+  it("type-driven Tab completion on empty argument slots ranks matching session bindings first", async () => {
+    const { stdin, lastFrame, unmount } = mount();
+    stdin.write("(define my-cfg {:a 1})\r");
+    await waitUntil(lastFrame, (f) => stripAnsi(f).includes("✓") && stripAnsi(f).includes("my-cfg"));
+    stdin.write("(define my-fn (lambda (x) x))\r");
+    await waitUntil(lastFrame, (f) => stripAnsi(f).includes("✓") && stripAnsi(f).includes("my-fn"));
+
+    // At `(deep-merge ` (expects dict), Tab offers `my-cfg` first with `expected dict`
+    stdin.write("(deep-merge ");
+    await waitUntil(lastFrame, (f) => promptLine(f).includes("(deep-merge"));
+    stdin.write("\t");
+    const dictMenu = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("expected dict"));
+    expect(stripAnsi(dictMenu)).toContain("▸ my-cfg");
+
+    // Dismiss (Ctrl-C), clear (Ctrl-U), try `(map ` (expects fn) -> offers `my-fn` first with `expected fn`
+    stdin.write("\x03");
+    await waitUntil(lastFrame, (f) => !stripAnsi(f).includes("expected dict"));
+    stdin.write("\x15");
+    await waitUntil(lastFrame, (f) => !promptLine(f).includes("deep-merge"));
+    stdin.write("(map ");
+    await waitUntil(lastFrame, (f) => promptLine(f).includes("(map"));
+    stdin.write("\t");
+    const fnMenu = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("expected fn"));
+    expect(stripAnsi(fnMenu)).toContain("▸ my-fn");
+    unmount();
+  });
+
+  it("renders inline empty-argument type placeholders when inside an incomplete call", async () => {
+    const { stdin, lastFrame, unmount } = render(
+      <ReplApp session={session} budgetMs={30_000} capabilityCount={0} version="test" mode="truecolor" />,
+    );
+    stdin.write("(join-by rows ");
+    const frame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("extra:coll"));
+    expect(stripAnsi(frame)).toContain("extra:coll");
+    expect(stripAnsi(frame)).toContain("key");
+    unmount();
+  });
 });
