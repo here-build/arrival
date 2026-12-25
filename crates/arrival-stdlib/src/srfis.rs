@@ -2,8 +2,9 @@
 //! SRFI-189, and SRFI-235.
 
 use crate::helpers::{
-    alloc_number, as_exact_index, as_number, assert_allocatable, format_datum_display,
-    format_datum_write, optional_slice_bounds, owned_door, require_char, require_string,
+    alloc_list_with_spine_prov, alloc_number, as_exact_index, as_loose_list_elems, as_number,
+    assert_allocatable, format_datum_display, format_datum_write, list_spine_prov,
+    optional_slice_bounds, owned_door, require_char, require_string,
 };
 use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability, StampedValue};
@@ -469,6 +470,7 @@ const SRFI_95_PRELUDE: &str = r#"
                     (lambda (x) x)
                     (cadr opts))))
     (%srfi95-flush-schedule
+     seq
      (if (vector? seq)
          (list->vector (%srfi95-mergesort (vector->list seq) less? key-fn))
          (%srfi95-mergesort seq less? key-fn)))))
@@ -1141,17 +1143,19 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            if (ctx.arena.slot(args[0]).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
-                if let Some(elems) = ctx.arena.as_vector(args[0]) {
-                    if let Some(&val) = elems.last() {
-                        return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)));
-                    }
-                    return Err(ArrivalError::type_error(
-                        "non-empty list",
-                        "vector",
-                        "last: expected non-empty list",
-                    ));
+            let slot0 = ctx.arena.slot(args[0]);
+            if matches!(slot0.payload, ValuePayload::Vector { .. })
+                && (!ctx.strict || (slot0.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
+            {
+                let elems = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "last")?;
+                if let Some(&val) = elems.last() {
+                    return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)));
                 }
+                return Err(ArrivalError::type_error(
+                    "non-empty list",
+                    "vector",
+                    "last: expected non-empty list",
+                ));
             }
             let mut cur = args[0];
             let Some((mut car, mut cdr)) = ctx.arena.as_pair(cur) else {
@@ -1834,12 +1838,53 @@ pub fn srfi_95_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         .native_pure(
             "%srfi95-flush-schedule",
             1,
-            Some(1),
+            Some(2),
             Arc::new(|ctx, args| {
                 if ctx.prov_armed || ctx.emit_meta {
                     ctx.host_schedule.flush();
                 }
-                Ok(NativeOutcome::Value(StampedValue::unstamped(args[0])))
+                let (orig_seq, sorted_seq) = if args.len() == 2 {
+                    (Some(args[0]), args[1])
+                } else {
+                    (None, args[0])
+                };
+                if !ctx.prov_armed {
+                    return Ok(NativeOutcome::Value(StampedValue::unstamped(sorted_seq)));
+                }
+                let Some(orig) = orig_seq else {
+                    return Ok(NativeOutcome::Value(StampedValue::unstamped(sorted_seq)));
+                };
+                // Decision D2: keep `lengthFact(xs)` on the spine and move comparator
+                // provenance (`cmp_prov` accumulated during merge) onto the elements.
+                let orig_length_prov = list_spine_prov(ctx.arena, orig);
+                let cmp_prov = list_spine_prov(ctx.arena, sorted_seq);
+                let rebuilt = if matches!(ctx.arena.slot(sorted_seq).payload, ValuePayload::Vector { .. }) {
+                    let mut elems = ctx.arena.as_vector(sorted_seq).unwrap_or(&[]).to_vec();
+                    if cmp_prov != arrival_core::EMPTY_PROVENANCE {
+                        for e in &mut elems {
+                            *e = ctx.arena.merge_provenance(*e, cmp_prov);
+                        }
+                    }
+                    let v = ctx.arena.alloc_vector(&elems, ValueFlags::NONE);
+                    if orig_length_prov != arrival_core::EMPTY_PROVENANCE {
+                        ctx.arena.merge_provenance(v, orig_length_prov)
+                    } else {
+                        v
+                    }
+                } else {
+                    let (mut elems, tail) = ctx.arena.split_list(sorted_seq);
+                    if matches!(ctx.arena.slot(tail).payload, ValuePayload::Nil) {
+                        if cmp_prov != arrival_core::EMPTY_PROVENANCE {
+                            for e in &mut elems {
+                                *e = ctx.arena.merge_provenance(*e, cmp_prov);
+                            }
+                        }
+                        alloc_list_with_spine_prov(ctx.arena, &elems, orig_length_prov, true)
+                    } else {
+                        sorted_seq
+                    }
+                };
+                Ok(NativeOutcome::Value(StampedValue::unstamped(rebuilt)))
             }),
         )
         .prelude(SRFI_95_PRELUDE)

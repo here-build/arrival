@@ -2,9 +2,9 @@
 //! opt-in `arrival/schema` (`s/*`) and `arrival/overridable` (`define/overridable`).
 
 use crate::helpers::{
-    add_exact_delta, alloc_number, as_exact_index, as_number, assert_allocatable,
-    dict_assoc_entries, dict_key_matches, format_datum_display, owned_door, require_dict,
-    require_proper_list, require_string,
+    add_exact_delta, alloc_list_with_spine_prov, alloc_number, as_exact_index, as_number,
+    assert_allocatable, dict_assoc_entries, dict_key_matches, format_datum_display,
+    list_spine_prov, owned_door, require_dict, require_proper_list, require_string,
 };
 use arrival_core::{
     AExact, AInexact, ArrivalError, OriginId, SchemeNumber, ValueArena, ValueFlags, ValueId,
@@ -527,14 +527,18 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
                 require_dict(ctx.arena, args[0], "assoc")?
             };
             let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
+            let mut struct_sources = Vec::with_capacity(1 + (args.len() - 1) / 2);
+            struct_sources.push(args[0]);
             let mut i = 1;
             while i < args.len() {
+                struct_sources.push(args[i]);
                 pairs.push((args[i], args[i + 1]));
                 i += 2;
             }
             let updated = dict_assoc_entries(ctx.arena, existing, &pairs);
             let res = ctx.arena.alloc_dict(&updated, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            // Decision D2: structural prov is `structural_prov(d) ∪ prov(k)`, excluding `prov(v)`.
+            Ok(NativeOutcome::Value(ctx.merge_prov(&struct_sources, res)))
         }),
     );
 
@@ -836,9 +840,9 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
             let mut acc = args[0];
             for &next in &args[1..] {
                 let mut seen = HashSet::new();
-                acc = deep_merge_values(ctx.arena, acc, next, &mut seen);
+                acc = deep_merge_values(ctx.arena, acc, next, &mut seen, ctx.prov_armed);
             }
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, acc)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(acc)))
         }),
     );
 
@@ -851,6 +855,11 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
             let base_rows = collection_to_vec(ctx.arena, args[0], "join-by")?;
             let extra_rows = collection_to_vec(ctx.arena, args[1], "join-by")?;
             let match_key = args[2];
+            let base_spine_prov = if ctx.prov_armed {
+                list_spine_prov(ctx.arena, args[0])
+            } else {
+                arrival_core::EMPTY_PROVENANCE
+            };
 
             let mut index: HashMap<String, (ValueId, ValueId)> =
                 HashMap::with_capacity(extra_rows.len());
@@ -866,22 +875,67 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
                     && let Some(&(other, other_key_val)) = index.get(&key_text)
                 {
                     let mut seen = HashSet::new();
-                    let combined = deep_merge_values(ctx.arena, row, other, &mut seen);
-                    let stamped = ctx
-                        .merge_prov(&[row_key_val, other_key_val, match_key], combined)
-                        .value();
-                    merged.push(stamped);
+                    let combined =
+                        deep_merge_values(ctx.arena, row, other, &mut seen, ctx.prov_armed);
+                    let row_out = if ctx.prov_armed {
+                        let match_prov = ctx.arena.prov.union_many([
+                            ctx.arena.prov(row_key_val),
+                            ctx.arena.prov(other_key_val),
+                            ctx.arena.prov(match_key),
+                            ctx.arena.prov(row),
+                            ctx.arena.prov(other),
+                        ]);
+                        if match_prov != arrival_core::EMPTY_PROVENANCE {
+                            // Semiring join provenance: stamp imported/matched fields AND
+                            // the join key itself with `match_prov` alongside the row slot.
+                            if let Some(entries) = ctx.arena.as_dict(combined).map(|s| s.to_vec()) {
+                                let right_keys: Vec<ValueId> = ctx
+                                    .arena
+                                    .as_dict(other)
+                                    .map(|s| s.iter().map(|&(k, _)| k).collect())
+                                    .unwrap_or_default();
+                                let mut stamped_entries = Vec::with_capacity(entries.len());
+                                for (k, v) in entries {
+                                    let from_right = right_keys
+                                        .iter()
+                                        .any(|&rk| dict_key_matches(ctx.arena, k, rk));
+                                    let is_join_key = dict_key_matches(ctx.arena, k, match_key)
+                                        || ctx.arena.equal(k, match_key);
+                                    let v2 = if from_right || is_join_key {
+                                        ctx.arena.merge_provenance(v, match_prov)
+                                    } else {
+                                        v
+                                    };
+                                    stamped_entries.push((k, v2));
+                                }
+                                let rebuilt = ctx.arena.alloc_dict(&stamped_entries, ValueFlags::NONE);
+                                ctx.arena.merge_provenance(rebuilt, match_prov)
+                            } else {
+                                ctx.arena.merge_provenance(combined, match_prov)
+                            }
+                        } else {
+                            combined
+                        }
+                    } else {
+                        combined
+                    };
+                    merged.push(row_out);
                 } else {
                     merged.push(row);
                 }
             }
 
             let res = if base_is_vec {
-                ctx.arena.alloc_vector(&merged, ValueFlags::NONE)
+                let v = ctx.arena.alloc_vector(&merged, ValueFlags::NONE);
+                if ctx.prov_armed && base_spine_prov != arrival_core::EMPTY_PROVENANCE {
+                    ctx.arena.merge_provenance(v, base_spine_prov)
+                } else {
+                    v
+                }
             } else {
-                ctx.arena.alloc_list(&merged)
+                alloc_list_with_spine_prov(ctx.arena, &merged, base_spine_prov, ctx.prov_armed)
             };
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(res)))
         }),
     );
 
@@ -899,14 +953,30 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
                     "vector-chunk: chunk size must be >= 1",
                 ));
             }
+            let chunk_prov = if ctx.prov_armed {
+                let col_prov = list_spine_prov(ctx.arena, args[0]);
+                let sz_prov = ctx.arena.prov(args[1]);
+                ctx.arena.prov.union(col_prov, sz_prov)
+            } else {
+                arrival_core::EMPTY_PROVENANCE
+            };
             let mut chunks = Vec::with_capacity(items.len().div_ceil(size));
             for slice in items.chunks(size) {
                 let chunk = ctx.arena.alloc_vector(slice, ValueFlags::NONE);
-                let stamped_chunk = ctx.merge_prov(args, chunk).value();
+                let stamped_chunk = if ctx.prov_armed && chunk_prov != arrival_core::EMPTY_PROVENANCE {
+                    ctx.arena.merge_provenance(chunk, chunk_prov)
+                } else {
+                    chunk
+                };
                 chunks.push(stamped_chunk);
             }
             let res = ctx.arena.alloc_vector(&chunks, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            let out = if ctx.prov_armed && chunk_prov != arrival_core::EMPTY_PROVENANCE {
+                ctx.arena.merge_provenance(res, chunk_prov)
+            } else {
+                res
+            };
+            Ok(NativeOutcome::Value(StampedValue::unstamped(out)))
         }),
     );
 
@@ -920,6 +990,7 @@ fn deep_merge_values(
     left: ValueId,
     right: ValueId,
     seen: &mut HashSet<(OriginId, OriginId)>,
+    prov_armed: bool,
 ) -> ValueId {
     if matches!(arena.slot(right).payload, ValuePayload::Nil) {
         return left;
@@ -939,22 +1010,53 @@ fn deep_merge_values(
         return right;
     }
 
-    let mut out = l_entries;
+    let l_prov = if prov_armed {
+        arena.prov(left)
+    } else {
+        arrival_core::EMPTY_PROVENANCE
+    };
+    let r_prov = if prov_armed {
+        arena.prov(right)
+    } else {
+        arrival_core::EMPTY_PROVENANCE
+    };
+
+    let mut out: Vec<(ValueId, ValueId)> = l_entries
+        .into_iter()
+        .map(|(lk, lv)| {
+            let lv2 = if prov_armed && l_prov != arrival_core::EMPTY_PROVENANCE {
+                arena.merge_provenance(lv, l_prov)
+            } else {
+                lv
+            };
+            (lk, lv2)
+        })
+        .collect();
+
     for (rk, rv) in r_entries {
+        let rv2 = if prov_armed && r_prov != arrival_core::EMPTY_PROVENANCE {
+            arena.merge_provenance(rv, r_prov)
+        } else {
+            rv
+        };
         if let Some(pos) = out
             .iter()
             .position(|(lk, _)| dict_key_matches(arena, *lk, rk))
         {
-            let merged_val = deep_merge_values(arena, out[pos].1, rv, seen);
+            let merged_val = deep_merge_values(arena, out[pos].1, rv2, seen, prov_armed);
             out[pos] = (rk, merged_val);
         } else {
-            out.push((rk, rv));
+            out.push((rk, rv2));
         }
     }
     seen.remove(&pair_key);
 
     let merged = arena.alloc_dict(&out, ValueFlags::NONE);
-    let container_prov = arena.prov.union(arena.prov(left), arena.prov(right));
+    let container_prov = if prov_armed {
+        arena.prov.union(l_prov, r_prov)
+    } else {
+        arrival_core::EMPTY_PROVENANCE
+    };
     if container_prov != arrival_core::EMPTY_PROVENANCE {
         arena.merge_provenance(merged, container_prov)
     } else {

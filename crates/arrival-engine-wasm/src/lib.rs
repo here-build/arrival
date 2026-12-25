@@ -183,6 +183,12 @@ struct ExecOptionsJson {
     ephemeral_scope: bool,
     #[serde(default)]
     site_prefix: Option<String>,
+    #[serde(default)]
+    arg_stamps: Option<Vec<Vec<u32>>>,
+    #[serde(default)]
+    branch_track: Option<Vec<i32>>,
+    #[serde(default)]
+    started_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -203,6 +209,8 @@ struct HermeticApplyOptionsJson {
     include_prov: bool,
     #[serde(default)]
     prelude: String,
+    #[serde(default)]
+    ingress_stamps: Option<BTreeMap<String, Vec<u32>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -283,6 +291,8 @@ struct ReadFieldHandleJson {
     realm_id: u16,
     handle_id: u32,
     origin_id: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_plain_dict: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -357,6 +367,12 @@ enum StepOutcomeJson {
         run_id: u32,
         handle: ReadFieldHandleJson,
         key: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    YieldReadFieldsBatch {
+        run_id: u32,
+        handle: ReadFieldHandleJson,
+        keys: Option<Vec<String>>,
     },
     #[serde(rename_all = "camelCase")]
     YieldParallelMap {
@@ -1390,7 +1406,7 @@ fn value_to_boxed_wire_json_opts(
     out.pop().unwrap_or(JsonValue::Null)
 }
 
-fn try_parse_host_handle(value: &JsonValue) -> Option<(HostHandle, &str)> {
+fn try_parse_host_handle(value: &JsonValue) -> Option<(HostHandle, &str, bool)> {
     let obj = value.as_object()?;
     if obj.len() != 1 {
         return None;
@@ -1403,6 +1419,10 @@ fn try_parse_host_handle(value: &JsonValue) -> Option<(HostHandle, &str)> {
         .get("kind")
         .and_then(JsonValue::as_str)
         .unwrap_or("object");
+    let is_plain_dict = inner
+        .get("isPlainDict")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     Some((
         HostHandle {
             realm_id,
@@ -1410,6 +1430,7 @@ fn try_parse_host_handle(value: &JsonValue) -> Option<(HostHandle, &str)> {
             origin_id,
         },
         kind,
+        is_plain_dict,
     ))
 }
 
@@ -1453,7 +1474,7 @@ fn parse_ext_entry(exts: &ExtensionRegistry, ext_json: &JsonValue) -> Result<Ext
     };
 
     let raw_payload = obj.get("payload").cloned().unwrap_or(JsonValue::Null);
-    let payload = if let Some((handle, _)) = try_parse_host_handle(&raw_payload) {
+    let payload = if let Some((handle, _, _)) = try_parse_host_handle(&raw_payload) {
         ExtPayload::HostHandle(handle)
     } else {
         ExtPayload::Json(raw_payload)
@@ -1545,66 +1566,107 @@ fn try_parse_float_wire(value: &JsonValue) -> Option<f64> {
     }
 }
 
+#[cfg(test)]
 fn js_json_to_value(
     arena: &mut ValueArena,
     value: &JsonValue,
     fresh_bool: bool,
 ) -> Result<ValueId, ArrivalError> {
+    js_json_to_value_with_prov(arena, value, fresh_bool, arrival_core::EMPTY_PROVENANCE)
+}
+
+#[inline]
+fn stamp_birth_prov(
+    arena: &mut ValueArena,
+    id: ValueId,
+    initial_prov: arrival_core::ProvSetId,
+) -> ValueId {
+    if initial_prov == arrival_core::EMPTY_PROVENANCE {
+        id
+    } else {
+        arena.merge_provenance(id, initial_prov)
+    }
+}
+
+fn js_json_to_value_with_prov(
+    arena: &mut ValueArena,
+    value: &JsonValue,
+    fresh_bool: bool,
+    initial_prov: arrival_core::ProvSetId,
+) -> Result<ValueId, ArrivalError> {
     if try_parse_void_wire(value) {
-        return Ok(arena.void());
+        return Ok(stamp_birth_prov(arena, arena.void(), initial_prov));
     }
     if let Some(f) = try_parse_float_wire(value) {
-        return Ok(arena.alloc_inexact(AInexact(f)));
+        let id = arena.alloc_inexact(AInexact(f));
+        return Ok(stamp_birth_prov(arena, id, initial_prov));
     }
     if let Some(items) = try_parse_list_wire(value) {
         let mut elems = Vec::with_capacity(items.len());
         for item in items {
-            elems.push(js_json_to_value(arena, item, fresh_bool)?);
+            elems.push(js_json_to_value_with_prov(arena, item, fresh_bool, initial_prov)?);
         }
-        return Ok(arena.alloc_list(&elems));
+        let mut cur = stamp_birth_prov(arena, ValueArena::NIL_ID, initial_prov);
+        for &item in elems.iter().rev() {
+            let pair = arena.cons(item, cur);
+            cur = stamp_birth_prov(arena, pair, initial_prov);
+        }
+        return Ok(cur);
     }
     if let Some(bytes) = try_parse_bytevector_wire(value) {
-        return Ok(arena.alloc_bytevector(&bytes));
+        let id = arena.alloc_bytevector(&bytes);
+        return Ok(stamp_birth_prov(arena, id, initial_prov));
     }
     if let Some(handle_id) = try_parse_scheme_callable_ref(value) {
-        return validate_callable_id(arena, handle_id);
+        let id = validate_callable_id(arena, handle_id)?;
+        return Ok(stamp_birth_prov(arena, id, initial_prov));
     }
-    if let Some((handle, kind)) = try_parse_host_handle(value) {
-        return Ok(match kind {
+    if let Some((handle, kind, is_plain_dict)) = try_parse_host_handle(value) {
+        let id = match kind {
             "array" => arena.alloc_host_array(handle),
             "opaque" => arena.alloc_opaque_handle(handle),
             "proc" => arena.alloc_host_proc(handle),
-            _ => arena.alloc_host_object(handle),
-        });
+            _ => {
+                let obj_id = arena.alloc_host_object(handle);
+                if is_plain_dict {
+                    arena.add_flags(obj_id, arrival_eval::trampoline::HOST_PLAIN_DICT_FLAG);
+                }
+                obj_id
+            }
+        };
+        return Ok(stamp_birth_prov(arena, id, initial_prov));
     }
     match value {
-        JsonValue::Null => Ok(arena.nil()),
-        JsonValue::Bool(b) => Ok(if fresh_bool {
-            arena.alloc_bool_fresh(*b)
-        } else {
-            arena.bool_val(*b)
-        }),
+        JsonValue::Null => Ok(stamp_birth_prov(arena, arena.nil(), initial_prov)),
+        JsonValue::Bool(b) => {
+            let id = if fresh_bool {
+                arena.alloc_bool_fresh(*b)
+            } else {
+                arena.bool_val(*b)
+            };
+            Ok(stamp_birth_prov(arena, id, initial_prov))
+        }
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64()
                 && (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i)
             {
+                if !fresh_bool {
+                    return arena.alloc_exact_int_with_prov(i, initial_prov);
+                }
                 let exact = AExact::from_int(i)?;
-                return Ok(if fresh_bool {
-                    arena.alloc_exact_fresh(exact)
-                } else {
-                    arena.alloc_exact(exact)
-                });
+                let id = arena.alloc_exact_fresh(exact);
+                return Ok(stamp_birth_prov(arena, id, initial_prov));
             }
             if let Some(u) = n.as_u64()
                 && let Ok(i) = i64::try_from(u)
                 && i <= MAX_SAFE_INT
             {
+                if !fresh_bool {
+                    return arena.alloc_exact_int_with_prov(i, initial_prov);
+                }
                 let exact = AExact::from_int(i)?;
-                return Ok(if fresh_bool {
-                    arena.alloc_exact_fresh(exact)
-                } else {
-                    arena.alloc_exact(exact)
-                });
+                let id = arena.alloc_exact_fresh(exact);
+                return Ok(stamp_birth_prov(arena, id, initial_prov));
             }
             if let Some(f) = n.as_f64() {
                 // `serde_wasm_bindgen` routes JS numbers through `visit_f64`; recover exact
@@ -1615,43 +1677,57 @@ fn js_json_to_value(
                     && f <= (MAX_SAFE_INT as f64)
                     && f.to_bits() != (-0.0_f64).to_bits()
                 {
-                    let exact = AExact::from_int(f as i64)?;
-                    return Ok(if fresh_bool {
-                        arena.alloc_exact_fresh(exact)
-                    } else {
-                        arena.alloc_exact(exact)
-                    });
+                    let i = f as i64;
+                    if !fresh_bool {
+                        return arena.alloc_exact_int_with_prov(i, initial_prov);
+                    }
+                    let exact = AExact::from_int(i)?;
+                    let id = arena.alloc_exact_fresh(exact);
+                    return Ok(stamp_birth_prov(arena, id, initial_prov));
                 }
-                return Ok(arena.alloc_inexact(AInexact(f)));
+                let id = arena.alloc_inexact(AInexact(f));
+                return Ok(stamp_birth_prov(arena, id, initial_prov));
             }
-            Ok(arena.alloc_inexact(AInexact(f64::NAN)))
+            let id = arena.alloc_inexact(AInexact(f64::NAN));
+            Ok(stamp_birth_prov(arena, id, initial_prov))
         }
-        JsonValue::String(s) => Ok(arena.alloc_string(s.as_str())),
+        JsonValue::String(s) => {
+            let id = arena.alloc_string(s.as_str());
+            Ok(stamp_birth_prov(arena, id, initial_prov))
+        }
         JsonValue::Array(items) => {
             let mut elems = Vec::with_capacity(items.len());
             for item in items {
-                elems.push(js_json_to_value(arena, item, fresh_bool)?);
+                elems.push(js_json_to_value_with_prov(
+                    arena,
+                    item,
+                    fresh_bool,
+                    initial_prov,
+                )?);
             }
-            Ok(arena.alloc_vector(&elems, ValueFlags::BORROWED_JS_ARRAY))
+            let id = arena.alloc_vector(&elems, ValueFlags::BORROWED_JS_ARRAY);
+            Ok(stamp_birth_prov(arena, id, initial_prov))
         }
         JsonValue::Object(map) => {
             let mut entries = Vec::with_capacity(map.len());
             for (k, v) in map {
                 let key = arena.alloc_keyword(k);
-                let val = js_json_to_value(arena, v, fresh_bool)?;
+                let val = js_json_to_value_with_prov(arena, v, fresh_bool, initial_prov)?;
                 entries.push((key, val));
             }
-            Ok(arena.alloc_dict(&entries, ValueFlags::NONE))
+            let id = arena.alloc_dict(&entries, ValueFlags::NONE);
+            Ok(stamp_birth_prov(arena, id, initial_prov))
         }
     }
 }
 
-fn decode_resumed_value(
+fn decode_resumed_value_with_prov(
     arena: &mut ValueArena,
     exts: &ExtensionRegistry,
     value_json: &JsonValue,
     explicit_ext: Option<&JsonValue>,
     force_fresh_bool: bool,
+    initial_prov: arrival_core::ProvSetId,
 ) -> Result<(ValueId, Option<ExtEntry>), ArrivalError> {
     // Check `{ value, ext }` wrapper shape when no separate `ext_json` overrides it.
     let (inner_value, wrapped_ext) = if let Some(obj) = value_json.as_object()
@@ -1671,7 +1747,7 @@ fn decode_resumed_value(
     };
 
     let needs_fresh = parsed_ext.is_some() || force_fresh_bool;
-    let val_id = js_json_to_value(arena, inner_value, needs_fresh)?;
+    let val_id = js_json_to_value_with_prov(arena, inner_value, needs_fresh, initial_prov)?;
 
     if let Some(entry) = &parsed_ext {
         if ValueArena::is_canonical_singleton(val_id) {
@@ -1690,12 +1766,13 @@ fn decode_resumed_value(
     Ok((val_id, parsed_ext))
 }
 
-fn decode_resumed_value_owned(
+fn decode_resumed_value_owned_with_prov(
     arena: &mut ValueArena,
     exts: &ExtensionRegistry,
     mut value_json: JsonValue,
     explicit_ext: Option<&JsonValue>,
     force_fresh_bool: bool,
+    initial_prov: arrival_core::ProvSetId,
 ) -> Result<(ValueId, JsonValue, Option<ExtEntry>), ArrivalError> {
     let is_wrapper = value_json.as_object().is_some_and(|obj| {
         obj.len() == 2
@@ -1718,7 +1795,7 @@ fn decode_resumed_value_owned(
     };
 
     let needs_fresh = parsed_ext.is_some() || force_fresh_bool;
-    let val_id = js_json_to_value(arena, &inner_value, needs_fresh)?;
+    let val_id = js_json_to_value_with_prov(arena, &inner_value, needs_fresh, initial_prov)?;
 
     if let Some(entry) = &parsed_ext {
         if ValueArena::is_canonical_singleton(val_id) {
@@ -2460,12 +2537,34 @@ impl EngineSessionCore {
         }
 
         let should_record = opts.record_sigma.unwrap_or(opts.region_id.is_some());
-        let recording = if should_record {
+        let mut recording = if should_record {
             opts.region_id
                 .map(|rid| RecordingCursor::new(rid, opts.template_hash, opts.region_epoch))
         } else {
             None
         };
+        if let (Some(rec), Some(started_ms)) = (recording.as_mut(), opts.started_at_ms) {
+            if let Ok(coord) = rec.next_coordinate() {
+                let record = MintRecord {
+                    id: RecordId::new(
+                        rec.template_hash.clone(),
+                        coord.clone(),
+                        rec.region_epoch.clone(),
+                    ),
+                    coordinate: coord,
+                    op: "clock/started-at-ms".to_string(),
+                    site_id: None,
+                    args_hash: "0".to_string(),
+                    payload: serde_json::json!(started_ms),
+                    ext: None,
+                    raised: false,
+                    tier: EvidenceTier::Full,
+                    stamp_ids: Vec::new(),
+                };
+                self.sigma
+                    .append(&rec.region_id, ProvenanceRecord::Mint(record));
+            }
+        }
 
         let mode = if let Some(target_frame) = parent_turn_frame {
             eval.eval_forms_in_frame(&expanded.forms, target_frame);
@@ -2515,6 +2614,13 @@ impl EngineSessionCore {
             }
         };
 
+        let inherited_branch_track = opts.branch_track.clone().or_else(|| {
+            self.last_run_id
+                .and_then(|id| self.eval_runs.get(&id))
+                .map(|a| a.evaluator.current_branch_track())
+                .filter(|t| !t.is_empty())
+        });
+
         let (mut arena, envs) = self.take_live_state();
         let proc_id = match validate_callable_id(&arena, handle_id) {
             Ok(id) => id,
@@ -2524,9 +2630,26 @@ impl EngineSessionCore {
             }
         };
 
+        let mut any_arg_stamps = false;
         let mut arg_ids = Vec::with_capacity(raw_args.len());
-        for raw_arg in raw_args {
-            match decode_resumed_value(&mut arena, &self.extensions, raw_arg, None, false) {
+        for (idx, raw_arg) in raw_args.iter().enumerate() {
+            let initial_prov = if let Some(stamps_list) = &opts.arg_stamps
+                && let Some(pts) = stamps_list.get(idx)
+                && !pts.is_empty()
+            {
+                any_arg_stamps = true;
+                arena.prov.from_members(pts.iter().copied())
+            } else {
+                arrival_core::EMPTY_PROVENANCE
+            };
+            match decode_resumed_value_with_prov(
+                &mut arena,
+                &self.extensions,
+                raw_arg,
+                None,
+                false,
+                initial_prov,
+            ) {
                 Ok((id, _)) => arg_ids.push(id),
                 Err(err) => {
                     self.restore_live_state(arena, envs);
@@ -2535,15 +2658,20 @@ impl EngineSessionCore {
             }
         }
 
+        let prov_armed = opts.prov_armed || opts.include_prov || any_arg_stamps;
         let mut eval = Evaluator::with_state(
             arena,
             envs,
             Arc::clone(&self.chain),
             Arc::clone(&self.extensions),
-            opts.prov_armed,
+            prov_armed,
         )
+        .with_emit_meta(opts.emit_meta || prov_armed || inherited_branch_track.is_some())
         .with_strict(opts.strict)
         .with_per_form_results(false);
+        if let Some(bt) = inherited_branch_track {
+            eval.set_base_branch_track(bt);
+        }
         if let Some(budget) = opts.step_budget {
             eval.set_step_budget(Some(budget));
         }
@@ -2561,7 +2689,7 @@ impl EngineSessionCore {
             slice_steps_used: 0,
             per_form: false,
             boxed_results: opts.boxed_results,
-            include_prov: opts.include_prov,
+            include_prov: opts.include_prov || any_arg_stamps,
             recording: None,
             line_index: None,
             mode: EvalMode::Call,
@@ -2603,15 +2731,82 @@ impl EngineSessionCore {
             .pending_read_field_origin()
             .is_some_and(|origin| self.attested_origins.contains(&origin));
         let should_attest = attested || provenance_point.is_some() || inherited_attested;
+        let initial_prov = match provenance_point {
+            Some(pt) => active.evaluator.arena_mut().prov.mint(pt),
+            None => arrival_core::EMPTY_PROVENANCE,
+        };
 
-        let decoded = decode_resumed_value_owned(
+        // D1: batch field read resume (`{ "__batchFields": [[k, encodedVal], ...] }` or `{ "__batchFields": { [k]: encodedVal } }`).
+        if active.evaluator.is_awaiting_batch_fields()
+            && let Some(batch_val) = value_json
+                .as_object()
+                .filter(|obj| obj.len() == 1)
+                .and_then(|obj| obj.get("__batchFields"))
+        {
+            let pairs: Option<Vec<(&str, &JsonValue)>> = if let Some(arr) = batch_val.as_array() {
+                let mut out = Vec::with_capacity(arr.len());
+                let mut ok = true;
+                for item in arr {
+                    if let Some(pair) = item.as_array()
+                        && pair.len() == 2
+                        && let Some(k) = pair[0].as_str()
+                    {
+                        out.push((k, &pair[1]));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok { Some(out) } else { None }
+            } else if let Some(obj) = batch_val.as_object() {
+                Some(obj.iter().map(|(k, v)| (k.as_str(), v)).collect())
+            } else {
+                None
+            };
+            if let Some(pairs) = pairs {
+                let mut entries = Vec::with_capacity(pairs.len());
+                for (k, v_json) in pairs {
+                    let (v_id, _) = match decode_resumed_value_with_prov(
+                        active.evaluator.arena_mut(),
+                        &self.extensions,
+                        v_json,
+                        None,
+                        should_attest,
+                        initial_prov,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            self.park_run(run_id, active);
+                            return Err(err);
+                        }
+                    };
+                    if should_attest {
+                        mark_attested_deep(
+                            active.evaluator.arena(),
+                            v_id,
+                            &mut self.attested_origins,
+                        );
+                    }
+                    let sym = active.evaluator.arena_mut().intern_symbol(k);
+                    entries.push((sym, v_id));
+                }
+                if let Err(err) = active.evaluator.resume_with_batch_fields(entries) {
+                    self.park_run(run_id, active);
+                    return Err(err);
+                }
+                return self.drive_active_eval(run_id, active);
+            }
+        }
+
+        let decoded = decode_resumed_value_owned_with_prov(
             active.evaluator.arena_mut(),
             &self.extensions,
             value_json,
             ext_json,
             should_attest,
+            initial_prov,
         );
-        let (mut val_id, inner_json, parsed_ext) = match decoded {
+        let (val_id, inner_json, parsed_ext) = match decoded {
             Ok(res) => res,
             Err(err) => {
                 self.park_run(run_id, active);
@@ -2619,10 +2814,6 @@ impl EngineSessionCore {
             }
         };
 
-        if let Some(pt) = provenance_point {
-            let prov_id = active.evaluator.arena_mut().prov.mint(pt);
-            val_id = active.evaluator.arena_mut().merge_provenance(val_id, prov_id);
-        }
         if should_attest {
             mark_attested_deep(active.evaluator.arena(), val_id, &mut self.attested_origins);
         }
@@ -2954,9 +3145,22 @@ impl EngineSessionCore {
                     realm_id: handle.realm_id,
                     handle_id: handle.handle_id,
                     origin_id: handle.origin_id,
+                    is_plain_dict: false,
                 },
                 key,
             }),
+            StepOutcome::YieldReadFieldsBatch { handle, keys } => {
+                Ok(StepOutcomeJson::YieldReadFieldsBatch {
+                    run_id,
+                    handle: ReadFieldHandleJson {
+                        realm_id: handle.realm_id,
+                        handle_id: handle.handle_id,
+                        origin_id: handle.origin_id,
+                        is_plain_dict: true,
+                    },
+                    keys,
+                })
+            }
             StepOutcome::Done(_) | StepOutcome::Err(_) => {
                 unreachable!("format_yield_outcome only handles Yield* outcomes")
             }
@@ -2983,6 +3187,33 @@ impl EngineSessionCore {
         } else {
             active.evaluator.step_until_yield(active.max_steps)
         };
+
+        // PROV-06: flush any recorded `(gensym ...)` mints into `Σ`.
+        if let Some(rec) = active.recording.as_mut() {
+            for (prefix, sym_name) in active.evaluator.drain_recorded_gensyms() {
+                if let Ok(coord) = rec.next_coordinate() {
+                    let args_hash = prefix.unwrap_or_default();
+                    let record = MintRecord {
+                        id: RecordId::new(
+                            rec.template_hash.clone(),
+                            coord.clone(),
+                            rec.region_epoch.clone(),
+                        ),
+                        coordinate: coord,
+                        op: "gensym".to_string(),
+                        site_id: None,
+                        args_hash,
+                        payload: serde_json::json!(sym_name),
+                        ext: None,
+                        raised: false,
+                        tier: EvidenceTier::Full,
+                        stamp_ids: Vec::new(),
+                    };
+                    self.sigma
+                        .append(&rec.region_id, ProvenanceRecord::Mint(record));
+                }
+            }
+        }
 
         match outcome {
             StepOutcome::Done(values) => {
@@ -3264,23 +3495,55 @@ impl EngineSessionCore {
             fact: None,
         };
         let scratch = self.wire_scratch.get_or_insert_with(WireScratchArena::new);
-        let val_id = hermetic_apply_wire_json_with_prov(
-            &wire,
-            ingress,
-            &opts.prelude,
-            &self.chain,
-            &self.extensions,
-            &mut self.slab,
-            scratch,
-            opts.include_prov,
-        )?;
+        let has_ingress_stamps = opts
+            .ingress_stamps
+            .as_ref()
+            .is_some_and(|m| m.values().any(|pts| !pts.is_empty()));
+        let val_id = if has_ingress_stamps {
+            let stamps_map = opts.ingress_stamps.as_ref().expect("checked");
+            let mut val_ingress = BTreeMap::new();
+            for (k, v_json) in ingress {
+                let initial_prov = stamps_map
+                    .get(k)
+                    .filter(|pts| !pts.is_empty())
+                    .map(|pts| self.slab.arena_mut().prov.from_members(pts.iter().copied()))
+                    .unwrap_or(arrival_core::EMPTY_PROVENANCE);
+                let id = js_json_to_value_with_prov(
+                    self.slab.arena_mut(),
+                    v_json,
+                    false,
+                    initial_prov,
+                )?;
+                val_ingress.insert(k.clone(), id);
+            }
+            arrival_provenance::hermetic_apply_wire(
+                &wire,
+                &val_ingress,
+                &opts.prelude,
+                &self.chain,
+                &self.extensions,
+                &mut self.slab,
+                scratch,
+            )?
+        } else {
+            hermetic_apply_wire_json_with_prov(
+                &wire,
+                ingress,
+                &opts.prelude,
+                &self.chain,
+                &self.extensions,
+                &mut self.slab,
+                scratch,
+                opts.include_prov,
+            )?
+        };
         Ok(if opts.boxed_results {
             value_to_boxed_wire_json_opts(
                 self.slab.arena(),
                 &self.extensions,
                 val_id,
                 false,
-                opts.include_prov,
+                opts.include_prov || has_ingress_stamps,
                 &self.site_prefix_ranges,
                 None,
             )
@@ -3479,12 +3742,22 @@ impl EngineSessionCore {
             ));
         };
 
-        let (mut val_id, parsed_ext) = match decode_resumed_value(
+        let initial_prov = if let Some(stamps) = stamp_ids
+            && !stamps.is_empty()
+        {
+            active.eval.set_prov_armed(true);
+            active.eval.arena_mut().prov.from_members(stamps)
+        } else {
+            arrival_core::EMPTY_PROVENANCE
+        };
+
+        let (val_id, parsed_ext) = match decode_resumed_value_with_prov(
             active.eval.arena_mut(),
             &self.extensions,
             value_json,
             None,
             false,
+            initial_prov,
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -3500,14 +3773,6 @@ impl EngineSessionCore {
             active.pending_call = Some(call);
             self.active_resume = Some(active);
             return Err(err);
-        }
-
-        if let Some(stamps) = stamp_ids
-            && !stamps.is_empty()
-        {
-            active.eval.set_prov_armed(true);
-            let prov_id = active.eval.arena_mut().prov.from_members(stamps);
-            val_id = active.eval.arena_mut().merge_provenance(val_id, prov_id);
         }
 
         if let Err(err) = active.playback.commit_live_call(
@@ -5436,7 +5701,6 @@ mod tests {
             rep.values,
             vec![json!({
                 "__sv": "pair",
-                "prov": [101, 202],
                 "car": { "__sv": "exact", "n": 10, "d": 1, "prov": [101] },
                 "cdr": {
                     "__sv": "pair",
@@ -6080,5 +6344,308 @@ mod tests {
             }
             other => panic!("expected Ungrounded on hollow container, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wave1bc2_structural_prov_birth_stamping_per_arg_wire_sigma_and_d1_batch() {
+        let mut session = EngineSessionCore::new(
+            vec![HostCapabilitySpecJson {
+                name: "test/w1bc2".to_string(),
+                host_fns: vec![
+                    HostFnSpecJson {
+                        host_fn_id: 1,
+                        name: "src-a".to_string(),
+                        min_arity: 0,
+                        max_arity: Some(0),
+                        is_rosetta: false,
+                        out_of_time: false,
+                        prelude_only: false,
+                        manifest: None,
+                    },
+                    HostFnSpecJson {
+                        host_fn_id: 2,
+                        name: "src-b".to_string(),
+                        min_arity: 0,
+                        max_arity: Some(0),
+                        is_rosetta: false,
+                        out_of_time: false,
+                        prelude_only: false,
+                        manifest: None,
+                    },
+                    HostFnSpecJson {
+                        host_fn_id: 3,
+                        name: "get-host".to_string(),
+                        min_arity: 1,
+                        max_arity: Some(1),
+                        is_rosetta: false,
+                        out_of_time: false,
+                        prelude_only: false,
+                        manifest: None,
+                    },
+                ],
+                keywords: Vec::new(),
+                preludes: Vec::new(),
+                macro_preludes: Vec::new(),
+                doors: Vec::new(),
+            }],
+            Vec::new(),
+            None,
+        )
+        .expect("session");
+
+        // 1. Decision D2: constructors have ∅ structural prov; no sibling contamination;
+        //    `assoc` excludes `prov(v)`; `sort` keeps `lengthFact(xs)` on spine and moves
+        //    comparator prov to elements; `join-by` & `deep-merge` preserve semiring prov.
+        let mut out = session
+            .start_exec(
+                r#"
+                (let ((a (src-a)) (b (src-b)))
+                  (list
+                    (length (list a b))
+                    (car (cons a b))
+                    (:x (dict :x a :y b))
+                    (:x (assoc {:x a} :y b))
+                    (length (sort (list a b) <))
+                    (car (sort (list a b) <))
+                    (:role (vector-ref (join-by [{:id a :name "Ada"}] [{:id b :role "admin"}] :id) 0))))
+                "#,
+                ExecOptionsJson {
+                    prov_armed: true,
+                    boxed_results: true,
+                    include_prov: true,
+                    ..Default::default()
+                },
+            )
+            .expect("start_exec");
+        loop {
+            match out {
+                StepOutcomeJson::YieldHostCall { host_fn_id: 1, run_id, .. } => {
+                    out = session
+                        .resume_with_value(&json!(2), None, Some(10), Some(run_id))
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldHostCall { host_fn_id: 2, run_id, .. } => {
+                    out = session
+                        .resume_with_value(&json!(2), None, Some(20), Some(run_id))
+                        .unwrap();
+                }
+                StepOutcomeJson::Done { values, .. } => {
+                    // Unpack 7-element boxed list
+                    let mut elems = Vec::new();
+                    let mut cur = &values[0];
+                    while cur["__sv"] == "pair" {
+                        elems.push(&cur["car"]);
+                        cur = &cur["cdr"];
+                    }
+                    assert_eq!(elems.len(), 7);
+                    // (length (list a b)) => 2 with ∅ prov
+                    assert_eq!(elems[0]["n"], json!(2));
+                    assert!(elems[0].get("prov").is_none());
+                    // (car (cons a b)) => 2 with ONLY [10]
+                    assert_eq!(elems[1]["prov"], json!([10]));
+                    // (:x (dict :x a :y b)) => ONLY [10]
+                    assert_eq!(elems[2]["prov"], json!([10]));
+                    // (:x (assoc {:x a} :y b)) => ONLY [10] (no taint from :y's value b)
+                    assert_eq!(elems[3]["prov"], json!([10]));
+                    // (length (sort (list a b) <)) => 2 with ∅ prov (lengthFact(xs) = ∅)
+                    assert_eq!(elems[4]["n"], json!(2));
+                    assert!(elems[4].get("prov").is_none());
+                    // (car (sort (list a b) <)) => carries comparator prov [10, 20]
+                    assert_eq!(elems[5]["prov"], json!([10, 20]));
+                    // join-by matched :role carries both join key provs [10, 20]
+                    assert_eq!(elems[6]["prov"], json!([10, 20]));
+                    break;
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+
+        // 2. PROV-04: birth-time `initial_prov` stamps both containers AND leaves on host return.
+        let out = session
+            .start_exec(
+                "(src-a)",
+                ExecOptionsJson {
+                    prov_armed: true,
+                    boxed_results: true,
+                    include_prov: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let StepOutcomeJson::YieldHostCall { run_id, .. } = out else {
+            panic!("expected yield");
+        };
+        let done = session
+            .resume_with_value(
+                &json!({ "status": "ok", "items": ["x"] }),
+                None,
+                Some(77),
+                Some(run_id),
+            )
+            .unwrap();
+        let StepOutcomeJson::Done { values, .. } = done else {
+            panic!("expected done");
+        };
+        assert_eq!(values[0]["prov"], json!([77]));
+        let entries = values[0]["entries"].as_array().unwrap();
+        for entry in entries {
+            let v = &entry[1];
+            assert_eq!(v["prov"], json!([77]), "leaf/subcontainer must be born stamped");
+        }
+
+        // 3. PROV-01: per-arg stamps in `hermetic_apply_wire` & `start_call_callable` (no dead-arm leak).
+        let mut ingress = BTreeMap::new();
+        ingress.insert("flag".to_string(), json!(true));
+        ingress.insert("p0".to_string(), json!("live"));
+        ingress.insert("p1".to_string(), json!("dead"));
+        let mut ingress_stamps = BTreeMap::new();
+        ingress_stamps.insert("p0".to_string(), vec![101]);
+        ingress_stamps.insert("p1".to_string(), vec![202]);
+        let wire_res = session
+            .hermetic_apply_wire(
+                "(lambda (flag p0 p1) (if flag p0 p1))",
+                &ingress,
+                HermeticApplyOptionsJson {
+                    boxed_results: true,
+                    include_prov: true,
+                    prelude: String::new(),
+                    ingress_stamps: Some(ingress_stamps),
+                },
+            )
+            .expect("hermetic_apply_wire");
+        assert_eq!(wire_res["v"], json!("live"));
+        assert_eq!(wire_res["prov"], json!([101]));
+
+        // Exported callable with `arg_stamps` and `branch_track`.
+        let fn_done = session
+            .start_exec("(lambda (a b) a)", ExecOptionsJson::default())
+            .unwrap();
+        let StepOutcomeJson::Done { values, .. } = fn_done else {
+            panic!("expected closure");
+        };
+        let handle_id = values[0]["__schemeCallable"]["handleId"].as_u64().unwrap() as u32;
+        let call_done = session
+            .start_call_callable(
+                handle_id,
+                &json!(["keep", "drop"]),
+                ExecOptionsJson {
+                    boxed_results: true,
+                    include_prov: true,
+                    arg_stamps: Some(vec![vec![301], vec![404]]),
+                    branch_track: Some(vec![0, -1, 2]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let StepOutcomeJson::Done { values, .. } = call_done else {
+            panic!("expected done");
+        };
+        assert_eq!(values[0]["v"], json!("keep"));
+        assert_eq!(values[0]["prov"], json!([301]));
+
+        // 4. PROV-06: `gensym` and `started_at_ms` recorded in `SigmaStore`.
+        let g_done = session
+            .start_exec(
+                "(gensym \"k\")",
+                ExecOptionsJson {
+                    prov_armed: true,
+                    region_id: Some("reg-gensym".to_string()),
+                    record_sigma: Some(true),
+                    started_at_ms: Some(1_700_000_000_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(g_done, StepOutcomeJson::Done { .. }));
+        let sigma_str = session.export_sigma_json().unwrap();
+        assert!(sigma_str.contains("clock/started-at-ms"));
+        assert!(sigma_str.contains("1700000000000"));
+        assert!(sigma_str.contains("\"op\":\"gensym\""));
+
+        // 5. D1: `isPlainDict` distinguishes plain JS dicts from Error/class/opaque handles,
+        //    and `YieldReadFieldsBatch` populates `origin_read_cache` in one shot.
+        let d1_out = session
+            .start_exec(
+                r#"
+                (let ((plain (get-host "plain"))
+                      (err (get-host "err"))
+                      (priv (get-host "priv")))
+                  (list
+                    (dict? plain)
+                    (dict? err)
+                    (dict? priv)
+                    (dict-keys plain)
+                    (:alpha plain)
+                    (:beta plain)))
+                "#,
+                ExecOptionsJson::default(),
+            )
+            .unwrap();
+        let mut cur = d1_out;
+        let mut batch_yields = 0u32;
+        let d1_vals = loop {
+            match cur {
+                StepOutcomeJson::YieldHostCall { args, run_id, .. } => {
+                    let tag = args[0]["v"]
+                        .as_str()
+                        .or_else(|| args[0].as_str())
+                        .unwrap();
+                    let reply = match tag {
+                        "plain" => json!({
+                            "__hostHandle": {
+                                "realmId": 1,
+                                "handleId": 10,
+                                "originId": 10,
+                                "kind": "object",
+                                "isPlainDict": true
+                            }
+                        }),
+                        "err" => json!({
+                            "__hostHandle": {
+                                "realmId": 1,
+                                "handleId": 11,
+                                "originId": 11,
+                                "kind": "object",
+                                "isPlainDict": false
+                            }
+                        }),
+                        "priv" => json!({
+                            "__hostHandle": {
+                                "realmId": 1,
+                                "handleId": 12,
+                                "originId": 12,
+                                "kind": "opaque"
+                            }
+                        }),
+                        other => panic!("unexpected tag {other}"),
+                    };
+                    cur = session
+                        .resume_with_value(&reply, None, None, Some(run_id))
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldReadFieldsBatch { run_id, handle, .. } => {
+                    assert!(handle.is_plain_dict);
+                    batch_yields += 1;
+                    cur = session
+                        .resume_with_value(
+                            &json!({ "__batchFields": { "alpha": 10, "beta": 20 } }),
+                            None,
+                            None,
+                            Some(run_id),
+                        )
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldReadField { .. } => {
+                    panic!("expected (:alpha plain) and (:beta plain) to hit batch-populated cache!");
+                }
+                StepOutcomeJson::Done { values, .. } => break values,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        };
+        assert_eq!(batch_yields, 1);
+        assert_eq!(
+            d1_vals,
+            vec![json!([true, false, false, ["alpha", "beta"], 10, 20])]
+        );
     }
 }

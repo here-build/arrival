@@ -1,8 +1,8 @@
 //! R7RS §6.4 pairs and lists capability (`scheme/lists`).
 
 use crate::helpers::{
-    apply_cxr, as_exact_index, assert_allocatable, circular_list_error, is_circular_list,
-    owned_door, require_len_i64, require_proper_list,
+    alloc_list_with_spine_prov, apply_cxr, as_exact_index, as_loose_list_elems, assert_allocatable,
+    circular_list_error, is_circular_list, list_spine_prov, owned_door, require_len_i64,
 };
 use arrival_core::{ArrivalError, ValueFlags, ValuePayload};
 use arrival_eval::{NativeOutcome, RustCapability, StampedValue};
@@ -88,8 +88,9 @@ pub fn lists_capability() -> RustCapability {
         2,
         Some(2),
         Arc::new(|ctx, args| {
+            // Decision D2: constructors carry `∅` structural provenance; elements keep their own.
             let pair = ctx.arena.cons(args[0], args[1]);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, pair)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(pair)))
         }),
     );
 
@@ -206,8 +207,9 @@ pub fn lists_capability() -> RustCapability {
         0,
         None,
         Arc::new(|ctx, args| {
+            // Decision D2: constructors carry `∅` structural provenance; elements keep their own.
             let list = ctx.arena.alloc_list(args);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, list)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(list)))
         }),
     );
 
@@ -223,16 +225,20 @@ pub fn lists_capability() -> RustCapability {
                 let key = ctx.arena.intern_symbol("\0__length__");
                 return Ok(NativeOutcome::YieldReadField { handle, key });
             }
-            if let ValuePayload::Vector { len, .. } = slot.payload
-                && (!ctx.strict || (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
-            {
-                let res = ctx.alloc_exact_i64(require_len_i64(len as usize, "length")?)?;
-                return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
-            }
-            let items = require_proper_list(ctx.arena, args[0], "length")?;
+            let items = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "length")?;
             let len = require_len_i64(items.len(), "length")?;
             let res = ctx.alloc_exact_i64(len)?;
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            let out = if ctx.prov_armed {
+                let spine_prov = list_spine_prov(ctx.arena, args[0]);
+                if spine_prov != arrival_core::EMPTY_PROVENANCE {
+                    ctx.arena.merge_provenance(res, spine_prov)
+                } else {
+                    res
+                }
+            } else {
+                res
+            };
+            Ok(NativeOutcome::Value(StampedValue::unstamped(out)))
         }),
     );
 
@@ -247,16 +253,32 @@ pub fn lists_capability() -> RustCapability {
                 )));
             }
             let mut prefix = Vec::new();
+            let mut prefix_spine_prov = arrival_core::EMPTY_PROVENANCE;
             for &list_id in &args[..args.len() - 1] {
-                prefix.extend(require_proper_list(ctx.arena, list_id, "append")?);
+                prefix.extend(as_loose_list_elems(ctx.arena, list_id, ctx.strict, "append")?);
+                if ctx.prov_armed {
+                    let sp = list_spine_prov(ctx.arena, list_id);
+                    prefix_spine_prov = ctx.arena.prov.union(prefix_spine_prov, sp);
+                }
             }
             let last = args[args.len() - 1];
             let res = if prefix.is_empty() {
-                last
+                if ctx.prov_armed && prefix_spine_prov != arrival_core::EMPTY_PROVENANCE {
+                    ctx.arena.merge_provenance(last, prefix_spine_prov)
+                } else {
+                    last
+                }
             } else {
-                ctx.arena.alloc_improper_list(&prefix, last)
+                let mut cur = last;
+                for &item in prefix.iter().rev() {
+                    cur = ctx.arena.cons(item, cur);
+                    if ctx.prov_armed && prefix_spine_prov != arrival_core::EMPTY_PROVENANCE {
+                        cur = ctx.arena.merge_provenance(cur, prefix_spine_prov);
+                    }
+                }
+                cur
             };
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(res)))
         }),
     );
 
@@ -265,10 +287,15 @@ pub fn lists_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
-            let mut items = require_proper_list(ctx.arena, args[0], "reverse")?;
+            let mut items = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "reverse")?;
+            let spine_prov = if ctx.prov_armed {
+                list_spine_prov(ctx.arena, args[0])
+            } else {
+                arrival_core::EMPTY_PROVENANCE
+            };
             items.reverse();
-            let res = ctx.arena.alloc_list(&items);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            let res = alloc_list_with_spine_prov(ctx.arena, &items, spine_prov, ctx.prov_armed);
+            Ok(NativeOutcome::Value(StampedValue::unstamped(res)))
         }),
     );
 
@@ -278,18 +305,20 @@ pub fn lists_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let k = as_exact_index(ctx.arena, args[1], "list-tail")?;
-            if (ctx.arena.slot(args[0]).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
-                if let Some(elems) = ctx.arena.as_vector(args[0]).map(|v| v.to_vec()) {
-                    if k <= elems.len() {
-                        let tail = ctx.arena.alloc_list(&elems[k..]);
-                        return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
-                    }
-                    return Err(ArrivalError::type_error(
-                        "pair",
-                        "vector",
-                        format!("list-tail: index {k} out of bounds"),
-                    ));
+            let slot0 = ctx.arena.slot(args[0]);
+            if matches!(slot0.payload, ValuePayload::Vector { .. })
+                && (!ctx.strict || (slot0.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
+            {
+                let elems = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "list-tail")?;
+                if k <= elems.len() {
+                    let tail = ctx.arena.alloc_list(&elems[k..]);
+                    return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
                 }
+                return Err(ArrivalError::type_error(
+                    "pair",
+                    "vector",
+                    format!("list-tail: index {k} out of bounds"),
+                ));
             }
             let mut cur = args[0];
             for _ in 0..k {
@@ -312,17 +341,19 @@ pub fn lists_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let idx = as_exact_index(ctx.arena, args[1], "list-ref")?;
-            if (ctx.arena.slot(args[0]).flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
-                if let Some(elems) = ctx.arena.as_vector(args[0]) {
-                    if let Some(&val) = elems.get(idx) {
-                        return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)));
-                    }
-                    return Err(ArrivalError::type_error(
-                        format!("list of length > {idx}"),
-                        format!("length {}", elems.len()),
-                        format!("list-ref: index {idx} out of bounds"),
-                    ));
+            let slot0 = ctx.arena.slot(args[0]);
+            if matches!(slot0.payload, ValuePayload::Vector { .. })
+                && (!ctx.strict || (slot0.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
+            {
+                let elems = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "list-ref")?;
+                if let Some(&val) = elems.get(idx) {
+                    return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], args[1], val], val)));
                 }
+                return Err(ArrivalError::type_error(
+                    format!("list of length > {idx}"),
+                    format!("length {}", elems.len()),
+                    format!("list-ref: index {idx} out of bounds"),
+                ));
             }
             let mut cur = args[0];
             for _ in 0..idx {

@@ -304,6 +304,75 @@ pub(crate) fn require_proper_list(
     Ok(items)
 }
 
+/// Unified list-like element extractor agreeing across lists, loose-mode vectors,
+/// and borrowed JS array vectors.
+pub(crate) fn as_loose_list_elems(
+    arena: &ValueArena,
+    id: ValueId,
+    strict: bool,
+    op: &str,
+) -> Result<Vec<ValueId>, ArrivalError> {
+    let slot = arena.slot(id);
+    if let ValuePayload::Vector { .. } = slot.payload {
+        if !strict || (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0 {
+            return Ok(arena.as_vector(id).unwrap_or(&[]).to_vec());
+        }
+    }
+    require_proper_list(arena, id, op)
+}
+
+/// Collect the structural spine provenance of a proper list (union of all pair cells
+/// plus the `Nil` terminator) or a vector (`arena.prov(head)`).
+pub(crate) fn list_spine_prov(
+    arena: &mut ValueArena,
+    head: ValueId,
+) -> arrival_core::ProvSetId {
+    if matches!(arena.slot(head).payload, ValuePayload::Vector { .. }) {
+        return arena.prov(head);
+    }
+    let mut acc = arrival_core::EMPTY_PROVENANCE;
+    let mut cur = head;
+    let mut steps = 0usize;
+    let max_steps = arena.slot_count().saturating_add(1);
+    while let Some((_, cdr)) = arena.as_pair(cur) {
+        let p = arena.prov(cur);
+        if p != arrival_core::EMPTY_PROVENANCE {
+            acc = arena.prov.union(acc, p);
+        }
+        cur = cdr;
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+    }
+    let tail_p = arena.prov(cur);
+    if tail_p != arrival_core::EMPTY_PROVENANCE {
+        acc = arena.prov.union(acc, tail_p);
+    }
+    acc
+}
+
+/// Allocate a proper list whose spine cells and `Nil` terminator all carry `spine_prov`.
+pub(crate) fn alloc_list_with_spine_prov(
+    arena: &mut ValueArena,
+    items: &[ValueId],
+    spine_prov: arrival_core::ProvSetId,
+    prov_armed: bool,
+) -> ValueId {
+    let mut cur = if prov_armed && spine_prov != arrival_core::EMPTY_PROVENANCE {
+        arena.merge_provenance(ValueArena::NIL_ID, spine_prov)
+    } else {
+        ValueArena::NIL_ID
+    };
+    for &item in items.iter().rev() {
+        cur = arena.cons(item, cur);
+        if prov_armed && spine_prov != arrival_core::EMPTY_PROVENANCE {
+            cur = arena.merge_provenance(cur, spine_prov);
+        }
+    }
+    cur
+}
+
 pub(crate) fn optional_slice_bounds(
     arena: &ValueArena,
     args: &[ValueId],

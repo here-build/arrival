@@ -855,8 +855,9 @@ pub fn vectors_capability() -> RustCapability {
         0,
         None,
         Arc::new(|ctx, args| {
+            // Decision D2: constructors carry `∅` structural provenance; elements keep their own.
             let res = ctx.arena.alloc_vector(args, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(res)))
         }),
     );
 
@@ -1386,10 +1387,14 @@ pub fn equality_capability() -> RustCapability {
             .with_narrows(true)
             .with_ref_policy(RefPolicy::Eta),
         Arc::new(|ctx, args| {
-            let ok = matches!(
-                ctx.arena.slot(args[0]).payload,
-                ValuePayload::Dict { .. } | ValuePayload::HostObject(_)
-            );
+            let slot = ctx.arena.slot(args[0]);
+            let ok = match slot.payload {
+                ValuePayload::Dict { .. } => true,
+                ValuePayload::HostObject(_) => {
+                    (slot.flags & arrival_eval::trampoline::HOST_PLAIN_DICT_FLAG) != 0
+                }
+                _ => false,
+            };
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );
@@ -1413,8 +1418,9 @@ pub fn equality_capability() -> RustCapability {
                 i += 2;
             }
             let entries = dict_assoc_entries(ctx.arena, Vec::new(), &pairs);
+            // Decision D2: constructors carry `∅` structural provenance; entries keep their own.
             let d = ctx.arena.alloc_dict(&entries, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, d)))
+            Ok(NativeOutcome::Value(StampedValue::unstamped(d)))
         }),
     );
 
@@ -1522,14 +1528,18 @@ pub fn equality_capability() -> RustCapability {
                 require_dict(ctx.arena, args[0], "dict-assoc")?
             };
             let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
+            let mut struct_sources = Vec::with_capacity(1 + (args.len() - 1) / 2);
+            struct_sources.push(args[0]);
             let mut i = 1;
             while i < args.len() {
+                struct_sources.push(args[i]);
                 pairs.push((args[i], args[i + 1]));
                 i += 2;
             }
             let updated = dict_assoc_entries(ctx.arena, existing, &pairs);
             let res = ctx.arena.alloc_dict(&updated, ValueFlags::NONE);
-            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
+            // Decision D2: structural prov is `structural_prov(d) ∪ prov(k)`, excluding `prov(v)`.
+            Ok(NativeOutcome::Value(ctx.merge_prov(&struct_sources, res)))
         }),
     );
 

@@ -26,6 +26,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Flag bit on `ValueSlot.flags` marking a `HostObject` as a plain JS dictionary
+/// (`isPlainDict: true`), distinguishing plain `{ ... }` objects from `Error` / class instances.
+pub const HOST_PLAIN_DICT_FLAG: u16 = 1 << 7;
+
 /// Terminal or suspended outcome returned by [`Evaluator::step_until_yield`].
 #[derive(Debug, Clone)]
 pub enum StepOutcome {
@@ -47,6 +51,10 @@ pub enum StepOutcome {
     YieldReadField {
         handle: HostHandle,
         key: String,
+    },
+    YieldReadFieldsBatch {
+        handle: HostHandle,
+        keys: Option<Vec<String>>,
     },
     Err(ArrivalError),
 }
@@ -241,7 +249,11 @@ enum Frame {
         env: FrameId,
         split_for_shadow: bool,
         is_top_level: bool,
+        is_reserved: bool,
     },
+    /// Control-flow provenance attachment (`if`, `cond`, `case`, `when`, `unless`).
+    /// Propagates causal lineage WITHOUT setting `ValueFlags::CONTENT_GROUNDED` (Decision D3).
+    AttachProv(ProvSetId),
     EvalCallHead {
         arg_list: ValueId,
         env: FrameId,
@@ -293,6 +305,7 @@ enum Frame {
         env: FrameId,
         tail: bool,
         fallback_reraise: Option<RaisedValue>,
+        prior_prov: ProvSetId,
     },
     CondArrow {
         tested_val: ValueId,
@@ -407,8 +420,17 @@ enum Frame {
     AwaitReadField {
         origin: OriginId,
         key: SymbolId,
+        target_prov: ProvSetId,
+        default: Option<ValueId>,
+    },
+    AwaitReadFieldsBatch {
+        origin: OriginId,
+        callee: ValueId,
+        args: Vec<ValueId>,
+        tail: bool,
     },
     AwaitCollectionElements {
+        origin: OriginId,
         name: SymbolId,
         args: Vec<ValueId>,
         replace_idx: usize,
@@ -435,6 +457,7 @@ enum Frame {
         acc: Vec<ValueId>,
         current_item: ValueId,
         input_prov: ProvSetId,
+        pred_prov: ProvSetId,
         as_vector: bool,
     },
     FoldStep {
@@ -940,6 +963,8 @@ pub struct Evaluator {
     next_fork_ord: i32,
     base_branch_track: Vec<i32>,
     host_schedule: HostScheduleBuf,
+    origin_batch_cache: HashMap<OriginId, ValueId>,
+    recorded_gensyms: Vec<(Option<String>, String)>,
 }
 
 impl Evaluator {
@@ -981,6 +1006,8 @@ impl Evaluator {
             next_fork_ord: 0,
             base_branch_track: Vec::new(),
             host_schedule: HostScheduleBuf::default(),
+            origin_batch_cache: HashMap::new(),
+            recorded_gensyms: Vec::new(),
         }
     }
 
@@ -1275,6 +1302,39 @@ impl Evaluator {
         &self.base_branch_track
     }
 
+    /// Compute the effective branch track at the current suspension point (base track plus
+    /// any enclosing `MapStep` / parallel `EvalCallArgs` frames).
+    pub fn current_branch_track(&self) -> Vec<i32> {
+        let mut branch_track = self.base_branch_track.clone();
+        if self.track_meta() {
+            for frame in &self.frames {
+                match frame {
+                    Frame::MapStep { fork_ord, idx, .. } => {
+                        branch_track.push(*fork_ord);
+                        branch_track.push(-1);
+                        branch_track.push(*idx as i32);
+                    }
+                    Frame::EvalCallArgs {
+                        fork_ord: Some(ord),
+                        evaluated,
+                        ..
+                    } => {
+                        branch_track.push(*ord);
+                        branch_track.push(-1);
+                        branch_track.push(evaluated.as_slice().len() as i32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        branch_track
+    }
+
+    /// Drain recorded `(prefix, generated_symbol)` pairs produced by `(gensym ...)` calls.
+    pub fn drain_recorded_gensyms(&mut self) -> Vec<(Option<String>, String)> {
+        std::mem::take(&mut self.recorded_gensyms)
+    }
+
     pub fn has_parallel_map_frame(&self) -> bool {
         self.frames
             .iter()
@@ -1384,6 +1444,8 @@ impl Evaluator {
             next_fork_ord: self.next_fork_ord,
             base_branch_track: first_track,
             host_schedule: std::mem::take(&mut self.host_schedule),
+            origin_batch_cache: self.origin_batch_cache.clone(),
+            recorded_gensyms: Vec::new(),
         };
 
         Some(ParallelMapSplit {
@@ -1506,12 +1568,62 @@ impl Evaluator {
         Control::Return(out)
     }
 
-    /// If suspended on [`StepOutcome::YieldReadField`], return the container's `OriginId`.
+    /// If suspended on [`StepOutcome::YieldReadField`] or [`StepOutcome::YieldReadFieldsBatch`],
+    /// return the container's `OriginId`.
     pub fn pending_read_field_origin(&self) -> Option<OriginId> {
         match self.frames.last() {
-            Some(Frame::AwaitReadField { origin, .. }) => Some(*origin),
+            Some(Frame::AwaitReadField { origin, .. })
+            | Some(Frame::AwaitReadFieldsBatch { origin, .. })
+            | Some(Frame::AwaitCollectionElements { origin, .. }) => Some(*origin),
             _ => None,
         }
+    }
+
+    /// True if the evaluator is currently suspended on [`StepOutcome::YieldReadFieldsBatch`].
+    pub fn is_awaiting_batch_fields(&self) -> bool {
+        matches!(self.frames.last(), Some(Frame::AwaitReadFieldsBatch { .. }))
+    }
+
+    /// Resume a suspended [`StepOutcome::YieldReadFieldsBatch`] by populating
+    /// `origin_read_cache` and `origin_batch_cache` for all returned keys in one shot.
+    pub fn resume_with_batch_fields(
+        &mut self,
+        entries: Vec<(SymbolId, ValueId)>,
+    ) -> Result<(), ArrivalError> {
+        let Some(frame) = self.frames.pop() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_with_batch_fields called when evaluator is not suspended",
+            ));
+        };
+        let Frame::AwaitReadFieldsBatch {
+            origin,
+            callee,
+            args,
+            tail,
+        } = frame
+        else {
+            self.frames.push(frame);
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_with_batch_fields called when top frame is not awaiting batch fields",
+            ));
+        };
+        let mut dict_entries = Vec::with_capacity(entries.len());
+        for (key_sym, val_id) in entries {
+            self.arena.cache_origin_field(origin, key_sym, val_id);
+            let k_id = self.arena.alloc_keyword_id(key_sym);
+            dict_entries.push((k_id, val_id));
+        }
+        let dict_id = self.arena.alloc_dict(&dict_entries, ValueFlags::NONE);
+        self.origin_batch_cache.insert(origin, dict_id);
+        self.control = Control::Apply {
+            callee,
+            args: ArgBuf::from_vec(args),
+            tail,
+            tail_env: None,
+        };
+        Ok(())
     }
 
     /// Resume a suspended [`StepOutcome::YieldHostCall`], [`StepOutcome::YieldHostProcCall`],
@@ -1540,26 +1652,57 @@ impl Evaluator {
                 self.control = Control::Return(val);
                 Ok(())
             }
-            Frame::AwaitReadField { origin, key } => {
+            Frame::AwaitReadField {
+                origin,
+                key,
+                target_prov,
+                default,
+            } => {
                 self.arena.cache_origin_field(origin, key, value);
-                self.control = Control::Return(value);
+                let effective = if matches!(self.arena.slot(value).payload, ValuePayload::Nil) {
+                    default.unwrap_or(value)
+                } else {
+                    value
+                };
+                let out = if self.prov_armed && target_prov != arrival_core::EMPTY_PROVENANCE {
+                    self.arena.merge_provenance(effective, target_prov)
+                } else {
+                    effective
+                };
+                self.control = Control::Return(out);
                 Ok(())
             }
             Frame::AwaitCollectionElements {
+                origin: _,
                 name,
                 mut args,
                 replace_idx,
                 as_vector,
             } => {
                 let orig = args[replace_idx];
+                let orig_prov = if self.prov_armed {
+                    self.arena.prov(orig)
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
                 let converted = if as_vector {
-                    let (elems, _) = self.arena.split_list(value);
+                    let (mut elems, _) = self.arena.split_list(value);
+                    if self.prov_armed && orig_prov != arrival_core::EMPTY_PROVENANCE {
+                        for e in &mut elems {
+                            *e = self.arena.merge_provenance(*e, orig_prov);
+                        }
+                    }
                     self.arena.alloc_vector(&elems, ValueFlags::NONE)
+                } else if self.prov_armed && orig_prov != arrival_core::EMPTY_PROVENANCE {
+                    let (mut elems, _) = self.arena.split_list(value);
+                    for e in &mut elems {
+                        *e = self.arena.merge_provenance(*e, orig_prov);
+                    }
+                    self.alloc_list_with_spine_prov(&elems, orig_prov)
                 } else {
                     value
                 };
-                let next_val = if self.prov_armed {
-                    let orig_prov = self.arena.prov(orig);
+                let next_val = if self.prov_armed && orig_prov != arrival_core::EMPTY_PROVENANCE {
                     self.arena.merge_provenance(converted, orig_prov)
                 } else {
                     converted
@@ -1599,6 +1742,7 @@ impl Evaluator {
                 Ok(())
             }
             Frame::AwaitReadField { .. }
+            | Frame::AwaitReadFieldsBatch { .. }
             | Frame::AwaitCollectionElements { .. }
             | Frame::AwaitParallelMap { .. } => {
                 self.control = Control::Raise(RaisedValue::Host(err));
@@ -2076,7 +2220,9 @@ impl Evaluator {
                     SpecialForm::Let => self.start_let(&args, env, false, tail),
                     SpecialForm::LetStar => self.start_let(&args, env, true, tail),
                     SpecialForm::Letrec => self.start_letrec(&args, env, tail),
-                    SpecialForm::Cond => self.start_cond(&args, env, tail, None),
+                    SpecialForm::Cond => {
+                        self.start_cond(&args, env, tail, None, arrival_core::EMPTY_PROVENANCE)
+                    }
                     SpecialForm::Case => self.start_case(&args, env, tail),
                     SpecialForm::And => self.start_and(&args, env, tail),
                     SpecialForm::Or => self.start_or(&args, env, tail),
@@ -2292,8 +2438,11 @@ impl Evaluator {
                 return self.syntax_err("value define expects (define <name> <expr>)");
             }
             let name_str = self.arena.symbol_name(sym).to_owned();
-            if self.envs.has_in_frame(env, sym)
-                || (is_top_level && self.turn_defines.contains(&sym))
+            let in_frame = self.envs.frame(env).get_cell(sym);
+            let is_reserved = !is_top_level && in_frame == LookupResult::Uninitialized;
+            if !is_reserved
+                && (in_frame != LookupResult::Missing
+                    || (is_top_level && self.turn_defines.contains(&sym)))
             {
                 return Control::Raise(RaisedValue::Host(
                     ArrivalError::redefinition(name_str)
@@ -2307,6 +2456,7 @@ impl Evaluator {
                 env,
                 split_for_shadow,
                 is_top_level,
+                is_reserved,
             });
             return Control::Eval {
                 expr: args[1],
@@ -2321,8 +2471,11 @@ impl Evaluator {
                 return self.syntax_err("define procedure name must be a symbol");
             };
             let name_str = self.arena.symbol_name(sym).to_owned();
-            if self.envs.has_in_frame(env, sym)
-                || (is_top_level && self.turn_defines.contains(&sym))
+            let in_frame = self.envs.frame(env).get_cell(sym);
+            let is_reserved = !is_top_level && in_frame == LookupResult::Uninitialized;
+            if !is_reserved
+                && (in_frame != LookupResult::Missing
+                    || (is_top_level && self.turn_defines.contains(&sym)))
             {
                 return Control::Raise(RaisedValue::Host(
                     ArrivalError::redefinition(name_str)
@@ -2351,7 +2504,12 @@ impl Evaluator {
                 body: args[1..].to_vec(),
                 env_id: target_env.0,
             });
-            if let Err(err) = self.envs.bind_once(target_env, sym, lam, &name_str) {
+            let bind_res = if is_reserved {
+                self.envs.init_reserved(target_env, sym, lam, &name_str)
+            } else {
+                self.envs.bind_once(target_env, sym, lam, &name_str)
+            };
+            if let Err(err) = bind_res {
                 return Control::Raise(RaisedValue::Host(err));
             }
             if is_top_level {
@@ -2501,11 +2659,13 @@ impl Evaluator {
         env: FrameId,
         tail: bool,
         fallback_reraise: Option<RaisedValue>,
+        prior_prov: ProvSetId,
     ) -> Control {
         if clauses.is_empty() {
             if let Some(raised) = fallback_reraise {
                 return Control::Raise(raised);
             }
+            self.push_attach_prov(prior_prov);
             return Control::Return(self.arena.void());
         }
         let (c_items, c_tail) = self.arena.split_list(clauses[0]);
@@ -2525,6 +2685,7 @@ impl Evaluator {
         let is_else = (!else_shadowed && self.arena.as_symbol(c_items[0]) == Some(self.syms.s_else))
             || (!self.strict && self.arena.as_keyword(c_items[0]) == Some(self.syms.s_else));
         if is_else {
+            self.push_attach_prov(prior_prov);
             return self.eval_body(c_items[1..].to_vec(), env, tail);
         }
         let test = c_items[0];
@@ -2534,6 +2695,7 @@ impl Evaluator {
             env,
             tail,
             fallback_reraise,
+            prior_prov,
         });
         Control::Eval {
             expr: test,
@@ -3155,9 +3317,101 @@ impl Evaluator {
         }
     }
 
+    fn push_attach_prov(&mut self, prov: ProvSetId) {
+        if !self.prov_armed || prov == arrival_core::EMPTY_PROVENANCE {
+            return;
+        }
+        if let Some(Frame::AttachProv(existing)) = self.frames.last_mut() {
+            *existing = self.arena.prov.union(*existing, prov);
+        } else {
+            self.frames.push(Frame::AttachProv(prov));
+        }
+    }
+
+    fn alloc_list_with_spine_prov(&mut self, items: &[ValueId], spine_prov: ProvSetId) -> ValueId {
+        let mut cur = if self.prov_armed && spine_prov != arrival_core::EMPTY_PROVENANCE {
+            self.arena.merge_provenance(ValueArena::NIL_ID, spine_prov)
+        } else {
+            ValueArena::NIL_ID
+        };
+        for &item in items.iter().rev() {
+            cur = self.arena.cons(item, cur);
+            if self.prov_armed && spine_prov != arrival_core::EMPTY_PROVENANCE {
+                cur = self.arena.merge_provenance(cur, spine_prov);
+            }
+        }
+        cur
+    }
+
+    fn collect_leading_internal_defines(
+        &self,
+        forms: &[ValueId],
+        env: FrameId,
+        out: &mut Vec<SymbolId>,
+    ) {
+        let begin_shadowed = self.envs.lookup_cell(env, self.syms.begin) != LookupResult::Missing;
+        for &form in forms {
+            let Some((head, arg_list)) = self.arena.as_pair(form) else {
+                break;
+            };
+            let Some(hsym) = self.arena.as_symbol(head) else {
+                break;
+            };
+            if self.syms.classify_special(hsym) == Some(SpecialForm::Define)
+                && self.envs.lookup_cell(env, hsym) == LookupResult::Missing
+            {
+                let (args, tail) = self.arena.split_list(arg_list);
+                if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) || args.len() < 2 {
+                    break;
+                }
+                if let Some(sym) = self.arena.as_symbol(args[0]) {
+                    if args.len() == 2 {
+                        out.push(sym);
+                    } else {
+                        break;
+                    }
+                } else if let Some((proc_head, _)) = self.arena.as_pair(args[0]) {
+                    if let Some(sym) = self.arena.as_symbol(proc_head) {
+                        out.push(sym);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            } else if !begin_shadowed && hsym == self.syms.begin {
+                let (subforms, tail) = self.arena.split_list(arg_list);
+                if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
+                    break;
+                }
+                let before = out.len();
+                self.collect_leading_internal_defines(&subforms, env, out);
+                // If `begin` contained non-define expressions, stop scanning outer body.
+                if out.len() - before < subforms.len() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     fn eval_body(&mut self, mut body: Vec<ValueId>, env: FrameId, tail: bool) -> Control {
         if body.is_empty() {
             return Control::Return(self.arena.void());
+        }
+        // COMP-01: pre-scan leading internal `(define ...)` forms in non-top-level bodies
+        // and reserve `Uninitialized` bindings in `env` so mutually recursive internal
+        // `define`s resolve without unbound-variable errors (R7RS `letrec*` semantics).
+        if env != self.turn_frame {
+            let mut internal_defs = Vec::new();
+            self.collect_leading_internal_defines(&body, env, &mut internal_defs);
+            for sym in internal_defs {
+                let name_str = self.arena.symbol_name(sym).to_owned();
+                if let Err(err) = self.envs.reserve_slot(env, sym, &name_str) {
+                    return Control::Raise(RaisedValue::Host(err));
+                }
+            }
         }
         if body.len() == 1 {
             return Control::Eval {
@@ -3534,10 +3788,30 @@ impl Evaluator {
                     return ctrl;
                 }
 
+                // D1: materialize plain JS dict handles via `YieldReadFieldsBatch` when
+                // dict-wide operations (`dict-keys`, `@keys`, `deep-merge`, `join-by`, etc.)
+                // need all fields (falling back cleanly to `origin_batch_cache` if cached).
+                if let Some(ctrl) =
+                    self.try_batch_plain_dict_native(callee, np_name, arg_slice, tail)
+                {
+                    return ctrl;
+                }
+
                 let Some(func) = self.chain.native(np_proc_id).map(|d| &d.func) else {
                     return Control::Raise(RaisedValue::Host(ArrivalError::door(format!(
                         "missing native definition for proc_id {np_proc_id}"
                     ))));
+                };
+                let is_gensym = self.arena.symbol_name(np_name) == "gensym";
+                let gensym_prefix = if is_gensym && self.track_meta() {
+                    arg_slice.first().and_then(|&id| {
+                        self.arena
+                            .as_string(id)
+                            .map(str::to_owned)
+                            .or_else(|| self.arena.as_symbol(id).map(|s| self.arena.symbol_name(s).to_owned()))
+                    })
+                } else {
+                    None
                 };
                 let mut ctx = EvalContext {
                     arena: &mut self.arena,
@@ -3550,7 +3824,16 @@ impl Evaluator {
                     host_schedule: &mut self.host_schedule,
                 };
                 match (func)(&mut ctx, arg_slice) {
-                    Ok(NativeOutcome::Value(v)) => Control::Return(v.value()),
+                    Ok(NativeOutcome::Value(v)) => {
+                        let out_id = v.value();
+                        if is_gensym && self.track_meta() {
+                            if let Some(sym) = self.arena.as_symbol(out_id) {
+                                let name = self.arena.symbol_name(sym).to_owned();
+                                self.recorded_gensyms.push((gensym_prefix, name));
+                            }
+                        }
+                        Control::Return(out_id)
+                    }
                     Ok(NativeOutcome::TailCall { callee, args }) => Control::Apply {
                         callee,
                         args: ArgBuf::from_vec(args),
@@ -3576,7 +3859,14 @@ impl Evaluator {
                                 _ => None,
                             })
                             .unwrap_or(OriginId(handle.origin_id));
-                        self.yield_read_field_with_origin(handle, origin, key)
+                        let target_prov = if self.prov_armed {
+                            let ids: Vec<ProvSetId> =
+                                arg_slice.iter().map(|&v| self.arena.prov(v)).collect();
+                            self.arena.prov.union_many(ids)
+                        } else {
+                            arrival_core::EMPTY_PROVENANCE
+                        };
+                        self.yield_read_field_with_origin(handle, origin, key, target_prov, None)
                     }
                     Err(err) => {
                         if let ArrivalError::TypeError { ref got, .. } = err {
@@ -3879,10 +4169,31 @@ impl Evaluator {
             }
             ValuePayload::HostObject(handle) | ValuePayload::OpaqueHandle(handle) => {
                 let origin = self.arena.origin(target);
+                let target_prov = if self.prov_armed {
+                    self.arena.prov(target)
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
+                let default = if args.len() == 2 { Some(args[1]) } else { None };
                 if let Some(cached) = self.arena.get_cached_origin_field(origin, key_sym) {
-                    return Control::Return(cached);
+                    let effective = if matches!(self.arena.slot(cached).payload, ValuePayload::Nil) {
+                        default.unwrap_or(cached)
+                    } else {
+                        cached
+                    };
+                    let out = if self.prov_armed && target_prov != arrival_core::EMPTY_PROVENANCE {
+                        self.arena.merge_provenance(effective, target_prov)
+                    } else {
+                        effective
+                    };
+                    return Control::Return(out);
                 }
-                self.frames.push(Frame::AwaitReadField { origin, key: key_sym });
+                self.frames.push(Frame::AwaitReadField {
+                    origin,
+                    key: key_sym,
+                    target_prov,
+                    default,
+                });
                 Control::Idle(StepOutcome::YieldReadField {
                     handle,
                     key: self.arena.symbol_name(key_sym).to_owned(),
@@ -4012,15 +4323,205 @@ impl Evaluator {
         handle: HostHandle,
         origin: OriginId,
         key: SymbolId,
+        target_prov: ProvSetId,
+        default: Option<ValueId>,
     ) -> Control {
         if let Some(cached) = self.arena.get_cached_origin_field(origin, key) {
-            return Control::Return(cached);
+            let effective = if matches!(self.arena.slot(cached).payload, ValuePayload::Nil) {
+                default.unwrap_or(cached)
+            } else {
+                cached
+            };
+            let out = if self.prov_armed && target_prov != arrival_core::EMPTY_PROVENANCE {
+                self.arena.merge_provenance(effective, target_prov)
+            } else {
+                effective
+            };
+            return Control::Return(out);
         }
-        self.frames.push(Frame::AwaitReadField { origin, key });
+        self.frames.push(Frame::AwaitReadField {
+            origin,
+            key,
+            target_prov,
+            default,
+        });
         Control::Idle(StepOutcome::YieldReadField {
             handle,
             key: self.arena.symbol_name(key).to_owned(),
         })
+    }
+
+    fn is_plain_dict_host_object(&self, id: ValueId) -> Option<(HostHandle, OriginId)> {
+        let slot = self.arena.slot(id);
+        if let ValuePayload::HostObject(handle) = slot.payload
+            && (slot.flags & HOST_PLAIN_DICT_FLAG) != 0
+        {
+            return Some((handle, slot.origin));
+        }
+        None
+    }
+
+    fn resolve_cached_plain_dict(&mut self, id: ValueId, origin: OriginId) -> Option<ValueId> {
+        let &dict_id = self.origin_batch_cache.get(&origin)?;
+        let out = if self.prov_armed {
+            let p = self.arena.prov(id);
+            if p != arrival_core::EMPTY_PROVENANCE {
+                self.arena.merge_provenance(dict_id, p)
+            } else {
+                dict_id
+            }
+        } else {
+            dict_id
+        };
+        Some(out)
+    }
+
+    fn try_batch_plain_dict_native(
+        &mut self,
+        callee: ValueId,
+        op_sym: SymbolId,
+        arg_slice: &[ValueId],
+        tail: bool,
+    ) -> Option<Control> {
+        #[derive(Clone, Copy)]
+        enum BatchKind {
+            SingleFirst,
+            AllArgs,
+            JoinBy,
+        }
+        let kind = match self.arena.symbol_name(op_sym) {
+            "dict-keys" | "@keys" | "dict-values" | "dict-count" | "dict->alist"
+            | "dict-has-key?" | "dict-has?" | "keys" | "vals" | "assoc" | "dissoc"
+            | "dict-assoc" | "dict-dissoc" => BatchKind::SingleFirst,
+            "deep-merge" | "merge" | "dict-merge" => BatchKind::AllArgs,
+            "join-by" if arg_slice.len() >= 2 => BatchKind::JoinBy,
+            _ => return None,
+        };
+        match kind {
+            BatchKind::SingleFirst => {
+                let &target = arg_slice.first()?;
+                let (handle, origin) = self.is_plain_dict_host_object(target)?;
+                if let Some(dict_id) = self.resolve_cached_plain_dict(target, origin) {
+                    let mut next_args = arg_slice.to_vec();
+                    next_args[0] = dict_id;
+                    return Some(Control::Apply {
+                        callee,
+                        args: ArgBuf::from_vec(next_args),
+                        tail,
+                        tail_env: None,
+                    });
+                }
+                self.frames.push(Frame::AwaitReadFieldsBatch {
+                    origin,
+                    callee,
+                    args: arg_slice.to_vec(),
+                    tail,
+                });
+                Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
+                    handle,
+                    keys: None,
+                }))
+            }
+            BatchKind::AllArgs => {
+                let mut replaced = false;
+                let mut next_args = arg_slice.to_vec();
+                for (i, &arg) in arg_slice.iter().enumerate() {
+                    if let Some((handle, origin)) = self.is_plain_dict_host_object(arg) {
+                        if let Some(dict_id) = self.resolve_cached_plain_dict(arg, origin) {
+                            next_args[i] = dict_id;
+                            replaced = true;
+                        } else {
+                            self.frames.push(Frame::AwaitReadFieldsBatch {
+                                origin,
+                                callee,
+                                args: next_args,
+                                tail,
+                            });
+                            return Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
+                                handle,
+                                keys: None,
+                            }));
+                        }
+                    }
+                }
+                if replaced {
+                    Some(Control::Apply {
+                        callee,
+                        args: ArgBuf::from_vec(next_args),
+                        tail,
+                        tail_env: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            BatchKind::JoinBy => {
+                let mut replaced = false;
+                let mut next_args = arg_slice.to_vec();
+                for idx in 0..2 {
+                    let col = next_args[idx];
+                    let is_vec = matches!(self.arena.slot(col).payload, ValuePayload::Vector { .. });
+                    let elems: Vec<ValueId> = if is_vec {
+                        self.arena.as_vector(col).unwrap_or(&[]).to_vec()
+                    } else if matches!(self.arena.slot(col).payload, ValuePayload::Pair { .. }) {
+                        let (items, t) = self.arena.split_list(col);
+                        if !matches!(self.arena.slot(t).payload, ValuePayload::Nil) {
+                            continue;
+                        }
+                        items
+                    } else {
+                        continue;
+                    };
+                    let mut col_changed = false;
+                    let mut new_elems = elems.clone();
+                    for (ei, &elem) in elems.iter().enumerate() {
+                        if let Some((handle, origin)) = self.is_plain_dict_host_object(elem) {
+                            if let Some(dict_id) = self.resolve_cached_plain_dict(elem, origin) {
+                                new_elems[ei] = dict_id;
+                                col_changed = true;
+                            } else {
+                                self.frames.push(Frame::AwaitReadFieldsBatch {
+                                    origin,
+                                    callee,
+                                    args: next_args,
+                                    tail,
+                                });
+                                return Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
+                                    handle,
+                                    keys: None,
+                                }));
+                            }
+                        }
+                    }
+                    if col_changed {
+                        let col_prov = self.arena.prov(col);
+                        let flags = self.arena.slot(col).flags;
+                        let rebuilt = if is_vec {
+                            let v = self.arena.alloc_vector(&new_elems, flags);
+                            if self.prov_armed && col_prov != arrival_core::EMPTY_PROVENANCE {
+                                self.arena.merge_provenance(v, col_prov)
+                            } else {
+                                v
+                            }
+                        } else {
+                            self.alloc_list_with_spine_prov(&new_elems, col_prov)
+                        };
+                        next_args[idx] = rebuilt;
+                        replaced = true;
+                    }
+                }
+                if replaced {
+                    Some(Control::Apply {
+                        callee,
+                        args: ArgBuf::from_vec(next_args),
+                        tail,
+                        tail_env: None,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     fn try_dispatch_trampoline_builtin(
@@ -4133,7 +4634,9 @@ impl Evaluator {
                 }
                 let (items, output_kind) = match self.arena.slot(args[1]).payload {
                     ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) => {
+                        let origin = self.arena.origin(args[1]);
                         self.frames.push(Frame::AwaitCollectionElements {
+                            origin,
                             name,
                             args: args.to_vec(),
                             replace_idx: 1,
@@ -4219,7 +4722,9 @@ impl Evaluator {
                 if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
                     self.arena.slot(args[1]).payload
                 {
+                    let origin = self.arena.origin(args[1]);
                     self.frames.push(Frame::AwaitCollectionElements {
+                        origin,
                         name,
                         args: args.to_vec(),
                         replace_idx: 1,
@@ -4230,8 +4735,11 @@ impl Evaluator {
                         key: "\0__elements__:filter".to_owned(),
                     }));
                 }
-                let (items, as_vector) = match self.arena.slot(args[1]).payload {
-                    ValuePayload::Vector { .. } if !self.strict => {
+                let slot1 = self.arena.slot(args[1]);
+                let (items, as_vector) = match slot1.payload {
+                    ValuePayload::Vector { .. }
+                        if !self.strict || (slot1.flags & ValueFlags::BORROWED_JS_ARRAY) != 0 =>
+                    {
                         (self.arena.as_vector(args[1]).unwrap_or(&[]).to_vec(), true)
                     }
                     _ => {
@@ -4274,6 +4782,7 @@ impl Evaluator {
                     acc: Vec::with_capacity(cap),
                     current_item: first,
                     input_prov,
+                    pred_prov: arrival_core::EMPTY_PROVENANCE,
                     as_vector,
                 });
                 Control::Apply {
@@ -4287,7 +4796,9 @@ impl Evaluator {
                 if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
                     self.arena.slot(args[2]).payload
                 {
+                    let origin = self.arena.origin(args[2]);
                     self.frames.push(Frame::AwaitCollectionElements {
+                        origin,
                         name,
                         args: args.to_vec(),
                         replace_idx: 2,
@@ -4298,8 +4809,11 @@ impl Evaluator {
                         key: "\0__elements__:fold".to_owned(),
                     }));
                 }
-                let items = match self.arena.slot(args[2]).payload {
-                    ValuePayload::Vector { .. } if !self.strict => {
+                let slot2 = self.arena.slot(args[2]);
+                let items = match slot2.payload {
+                    ValuePayload::Vector { .. }
+                        if !self.strict || (slot2.flags & ValueFlags::BORROWED_JS_ARRAY) != 0 =>
+                    {
                         self.arena.as_vector(args[2]).unwrap_or(&[]).to_vec()
                     }
                     _ => {
@@ -4348,7 +4862,9 @@ impl Evaluator {
                     if let ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) =
                         self.arena.slot(list_val).payload
                     {
+                        let origin = self.arena.origin(list_val);
                         self.frames.push(Frame::AwaitCollectionElements {
+                            origin,
                             name,
                             args: args.to_vec(),
                             replace_idx: i,
@@ -4363,8 +4879,12 @@ impl Evaluator {
                 let mut lists = Vec::with_capacity(args.len() - 1);
                 let mut min_len = usize::MAX;
                 for &list_val in &args[1..] {
-                    let items = match self.arena.slot(list_val).payload {
-                        ValuePayload::Vector { .. } if !self.strict => {
+                    let slot_lv = self.arena.slot(list_val);
+                    let items = match slot_lv.payload {
+                        ValuePayload::Vector { .. }
+                            if !self.strict
+                                || (slot_lv.flags & ValueFlags::BORROWED_JS_ARRAY) != 0 =>
+                        {
                             self.arena.as_vector(list_val).unwrap_or(&[]).to_vec()
                         }
                         _ => {
@@ -4497,7 +5017,13 @@ impl Evaluator {
                     if let Err(err) = self.envs.bind_once(clause_env, var, scheme_val, &var_name) {
                         return Control::Raise(RaisedValue::Host(err));
                     }
-                    return self.start_cond(&clauses, clause_env, tail, Some(raised));
+                    return self.start_cond(
+                        &clauses,
+                        clause_env,
+                        tail,
+                        Some(raised),
+                        arrival_core::EMPTY_PROVENANCE,
+                    );
                 }
                 Frame::Try {
                     catch_var,
@@ -4671,12 +5197,35 @@ impl Evaluator {
                     tail: is_last && tail,
                 }
             }
+            Frame::AttachProv(prov) => {
+                if !self.prov_armed || prov == arrival_core::EMPTY_PROVENANCE {
+                    return match multi {
+                        Some(vals) => Control::ReturnValues(vals),
+                        None => Control::Return(val),
+                    };
+                }
+                if let Some(vals) = multi {
+                    let stamped: Vec<ValueId> = vals
+                        .into_iter()
+                        .map(|v| self.arena.merge_provenance(v, prov))
+                        .collect();
+                    Control::ReturnValues(stamped)
+                } else {
+                    Control::Return(self.arena.merge_provenance(val, prov))
+                }
+            }
             Frame::If {
                 consequent,
                 alternate,
                 env,
                 tail,
             } => {
+                let cond_prov = if self.prov_armed {
+                    self.arena.prov(val)
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
+                self.push_attach_prov(cond_prov);
                 if self.is_truthy(val) {
                     Control::Eval {
                         expr: consequent,
@@ -4698,6 +5247,7 @@ impl Evaluator {
                 env,
                 split_for_shadow,
                 is_top_level,
+                is_reserved,
             } => {
                 let name_str = self.arena.symbol_name(name).to_owned();
                 let target_env = if split_for_shadow {
@@ -4708,7 +5258,12 @@ impl Evaluator {
                 } else {
                     env
                 };
-                if let Err(err) = self.envs.bind_once(target_env, name, val, &name_str) {
+                let bind_res = if is_reserved {
+                    self.envs.init_reserved(target_env, name, val, &name_str)
+                } else {
+                    self.envs.bind_once(target_env, name, val, &name_str)
+                };
+                if let Err(err) = bind_res {
                     return Control::Raise(RaisedValue::Host(err));
                 }
                 if is_top_level {
@@ -4992,8 +5547,15 @@ impl Evaluator {
                 env,
                 tail,
                 fallback_reraise,
+                prior_prov,
             } => {
+                let test_prov = if self.prov_armed {
+                    self.arena.prov.union(prior_prov, self.arena.prov(val))
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
                 if self.is_truthy(val) {
+                    self.push_attach_prov(test_prov);
                     if current_clause.len() == 1 {
                         return Control::Return(val);
                     }
@@ -5021,7 +5583,7 @@ impl Evaluator {
                     }
                     return self.eval_body(current_clause[1..].to_vec(), env, tail);
                 }
-                self.start_cond(&rest_clauses, env, tail, fallback_reraise)
+                self.start_cond(&rest_clauses, env, tail, fallback_reraise, test_prov)
             }
             Frame::CondArrow { tested_val, tail } => Control::Apply {
                 callee: val,
@@ -5030,6 +5592,11 @@ impl Evaluator {
                 tail_env: None,
             },
             Frame::CaseKey { clauses, env, tail } => {
+                let key_prov = if self.prov_armed {
+                    self.arena.prov(val)
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
                 let else_shadowed =
                     self.envs.lookup_cell(env, self.syms.s_else) != LookupResult::Missing
                         && self.chain.door_for(self.syms.s_else).is_none();
@@ -5092,6 +5659,7 @@ impl Evaluator {
                         hit
                     };
                     if matched {
+                        self.push_attach_prov(key_prov);
                         if c_items.len() == 3
                             && !arrow_shadowed
                             && self.arena.as_symbol(c_items[1]) == Some(self.syms.arrow)
@@ -5106,6 +5674,7 @@ impl Evaluator {
                         return self.eval_body(c_items[1..].to_vec(), env, tail);
                     }
                 }
+                self.push_attach_prov(key_prov);
                 Control::Return(self.arena.void())
             }
             Frame::CaseArrow { key_val, tail } => Control::Apply {
@@ -5476,6 +6045,7 @@ impl Evaluator {
             )),
             Frame::AwaitHostCall { .. }
             | Frame::AwaitReadField { .. }
+            | Frame::AwaitReadFieldsBatch { .. }
             | Frame::AwaitCollectionElements { .. }
             | Frame::AwaitParallelMap { .. } => {
                 Control::Raise(RaisedValue::Host(ArrivalError::door_with_code(
@@ -5520,8 +6090,13 @@ impl Evaluator {
                 mut acc,
                 current_item,
                 input_prov,
+                mut pred_prov,
                 as_vector,
             } => {
+                if self.prov_armed {
+                    let vp = self.arena.prov(val);
+                    pred_prov = self.arena.prov.union(pred_prov, vp);
+                }
                 if self.is_truthy(val) {
                     acc.push(current_item);
                 }
@@ -5534,6 +6109,7 @@ impl Evaluator {
                         acc,
                         current_item: next,
                         input_prov,
+                        pred_prov,
                         as_vector,
                     });
                     return Control::Apply {
@@ -5543,15 +6119,20 @@ impl Evaluator {
                         tail_env: None,
                     };
                 }
-                let seq = if as_vector {
-                    self.arena.alloc_vector(&acc, ValueFlags::NONE)
+                let spine_prov = if self.prov_armed {
+                    self.arena.prov.union(input_prov, pred_prov)
                 } else {
-                    self.arena.alloc_list(&acc)
+                    arrival_core::EMPTY_PROVENANCE
                 };
-                let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
-                    self.arena.merge_provenance(seq, input_prov)
+                let out = if as_vector {
+                    let seq = self.arena.alloc_vector(&acc, ValueFlags::NONE);
+                    if self.prov_armed && spine_prov != arrival_core::EMPTY_PROVENANCE {
+                        self.arena.merge_provenance(seq, spine_prov)
+                    } else {
+                        seq
+                    }
                 } else {
-                    seq
+                    self.alloc_list_with_spine_prov(&acc, spine_prov)
                 };
                 Control::Return(out)
             }
@@ -5934,5 +6515,129 @@ mod tests {
             peval.arena().format_datum(*final_vals.last().unwrap()),
             "(310 410 510)"
         );
+    }
+
+    #[test]
+    fn comp01_internal_define_mutual_recursion_and_ruling_1a() {
+        let mut arena = ValueArena::new();
+        let vocab = Vocabulary::assemble(
+            &[CapabilityNode::rust(core_capability())],
+            &mut arena,
+            Arc::new(ExtensionRegistry::new()),
+        )
+        .expect("vocab");
+        let (mut eval, mut scope) = Evaluator::from_vocabulary(&vocab, arena, false);
+        let raw = read_program(
+            r#"
+            (let ((n 10))
+              (define (is-even? k) (if (= k 0) #t (is-odd? (- k 1))))
+              (define (is-odd? k) (if (= k 0) #f (is-even? (- k 1))))
+              (list
+                (is-even? n)
+                (is-odd? n)
+                ((lambda (m)
+                   (define a (lambda (x) (if (= x 0) 0 (+ 1 (b (- x 1))))))
+                   (define b (lambda (x) (if (= x 0) 0 (+ 2 (a (- x 1))))))
+                   (a m))
+                 4)))
+            "#,
+            eval.arena_mut(),
+        )
+        .unwrap();
+        let expanded = expand_program(&raw, eval.arena_mut()).unwrap();
+        eval.start_turn(&scope, &expanded.forms);
+        let StepOutcome::Done(vs) = eval.step_until_yield(None) else {
+            panic!("expected Done");
+        };
+        eval.finish_turn(&mut scope);
+        assert_eq!(eval.arena().format_datum(vs[0]), "(#t #f 6)");
+
+        // Duplicate internal define in the same body frame still fails Ruling 1a.
+        let raw = read_program("(let () (define x 1) (define x 2) x)", eval.arena_mut()).unwrap();
+        let expanded = expand_program(&raw, eval.arena_mut()).unwrap();
+        eval.start_turn(&scope, &expanded.forms);
+        let out = eval.step_until_yield(None);
+        assert!(matches!(out, StepOutcome::Err(ref e) if e.code() == "E-REDEFINE"));
+    }
+
+    #[test]
+    fn prov01_attach_prov_on_control_flow_without_content_grounded_and_filter_empty() {
+        let mut arena = ValueArena::new();
+        let host_cap = HostCapabilitySpec::define("test/prov")
+            .host_fn(HostFnSpec::new(
+                1,
+                "src",
+                1,
+                Some(1),
+                false,
+                arrival_semantic_model::SymbolContractManifest::source_fn("src", true),
+            ))
+            .build();
+        let vocab = Vocabulary::assemble(
+            &[
+                CapabilityNode::rust(core_capability()),
+                CapabilityNode::host(host_cap),
+            ],
+            &mut arena,
+            Arc::new(ExtensionRegistry::new()),
+        )
+        .expect("vocab");
+        let (mut eval, _scope) = Evaluator::from_vocabulary(&vocab, arena, true);
+
+        // `if`, `cond`, `case`, `when`, `unless` attach control-flow prov WITHOUT CONTENT_GROUNDED,
+        // and `filter` stamps empty `Nil` with predicate prov.
+        let src_prog = r#"
+            (list
+              (if (src 1) "a" "b")
+              (cond ((src 2) "c") (else "d"))
+              (case (src 3) ((10) "ten") (else "other"))
+              (when (src 4) "w")
+              (unless (src 5) "u")
+              (filter (lambda (x) (equal? x (src 6))) '(1 2)))
+        "#;
+        let raw = read_program(src_prog, eval.arena_mut()).unwrap();
+        let expanded = expand_program(&raw, eval.arena_mut()).unwrap();
+        eval.start_turn(&_scope, &expanded.forms);
+
+        let replies = [
+            (1u32, ValuePayload::Bool(true)),
+            (2, ValuePayload::Bool(false)),
+            (3, ValuePayload::Exact(AExact::from_int(10).unwrap())),
+            (4, ValuePayload::Bool(true)),
+            (5, ValuePayload::Bool(false)),
+            (6, ValuePayload::Exact(AExact::from_int(999).unwrap())),
+            (7, ValuePayload::Exact(AExact::from_int(999).unwrap())),
+        ];
+        let mut reply_idx = 0;
+        let final_val = loop {
+            match eval.step_until_yield(None) {
+                StepOutcome::Done(vs) => break vs[0],
+                StepOutcome::YieldHostCall { .. } => {
+                    let (pt, payload) = replies[reply_idx];
+                    reply_idx += 1;
+                    let p = eval.arena_mut().prov.mint(pt);
+                    let raw_v = match payload {
+                        ValuePayload::Bool(b) => eval.arena_mut().alloc_bool_fresh(b),
+                        ValuePayload::Exact(e) => eval.arena_mut().alloc_exact_fresh(e),
+                        _ => unreachable!(),
+                    };
+                    let stamped = eval.arena_mut().with_provenance(raw_v, p);
+                    eval.resume_with_value(stamped).unwrap();
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        };
+
+        let (items, _) = eval.arena().split_list(final_val);
+        assert_eq!(items.len(), 6);
+        assert_eq!(eval.arena().prov.members(eval.arena().prov(items[0])), vec![1]);
+        assert_eq!(eval.arena().flags(items[0]) & ValueFlags::CONTENT_GROUNDED, 0);
+        assert_eq!(eval.arena().prov.members(eval.arena().prov(items[1])), vec![2]);
+        assert_eq!(eval.arena().flags(items[1]) & ValueFlags::CONTENT_GROUNDED, 0);
+        assert_eq!(eval.arena().prov.members(eval.arena().prov(items[2])), vec![3]);
+        assert_eq!(eval.arena().prov.members(eval.arena().prov(items[3])), vec![4]);
+        assert_eq!(eval.arena().prov.members(eval.arena().prov(items[4])), vec![5]);
+        assert!(matches!(eval.arena().slot(items[5]).payload, ValuePayload::Nil));
+        assert_eq!(eval.arena().prov.members(eval.arena().prov(items[5])), vec![6, 7]);
     }
 }

@@ -510,6 +510,12 @@ fn hermetic_apply_inner(
                             ),
                         ));
                     }
+                    StepOutcome::YieldReadFieldsBatch { .. } => {
+                        return Err(ArrivalError::door_with_code(
+                            "E-HERMETIC-YIELD",
+                            "wire prelude attempted to batch-read host fields during silent hermetic γ apply",
+                        ));
+                    }
                 }
             }
 
@@ -561,6 +567,13 @@ fn hermetic_apply_inner(
                     "E-HERMETIC-YIELD",
                     format!(
                         "wire at span [{}, {}] attempted to read host field '{key}' during silent hermetic γ apply",
+                        wire.span[0], wire.span[1]
+                    ),
+                )),
+                StepOutcome::YieldReadFieldsBatch { .. } => Err(ArrivalError::door_with_code(
+                    "E-HERMETIC-YIELD",
+                    format!(
+                        "wire at span [{}, {}] attempted to batch-read host fields during silent hermetic γ apply",
                         wire.span[0], wire.span[1]
                     ),
                 )),
@@ -649,6 +662,12 @@ fn drive_playback(
             StepOutcome::Err(err) => return Err(GammaError::Arrival(err)),
             StepOutcome::YieldReadField { handle, key } => {
                 return Ok(ResumeOutcome::YieldReadField { handle, key });
+            }
+            StepOutcome::YieldReadFieldsBatch { handle, .. } => {
+                return Ok(ResumeOutcome::YieldReadField {
+                    handle,
+                    key: "\0__batch__".to_owned(),
+                });
             }
             StepOutcome::YieldHostProcCall {
                 realm_id,
