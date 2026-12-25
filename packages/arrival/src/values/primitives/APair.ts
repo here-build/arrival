@@ -560,7 +560,10 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
 
   // Structure-preserving sort — LENGTH-PRESERVING, PROXIED stamp (must agree with AVector).
   // Comparator is ACallable when supplied — sync native or async Scheme lambda.
-  override ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AListAlike> {
+  override ["arrival/tagless-final/sort"](
+    comparator: ACallable | undefined,
+    runCtx: RunContext,
+  ): MaybePromise<AListAlike> {
     const items = spineElements(this);
     return maybeThen(sortValues(items, comparator, runCtx), (sorted) =>
       withInputProvenance(runCtx, [this], APair.fromArray(runCtx, sorted, false)),

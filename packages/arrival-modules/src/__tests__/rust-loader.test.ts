@@ -92,11 +92,15 @@ describe("arrivalLoaderCapability inside RustExecSession", () => {
     });
 
     await withRustLoader(byteLoader, { dirname: "src" }, async (session) => {
-      const [name, second, greeting] = await session.exec(`
+      const [name, second, greeting] = await session
+        .exec(
+          `
         (require "lib.scm")
         (define d (require "data.json"))
         (list (:name d) (vector-ref (:items d) 1) greeting)
-      `).then((vals) => vals.at(-1) as unknown[]);
+      `,
+        )
+        .then((vals) => vals.at(-1) as unknown[]);
       expect([name, second, greeting]).toEqual(["arrival", 2, "héllo"]);
     });
   });
@@ -113,9 +117,7 @@ describe("arrivalLoaderCapability inside RustExecSession", () => {
       await expect(session.exec(`(require "cycle-a.scm")`)).rejects.toThrow(
         /cyclic dependency: cycle-a\.scm → sub\/cycle-b\.scm → cycle-a\.scm/,
       );
-      await expect(session.exec(`(require "self.scm")`)).rejects.toThrow(
-        /cyclic dependency: self\.scm → self\.scm/,
-      );
+      await expect(session.exec(`(require "self.scm")`)).rejects.toThrow(/cyclic dependency: self\.scm → self\.scm/);
       // Stack and cache were unwound cleanly — subsequent valid requires work.
       expect(await session.exec(`(require "ok.scm") ok-value`)).toEqual([99]);
     });

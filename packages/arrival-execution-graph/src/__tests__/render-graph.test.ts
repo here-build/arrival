@@ -333,7 +333,6 @@ describe("toRenderGraph — lines and blocks", () => {
       "fetch@3:15:out->and@3:0:out",
     ]);
   });
-
 });
 
 describe("toRenderGraph — potential corpus & invariants", () => {

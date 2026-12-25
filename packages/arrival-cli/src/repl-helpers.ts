@@ -67,66 +67,266 @@ export const REPL_COMMANDS = REPL_COMMAND_ITEMS.map((c) => c.name);
 const CORE_COMPLETION_ITEMS: readonly CompletionItem[] = [
   // Special forms & macros
   { name: "define", kind: "form", detail: "(define name expr)", params: [p("name", "expr"), p("val", "expr")] },
-  { name: "lambda", kind: "form", detail: "(lambda (args...) body...)", params: [p("params", "list"), p("body", "expr", { rest: true })], returnType: "fn" },
-  { name: "let", kind: "form", detail: "(let ((k v)...) body...)", params: [p("bindings", "list"), p("body", "expr", { rest: true })] },
-  { name: "let*", kind: "form", detail: "(let* ((k v)...) body...)", params: [p("bindings", "list"), p("body", "expr", { rest: true })] },
-  { name: "letrec", kind: "form", detail: "(letrec ((k v)...) body...)", params: [p("bindings", "list"), p("body", "expr", { rest: true })] },
-  { name: "if", kind: "form", detail: "(if test then [else])", params: [p("test", "bool"), p("then", "expr"), p("else", "expr", { optional: true })] },
-  { name: "cond", kind: "form", detail: "(cond (test expr)... (else expr))", params: [p("clause", "list", { rest: true })] },
-  { name: "case", kind: "form", detail: "(case key ((datum...) expr)...)", params: [p("key", "any"), p("clause", "list", { rest: true })] },
-  { name: "when", kind: "form", detail: "(when test body...)", params: [p("test", "bool"), p("body", "expr", { rest: true })] },
-  { name: "unless", kind: "form", detail: "(unless test body...)", params: [p("test", "bool"), p("body", "expr", { rest: true })] },
+  {
+    name: "lambda",
+    kind: "form",
+    detail: "(lambda (args...) body...)",
+    params: [p("params", "list"), p("body", "expr", { rest: true })],
+    returnType: "fn",
+  },
+  {
+    name: "let",
+    kind: "form",
+    detail: "(let ((k v)...) body...)",
+    params: [p("bindings", "list"), p("body", "expr", { rest: true })],
+  },
+  {
+    name: "let*",
+    kind: "form",
+    detail: "(let* ((k v)...) body...)",
+    params: [p("bindings", "list"), p("body", "expr", { rest: true })],
+  },
+  {
+    name: "letrec",
+    kind: "form",
+    detail: "(letrec ((k v)...) body...)",
+    params: [p("bindings", "list"), p("body", "expr", { rest: true })],
+  },
+  {
+    name: "if",
+    kind: "form",
+    detail: "(if test then [else])",
+    params: [p("test", "bool"), p("then", "expr"), p("else", "expr", { optional: true })],
+  },
+  {
+    name: "cond",
+    kind: "form",
+    detail: "(cond (test expr)... (else expr))",
+    params: [p("clause", "list", { rest: true })],
+  },
+  {
+    name: "case",
+    kind: "form",
+    detail: "(case key ((datum...) expr)...)",
+    params: [p("key", "any"), p("clause", "list", { rest: true })],
+  },
+  {
+    name: "when",
+    kind: "form",
+    detail: "(when test body...)",
+    params: [p("test", "bool"), p("body", "expr", { rest: true })],
+  },
+  {
+    name: "unless",
+    kind: "form",
+    detail: "(unless test body...)",
+    params: [p("test", "bool"), p("body", "expr", { rest: true })],
+  },
   { name: "begin", kind: "form", detail: "(begin expr...)", params: [p("expr", "expr", { rest: true })] },
-  { name: "and", kind: "form", detail: "(and expr...)", params: [p("expr", "bool", { rest: true })], returnType: "bool" },
+  {
+    name: "and",
+    kind: "form",
+    detail: "(and expr...)",
+    params: [p("expr", "bool", { rest: true })],
+    returnType: "bool",
+  },
   { name: "or", kind: "form", detail: "(or expr...)", params: [p("expr", "bool", { rest: true })], returnType: "bool" },
   { name: "quote", kind: "form", detail: "(quote datum)", params: [p("datum", "any")] },
   { name: "quasiquote", kind: "form", detail: "(quasiquote template)", params: [p("template", "any")] },
-  { name: "try", kind: "form", detail: "(try body (catch e handler))", params: [p("body", "expr"), p("catch", "list")] },
-  { name: "guard", kind: "form", detail: "(guard (var clause...) body...)", params: [p("spec", "list"), p("body", "expr", { rest: true })] },
-  { name: "require", kind: "form", detail: "(require \"path.scm\")", params: [p("path", "str")] },
+  {
+    name: "try",
+    kind: "form",
+    detail: "(try body (catch e handler))",
+    params: [p("body", "expr"), p("catch", "list")],
+  },
+  {
+    name: "guard",
+    kind: "form",
+    detail: "(guard (var clause...) body...)",
+    params: [p("spec", "list"), p("body", "expr", { rest: true })],
+  },
+  { name: "require", kind: "form", detail: '(require "path.scm")', params: [p("path", "str")] },
   { name: "->", kind: "form", detail: "(-> x form...)", params: [p("x", "any"), p("form", "expr", { rest: true })] },
   { name: "->>", kind: "form", detail: "(->> x form...)", params: [p("x", "any"), p("form", "expr", { rest: true })] },
   // Higher-order & collections
   { name: "map", kind: "fn", detail: "(map fn list)", params: [p("fn", "fn"), p("list", "list")], returnType: "list" },
-  { name: "filter", kind: "fn", detail: "(filter pred list)", params: [p("pred", "fn"), p("list", "list")], returnType: "list" },
-  { name: "reduce", kind: "fn", detail: "(reduce fn init list)", params: [p("fn", "fn"), p("init", "any"), p("list", "list")], returnType: "any" },
+  {
+    name: "filter",
+    kind: "fn",
+    detail: "(filter pred list)",
+    params: [p("pred", "fn"), p("list", "list")],
+    returnType: "list",
+  },
+  {
+    name: "reduce",
+    kind: "fn",
+    detail: "(reduce fn init list)",
+    params: [p("fn", "fn"), p("init", "any"), p("list", "list")],
+    returnType: "any",
+  },
   { name: "for-each", kind: "fn", detail: "(for-each fn list)", params: [p("fn", "fn"), p("list", "list")] },
-  { name: "apply", kind: "fn", detail: "(apply fn arg... list)", params: [p("fn", "fn"), p("args", "list", { rest: true })], returnType: "any" },
-  { name: "list", kind: "fn", detail: "(list item...)", params: [p("item", "any", { rest: true })], returnType: "list" },
-  { name: "cons", kind: "fn", detail: "(cons car cdr)", params: [p("car", "any"), p("cdr", "any")], returnType: "list" },
+  {
+    name: "apply",
+    kind: "fn",
+    detail: "(apply fn arg... list)",
+    params: [p("fn", "fn"), p("args", "list", { rest: true })],
+    returnType: "any",
+  },
+  {
+    name: "list",
+    kind: "fn",
+    detail: "(list item...)",
+    params: [p("item", "any", { rest: true })],
+    returnType: "list",
+  },
+  {
+    name: "cons",
+    kind: "fn",
+    detail: "(cons car cdr)",
+    params: [p("car", "any"), p("cdr", "any")],
+    returnType: "list",
+  },
   { name: "car", kind: "fn", detail: "(car pair)", params: [p("pair", "list")], returnType: "any" },
   { name: "cdr", kind: "fn", detail: "(cdr pair)", params: [p("pair", "list")], returnType: "any" },
-  { name: "append", kind: "fn", detail: "(append list...)", params: [p("list", "list", { rest: true })], returnType: "list" },
+  {
+    name: "append",
+    kind: "fn",
+    detail: "(append list...)",
+    params: [p("list", "list", { rest: true })],
+    returnType: "list",
+  },
   { name: "length", kind: "fn", detail: "(length list)", params: [p("list", "list")], returnType: "int" },
   { name: "reverse", kind: "fn", detail: "(reverse list)", params: [p("list", "list")], returnType: "list" },
   { name: "take", kind: "fn", detail: "(take coll n)", params: [p("coll", "coll"), p("n", "int")], returnType: "list" },
   { name: "drop", kind: "fn", detail: "(drop coll n)", params: [p("coll", "coll"), p("n", "int")], returnType: "list" },
   { name: "zip", kind: "fn", detail: "(zip list...)", params: [p("list", "list", { rest: true })], returnType: "list" },
   // Dicts & data combinators
-  { name: "dict", kind: "fn", detail: "(dict k v ...)", params: [p("k", "key"), p("v", "any", { rest: true })], returnType: "dict" },
+  {
+    name: "dict",
+    kind: "fn",
+    detail: "(dict k v ...)",
+    params: [p("k", "key"), p("v", "any", { rest: true })],
+    returnType: "dict",
+  },
   { name: "keys", kind: "fn", detail: "(keys dict)", params: [p("dict", "dict")], returnType: "list" },
   { name: "vals", kind: "fn", detail: "(vals dict)", params: [p("dict", "dict")], returnType: "list" },
-  { name: "@", kind: "fn", detail: "(@ obj key [default])", params: [p("obj", "dict"), p("key", "key"), p("default", "any", { optional: true })], returnType: "any" },
-  { name: "get-in", kind: "fn", detail: "(get-in dict path [default])", params: [p("dict", "dict"), p("path", "coll"), p("default", "any", { optional: true })], returnType: "any" },
-  { name: "assoc", kind: "fn", detail: "(assoc dict k v ...)", params: [p("dict", "dict"), p("k", "key"), p("v", "any", { rest: true })], returnType: "dict" },
-  { name: "assoc-in", kind: "fn", detail: "(assoc-in dict path v)", params: [p("dict", "dict"), p("path", "coll"), p("v", "any")], returnType: "dict" },
-  { name: "dissoc", kind: "fn", detail: "(dissoc dict k ...)", params: [p("dict", "dict"), p("k", "key", { rest: true })], returnType: "dict" },
-  { name: "merge", kind: "fn", detail: "(merge dict...)", params: [p("dict", "dict", { rest: true })], returnType: "dict" },
-  { name: "deep-merge", kind: "fn", detail: "(deep-merge dict...)", params: [p("dict", "dict", { rest: true })], returnType: "dict" },
-  { name: "join-by", kind: "fn", detail: "(join-by base extra key)", params: [p("base", "coll"), p("extra", "coll"), p("key", "key")], returnType: "coll" },
-  { name: "vector-chunk", kind: "fn", detail: "(vector-chunk coll size)", params: [p("coll", "coll"), p("size", "int")], returnType: "vec" },
-  { name: "vector-map", kind: "fn", detail: "(vector-map fn vec)", params: [p("fn", "fn"), p("vec", "vec")], returnType: "vec" },
+  {
+    name: "@",
+    kind: "fn",
+    detail: "(@ obj key [default])",
+    params: [p("obj", "dict"), p("key", "key"), p("default", "any", { optional: true })],
+    returnType: "any",
+  },
+  {
+    name: "get-in",
+    kind: "fn",
+    detail: "(get-in dict path [default])",
+    params: [p("dict", "dict"), p("path", "coll"), p("default", "any", { optional: true })],
+    returnType: "any",
+  },
+  {
+    name: "assoc",
+    kind: "fn",
+    detail: "(assoc dict k v ...)",
+    params: [p("dict", "dict"), p("k", "key"), p("v", "any", { rest: true })],
+    returnType: "dict",
+  },
+  {
+    name: "assoc-in",
+    kind: "fn",
+    detail: "(assoc-in dict path v)",
+    params: [p("dict", "dict"), p("path", "coll"), p("v", "any")],
+    returnType: "dict",
+  },
+  {
+    name: "dissoc",
+    kind: "fn",
+    detail: "(dissoc dict k ...)",
+    params: [p("dict", "dict"), p("k", "key", { rest: true })],
+    returnType: "dict",
+  },
+  {
+    name: "merge",
+    kind: "fn",
+    detail: "(merge dict...)",
+    params: [p("dict", "dict", { rest: true })],
+    returnType: "dict",
+  },
+  {
+    name: "deep-merge",
+    kind: "fn",
+    detail: "(deep-merge dict...)",
+    params: [p("dict", "dict", { rest: true })],
+    returnType: "dict",
+  },
+  {
+    name: "join-by",
+    kind: "fn",
+    detail: "(join-by base extra key)",
+    params: [p("base", "coll"), p("extra", "coll"), p("key", "key")],
+    returnType: "coll",
+  },
+  {
+    name: "vector-chunk",
+    kind: "fn",
+    detail: "(vector-chunk coll size)",
+    params: [p("coll", "coll"), p("size", "int")],
+    returnType: "vec",
+  },
+  {
+    name: "vector-map",
+    kind: "fn",
+    detail: "(vector-map fn vec)",
+    params: [p("fn", "fn"), p("vec", "vec")],
+    returnType: "vec",
+  },
   { name: "vector-length", kind: "fn", detail: "(vector-length vec)", params: [p("vec", "vec")], returnType: "int" },
   { name: "vector->list", kind: "fn", detail: "(vector->list vec)", params: [p("vec", "vec")], returnType: "list" },
   { name: "list->vector", kind: "fn", detail: "(list->vector list)", params: [p("list", "list")], returnType: "vec" },
   // Strings & predicates
-  { name: "string-append", kind: "fn", detail: "(string-append str...)", params: [p("str", "str", { rest: true })], returnType: "str" },
+  {
+    name: "string-append",
+    kind: "fn",
+    detail: "(string-append str...)",
+    params: [p("str", "str", { rest: true })],
+    returnType: "str",
+  },
   { name: "string-length", kind: "fn", detail: "(string-length str)", params: [p("str", "str")], returnType: "int" },
-  { name: "string-split", kind: "fn", detail: "(string-split str sep)", params: [p("str", "str"), p("sep", "str")], returnType: "list" },
-  { name: "string-join", kind: "fn", detail: "(string-join list sep)", params: [p("list", "list"), p("sep", "str")], returnType: "str" },
-  { name: "substring", kind: "fn", detail: "(substring str start [end])", params: [p("str", "str"), p("start", "int"), p("end", "int", { optional: true })], returnType: "str" },
-  { name: "number->string", kind: "fn", detail: "(number->string n [radix])", params: [p("n", "num"), p("radix", "int", { optional: true })], returnType: "str" },
-  { name: "string->number", kind: "fn", detail: "(string->number str [radix])", params: [p("str", "str"), p("radix", "int", { optional: true })], returnType: "num" },
+  {
+    name: "string-split",
+    kind: "fn",
+    detail: "(string-split str sep)",
+    params: [p("str", "str"), p("sep", "str")],
+    returnType: "list",
+  },
+  {
+    name: "string-join",
+    kind: "fn",
+    detail: "(string-join list sep)",
+    params: [p("list", "list"), p("sep", "str")],
+    returnType: "str",
+  },
+  {
+    name: "substring",
+    kind: "fn",
+    detail: "(substring str start [end])",
+    params: [p("str", "str"), p("start", "int"), p("end", "int", { optional: true })],
+    returnType: "str",
+  },
+  {
+    name: "number->string",
+    kind: "fn",
+    detail: "(number->string n [radix])",
+    params: [p("n", "num"), p("radix", "int", { optional: true })],
+    returnType: "str",
+  },
+  {
+    name: "string->number",
+    kind: "fn",
+    detail: "(string->number str [radix])",
+    params: [p("str", "str"), p("radix", "int", { optional: true })],
+    returnType: "num",
+  },
   { name: "not", kind: "fn", detail: "(not x)", params: [p("x", "any")], returnType: "bool" },
   { name: "equal?", kind: "fn", detail: "(equal? a b)", params: [p("a", "any"), p("b", "any")], returnType: "bool" },
   { name: "null?", kind: "fn", detail: "(null? x)", params: [p("x", "any")], returnType: "bool" },
@@ -151,7 +351,7 @@ export function inferTypeFromSource(src: string): ValueTypeTag {
   if (trimmed.startsWith("'(") || /^\(\s*(?:list|cons|map|filter|append|reverse|keys|vals)\b/.test(trimmed)) {
     return "list";
   }
-  if (trimmed.startsWith("\"") || /^\(\s*(?:string-|substring|number->string)\b/.test(trimmed)) return "str";
+  if (trimmed.startsWith('"') || /^\(\s*(?:string-|substring|number->string)\b/.test(trimmed)) return "str";
   if (trimmed === "#t" || trimmed === "#f" || trimmed === "#true" || trimmed === "#false") return "bool";
   if (/^[+-]?\d+$/.test(trimmed)) return "int";
   if (/^[+-]?\d+\.\d+$/.test(trimmed)) return "num";
@@ -247,10 +447,7 @@ export function extractDefinedTypes(src: string): Array<{ readonly name: string;
                     else if (CLOSE_KINDS.has(sigTokens[endIdx]!.kind)) d -= 1;
                     if (d > 0) endIdx += 1;
                   }
-                } else if (
-                  valStartTok.kind === TokenKind.Quote ||
-                  valStartTok.kind === TokenKind.Quasiquote
-                ) {
+                } else if (valStartTok.kind === TokenKind.Quote || valStartTok.kind === TokenKind.Quasiquote) {
                   endIdx = Math.min(sigTokens.length - 1, valIdx + 1);
                   if (OPEN_KINDS.has(sigTokens[endIdx]!.kind)) {
                     let d = 1;
@@ -348,15 +545,11 @@ function completionItemFromContract(
     for (let i = 0; i < contract.inputs.length; i++) {
       const inp = contract.inputs[i];
       const tag = schemaToValueTypeTag(inp?.schema);
-      params.push(
-        p(inp?.name ?? `arg${i}`, tag, inp?.optional ? { optional: true } : {}),
-      );
+      params.push(p(inp?.name ?? `arg${i}`, tag, inp?.optional ? { optional: true } : {}));
     }
   }
   if (contract?.inputRest !== undefined) {
-    params.push(
-      p(contract.inputRest.name ?? "rest", schemaToValueTypeTag(contract.inputRest.schema), { rest: true }),
-    );
+    params.push(p(contract.inputRest.name ?? "rest", schemaToValueTypeTag(contract.inputRest.schema), { rest: true }));
   }
   const returnType = contract?.output !== undefined ? schemaToValueTypeTag(contract.output) : "any";
   const detail =
@@ -617,7 +810,12 @@ export function callContextAtCursor(line: string, cursor: number): CallContext |
       }
       continue;
     }
-    if (tok.kind === TokenKind.Quote || tok.kind === TokenKind.Quasiquote || tok.kind === TokenKind.Unquote || tok.kind === TokenKind.UnquoteSplicing) {
+    if (
+      tok.kind === TokenKind.Quote ||
+      tok.kind === TokenKind.Quasiquote ||
+      tok.kind === TokenKind.Unquote ||
+      tok.kind === TokenKind.UnquoteSplicing
+    ) {
       continue;
     }
     const top = stack.at(-1);
@@ -674,10 +872,7 @@ export interface ActiveParamHints {
   readonly remaining: readonly ParamSpec[];
 }
 
-export function activeParamHints(
-  ctx: CallContext | null,
-  items: readonly CompletionItem[],
-): ActiveParamHints | null {
+export function activeParamHints(ctx: CallContext | null, items: readonly CompletionItem[]): ActiveParamHints | null {
   if (ctx === null) return null;
   const calleeItem = items.find((it) => it.name === ctx.callee);
   const params = calleeItem?.params;
@@ -742,7 +937,10 @@ function classifyForExpectedType(
     if (item.returnType === "any" || item.returnType === undefined) return "unknown";
     return typeSatisfies(item.returnType, expectedType) ? "value" : null;
   }
-  if ((item.kind === "fn" || item.kind === "cap" || item.kind === "form") && typeSatisfies(item.returnType, expectedType)) {
+  if (
+    (item.kind === "fn" || item.kind === "cap" || item.kind === "form") &&
+    typeSatisfies(item.returnType, expectedType)
+  ) {
     return "call";
   }
   return null;
@@ -878,10 +1076,7 @@ export function ghostSuffix(
 }
 
 /** Format `,env` output listing user-defined bindings and their inferred types. */
-export function formatEnvReport(
-  scope: SessionScope,
-  userDefines: ReadonlyMap<string, ValueTypeTag>,
-): string {
+export function formatEnvReport(scope: SessionScope, userDefines: ReadonlyMap<string, ValueTypeTag>): string {
   const entries = readScopeBindings(scope, userDefines);
   const sorted = [...entries.entries()].sort(([a], [b]) => a.localeCompare(b));
   if (sorted.length === 0) return "env: no session bindings yet (use `(define name value)`)";
@@ -939,7 +1134,7 @@ export function loadHistoryFile(filePath: string | null): string[] {
     for (const line of raw.split("\n")) {
       const trimmed = line.trim();
       if (trimmed === "") continue;
-      if (trimmed.startsWith("\"")) {
+      if (trimmed.startsWith('"')) {
         try {
           const parsed: unknown = JSON.parse(trimmed);
           if (typeof parsed === "string") {

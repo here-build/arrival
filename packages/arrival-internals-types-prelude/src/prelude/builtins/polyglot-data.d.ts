@@ -11,15 +11,14 @@ declare function deep$dash$merge<A extends Record<string, unknown>, B extends Re
   a: A,
   b: B,
 ): A & B;
-declare function deep$dash$merge(
-  ...dicts: (Record<string, unknown> | null | undefined)[]
-): Record<string, unknown>;
+declare function deep$dash$merge(...dicts: (Record<string, unknown> | null | undefined)[]): Record<string, unknown>;
 
 // Left-join two collections of dicts by a shared key name or keyword.
-declare function join$dash$by<
-  A extends Record<string, unknown>,
-  B extends Record<string, unknown>,
->(baseRows: List<A>, extraRows: List<B>, key: string): List<A & Partial<B>>;
+declare function join$dash$by<A extends Record<string, unknown>, B extends Record<string, unknown>>(
+  baseRows: List<A>,
+  extraRows: List<B>,
+  key: string,
+): List<A & Partial<B>>;
 
 // Short-circuiting nil/false-aware threading macros (`some->`, `some->>`).
 declare function some$dash$$greater$<T>(init: T, ...forms: unknown[]): unknown;

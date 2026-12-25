@@ -239,10 +239,7 @@ export function SchemeEditor({
   // `openPath`. The sugarcoat lens mounts the SAME scoped backend through
   // `sugarcoatIdeBackend` (the sugarcoat↔Scheme span aligner).
   const sharedIde = useSchemeIde(true);
-  const ide = useMemo(
-    () => (sharedIde === null ? null : bindSchemeIdeFromFile(sharedIde, path)),
-    [sharedIde, path],
-  );
+  const ide = useMemo(() => (sharedIde === null ? null : bindSchemeIdeFromFile(sharedIde, path)), [sharedIde, path]);
 
   // Stable openFile for schemeIde so schemeExt/sugarcoatExt don't rebuild on
   // every parent identity of onNavigate.

@@ -275,11 +275,7 @@ export function resolveNames(forest: readonly Node[], reserved: readonly string[
         for (const part of n.list.slice(1)) {
           if (isList(part) && head(part) === "catch") {
             const param = part.list[1];
-            const varAtom = isAtom(param)
-              ? [param]
-              : isList(param) && isAtom(param.list[0])
-                ? [param.list[0]]
-                : [];
+            const varAtom = isAtom(param) ? [param] : isList(param) && isAtom(param.list[0]) ? [param.list[0]] : [];
             children.push(fnScope(varAtom, part.list.slice(2)));
           } else if (isList(part) && head(part) === "finally") {
             for (const f of part.list.slice(1)) scanInto(f, children);

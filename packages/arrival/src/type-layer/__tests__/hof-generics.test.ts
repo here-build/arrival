@@ -94,10 +94,9 @@ function infer(hofSig: string, bindings: string, call: string): string {
       node.forEachChild(visit);
     };
     visit(sf);
-    const diags = [
-      ...prog.getSyntacticDiagnostics(fileName),
-      ...prog.getSemanticDiagnostics(fileName),
-    ].filter((d) => d.category === DiagnosticCategory.Error);
+    const diags = [...prog.getSyntacticDiagnostics(fileName), ...prog.getSemanticDiagnostics(fileName)].filter(
+      (d) => d.category === DiagnosticCategory.Error,
+    );
     if (diags.length > 0) {
       const msgs = diags.map((d) => d.text).join("; ");
       throw new Error(`infer failed: ${msgs}\n${source}`);

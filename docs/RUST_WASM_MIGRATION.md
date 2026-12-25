@@ -4,14 +4,14 @@
 
 ## План по времени
 
-| Этап | Репозиторий | Оценка | Что меняется |
-| --- | --- | --- | --- |
-| 1. Замена monkey-patch `file-path.ts` | `inhuman-harness-public` | 25 мин | `ValueExtension.define("harness/file-path@1", ...)` вместо мутации `AString.prototype.withProvenance` |
-| 2. Проверка `isBorrowedJs` в `diff.ts` | `inhuman-harness-public` | 20 мин | `AJSObject`/`AJSArray` и `isHostHandleWire` вместо duck-type `"source" in value` |
-| 3. Фикс утечки `RunContext` в `evaluate.ts` | `inhuman-harness-public` | 15 мин | `disposeRunContext` в `finally` (в `mcp-worker` утечек нет, см. раздел 5) |
-| 4. 4-файловый shim `arrival-mercury` | `inhuman-saas` | 45 мин | Реэкспорт `.`, `/product`, `/circuit`, `/type-emit` из `@here.build/arrival-mercury` и проверка 5 потребителей |
-| 5. `vite.config.ts`, `SharedWorker` и `workerd` | `inhuman-saas` | 35 мин | `optimizeDeps.exclude`, подключение `@here.build/arrival/client` + `/worker`, проверка `wrangler.toml` |
-| 6. Опционально: вероятностный `JevBool` | `inhuman-harness-public` | 25 мин | `ValueExtension.define("jev/boolean@1", ...)` с `confidence`, `alternatives` и `sigmaCodec` |
+| Этап                                            | Репозиторий              | Оценка | Что меняется                                                                                                   |
+| ----------------------------------------------- | ------------------------ | ------ | -------------------------------------------------------------------------------------------------------------- |
+| 1. Замена monkey-patch `file-path.ts`           | `inhuman-harness-public` | 25 мин | `ValueExtension.define("harness/file-path@1", ...)` вместо мутации `AString.prototype.withProvenance`          |
+| 2. Проверка `isBorrowedJs` в `diff.ts`          | `inhuman-harness-public` | 20 мин | `AJSObject`/`AJSArray` и `isHostHandleWire` вместо duck-type `"source" in value`                               |
+| 3. Фикс утечки `RunContext` в `evaluate.ts`     | `inhuman-harness-public` | 15 мин | `disposeRunContext` в `finally` (в `mcp-worker` утечек нет, см. раздел 5)                                      |
+| 4. 4-файловый shim `arrival-mercury`            | `inhuman-saas`           | 45 мин | Реэкспорт `.`, `/product`, `/circuit`, `/type-emit` из `@here.build/arrival-mercury` и проверка 5 потребителей |
+| 5. `vite.config.ts`, `SharedWorker` и `workerd` | `inhuman-saas`           | 35 мин | `optimizeDeps.exclude`, подключение `@here.build/arrival/client` + `/worker`, проверка `wrangler.toml`         |
+| 6. Опционально: вероятностный `JevBool`         | `inhuman-harness-public` | 25 мин | `ValueExtension.define("jev/boolean@1", ...)` с `confidence`, `alternatives` и `sigmaCodec`                    |
 
 Итого: 2 часа 20 минут без учета опционального шага 6 (2 часа 45 минут с ним).
 
@@ -41,12 +41,12 @@
 +  ValueExtension,
 +  type MintedValueExtension,
 +} from "@here.build/arrival/wasm-host";
- 
+
 -const paths = new WeakMap<AString, string>();
 +export interface FilePathMeta {
 +  readonly path: string;
 +}
- 
+
 -const originalWithProvenance = AString.prototype.withProvenance;
 -Object.defineProperty(AString.prototype, "withProvenance", {
 -  value(this: AString, p: ReadonlySet<number>) {
@@ -92,7 +92,7 @@
 +    },
 +  },
  });
- 
+
 -export function stampFilePath(value: AString, path: string): AString {
 -  paths.set(value, path);
 -  return value;
@@ -103,7 +103,7 @@
 +  const text = typeof value === "string" ? value : value.valueOf();
 +  return FilePathExtension.mint(text, { path });
  }
- 
+
  export function filePathOf(value: unknown): string | undefined {
 -  return value instanceof AString ? paths.get(value) : undefined;
 +  return value instanceof FilePathExtension.Facade ? value.path : undefined;
@@ -136,11 +136,11 @@
 +import { AJSArray, AJSObject, ANil, APair, AValue, nil } from "@here.build/arrival/reflect-internals";
 +import { isHostHandleWire, type HostHandleWire } from "@here.build/arrival/wasm-host";
  import invariant from "tiny-invariant";
- 
+
  export type Identified =
 @@
  const EMPTY_DIFF: ListDiff = { added: [], removed: [], changed: [] };
- 
+
 -function isBorrowedJs(value: unknown): value is AValue & { readonly source: unknown } {
 -  return value instanceof AValue && "source" in value;
 +function isBorrowedJs(value: unknown): value is AJSObject | AJSArray {
@@ -153,7 +153,7 @@
 +    a.__hostHandle.handleId === b.__hostHandle.handleId
 +  );
  }
- 
+
  function borrowedEqual(a: unknown, b: unknown, seen: WeakMap<object, WeakSet<object>>): boolean {
 @@
  export function schemeEqual(a: unknown, b: unknown): boolean {
@@ -169,11 +169,12 @@
 -  return value instanceof AValue && Array.isArray((value as { source?: unknown }).source);
 +  return value instanceof AJSArray;
  }
- 
+
  function asJsArray(value: unknown): unknown[] {
 ```
 
 Что это дает:
+
 - Убирает хрупкую проверку `"source" in value` и небезопасное приведение `(value as { source?: unknown }).source` (строка 80).
 - Сохраняет текущую структурную проверку `borrowedEqual` для `AJSObject` и `AJSArray` в TS-рантайме.
 - Добавляет O(1) сравнение идентичности `HostHandleWire` для кросс-реалмовых объектов из Rust/Wasm и `Worker` (`HostSlab` гарантирует, что один и тот же JS-объект получает один и тот же `handleId` в рамках одного `realmId`).
@@ -306,10 +307,10 @@ let singleton: ArrivalWorkerClient | undefined;
 
 export function getArrivalWorkerClient(): ArrivalWorkerClient {
   if (singleton !== undefined) return singleton;
-  const worker = new SharedWorker(
-    new URL("../workers/arrival-shared-worker.ts", import.meta.url),
-    { type: "module", name: "arrival-engine" },
-  );
+  const worker = new SharedWorker(new URL("../workers/arrival-shared-worker.ts", import.meta.url), {
+    type: "module",
+    name: "arrival-engine",
+  });
   singleton = connectArrivalWorker(worker.port);
   return singleton;
 }
@@ -321,8 +322,12 @@ export function getArrivalWorkerClient(): ArrivalWorkerClient {
 const client = getArrivalWorkerClient();
 const session = await client.createSession({
   realmId: 1,
-  capabilities: [/* main-thread EnvCapability packs, пробрасываются reverse RPC */],
-  extensions: [/* например FilePathExtension */],
+  capabilities: [
+    /* main-thread EnvCapability packs, пробрасываются reverse RPC */
+  ],
+  extensions: [
+    /* например FilePathExtension */
+  ],
 });
 const values = await session.exec("(+ (/ 1 3) (/ 2 3))");
 const model = await client.createModel("(define x 42)");
@@ -396,7 +401,7 @@ pnpm --filter @here.build/arrival run workerd
    let timeout: { readonly signal: AbortSignal; readonly dispose: () => void } | undefined;
    let signal: AbortSignal | undefined = shared?.signal;
 +  let ownRunCtx: RunContext | undefined;
- 
+
    try {
      let scope = shared?.scope;
      if (scope === undefined) {
@@ -485,41 +490,34 @@ export class JevBoolBox extends ABool {
   }
 }
 
-export const JevBool = ValueExtension.define<boolean, JevBoolMeta, JevBoolBox>(
-  "jev/boolean@1",
-  {
-    base: ABool,
-    facade: JevBoolBox,
-    propagation: "probabilistic-bool",
-    sigmaCodec: {
-      encode: (meta) => ({
-        p: meta.p,
-        confidence: meta.confidence,
-        alternatives: [...meta.alternatives],
-        ...(meta.negated === undefined ? {} : { negated: meta.negated }),
-      }),
-      decode: (raw) => {
-        if (typeof raw !== "object" || raw === null) {
-          throw new TypeError("jev/boolean@1: invalid sigma payload");
-        }
-        const rec = raw as Record<string, unknown>;
-        if (
-          typeof rec.p !== "number" ||
-          typeof rec.confidence !== "number" ||
-          !Array.isArray(rec.alternatives)
-        ) {
-          throw new TypeError("jev/boolean@1: missing probabilistic metadata");
-        }
-        return {
-          p: rec.p,
-          confidence: rec.confidence,
-          alternatives: rec.alternatives.map(String),
-          ...(typeof rec.negated === "boolean" ? { negated: rec.negated } : {}),
-        };
-      },
+export const JevBool = ValueExtension.define<boolean, JevBoolMeta, JevBoolBox>("jev/boolean@1", {
+  base: ABool,
+  facade: JevBoolBox,
+  propagation: "probabilistic-bool",
+  sigmaCodec: {
+    encode: (meta) => ({
+      p: meta.p,
+      confidence: meta.confidence,
+      alternatives: [...meta.alternatives],
+      ...(meta.negated === undefined ? {} : { negated: meta.negated }),
+    }),
+    decode: (raw) => {
+      if (typeof raw !== "object" || raw === null) {
+        throw new TypeError("jev/boolean@1: invalid sigma payload");
+      }
+      const rec = raw as Record<string, unknown>;
+      if (typeof rec.p !== "number" || typeof rec.confidence !== "number" || !Array.isArray(rec.alternatives)) {
+        throw new TypeError("jev/boolean@1: missing probabilistic metadata");
+      }
+      return {
+        p: rec.p,
+        confidence: rec.confidence,
+        alternatives: rec.alternatives.map(String),
+        ...(typeof rec.negated === "boolean" ? { negated: rec.negated } : {}),
+      };
     },
   },
-);
+});
 ```
 
 Подключение в `jevDecideCapability` (возвращает `JevBool.mint(...)` для нового символа `decide/yesno-prob`, не ломая существующий контракт `decide/yesno`):
@@ -550,6 +548,7 @@ export const JevBool = ValueExtension.define<boolean, JevBoolMeta, JevBoolBox>(
 ```
 
 Что происходит в Rust/Wasm и при гибернации Durable Object:
+
 - `propagation: "probabilistic-bool"` заставляет движок пробрасывать `p`, `confidence`, `alternatives` через `(not vote)` (инвертируя `p` в `1 - p` и ставя `negated: true`) и возвращать `JevBoolBox` (`instanceof ABool` и `instanceof JevBool.Facade`).
 - Перед гибернацией Durable Object хост сохраняет `const sigmaJson = session.exportSigmaJson();` в SQLite storage.
 - После пробуждения новая сессия с `extensions: [JevBool]` вызывает `session.importSigmaJson(sigmaJson)` и `session.replayFromSigma(program, regionId)`: `jev/boolean@1` восстанавливается через `sigmaCodec.decode`, `liveCount === 0`, `extDegraded === false`, повторный запрос в `TypeSafeClient` не выполняется.

@@ -695,13 +695,10 @@ export async function applyFan(
     if (items !== undefined) {
       const results: SchemeValue[] = [];
       for (const item of items) {
-        const res = fn["arrival/tagless-final/apply"](
-          [item],
-          {
-            runCtx: ctx.base.runCtx,
-            scope: ctx.base.scope,
-          } as unknown as Parameters<ANativeProcedure["arrival/tagless-final/apply"]>[1],
-        );
+        const res = fn["arrival/tagless-final/apply"]([item], {
+          runCtx: ctx.base.runCtx,
+          scope: ctx.base.scope,
+        } as unknown as Parameters<ANativeProcedure["arrival/tagless-final/apply"]>[1]);
         results.push((await res) as SchemeValue);
       }
       return isList ? listOf(results) : new AVector(results);
@@ -1179,7 +1176,6 @@ async function* walkGraphInstance(
   }
   return yield* gammaWire(wireFor(graph.egress, "out"), graph.egress, "out");
 }
-
 
 // ── Face 2 — whole-program playback (also loop reconstruction via count + body) ─
 

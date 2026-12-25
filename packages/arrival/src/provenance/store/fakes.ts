@@ -9,12 +9,7 @@
  * settlement is modeled with an injected virtual clock (`PayloadStoreFake.step`) —
  * a test controls exactly when simulated time advances, never a race.
  */
-import {
-  recordIdKey,
-  type PayloadHash,
-  type RegionId,
-  type RegionSeq,
-} from "./ids.js";
+import { recordIdKey, type PayloadHash, type RegionId, type RegionSeq } from "./ids.js";
 import type {
   Payload,
   PayloadRecord,

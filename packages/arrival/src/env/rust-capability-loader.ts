@@ -165,7 +165,8 @@ export function jsonSchemaToSchemeZod(schema: ArrivalJsonSchema): sz.ZodTypeAny 
           if (Array.isArray(schema.items)) {
             throw new Error(`jsonSchemaToSchemeZod: list items must be a single schema`);
           }
-          const elemOrTail = schema.items !== undefined ? jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema) : undefined;
+          const elemOrTail =
+            schema.items !== undefined ? jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema) : undefined;
           if (heads !== undefined && elemOrTail !== undefined) {
             base = sz.list(heads, elemOrTail);
           } else if (heads !== undefined) {
@@ -253,9 +254,7 @@ function hydrateConfiguration(schema: ArrivalJsonSchema | undefined): Record<str
       }
       out[key] = rec;
     } else {
-      throw new Error(
-        `rust-capability-loader: unsupported configuration property "${key}": ${JSON.stringify(prop)}`,
-      );
+      throw new Error(`rust-capability-loader: unsupported configuration property "${key}": ${JSON.stringify(prop)}`);
     }
   }
   return out;

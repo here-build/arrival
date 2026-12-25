@@ -34,10 +34,7 @@ function compileCasesProgram(): Diagnostic[] {
     try {
       const proj = snap.getProjects()[0];
       if (!proj) throw new Error(`could not open ${casesConfig}`);
-      return [
-        ...proj.program.getSyntacticDiagnostics(),
-        ...proj.program.getSemanticDiagnostics(),
-      ];
+      return [...proj.program.getSyntacticDiagnostics(), ...proj.program.getSemanticDiagnostics()];
     } finally {
       snap.dispose();
     }

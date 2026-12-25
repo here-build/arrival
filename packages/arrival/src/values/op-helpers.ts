@@ -75,7 +75,6 @@ function previewOf(v: unknown): string {
   return s.length > 40 ? `${s.slice(0, 40)}…` : s;
 }
 
-
 // ── Fantasy Land Ord — type-agnostic ordered-comparison chain ──
 // All four relations derive from the single `lte`. Nil = universal-order BOTTOM
 // (SRFI-128 + Clojure). Shared by deriveSortCompare and fl-interop loose ops.

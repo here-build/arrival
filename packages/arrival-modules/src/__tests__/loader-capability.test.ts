@@ -40,9 +40,7 @@ describe("arrivalLoaderCapability — the declarative module system", () => {
   it("door: `require/extension` binds an honest notImplemented door routing to host capabilities", async () => {
     await expect(
       exec(`(require/extension :sql)`, { capabilities: [arrivalLoaderCapability], config: { loader: files({}) } }),
-    ).rejects.toThrow(
-      /require\/extension @ arrival\/loader is not available.*host capabilities list/s,
-    );
+    ).rejects.toThrow(/require\/extension @ arrival\/loader is not available.*host capabilities list/s);
   });
 
   it("an armed loader resolves a data module (raw scheme args + no return marshal)", async () => {

@@ -14,11 +14,7 @@ import { AVector } from "../../values/primitives/AVector.js";
 import { AVoid, theVoid } from "../../values/primitives/AVoid.js";
 import type { SchemeValue } from "../../values/types.js";
 import { HostSlab } from "../host-slab.js";
-import {
-  collectTransferables,
-  postMessageWithTransfer,
-  type MessagePortLike,
-} from "../rpc-protocol.js";
+import { collectTransferables, postMessageWithTransfer, type MessagePortLike } from "../rpc-protocol.js";
 import { ValueExtension } from "../value-extension.js";
 import {
   MAX_TAPE_DEPTH,
@@ -93,20 +89,46 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
 
     const encoded = encodeWireTape(dict);
     const expected = new Uint8Array([
-      0x41, 0x57, 0x54, 0x31, // "AWT1"
+      0x41,
+      0x57,
+      0x54,
+      0x31, // "AWT1"
       0x01, // version 1
       0x00, // flags 0
       0x05, // string table count = 5 ("a", "b", "c", "d", "hi")
-      0x01, 0x61, // "a"
-      0x01, 0x62, // "b"
-      0x01, 0x63, // "c"
-      0x01, 0x64, // "d"
-      0x02, 0x68, 0x69, // "hi"
-      TAG_DICT, 0x04, // dict len 4
-      0x00, TAG_EXACT_I64, 0x54, // :a => 42
-      0x01, TAG_EXACT_RAT, 0x01, 0x06, // :b => -1/3
-      0x02, TAG_INEXACT_F64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, // :c => -0.0 LE
-      0x03, TAG_STRING, 0x04, // :d => "hi"
+      0x01,
+      0x61, // "a"
+      0x01,
+      0x62, // "b"
+      0x01,
+      0x63, // "c"
+      0x01,
+      0x64, // "d"
+      0x02,
+      0x68,
+      0x69, // "hi"
+      TAG_DICT,
+      0x04, // dict len 4
+      0x00,
+      TAG_EXACT_I64,
+      0x54, // :a => 42
+      0x01,
+      TAG_EXACT_RAT,
+      0x01,
+      0x06, // :b => -1/3
+      0x02,
+      TAG_INEXACT_F64,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x80, // :c => -0.0 LE
+      0x03,
+      TAG_STRING,
+      0x04, // :d => "hi"
     ]);
 
     expect(Array.from(encoded)).toEqual(Array.from(expected));

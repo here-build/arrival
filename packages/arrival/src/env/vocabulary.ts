@@ -41,7 +41,11 @@ import {
   mergeDegraded,
 } from "../common/capability-internals.js";
 import { buildDegradationInfo, collectDegraded, type DegradedCapability } from "../common/degradation.js";
-import { bindCapabilityDefines, KEYWORD_SYNTAX_BASELINE, type PreludeBindTarget } from "../common/symbols/define-bake.js";
+import {
+  bindCapabilityDefines,
+  KEYWORD_SYNTAX_BASELINE,
+  type PreludeBindTarget,
+} from "../common/symbols/define-bake.js";
 import { loadRustCapability } from "./rust-capability-loader.js";
 import { initArrivalWasm, isArrivalWasmReady } from "../wasm-host/engine-loader.js";
 import type { AEntity, DefineSymbolDef, DefineSyntaxSymbolDef, RosettaSymbolDef } from "../common/symbols/_bake.js";

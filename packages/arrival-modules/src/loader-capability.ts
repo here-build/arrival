@@ -18,20 +18,12 @@
 // the session builder so the ONE shared config bag feeds this capability with no adapter
 // (real structural zod checks; ignores the rest of the bag).
 import { EnvCapability, type EvalTap, type RunContext, z } from "@here.build/arrival";
-import {
-  datumToSchemeSource,
-  getCapabilityResources,
-  rustExecInFrameOf,
-} from "@here.build/arrival/host-internals";
+import { datumToSchemeSource, getCapabilityResources, rustExecInFrameOf } from "@here.build/arrival/host-internals";
 import { theVoid } from "@here.build/arrival/reflect-internals";
 import invariant from "tiny-invariant";
 
 import { RequireCycleError, RequireResolverError } from "./errors.js";
-import {
-  lookupExtensionResolverIn,
-  registerExtensionIn,
-  type ExtensionResolverRegistry,
-} from "./loader-extensions.js";
+import { lookupExtensionResolverIn, registerExtensionIn, type ExtensionResolverRegistry } from "./loader-extensions.js";
 import {
   contentsToText,
   dataToScheme,
@@ -53,10 +45,7 @@ export interface RustExecFrameHost {
 const isRustExecFrameHost = (v: unknown): v is RustExecFrameHost =>
   v !== null && typeof v === "object" && typeof (v as RustExecFrameHost).execInFrame === "function";
 
-type ExecInFrameFn = (
-  source: string,
-  opts?: { boxedResults?: boolean; sitePrefix?: string },
-) => Promise<unknown[]>;
+type ExecInFrameFn = (source: string, opts?: { boxedResults?: boolean; sitePrefix?: string }) => Promise<unknown[]>;
 
 function encodeSchemeLiteral(contents: string | Uint8Array): string {
   if (typeof contents === "string") {
@@ -141,9 +130,7 @@ interface BranchStore {
 
 function createBranchStore(): BranchStore | undefined {
   const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
-  const mod = proc?.getBuiltinModule?.("node:async_hooks") as
-    | { AsyncLocalStorage?: new () => BranchStore }
-    | undefined;
+  const mod = proc?.getBuiltinModule?.("node:async_hooks") as { AsyncLocalStorage?: new () => BranchStore } | undefined;
   return mod?.AsyncLocalStorage ? new mod.AsyncLocalStorage() : undefined;
 }
 
@@ -249,22 +236,24 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
   // requiresConfig; impls read this.configuration/this.resources at dispatch.
   symbols: (symbol) => {
     return {
-      "%require/register-extension!": symbol.rosetta`%require/register-extension!: registers a file suffix resolver name in this run's loader registry`(
-        {
-          input: [z.string, z.foldName],
-          output: [],
-          preludeOnly: true,
-        },
-        function (suffix, resolverName) {
-          const resources = this.resources as LoaderRunResources | undefined;
-          const registry = resources !== undefined ? resources.extensionResolvers : loaderRegistryOf(this.runCtx);
-          registerExtensionIn(registry, suffix, resolverName);
-        },
-      ),
-      "require/register-extension": symbol.defineSyntax`require/register-extension: register a file-suffix resolver name during prelude`(
-        `(syntax-rules () ((_ suffix resolver) (%require/register-extension! suffix 'resolver)))`,
-        { preludeOnly: true },
-      ),
+      "%require/register-extension!":
+        symbol.rosetta`%require/register-extension!: registers a file suffix resolver name in this run's loader registry`(
+          {
+            input: [z.string, z.foldName],
+            output: [],
+            preludeOnly: true,
+          },
+          function (suffix, resolverName) {
+            const resources = this.resources as LoaderRunResources | undefined;
+            const registry = resources !== undefined ? resources.extensionResolvers : loaderRegistryOf(this.runCtx);
+            registerExtensionIn(registry, suffix, resolverName);
+          },
+        ),
+      "require/register-extension":
+        symbol.defineSyntax`require/register-extension: register a file-suffix resolver name during prelude`(
+          `(syntax-rules () ((_ suffix resolver) (%require/register-extension! suffix 'resolver)))`,
+          { preludeOnly: true },
+        ),
 
       require:
         symbol.native`require: loads a module by specifier and returns its value or spills its defines into the environment`(
@@ -304,8 +293,8 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
 
             if (execInFrameFn !== undefined && this.resolver === undefined) {
               const { inflight, rootDir, frameStack, branchStore } = session;
-              const frame: RequireBranchFrame =
-                branchStore?.getStore() ?? frameStack.at(-1) ?? { dir: rootDir, chain: [] };
+              const frame: RequireBranchFrame = branchStore?.getStore() ??
+                frameStack.at(-1) ?? { dir: rootDir, chain: [] };
               const runWithFrame = async <T>(nextFrame: RequireBranchFrame, fn: () => Promise<T>): Promise<T> => {
                 if (branchStore !== undefined) {
                   return branchStore.run(nextFrame, fn);

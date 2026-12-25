@@ -74,10 +74,7 @@ function validNextClasses(s: ScanResult): Set<TokenClass> {
 }
 
 /** Position-filtered Σ bound-symbol set from Rust's `scopeLocals` + discovery `env`. */
-function computeValidSymbols(
-  s: WasmScanResult,
-  env: OracleEnvΣ | null,
-): ReadonlySet<string> | null {
+function computeValidSymbols(s: WasmScanResult, env: OracleEnvΣ | null): ReadonlySet<string> | null {
   if (!env) return null;
   if (s.formKind === "quote") return null;
   if (s.position === "top") return null;

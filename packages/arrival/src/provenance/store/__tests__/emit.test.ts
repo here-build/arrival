@@ -19,13 +19,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import {
-  emitHostSchedule,
-  emitMint,
-  emitTrackClose,
-  emitTrackOpen,
-  claimInstanceOrdinal,
-} from "../emit.js";
+import { emitHostSchedule, emitMint, emitTrackClose, emitTrackOpen, claimInstanceOrdinal } from "../emit.js";
 import type { RunEmission } from "../../../run/RunContext.js";
 import { PayloadStoreFake, ProvenanceStoreFake, ProvenanceWriteFailure } from "../fakes.js";
 import { recordIdKey, type RecordId } from "../ids.js";
@@ -155,9 +149,7 @@ describe("W3 port completeness — idempotent upsert through the REAL emission f
 
     const stream = await store.readStream(REGION);
     expect(stream).toHaveLength(4); // one per DISTINCT id, despite 8 emit calls
-    expect(new Set(stream.map((r) => r.kind))).toEqual(
-      new Set(["mint", "track-open", "track-close", "host-schedule"]),
-    );
+    expect(new Set(stream.map((r) => r.kind))).toEqual(new Set(["mint", "track-open", "track-close", "host-schedule"]));
   });
 
   it("write-failure fault injection: a failed emitMint throws, never appends a partial/duplicate; the retry after clearing the fault succeeds exactly once", async () => {

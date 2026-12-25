@@ -198,20 +198,14 @@ describe("Wasm YieldHostCall attestation propagation & datum serialization", () 
     const seen: Record<string, boolean[]> = {};
     const cap = EnvCapability.define("test/attest-wasm-flows", {
       symbols: (sym, sz) => ({
-        "s/number": sym.native`s/number: attest number`(
-          { input: [sz.schemeValue], output: [sz.schemeValue] },
-          (v) => {
-            expect(v).toBeInstanceOf(AExact);
-            return attest(freshIfSingleton(v));
-          },
-        ),
-        "s/string": sym.native`s/string: attest string`(
-          { input: [sz.schemeValue], output: [sz.schemeValue] },
-          (v) => {
-            expect(v).toBeInstanceOf(AString);
-            return attest(freshIfSingleton(v));
-          },
-        ),
+        "s/number": sym.native`s/number: attest number`({ input: [sz.schemeValue], output: [sz.schemeValue] }, (v) => {
+          expect(v).toBeInstanceOf(AExact);
+          return attest(freshIfSingleton(v));
+        }),
+        "s/string": sym.native`s/string: attest string`({ input: [sz.schemeValue], output: [sz.schemeValue] }, (v) => {
+          expect(v).toBeInstanceOf(AString);
+          return attest(freshIfSingleton(v));
+        }),
         "s/boolean": sym.native`s/boolean: attest boolean`(
           { input: [sz.schemeValue], output: [sz.schemeValue] },
           (v) => {
@@ -219,13 +213,10 @@ describe("Wasm YieldHostCall attestation propagation & datum serialization", () 
             return attest(freshIfSingleton(v));
           },
         ),
-        "s/object": sym.native`s/object: attest dict`(
-          { input: [sz.schemeValue], output: [sz.schemeValue] },
-          (v) => {
-            expect(v).toBeInstanceOf(ADict);
-            return attest(freshIfSingleton(v));
-          },
-        ),
+        "s/object": sym.native`s/object: attest dict`({ input: [sz.schemeValue], output: [sz.schemeValue] }, (v) => {
+          expect(v).toBeInstanceOf(ADict);
+          return attest(freshIfSingleton(v));
+        }),
         "t/get": sym.rosetta`t/get: source returning dict`(
           { input: [], output: [sz.dynamic] },
           function (this: CallCtx) {

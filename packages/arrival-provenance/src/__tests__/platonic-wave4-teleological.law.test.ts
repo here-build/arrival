@@ -125,26 +125,29 @@ describe("Wave 4 — ResultHandle.fromSigma, Teleological Verbs, buildUneval & V
       expectedWhyCount: 2,
       excludedSiteSubstr: undefined,
     },
-  ])("1. ResultHandle.fromSigma ($label)", async ({ source, expectedWhereCount, expectedWhyCount, excludedSiteSubstr }) => {
-    const run = await runSigma(source);
-    const view = await run.sigmaHandle.teleological();
-    expect(view.kind).toBe("wireframe");
+  ])(
+    "1. ResultHandle.fromSigma ($label)",
+    async ({ source, expectedWhereCount, expectedWhyCount, excludedSiteSubstr }) => {
+      const run = await runSigma(source);
+      const view = await run.sigmaHandle.teleological();
+      expect(view.kind).toBe("wireframe");
 
-    const sigmaWhere = await whereOf(run.sigmaHandle);
-    expect(sigmaWhere).toHaveLength(expectedWhereCount);
-    if (excludedSiteSubstr !== undefined) {
-      expect(sigmaWhere.some((s) => s.includes(excludedSiteSubstr))).toBe(false);
-    }
+      const sigmaWhere = await whereOf(run.sigmaHandle);
+      expect(sigmaWhere).toHaveLength(expectedWhereCount);
+      if (excludedSiteSubstr !== undefined) {
+        expect(sigmaWhere.some((s) => s.includes(excludedSiteSubstr))).toBe(false);
+      }
 
-    const sigmaWhy = await whyOf(run.sigmaHandle);
-    expect(sigmaWhy).toHaveLength(expectedWhyCount);
+      const sigmaWhy = await whyOf(run.sigmaHandle);
+      expect(sigmaWhy).toHaveLength(expectedWhyCount);
 
-    expect(typeof (await howOf(run.sigmaHandle))).toBe("string");
-    expect(typeof (await dagOf(run.sigmaHandle))).toBe("string");
-    expect(Array.isArray(await blastOf(run.sigmaHandle, sigmaWhere[0]!))).toBe(true);
-    expect(typeof (await groundedOf(run.sigmaHandle))).toBe("string");
-    expect(typeof (await attestOf(run.sigmaHandle))).toBe("string");
-  });
+      expect(typeof (await howOf(run.sigmaHandle))).toBe("string");
+      expect(typeof (await dagOf(run.sigmaHandle))).toBe("string");
+      expect(Array.isArray(await blastOf(run.sigmaHandle, sigmaWhere[0]!))).toBe(true);
+      expect(typeof (await groundedOf(run.sigmaHandle))).toBe("string");
+      expect(typeof (await attestOf(run.sigmaHandle))).toBe("string");
+    },
+  );
 
   it("1d. arrivalReflectCapability Scheme verbs execute on ResultHandle.fromSigma", async () => {
     const source = `(define a (evidence-read "one"))

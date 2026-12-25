@@ -12,12 +12,7 @@ import { StaticValidationError, type Diagnostic } from "../static-validation/val
 import { EnvCapability } from "../common/capability.js";
 import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
 import type { ParsedProgram, SourceParsedProgram } from "./exec-phases.js";
-import {
-  RunContext,
-  type MembraneClosure,
-  type RunEmission,
-  type RunPlayback,
-} from "../run/RunContext.js";
+import { RunContext, type MembraneClosure, type RunEmission, type RunPlayback } from "../run/RunContext.js";
 import { disposeRunContext, onRunContextDispose } from "../run/run-lifecycle.js";
 import type { DisplaySink, NoteSink } from "../run/note-sink.js";
 import type { RunCache } from "../run/run-cache.js";
@@ -193,8 +188,7 @@ export async function validateSource(
       return validateSourceViaWasm(wasm, passedProgram.segments, normalizedCaps, config, scope);
     }
     const sourceName = sourceNameOfForms(passedProgram.forms);
-    const programSource =
-      passedProgram.source ?? passedProgram.forms.map((f) => datumToSchemeSource(f)).join("\n");
+    const programSource = passedProgram.source ?? passedProgram.forms.map((f) => datumToSchemeSource(f)).join("\n");
     return validateSourceViaWasm(wasm, programSource, normalizedCaps, config, scope, sourceName);
   }
   const sourceText = typeof code === "string" ? code : datumToSchemeSource(code);

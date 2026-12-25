@@ -1,8 +1,4 @@
-import {
-  normalizePolyglotScheme,
-  parseSyntax,
-  type Node,
-} from "@here.build/arrival-syntax";
+import { normalizePolyglotScheme, parseSyntax, type Node } from "@here.build/arrival-syntax";
 
 // ── reader errors & options ───────────────────────────────────────────────────
 

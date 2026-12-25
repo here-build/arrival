@@ -1163,8 +1163,7 @@ export function createSchemeLanguageServiceCore(
         if (SCHEME_LEGAL_TS_CODES.has(d.code)) continue;
         const dep = depAt(d.pos);
         if (dep !== null) {
-          if (d.category === DiagnosticCategory.Error)
-            depProblems.set(dep.path, (depProblems.get(dep.path) ?? 0) + 1);
+          if (d.category === DiagnosticCategory.Error) depProblems.set(dep.path, (depProblems.get(dep.path) ?? 0) + 1);
           continue;
         }
         // Lift the TS diagnostic span OUT to Scheme. Drop diagnostics that don't
@@ -1380,7 +1379,14 @@ export function createSchemeLanguageServiceCore(
       const role = findCursorRole(sentinelScheme);
       if (role.kind !== "argument") return cands; // not a typed-call argument slot → no T narrowing
       // 2. Batched conditional-type probe → per-candidate verdict in one checker read.
-      const { verdicts } = probeTypes(scheme, role.calleeText, role.argIndex, cands, role.kwargProp, role.contextualType);
+      const { verdicts } = probeTypes(
+        scheme,
+        role.calleeText,
+        role.argIndex,
+        cands,
+        role.kwargProp,
+        role.contextualType,
+      );
       // 3. Keep iff PROVEN valid (true) OR unresolved (null) — never drop on uncertainty.
       return cands.filter((_, i) => verdicts[i] !== false);
     },
@@ -1642,10 +1648,7 @@ export function createSchemeLanguageServiceCore(
     return calleeText === "list" || calleeText === encodeSchemeIdent("list");
   }
 
-  function deriveElementVerdict(
-    _checker: Checker,
-    elem: Type,
-  ): { isStringy: boolean | null; enum: string[] | null } {
+  function deriveElementVerdict(_checker: Checker, elem: Type): { isStringy: boolean | null; enum: string[] | null } {
     // ENUM — a string-literal, or a union all of whose members are string literals.
     const members = stringLiteralMembers(elem);
     if (members !== null && members.length > 0) return { isStringy: false, enum: members };
@@ -1816,11 +1819,7 @@ export function createSchemeLanguageServiceCore(
               let kwargProp: string | undefined;
               if (isObjectLiteralExpression(argNode)) {
                 for (const prop of argNode.properties) {
-                  if (
-                    isPropertyAssignment(prop) &&
-                    prop.initializer.getStart(sf) <= s &&
-                    e <= prop.initializer.end
-                  ) {
+                  if (isPropertyAssignment(prop) && prop.initializer.getStart(sf) <= s && e <= prop.initializer.end) {
                     if (isIdentifier(prop.name) || isStringLiteral(prop.name)) {
                       kwargProp = prop.name.text;
                     }

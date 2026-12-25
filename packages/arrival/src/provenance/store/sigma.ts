@@ -11,10 +11,7 @@
  *     Time-bounded assumption & determinism oracle keyed by `runCacheKey(op, decodedArgs)`.
  *     Respects `ttlMs` on `view` entries and cache-class mode rules (`view` / `sink` only).
  */
-import {
-  type ClosureSite,
-  type RecordCoordinate,
-} from "./coordinates.js";
+import { type ClosureSite, type RecordCoordinate } from "./coordinates.js";
 import type { RunCache, RunCacheEntry } from "../../run/run-cache.js";
 import type { RunEmission } from "../../run/RunContext.js";
 import { hashPayload } from "./emit.js";

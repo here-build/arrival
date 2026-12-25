@@ -37,12 +37,7 @@ export function collectTransferables(value: unknown, maxDepth = 4): Transferable
     if (depth > maxDepth || v === null || v === undefined || typeof v !== "object") return;
     if (v instanceof Uint8Array) {
       const buf = v.buffer;
-      if (
-        buf instanceof ArrayBuffer &&
-        v.byteOffset === 0 &&
-        v.byteLength === buf.byteLength &&
-        !seen.has(buf)
-      ) {
+      if (buf instanceof ArrayBuffer && v.byteOffset === 0 && v.byteLength === buf.byteLength && !seen.has(buf)) {
         seen.add(buf);
         out.push(buf);
       }

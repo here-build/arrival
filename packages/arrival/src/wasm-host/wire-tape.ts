@@ -1013,9 +1013,7 @@ class TapeDecoder {
           const keyStr = this.getStr(this.readVaruint());
           const val = this.decodeNode(depth + 1, undefined) as SchemeValue;
           const dictKey: DictKey =
-            keyStr.length === 0 || keyStr.startsWith(":")
-              ? new AString(keyStr)
-              : new AKeywordSymbol(`:${keyStr}`);
+            keyStr.length === 0 || keyStr.startsWith(":") ? new AString(keyStr) : new AKeywordSymbol(`:${keyStr}`);
           deduped.set(keyStr, [dictKey, val]);
         }
         const dict = new ADict([...deduped.values()]);

@@ -65,10 +65,9 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
       }),
     });
 
-    const out = await exec(
-      `(define t (make-thing "ok")) (list (read-direct t) (read-union t) (read-union "raw"))`,
-      { capabilities: [cap] },
-    );
+    const out = await exec(`(define t (make-thing "ok")) (list (read-direct t) (read-union t) (read-union "raw"))`, {
+      capabilities: [cap],
+    });
     expect(out.at(-1)).toEqual(["ok", "ok", "raw"]);
   });
 
@@ -119,10 +118,10 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
     });
 
     const trace = new EvalTrace();
-    const out = await exec(
-      `(map (lambda (p) (let ((body (read_item p))) (read_item "same"))) '("a" "b"))`,
-      { capabilities: [cap], tap: trace },
-    );
+    const out = await exec(`(map (lambda (p) (let ((body (read_item p))) (read_item "same"))) '("a" "b"))`, {
+      capabilities: [cap],
+      tap: trace,
+    });
     expect(out).toEqual([["2", "1"]]);
 
     const points = Array.from(trace.points());

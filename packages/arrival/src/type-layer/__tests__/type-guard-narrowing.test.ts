@@ -67,10 +67,9 @@ function narrowedType(opts: { guardSig: string; inputType: string }): string {
     };
     visit(sf);
 
-    const diags = [
-      ...prog.getSyntacticDiagnostics(fileName),
-      ...prog.getSemanticDiagnostics(fileName),
-    ].filter((d) => d.category === DiagnosticCategory.Error);
+    const diags = [...prog.getSyntacticDiagnostics(fileName), ...prog.getSemanticDiagnostics(fileName)].filter(
+      (d) => d.category === DiagnosticCategory.Error,
+    );
     if (diags.length > 0) {
       const msgs = diags.map((d) => d.text).join("; ");
       throw new Error(`probe failed for input ${opts.inputType}: ${msgs}`);

@@ -14,5 +14,8 @@ pnpm-lock.yaml
 **/*.svg
 **/*.woff2
 
+# Generated Wasm bindings (wasm-bindgen)
+packages/*/wasm/
+
 # Astro generated state
 .astro/

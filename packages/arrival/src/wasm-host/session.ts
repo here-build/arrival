@@ -566,9 +566,7 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
         return attachRustMeta(shapeErr, err);
       }
       const shapeErr = new SpecialFormShapeError("syntax", cleanMessage, err.code, location);
-      shapeErr.message = location
-        ? `${cleanMessage} at ${location.line}:${location.col}`
-        : cleanMessage;
+      shapeErr.message = location ? `${cleanMessage} at ${location.line}:${location.col}` : cleanMessage;
       (shapeErr as { cause?: Error }).cause = cause;
       if (effectiveHint !== undefined) (shapeErr as { hint?: string | string[] }).hint = effectiveHint;
       return attachRustMeta(shapeErr, err);
@@ -658,12 +656,7 @@ function stripOptionalSuffixTag(tag: string): readonly [string, boolean] {
   return tag.endsWith("/optional") ? [tag.slice(0, -"/optional".length), true] : [tag, false];
 }
 
-function validateOverridableSchemaTag(
-  tag: unknown,
-  val: unknown,
-  bindingName: string,
-  isOverride: boolean,
-): void {
+function validateOverridableSchemaTag(tag: unknown, val: unknown, bindingName: string, isOverride: boolean): void {
   const sourceSuffix = isOverride ? " (from an environment override)" : " (from the in-form default)";
   const got = () => (typeof val === "string" ? JSON.stringify(val) : String(val));
   if (typeof tag === "string") {
@@ -731,7 +724,9 @@ function validateOverridableSchemaTag(
       }
       case "object": {
         if (typeof val !== "object" || val === null || Array.isArray(val)) {
-          throw makeTypeTagError(`define/overridable ${bindingName}: expected object/dict, got ${got()}${sourceSuffix}`);
+          throw makeTypeTagError(
+            `define/overridable ${bindingName}: expected object/dict, got ${got()}${sourceSuffix}`,
+          );
         }
         const rec = val as Record<string, unknown>;
         for (const fieldSpec of rest) {
@@ -972,10 +967,7 @@ export function isSchemeCallableWire(value: unknown): value is SchemeCallableWir
   const inner = (value as { readonly __schemeCallable?: unknown }).__schemeCallable;
   if (typeof inner !== "object" || inner === null) return false;
   const candidate = inner as { handleId?: unknown; kind?: unknown };
-  return (
-    typeof candidate.handleId === "number" &&
-    (candidate.kind === "lambda" || candidate.kind === "native")
-  );
+  return typeof candidate.handleId === "number" && (candidate.kind === "lambda" || candidate.kind === "native");
 }
 
 export function isSchemeCallableRefWire(value: unknown): value is SchemeCallableRefWire {
@@ -1108,11 +1100,7 @@ function wrapSchemeCallableForSlab(
   };
 }
 
-function findArrayElementSchema(
-  schema: unknown,
-  index: number,
-  seen = new WeakSet<object>(),
-): unknown {
+function findArrayElementSchema(schema: unknown, index: number, seen = new WeakSet<object>()): unknown {
   if (!schema || typeof schema !== "object" || seen.has(schema)) return undefined;
   seen.add(schema);
   const name = schemeZod.lookupName(schema);
@@ -1145,11 +1133,7 @@ function findArrayElementSchema(
   return undefined;
 }
 
-function findObjectFieldSchema(
-  schema: unknown,
-  key: string,
-  seen = new WeakSet<object>(),
-): unknown {
+function findObjectFieldSchema(schema: unknown, key: string, seen = new WeakSet<object>()): unknown {
   if (!schema || typeof schema !== "object" || seen.has(schema)) return undefined;
   seen.add(schema);
   const def = schemeZod.defOf(schema);
@@ -1554,11 +1538,7 @@ async function invokeRosettaThroughMembrane(
       argsHash ??= safeArgsHash(name, decodedArgs);
       startedId = mintId(emission, branchWindow, runCtx);
       crossingCoord = startedId.ordinalPath;
-    } else if (
-      runCtx.resourcePaths !== undefined ||
-      runCtx.effects !== undefined ||
-      runCtx.reads !== undefined
-    ) {
+    } else if (runCtx.resourcePaths !== undefined || runCtx.effects !== undefined || runCtx.reads !== undefined) {
       crossingCoord = claimCrossingCoordinate(runCtx, branchWindow);
     }
 
@@ -1707,7 +1687,9 @@ async function invokeRosettaThroughMembrane(
         if (strictMembrane) assertHasLens(result);
         outValue = result;
       } else {
-        outValue = (schemeZod.withMarshalCtx(runCtx, () => schemeZod.encode(membrane.outSchema, [result])) as unknown[])[0];
+        outValue = (
+          schemeZod.withMarshalCtx(runCtx, () => schemeZod.encode(membrane.outSchema, [result])) as unknown[]
+        )[0];
       }
     } else {
       invariant(Array.isArray(result), `${name}: multi-value rosetta impl must return an array`);
@@ -2061,12 +2043,20 @@ function compileCapabilities(
                 const argAttested = stampOut?.argAttested;
                 const callArgs = argAttested
                   ? args.map((arg, i) =>
-                      argAttested[i] === true && arg instanceof AValue ? applyBoxedAttestation(arg as SchemeValue, true) : arg,
+                      argAttested[i] === true && arg instanceof AValue
+                        ? applyBoxedAttestation(arg as SchemeValue, true)
+                        : arg,
                     )
                   : args;
                 const rawResult = await def["arrival/tagless-final/apply"](
                   callArgs as never,
-                  makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx, stampOut?.branchTrack)) as never,
+                  makeHostCallCtx(
+                    runCtx,
+                    cfg,
+                    resources,
+                    traceInv,
+                    getBranchWindow(runCtx, stampOut?.branchTrack),
+                  ) as never,
                 );
                 if (stampOut !== undefined && isAttested(rawResult)) {
                   stampOut.attested = true;
@@ -2075,7 +2065,8 @@ function compileCapabilities(
                   if (stampOut !== undefined && stampOut.stampId === undefined) {
                     stampOut.stampId = traceInv.id;
                   }
-                  const traceVal = rawResult instanceof AValue ? rawResult : (jsToScheme(runCtx, rawResult) as SchemeValue);
+                  const traceVal =
+                    rawResult instanceof AValue ? rawResult : (jsToScheme(runCtx, rawResult) as SchemeValue);
                   trace.exitCrossing(traceInv, traceVal);
                 }
                 return rawResult;
@@ -2126,7 +2117,13 @@ function compileCapabilities(
               const tap = runCtx.observation.tap;
               const trace = tap instanceof EvalTrace ? tap : undefined;
               const traceInv = trace?.enterCrossing(key, stampOut?.site, stampOut?.parentTraceInv);
-              const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx, stampOut?.branchTrack));
+              const callCtx = makeHostCallCtx(
+                runCtx,
+                cfg,
+                resources,
+                traceInv,
+                getBranchWindow(runCtx, stampOut?.branchTrack),
+              );
               try {
                 const inSchema = contract && "in" in contract ? contract.in : undefined;
                 const argAttested = stampOut?.argAttested;
@@ -2154,10 +2151,16 @@ function compileCapabilities(
                   if (traceInv.isProvenancePoint && stampOut !== undefined && stampOut.stampId === undefined) {
                     stampOut.stampId = traceInv.id;
                   }
-                  const traceVal = rawResult instanceof AValue ? rawResult : (jsToScheme(runCtx, rawResult) as SchemeValue);
+                  const traceVal =
+                    rawResult instanceof AValue ? rawResult : (jsToScheme(runCtx, rawResult) as SchemeValue);
                   trace.exitCrossing(traceInv, traceVal);
                 }
-                if (stampOut !== undefined && stampOut.stampId === undefined && rawResult instanceof AValue && rawResult.provenance.size > 0) {
+                if (
+                  stampOut !== undefined &&
+                  stampOut.stampId === undefined &&
+                  rawResult instanceof AValue &&
+                  rawResult.provenance.size > 0
+                ) {
                   stampOut.stampId = rawResult.provenance.values().next().value;
                 }
                 return rawResult;
@@ -2436,9 +2439,7 @@ function encodePlainOrHandle(
     return jsVal;
   }
   if (Array.isArray(value)) {
-    return value.map((item) =>
-      encodePlainOrHandle(item, slab, extensionsByName, internObjects, schemeCallableOwner),
-    );
+    return value.map((item) => encodePlainOrHandle(item, slab, extensionsByName, internObjects, schemeCallableOwner));
   }
   if (typeof value === "object") {
     if (isMarkedInteropPrivate(value)) {
@@ -2471,7 +2472,12 @@ function unwrapKeywordWireDeep(wire: unknown): unknown {
   if ("__kw" in obj && typeof obj.__kw === "string" && Object.keys(obj).length === 1) {
     return `:${obj.__kw}`;
   }
-  if ("__improperPair" in obj && Object.keys(obj).length === 1 && typeof obj.__improperPair === "object" && obj.__improperPair !== null) {
+  if (
+    "__improperPair" in obj &&
+    Object.keys(obj).length === 1 &&
+    typeof obj.__improperPair === "object" &&
+    obj.__improperPair !== null
+  ) {
     const inner = obj.__improperPair as { readonly items?: unknown; readonly tail?: unknown };
     const items = Array.isArray(inner.items) ? inner.items.map(unwrapKeywordWireDeep) : [];
     return [...items, unwrapKeywordWireDeep(inner.tail)];
@@ -2495,11 +2501,7 @@ export function decodeValueFromWasm(
   if (typeof wire !== "object") return wire;
   if (isSchemeCallableWire(wire)) {
     if (schemeCallableInvoker) {
-      return wrapSchemeCallable(
-        wire.__schemeCallable,
-        schemeCallableInvoker.owner,
-        schemeCallableInvoker.invoke,
-      );
+      return wrapSchemeCallable(wire.__schemeCallable, schemeCallableInvoker.owner, schemeCallableInvoker.invoke);
     }
     return wire;
   }
@@ -2540,14 +2542,7 @@ export function decodeValueFromWasm(
   }
   if (Array.isArray(wire)) {
     return wire.map((el) =>
-      decodeValueFromWasm(
-        el,
-        slab,
-        extensionsByName,
-        materializeExtensions,
-        schemeCallableInvoker,
-        preserveKeywords,
-      ),
+      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker, preserveKeywords),
     );
   }
   const obj = wire as Record<string, unknown>;
@@ -2610,14 +2605,7 @@ export function decodeValueFromWasm(
     Object.keys(obj).length === 3
   ) {
     const irritants = obj.irritants.map((el) =>
-      decodeValueFromWasm(
-        el,
-        slab,
-        extensionsByName,
-        materializeExtensions,
-        schemeCallableInvoker,
-        preserveKeywords,
-      ),
+      decodeValueFromWasm(el, slab, extensionsByName, materializeExtensions, schemeCallableInvoker, preserveKeywords),
     );
     return new R7RSError(obj.message, ...irritants);
   }
@@ -2810,11 +2798,7 @@ function readerErrorToArrivalError(err: StepOutcomeError["error"], location?: So
 }
 
 /** Parse Scheme source through the Rust/Wasm reader into exact `SchemeValue` datums with `__location__` spans. */
-export function parseProgramViaWasm(
-  source: string,
-  sourceName?: string,
-  strict = false,
-): SchemeValue[] {
+export function parseProgramViaWasm(source: string, sourceName?: string, strict = false): SchemeValue[] {
   const api = getArrivalWasmSync();
   if (!api) {
     throw new Error(
@@ -3045,7 +3029,12 @@ export function decodeBoxedWireValue(
         if (refId !== undefined) {
           const pair = new APair<SchemeValue, SchemeValue>(nil, nil, prov, loc);
           if (typeof obj.siteId === "string") {
-            Object.defineProperty(pair, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+            Object.defineProperty(pair, SITE_ID, {
+              value: obj.siteId,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
           }
           refs.set(refId, pair);
           const car = decodeBoxedWireValue(
@@ -3106,20 +3095,17 @@ export function decodeBoxedWireValue(
           });
           curRaw = curObj.cdr;
         }
-        let tail = decodeBoxedWireValue(
-          curRaw,
-          slab,
-          extensionsByName,
-          runCtx,
-          refs,
-          schemeCallableInvoker,
-          lineIndex,
-        );
+        let tail = decodeBoxedWireValue(curRaw, slab, extensionsByName, runCtx, refs, schemeCallableInvoker, lineIndex);
         for (let i = spine.length - 1; i >= 0; i--) {
           const node = spine[i]!;
           const pair = new APair(node.car, tail, node.prov, node.loc);
           if (node.siteId !== undefined) {
-            Object.defineProperty(pair, SITE_ID, { value: node.siteId, writable: true, configurable: true, enumerable: false });
+            Object.defineProperty(pair, SITE_ID, {
+              value: node.siteId,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
           }
           tail = applyBoxedAttestation(pair, node.attested);
         }
@@ -3133,34 +3119,23 @@ export function decodeBoxedWireValue(
           const vec = new AVector(elems, prov, loc);
           if (obj.evalElements === true) vec.evalElements = true;
           if (typeof obj.siteId === "string") {
-            Object.defineProperty(vec, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+            Object.defineProperty(vec, SITE_ID, {
+              value: obj.siteId,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
           }
           refs.set(refId, vec);
           for (const el of rawElems) {
             elems.push(
-              decodeBoxedWireValue(
-                el,
-                slab,
-                extensionsByName,
-                runCtx,
-                refs,
-                schemeCallableInvoker,
-                lineIndex,
-              ),
+              decodeBoxedWireValue(el, slab, extensionsByName, runCtx, refs, schemeCallableInvoker, lineIndex),
             );
           }
           return applyBoxedAttestation(vec, attestedFlag);
         }
         const elems = rawElems.map((el) =>
-          decodeBoxedWireValue(
-            el,
-            slab,
-            extensionsByName,
-            runCtx,
-            refs,
-            schemeCallableInvoker,
-            lineIndex,
-          ),
+          decodeBoxedWireValue(el, slab, extensionsByName, runCtx, refs, schemeCallableInvoker, lineIndex),
         );
         if (obj.borrowed === true && elems.every((el): el is Exclude<SchemeValue, R7RSError> => el instanceof AValue)) {
           const unboxed = elems.map((el) => el["arrival/toJS"]());
@@ -3173,7 +3148,12 @@ export function decodeBoxedWireValue(
         const vec = new AVector(elems, prov, loc);
         if (obj.evalElements === true) vec.evalElements = true;
         if (typeof obj.siteId === "string") {
-          Object.defineProperty(vec, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+          Object.defineProperty(vec, SITE_ID, {
+            value: obj.siteId,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
         }
         return applyBoxedAttestation(vec, attestedFlag);
       }
@@ -3184,32 +3164,21 @@ export function decodeBoxedWireValue(
           for (const entry of rawEntries) {
             if (!Array.isArray(entry) || entry.length !== 2) continue;
             flatForms.push(
-              decodeBoxedWireValue(
-                entry[0],
-                slab,
-                extensionsByName,
-                runCtx,
-                refs,
-                schemeCallableInvoker,
-                lineIndex,
-              ),
+              decodeBoxedWireValue(entry[0], slab, extensionsByName, runCtx, refs, schemeCallableInvoker, lineIndex),
             );
             flatForms.push(
-              decodeBoxedWireValue(
-                entry[1],
-                slab,
-                extensionsByName,
-                runCtx,
-                refs,
-                schemeCallableInvoker,
-                lineIndex,
-              ),
+              decodeBoxedWireValue(entry[1], slab, extensionsByName, runCtx, refs, schemeCallableInvoker, lineIndex),
             );
           }
           const dict = ADict.fromLiteralForms(flatForms, loc);
           const stamped = prov.size > 0 ? dict.withProvenance(prov) : dict;
           if (typeof obj.siteId === "string") {
-            Object.defineProperty(stamped, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+            Object.defineProperty(stamped, SITE_ID, {
+              value: obj.siteId,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
           }
           return applyBoxedAttestation(stamped, attestedFlag);
         }
@@ -3242,7 +3211,12 @@ export function decodeBoxedWireValue(
         }
         const dict = new ADict([...deduped.values()], prov, loc);
         if (typeof obj.siteId === "string") {
-          Object.defineProperty(dict, SITE_ID, { value: obj.siteId, writable: true, configurable: true, enumerable: false });
+          Object.defineProperty(dict, SITE_ID, {
+            value: obj.siteId,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
         }
         return applyBoxedAttestation(dict, attestedFlag);
       }
@@ -3408,7 +3382,11 @@ function splitExecWireOpts(opts: ExecOptions): {
     if (v !== undefined) wireOpts[k] = v;
   }
   const effectiveSlice =
-    sliceSteps !== undefined ? sliceSteps : signal !== undefined || budgetMs !== undefined ? DEFAULT_SLICE_STEPS : undefined;
+    sliceSteps !== undefined
+      ? sliceSteps
+      : signal !== undefined || budgetMs !== undefined
+        ? DEFAULT_SLICE_STEPS
+        : undefined;
   if (effectiveSlice !== undefined) {
     wireOpts.sliceSteps = effectiveSlice;
   }
@@ -3580,7 +3558,8 @@ export class RustExecSession {
           for (const [cap, cfg] of configsByCapability) {
             if (!merged.has(cap)) merged.set(cap, cfg);
           }
-          (this.runCtx as { capabilityConfigurations?: ReadonlyMap<object, unknown> }).capabilityConfigurations = merged;
+          (this.runCtx as { capabilityConfigurations?: ReadonlyMap<object, unknown> }).capabilityConfigurations =
+            merged;
         }
       }
     }
@@ -3726,8 +3705,7 @@ export class RustExecSession {
 
   private async runRuntimePreludes(signal?: AbortSignal): Promise<void> {
     this.assertAlive();
-    const wireOpts: Record<string, unknown> =
-      signal !== undefined ? { sliceSteps: DEFAULT_SLICE_STEPS } : {};
+    const wireOpts: Record<string, unknown> = signal !== undefined ? { sliceSteps: DEFAULT_SLICE_STEPS } : {};
     this.inPrelude = true;
     try {
       for (const entry of this.runtimePreludes) {
@@ -3816,7 +3794,9 @@ export class RustExecSession {
         return null;
       }
       if (finallyDeadline !== undefined && performance.now() > finallyDeadline) {
-        return terminalBound ?? { code: "E-ABORTED", message: "aborted", error: new DOMException("aborted", "AbortError") };
+        return (
+          terminalBound ?? { code: "E-ABORTED", message: "aborted", error: new DOMException("aborted", "AbortError") }
+        );
       }
       return null;
     };
@@ -4155,9 +4135,7 @@ export class RustExecSession {
             if (realmId === this.slab.realmId) {
               const fn = this.slab.resolve(handleId);
               if (typeof fn !== "function") {
-                throw new TypeError(
-                  `HostProc handle ${realmId}:${handleId} is not callable (got ${typeof fn})`,
-                );
+                throw new TypeError(`HostProc handle ${realmId}:${handleId} is not callable (got ${typeof fn})`);
               }
               const decodedArgs = args.map((arg) =>
                 decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
@@ -4281,9 +4259,7 @@ export class RustExecSession {
                   if (!exists) continue;
                 }
                 const fieldValue = await raceExecBound(
-                  applyMembraneClosure(this.runCtx, () =>
-                    this.readRemoteField!(handle.realmId, handle.handleId, k),
-                  ),
+                  applyMembraneClosure(this.runCtx, () => this.readRemoteField!(handle.realmId, handle.handleId, k)),
                   signal,
                   activeDeadline,
                   budgetMs,
@@ -4300,12 +4276,7 @@ export class RustExecSession {
               activeRunId = undefined;
               return [];
             }
-            outcome = this.wasmSession.resume_with_value(
-              { __batchFields: entries },
-              null,
-              null,
-              runId,
-            ) as StepOutcome;
+            outcome = this.wasmSession.resume_with_value({ __batchFields: entries }, null, null, runId) as StepOutcome;
           } catch (error) {
             if (isCancelled?.()) {
               activeRunId = undefined;
@@ -4402,9 +4373,7 @@ export class RustExecSession {
                     if (!exists) continue;
                   }
                   const fieldValue = await raceExecBound(
-                    applyMembraneClosure(this.runCtx, () =>
-                      this.readRemoteField!(handle.realmId, handle.handleId, k),
-                    ),
+                    applyMembraneClosure(this.runCtx, () => this.readRemoteField!(handle.realmId, handle.handleId, k)),
                     signal,
                     activeDeadline,
                     budgetMs,
@@ -4645,17 +4614,22 @@ export class RustExecSession {
     try {
       const runReads = this.runCtx.reads;
       const checkReadsAfterForm = (): void => {
-        if (
-          runReads !== undefined &&
-          this.runCtx.effects !== undefined &&
-          this.runCtx.cache?.mode !== "replay"
-        ) {
+        if (runReads !== undefined && this.runCtx.effects !== undefined && this.runCtx.cache?.mode !== "replay") {
           checkReadWriteGuard(this.runCtx.effects.entries, runReads.tracker.log, runReads.writeSetOf);
         }
       };
       const runOnce = async (source: string): Promise<unknown[]> => {
         const outcome = this.wasmSession.start_exec(source, wireOpts) as StepOutcome;
-        return this.driveOutcome(outcome, source, onCrossing, signal, deadline, budgetMs, traceCap, effectiveSliceSteps);
+        return this.driveOutcome(
+          outcome,
+          source,
+          onCrossing,
+          signal,
+          deadline,
+          budgetMs,
+          traceCap,
+          effectiveSliceSteps,
+        );
       };
       if (runReads === undefined) {
         return await runOnce(code);
@@ -4932,9 +4906,7 @@ export class RustExecSession {
       ? outcome.values.map((v) =>
           decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
         )
-      : outcome.values.map((v) =>
-          decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
-        );
+      : outcome.values.map((v) => decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker));
 
     return {
       values: decodedValues,
@@ -4956,9 +4928,7 @@ export class RustExecSession {
       ? raw.values.map((v) =>
           decodeBoxedWireValue(v, this.slab, this.extensionsByName, this.runCtx, new Map(), this.callableInvoker),
         )
-      : raw.values.map((v) =>
-          decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker),
-        );
+      : raw.values.map((v) => decodeValueFromWasm(v, this.slab, this.extensionsByName, true, this.callableInvoker));
     return {
       ...raw,
       values,

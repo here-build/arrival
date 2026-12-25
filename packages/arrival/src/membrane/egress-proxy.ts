@@ -132,10 +132,7 @@ export function egressContainerProxy(
   opts?: EgressOpts,
 ): object {
   const membrane = opts?.membrane;
-  const slot =
-    membrane === undefined
-      ? boxSlot(bareProxies, box)
-      : membraneSlot(membrane.cache, box, membrane.modeKey);
+  const slot = membrane === undefined ? boxSlot(bareProxies, box) : membraneSlot(membrane.cache, box, membrane.modeKey);
 
   const cached = slot.get();
   if (cached) return cached;

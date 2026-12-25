@@ -62,7 +62,11 @@ describe("Audit 14.1: arrival-cli Ink REPL (,lens, ? help)", () => {
     expect(stripAnsi(frame)).not.toContain("{n * n}");
     unmount();
 
-    const { stdin: s2, lastFrame: f2, unmount: u2 } = render(
+    const {
+      stdin: s2,
+      lastFrame: f2,
+      unmount: u2,
+    } = render(
       <ReplApp
         session={session}
         budgetMs={30_000}

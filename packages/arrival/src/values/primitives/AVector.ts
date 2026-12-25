@@ -239,7 +239,10 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
 
   // Structure-preserving sort — LENGTH-PRESERVING, PROXIED stamp (must agree with APair).
   // Comparator is ACallable when supplied.
-  override ["arrival/tagless-final/sort"](comparator: ACallable | undefined, runCtx: RunContext): MaybePromise<AVector> {
+  override ["arrival/tagless-final/sort"](
+    comparator: ACallable | undefined,
+    runCtx: RunContext,
+  ): MaybePromise<AVector> {
     return maybeThen(sortValues(this.__vector__, comparator, runCtx), (sorted) =>
       withInputProvenance(runCtx, [this], new AVector(sorted)),
     );

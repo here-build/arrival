@@ -547,9 +547,7 @@ export class SigmaProgressProjector implements ProgressLike {
       }
       const parFrameCount = ancestors.filter((a) => a.frame === "par" || a.frame === "callback").length;
       const alignedBranchTracks =
-        parFrameCount > 0 && branchTracks.length > parFrameCount
-          ? branchTracks.slice(-parFrameCount)
-          : branchTracks;
+        parFrameCount > 0 && branchTracks.length > parFrameCount ? branchTracks.slice(-parFrameCount) : branchTracks;
       let currentBody = rootBody;
       let trackCursor = 0;
       let branchCursor = 0;

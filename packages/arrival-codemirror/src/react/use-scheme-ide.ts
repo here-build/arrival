@@ -256,9 +256,7 @@ async function workerBackend(shared: boolean): Promise<SchemeIdeBackend> {
         name: "arrival-scheme-ls",
       });
   const port = (shared ? (target as SharedWorker).port : target) as unknown as LsPort;
-  const cleanup = shared
-    ? () => (target as SharedWorker).port.close()
-    : () => (target as Worker).terminate();
+  const cleanup = shared ? () => (target as SharedWorker).port.close() : () => (target as Worker).terminate();
   try {
     const backend = await new Promise<SchemeIdeBackend>((resolve, reject) => {
       // Worker load failure never answers; error event is the early exit
@@ -306,10 +304,7 @@ let localFromFileOverride: string | null | undefined = undefined;
  * `fromFile` per RPC via `AsyncSchemeLanguageService.forFile`; in main-thread
  * mode, binds `localFromFileOverride` synchronously around each call.
  */
-export function bindSchemeIdeFromFile(
-  backend: SchemeIdeBackend,
-  fromFile: string | undefined,
-): SchemeIdeBackend {
+export function bindSchemeIdeFromFile(backend: SchemeIdeBackend, fromFile: string | undefined): SchemeIdeBackend {
   if (fromFile === undefined) return backend;
   const withForFile = backend as SchemeIdeBackend & {
     forFile?: (path: string | null) => SchemeIdeBackend;

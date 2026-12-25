@@ -1,7 +1,6 @@
 import "@here.build/arrival-env";
 
-const isRecord = (value: unknown): value is Record<PropertyKey, unknown> =>
-  typeof value === "object" && value !== null;
+const isRecord = (value: unknown): value is Record<PropertyKey, unknown> => typeof value === "object" && value !== null;
 
 const isNil = (element: unknown): boolean =>
   isRecord(element) && (element.kind === "nil" || element.constructor?.name === "ANil");
@@ -686,7 +685,11 @@ function toSExprDispatch(obj: unknown, visited: Set<unknown>): SExpr {
 
     if (!showLineageEnvelope) {
       // SchemeExact (exact integers/rationals) — num/denom are safe-integer `number`s.
-      if ((kind === "number" || ctorName === "AExact") && typeof obj.num === "number" && typeof obj.denom === "number") {
+      if (
+        (kind === "number" || ctorName === "AExact") &&
+        typeof obj.num === "number" &&
+        typeof obj.denom === "number"
+      ) {
         return obj.denom === 1 ? obj.num : { [RAW_TOKEN_MARKER]: `${obj.num}/${obj.denom}` };
       }
 

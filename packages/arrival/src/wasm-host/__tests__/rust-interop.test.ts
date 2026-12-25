@@ -120,10 +120,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
             { input: [], output: [z.dynamic] },
             () => [e1, e2, e3],
           ),
-          "get-plain": symbol.rosetta`get-plain: returns plain object`(
-            { input: [], output: [z.dynamic] },
-            () => plain,
-          ),
+          "get-plain": symbol.rosetta`get-plain: returns plain object`({ input: [], output: [z.dynamic] }, () => plain),
           "get-map": symbol.rosetta`get-map: returns Map`({ input: [], output: [z.dynamic] }, () => mapObj),
           "get-set": symbol.rosetta`get-set: returns Set`({ input: [], output: [z.dynamic] }, () => setObj),
           "get-date": symbol.rosetta`get-date: returns Date`({ input: [], output: [z.dynamic] }, () => dateObj),
@@ -131,10 +128,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
             { input: [], output: [z.dynamic] },
             () => bytesObj,
           ),
-          "get-fn": symbol.rosetta`get-fn: returns JS function`(
-            { input: [], output: [z.dynamic] },
-            () => fnObj,
-          ),
+          "get-fn": symbol.rosetta`get-fn: returns JS function`({ input: [], output: [z.dynamic] }, () => fnObj),
         }),
       });
 
@@ -229,13 +223,10 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const capA = EnvCapability.define("interop/cap-a", {
         symbols: (symbol, z) => ({
-          "cap-a": symbol.rosetta`cap-a: emit live entities`(
-            { input: [], output: [z.dynamic] },
-            async () => {
-              await Promise.resolve();
-              return [alpha, beta, gamma];
-            },
-          ),
+          "cap-a": symbol.rosetta`cap-a: emit live entities`({ input: [], output: [z.dynamic] }, async () => {
+            await Promise.resolve();
+            return [alpha, beta, gamma];
+          }),
         }),
       });
 
@@ -615,8 +606,8 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         const s2 = await client2.createSession({ realmId: 20, capabilities: [makeCap("sw/c2", obj2)] });
         try {
           const [r1, r2] = await Promise.all([
-            s1.exec('(let ((o (get-obj))) (list (:score o) (echo-obj o)))'),
-            s2.exec('(let ((o (get-obj))) (list (:score o) (echo-obj o)))'),
+            s1.exec("(let ((o (get-obj))) (list (:score o) (echo-obj o)))"),
+            s2.exec("(let ((o (get-obj))) (list (:score o) (echo-obj o)))"),
           ]);
 
           const [pair1] = r1 as [[number, unknown]];
@@ -894,7 +885,11 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     });
 
     it("invokes non-cloneable main-thread JS closures over Dedicated Worker and SharedWorker RPC preserving ===", async () => {
-      const runScenario = async (makeConnection: () => { client: ReturnType<typeof connectArrivalWorker>; cleanup: () => void }, workerRealmId: number, clientRealmId: number) => {
+      const runScenario = async (
+        makeConnection: () => { client: ReturnType<typeof connectArrivalWorker>; cleanup: () => void },
+        workerRealmId: number,
+        clientRealmId: number,
+      ) => {
         const e1 = new DomainEntity("wc1", 95, true, { tier: "gold", region: "eu" }, "wh1");
         const e2 = new DomainEntity("wc2", 20, false, { tier: "bronze", region: "us" }, "wh2");
         const e3 = new DomainEntity("wc3", 80, true, { tier: "silver", region: "ap" }, "wh3");
@@ -955,18 +950,22 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       };
 
       // 1. Dedicated Worker
-      await runScenario(() => {
-        const { portA, portB } = createStructuredCloneMessagePair();
-        const detach = attachArrivalWorker(portB, { workerRealmId: 2 });
-        const client = connectArrivalWorker(portA);
-        return {
-          client,
-          cleanup: () => {
-            client.dispose();
-            detach();
-          },
-        };
-      }, 2, 1);
+      await runScenario(
+        () => {
+          const { portA, portB } = createStructuredCloneMessagePair();
+          const detach = attachArrivalWorker(portB, { workerRealmId: 2 });
+          const client = connectArrivalWorker(portA);
+          return {
+            client,
+            cleanup: () => {
+              client.dispose();
+              detach();
+            },
+          };
+        },
+        2,
+        1,
+      );
 
       // 2. SharedWorker
       const connectListeners: Array<(event: { readonly ports: readonly MessagePortLike[] }) => void> = [];
@@ -977,17 +976,21 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       };
       attachArrivalSharedWorker(scope, { workerRealmId: 3 });
 
-      await runScenario(() => {
-        const { portA, portB } = createStructuredCloneMessagePair();
-        for (const l of connectListeners) l({ ports: [portB] });
-        const client = connectArrivalWorker(portA);
-        return {
-          client,
-          cleanup: () => {
-            client.dispose();
-          },
-        };
-      }, 3, 10);
+      await runScenario(
+        () => {
+          const { portA, portB } = createStructuredCloneMessagePair();
+          for (const l of connectListeners) l({ ports: [portB] });
+          const client = connectArrivalWorker(portA);
+          return {
+            client,
+            cleanup: () => {
+              client.dispose();
+            },
+          };
+        },
+        3,
+        10,
+      );
     });
   });
 
@@ -995,10 +998,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("treats empty JS [] as null? in loose mode, rejects it in strict mode, and keeps #()/#f disjoint", async () => {
       const cap = EnvCapability.define("interop/borrowed-array-null", {
         symbols: (symbol, z) => ({
-          "empty-js-array": symbol.rosetta`empty-js-array: returns []`(
-            { input: [], output: [z.dynamic] },
-            () => [],
-          ),
+          "empty-js-array": symbol.rosetta`empty-js-array: returns []`({ input: [], output: [z.dynamic] }, () => []),
           "nonempty-js-array": symbol.rosetta`nonempty-js-array: returns [1]`(
             { input: [], output: [z.dynamic] },
             () => [1],
@@ -1032,9 +1032,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("calls exported Scheme lambdas and lexical closures directly from JS", async () => {
       const session = await RustExecSession.create();
       try {
-        const [add] = (await session.exec("(lambda (x y) (+ x y))")) as [
-          (...args: unknown[]) => Promise<unknown>,
-        ];
+        const [add] = (await session.exec("(lambda (x y) (+ x y))")) as [(...args: unknown[]) => Promise<unknown>];
         const [add10] = (await session.exec("(let ((k 10)) (lambda (x) (+ x k)))")) as [
           (...args: unknown[]) => Promise<unknown>,
         ];
@@ -1096,9 +1094,9 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         const [simple] = (await session.exec("(js-apply-twice (lambda (x) (* x 2)) 5)")) as [number];
         expect(simple).toBe(20);
 
-        const [nested] = (await session.exec(
-          "(+ 100 (js-apply-twice (lambda (x) (* 2 (async-add-one x))) 3))",
-        )) as [number];
+        const [nested] = (await session.exec("(+ 100 (js-apply-twice (lambda (x) (* 2 (async-add-one x))) 3))")) as [
+          number,
+        ];
         // step 1: 2 * (3 + 1) = 8; step 2: 2 * (8 + 1) = 18; outer: 100 + 18 = 118.
         expect(nested).toBe(118);
       } finally {
@@ -1109,13 +1107,10 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("re-admits exported Scheme lambdas back into Scheme without double-wrapping", async () => {
       const cap = EnvCapability.define("scheme-callable/readmit", {
         symbols: (symbol, z) => ({
-          "echo-fn": symbol.rosetta`echo-fn`(
-            { input: [z.dynamic], output: [z.dynamic] },
-            (cb: unknown) => {
-              expect(typeof cb).toBe("function");
-              return cb;
-            },
-          ),
+          "echo-fn": symbol.rosetta`echo-fn`({ input: [z.dynamic], output: [z.dynamic] }, (cb: unknown) => {
+            expect(typeof cb).toBe("function");
+            return cb;
+          }),
           "call-proc": symbol.rosetta`call-proc`(
             { input: [z.procedure(z.number, z.number), z.number], output: [z.number] },
             async (fn, n) => Number(await fn(n)),
@@ -1125,12 +1120,8 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const session = await RustExecSession.create({ capabilities: [cap] });
       try {
-        const [dbl] = (await session.exec("(lambda (x) (* x 2))")) as [
-          (...args: unknown[]) => Promise<unknown>,
-        ];
-        const [applyFn] = (await session.exec("(lambda (f x) (f x))")) as [
-          (...args: unknown[]) => Promise<unknown>,
-        ];
+        const [dbl] = (await session.exec("(lambda (x) (* x 2))")) as [(...args: unknown[]) => Promise<unknown>];
+        const [applyFn] = (await session.exec("(lambda (f x) (f x))")) as [(...args: unknown[]) => Promise<unknown>];
         expect(await applyFn(dbl, 21)).toBe(42);
 
         const [viaEcho] = (await session.exec(
@@ -1147,9 +1138,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
     it("rejects calling an exported Scheme lambda with RunDisposedError after session disposal", async () => {
       const session = await RustExecSession.create();
-      const [inc] = (await session.exec("(lambda (x) (+ x 1))")) as [
-        (x: number) => Promise<number>,
-      ];
+      const [inc] = (await session.exec("(lambda (x) (+ x 1))")) as [(x: number) => Promise<number>];
       expect(await inc(1)).toBe(2);
       session.dispose();
       await expect(inc(1)).rejects.toThrow(RunDisposedError);
@@ -1173,13 +1162,10 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
                 return fn(await fn(init));
               },
             ),
-            "async-bump": symbol.rosetta`async-bump`(
-              { input: [z.number], output: [z.number] },
-              async (n: number) => {
-                await Promise.resolve();
-                return n + 1;
-              },
-            ),
+            "async-bump": symbol.rosetta`async-bump`({ input: [z.number], output: [z.number] }, async (n: number) => {
+              await Promise.resolve();
+              return n + 1;
+            }),
           }),
         });
 
@@ -1197,9 +1183,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
             expect(secretRegistry.get(returned as object)).toBe("secret:wc-sc");
 
             // Re-admission over MessagePort without double-wrapping.
-            const [dbl] = (await session.exec("(lambda (x) (* x 2))")) as [
-              (...args: unknown[]) => Promise<unknown>,
-            ];
+            const [dbl] = (await session.exec("(lambda (x) (* x 2))")) as [(...args: unknown[]) => Promise<unknown>];
             const [applyFn] = (await session.exec("(lambda (f x) (f x))")) as [
               (...args: unknown[]) => Promise<unknown>,
             ];
@@ -1430,13 +1414,17 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         const res = await session.hermeticApplyWire("(lambda (x y) (+ (* x 2) y))", { x: 10, y: 5 });
         expect(res).toBe(25);
 
-        const boxed = await session.hermeticApplyWire("(lambda (b a) (- a b))", { a: 10, b: 3 }, { boxedResults: true });
+        const boxed = await session.hermeticApplyWire(
+          "(lambda (b a) (- a b))",
+          { a: 10, b: 3 },
+          { boxedResults: true },
+        );
         expect(boxed).toBeInstanceOf(AExact);
         expect((boxed as AExact).num).toBe(7);
 
-        await expect(
-          session.hermeticApplyWire("(lambda (x) (+ x (secret-fetch)))", { x: 1 }),
-        ).rejects.toThrow(/E-HERMETIC-YIELD/);
+        await expect(session.hermeticApplyWire("(lambda (x) (+ x (secret-fetch)))", { x: 1 })).rejects.toThrow(
+          /E-HERMETIC-YIELD/,
+        );
         expect(calls).toBe(0);
       } finally {
         session.dispose();
@@ -1554,7 +1542,10 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         user: {
           name: "Ada",
           active: false,
-          tags: [{ id: 1, label: "core" }, { id: 2, label: "rust" }],
+          tags: [
+            { id: 1, label: "core" },
+            { id: 2, label: "rust" },
+          ],
         },
       };
       const cap = EnvCapability.define("interop/get-in-foreign", {
@@ -1589,9 +1580,8 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, () => plainObj),
           "get-arr": symbol.rosetta`get-arr`({ input: [], output: [z.dynamic] }, () => plainArr),
-          "get-opaque": symbol.native`get-opaque`(
-            { input: [], output: [z.schemeValue] },
-            () => AOpaqueHandle.for(CONSTANT_CTX, opaquePtr),
+          "get-opaque": symbol.native`get-opaque`({ input: [], output: [z.schemeValue] }, () =>
+            AOpaqueHandle.for(CONSTANT_CTX, opaquePtr),
           ),
         }),
       });

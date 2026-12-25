@@ -1647,8 +1647,7 @@ function emitLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
   // inner block so TS resolves every initializer against the outer scope.
   const boundRawNames = new Set(pairs.map((p) => p.atom.atom));
   const needsParallelTmp =
-    head(n) === "let" &&
-    pairs.some((p) => p.init !== undefined && nodeRefsAny(p.init, boundRawNames));
+    head(n) === "let" && pairs.some((p) => p.init !== undefined && nodeRefsAny(p.init, boundRawNames));
 
   if (needsParallelTmp) {
     const tmps: string[] = [];
@@ -1812,11 +1811,7 @@ function emitTryExpr(n: ListNode, ctx: Ctx): void {
   ctx.buf.raw("} ");
   if (catchClause !== undefined) {
     const param = catchClause.list[1];
-    const varAtom = isAtom(param)
-      ? param
-      : isList(param) && isAtom(param.list[0])
-        ? param.list[0]
-        : undefined;
+    const varAtom = isAtom(param) ? param : isList(param) && isAtom(param.list[0]) ? param.list[0] : undefined;
     const varName = varAtom ? emitName(varAtom, ctx) : `__err_${ctx.tmpId++}`;
     if (varAtom && !varAtom.str) ctx.declaredNames.set(varName, varAtom.atom);
     const handlerForms = catchClause.list.slice(2);

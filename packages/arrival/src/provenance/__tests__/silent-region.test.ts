@@ -60,7 +60,6 @@ function makeEcho(): ANativeProcedure {
   });
 }
 
-
 describe("A. silent runs suppress emission, never doors (§4 CHOSEN, round 2 A4)", () => {
   /** Open a scope on `runCtx` and wrap the echo callable under it. */
   function echoUnder(runCtx: RunContext) {

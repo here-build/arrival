@@ -12,10 +12,7 @@ import { exec } from "../../eval/generator-exec.js";
 function capWith(value: unknown): EnvCapability {
   return EnvCapability.define("test/values-entries-fixture", {
     symbols: (symbol, z) => ({
-      "get-obj": symbol.rosetta`get-obj: return fixture receiver`(
-        { input: [], output: [z.dynamic] },
-        () => value,
-      ),
+      "get-obj": symbol.rosetta`get-obj: return fixture receiver`({ input: [], output: [z.dynamic] }, () => value),
     }),
   });
 }
@@ -69,10 +66,7 @@ describe("@values — own member values, as a vector, in @keys order", () => {
   });
 
   it('nested read composes: (@ (car (@values obj)) "somekey") reaches into a nested record', async () => {
-    const v = await runWith(
-      `(@ (car (@values (get-obj))) "somekey")`,
-      capWith({ a: { somekey: 42 } }),
-    );
+    const v = await runWith(`(@ (car (@values (get-obj))) "somekey")`, capWith({ a: { somekey: 42 } }));
     expect(v).toBe(42);
   });
 });

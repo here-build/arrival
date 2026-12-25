@@ -3,13 +3,7 @@ import { EnvCapability } from "../../common/capability.js";
 import { execState } from "../../eval/generator-exec.js";
 import { flushEmission } from "../../eval/provenance-hooks.js";
 import { type CallCtx } from "../../run/CallCtx.js";
-import {
-  burst,
-  MemoryEffectLog,
-  recordIdKey,
-  SigmaStore,
-  type SigmaStoreSnapshot,
-} from "../index.js";
+import { burst, MemoryEffectLog, recordIdKey, SigmaStore, type SigmaStoreSnapshot } from "../index.js";
 
 describe("DX-R1 — Durable Replay, Rosetta Playback, SourceName & Provenance Exports", () => {
   it("5. SigmaStore exportSnapshot -> JSON round-trip -> fromSnapshot preserves records, payloads, checkpoints & argsIndex", async () => {

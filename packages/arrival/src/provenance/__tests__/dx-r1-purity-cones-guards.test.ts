@@ -131,7 +131,6 @@ describe("Fix 2 — Compound callback purity gate", () => {
       expect(() => validateCallbackEffects(forms, C)).not.toThrow();
     }
   });
-
 });
 
 describe("Fix 2 — Fan fullCone & countCone template traversal", () => {

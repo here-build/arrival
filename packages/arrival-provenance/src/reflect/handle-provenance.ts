@@ -338,10 +338,7 @@ function alignSiteWithProgram(site: string, op: string | undefined, program?: Wi
   const head = at === -1 ? site : site.slice(0, at);
   const loc = at === -1 ? "" : site.slice(at + 1);
   if (program !== undefined) {
-    const allNodes = [
-      ...program.main.nodes,
-      ...[...program.templates.values()].flatMap((t) => t.graph.nodes),
-    ];
+    const allNodes = [...program.main.nodes, ...[...program.templates.values()].flatMap((t) => t.graph.nodes)];
     if (allNodes.some((n) => n.kind === "source" && n.op === op && n.span === site)) return site;
     if (op !== undefined) {
       const sameOp = allNodes.filter((n) => n.kind === "source" && n.op === op);

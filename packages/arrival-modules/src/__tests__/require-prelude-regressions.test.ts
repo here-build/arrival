@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { arrivalLoaderCapability, loaderFromResolver } from "../index.js";
 
 describe("0.13.1 arrival-modules regressions", () => {
-  it("returns AVoid (silent) from (require \"lib.scm\") instead of ANil", async () => {
+  it('returns AVoid (silent) from (require "lib.scm") instead of ANil', async () => {
     const loader = loaderFromResolver((path) => {
       if (path === "lib.scm") return "(define (inc x) (+ x 1))";
       throw new Error(`missing: ${path}`);
@@ -21,14 +21,11 @@ describe("0.13.1 arrival-modules regressions", () => {
     const extCap = EnvCapability.define("test/prelude-loader-ext", {
       deps: [arrivalLoaderCapability],
       symbols: (symbol, sz) => ({
-        "test/install-ext": symbol.native`install`(
-          { input: [], output: [sz.boolean], preludeOnly: true },
-          function () {
-            const res = getCapabilityResources(this.runCtx, arrivalLoaderCapability);
-            sawLoaderInPrelude = res.loader !== undefined;
-            return sawLoaderInPrelude;
-          },
-        ),
+        "test/install-ext": symbol.native`install`({ input: [], output: [sz.boolean], preludeOnly: true }, function () {
+          const res = getCapabilityResources(this.runCtx, arrivalLoaderCapability);
+          sawLoaderInPrelude = res.loader !== undefined;
+          return sawLoaderInPrelude;
+        }),
       }),
       prelude: "(test/install-ext)",
     });

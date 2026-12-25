@@ -282,11 +282,7 @@ function decodeClientValue(
   if (typeof wire !== "object") return wire;
   if (isSchemeCallableWire(wire)) {
     if (schemeCallableInvoker) {
-      return wrapSchemeCallable(
-        wire.__schemeCallable,
-        schemeCallableInvoker.owner,
-        schemeCallableInvoker.invoke,
-      );
+      return wrapSchemeCallable(wire.__schemeCallable, schemeCallableInvoker.owner, schemeCallableInvoker.invoke);
     }
     return wire;
   }
@@ -294,13 +290,7 @@ function decodeClientValue(
     return wire.__hostHandle.realmId === slab.realmId ? slab.resolve(wire.__hostHandle.handleId) : wire;
   }
   if (isWireExtendedValue(wire)) {
-    const baseVal = decodeClientValue(
-      wire.value,
-      slab,
-      extensionsByName,
-      materializeExtensions,
-      schemeCallableInvoker,
-    );
+    const baseVal = decodeClientValue(wire.value, slab, extensionsByName, materializeExtensions, schemeCallableInvoker);
     if (!materializeExtensions) return baseVal;
     const extDef = extensionsByName.get(wire.ext.typeName);
     return extDef ? extDef.materialize(baseVal, wire.ext.payload) : baseVal;
@@ -420,9 +410,7 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
         if ((key === "\0__cdr__" || key.startsWith("\0__elements__:")) && Array.isArray(fieldValue)) {
           return {
             value: {
-              __list: fieldValue.map((el) =>
-                encodeClientInner(el, bridge.slab, bridge.extensionsByName, true, bridge),
-              ),
+              __list: fieldValue.map((el) => encodeClientInner(el, bridge.slab, bridge.extensionsByName, true, bridge)),
             },
             ext: null,
           };

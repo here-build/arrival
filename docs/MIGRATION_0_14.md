@@ -15,6 +15,7 @@ Minor release adding five core capabilities extracted from real production consu
 Limits how many live `YieldHostCall` / `YieldHostProcCall` crossings a single evaluation may perform before raising a structured `E-HOST-CALL-BUDGET` door error.
 
 ### Rust (`arrival-eval`)
+
 ```rust
 eval.set_host_call_budget(Some(20));
 
@@ -24,7 +25,9 @@ eval.reset_host_calls();
 ```
 
 ### TypeScript / Wasm (`ExecOptionsJson`)
+
 Pass `hostCallBudget` alongside `stepBudget` on `WasmEngineSession.start_exec` (also accepted by `startExecInFrame`, `startExecPrelude`, and `startApply`; `snake_case` aliases `step_budget` and `host_call_budget` are also accepted in `0.14.7`):
+
 ```ts
 const outcome = wasmSession.start_exec(source, {
   stepBudget: 100_000,
@@ -42,6 +45,7 @@ const outcome = wasmSession.start_exec(source, {
 Replaces ad-hoc `Date.now()` / `startedAt` host wrappers with a pure, replay-safe, `wasm32`-compatible capability anchored to an explicit `started_at_ms` Unix epoch timestamp.
 
 ### Wiring (Rust)
+
 ```rust
 use arrival_eval::CapabilityNode;
 use arrival_stdlib::{base_roster_nodes, clock_capability};
@@ -51,15 +55,16 @@ roots.push(CapabilityNode::rust(clock_capability(started_at_ms)));
 ```
 
 ### Scheme Surface
-| Form | Returns | Example |
-|---|---|---|
-| `(clock/now-ms)` | Exact Unix ms | `1798027200000` |
-| `(clock/now-unix)` | Exact Unix seconds | `1798027200` |
-| `(clock/now-iso)` | UTC ISO-8601 string | `"2026-12-23T12:00:00.000Z"` |
-| `(clock/after-hours h)` | Unix seconds at `now + h` hours | `(clock/after-hours 2)` |
-| `(clock/iso-after-hours h)` | ISO-8601 at `now + h` hours | `(clock/iso-after-hours 2)` |
-| `(clock/parse-unix iso)` | Exact Unix seconds | `(clock/parse-unix "2026-12-23T12:00:00Z")` |
-| `(clock/at spec)` | Offset time in `"iso"`, `"unix"`, or `"ms"` | `(clock/at {:at "ago" :days 30 :shape "iso"})` |
+
+| Form                        | Returns                                     | Example                                        |
+| --------------------------- | ------------------------------------------- | ---------------------------------------------- |
+| `(clock/now-ms)`            | Exact Unix ms                               | `1798027200000`                                |
+| `(clock/now-unix)`          | Exact Unix seconds                          | `1798027200`                                   |
+| `(clock/now-iso)`           | UTC ISO-8601 string                         | `"2026-12-23T12:00:00.000Z"`                   |
+| `(clock/after-hours h)`     | Unix seconds at `now + h` hours             | `(clock/after-hours 2)`                        |
+| `(clock/iso-after-hours h)` | ISO-8601 at `now + h` hours                 | `(clock/iso-after-hours 2)`                    |
+| `(clock/parse-unix iso)`    | Exact Unix seconds                          | `(clock/parse-unix "2026-12-23T12:00:00Z")`    |
+| `(clock/at spec)`           | Offset time in `"iso"`, `"unix"`, or `"ms"` | `(clock/at {:at "ago" :days 30 :shape "iso"})` |
 
 `clock/at` accepts `:at` (`"ago"` | `"ahead"` | `"after"` | `"now"`), optional `:days`, `:hours`, `:minutes`, `:seconds`, and `:shape` (`"iso"` default, `"unix"`, `"ms"`). All derived outputs propagate `StampedValue` provenance automatically.
 
@@ -70,6 +75,7 @@ roots.push(CapabilityNode::rust(clock_capability(started_at_ms)));
 Replaces hand-rolled bracket-depth scanners over `tokenize(source, true)` and TS-side AST unwrappers.
 
 ### Splitting source text into top-level forms (`arrival-syntax`)
+
 ```rust
 use arrival_syntax::split_top_level_forms;
 
@@ -81,6 +87,7 @@ for form in slices {
 ```
 
 ### Splicing top-level `(begin …)`, `(list …)`, `[…]` (`arrival-core`)
+
 ```rust
 use arrival_core::{read_program, unwrap_top_level_forms, TopLevelSpliceKind};
 
@@ -98,6 +105,7 @@ let unwrapped = unwrap_top_level_forms(&raw, &arena);
 `ArrivalError` and `WasmErrorJson` now expose structured fields directly so consumers do not need regexes like `/Unbound variable .../` or `/execution budget exceeded/`:
 
 ### Rust (`arrival-core`)
+
 ```rust
 if let Some(sym) = err.symbol() {
     // Populated for UnboundVariable and RedefinitionError
@@ -105,7 +113,9 @@ if let Some(sym) = err.symbol() {
 ```
 
 ### Wasm / JSON (`WasmErrorJson`)
+
 Optional fields serialized when present:
+
 - `code`: `"E-UNBOUND"`, `"E-HOST-CALL-BUDGET"`, `"E-BUDGET"`, etc.
 - `kind`: `"unboundVariable"`, `"typeError"`, `"numericOverflow"`, `"budgetExceeded"`, `"door"`, etc.
 - `symbol`: missing/redefined identifier name (`UnboundVariable`, `RedefinitionError`)
@@ -113,10 +123,13 @@ Optional fields serialized when present:
 - `op`: overflowing operator (`NumericOverflow`)
 
 **Before:**
+
 ```ts
 const m = /Unbound variable [`']?([^`'\s]+)/.exec(err.message);
 ```
+
 **After:**
+
 ```ts
 if (err.kind === "unboundVariable" && err.symbol) { ... }
 if (err.code === "E-HOST-CALL-BUDGET") { ... }
@@ -153,6 +166,7 @@ Added directly to `scheme/polyglot-clojure` (included in `BASE_ROSTER`) as nativ
 ## 6. CLI REPL (`@here.build/arrival-cli`)
 
 ### Default Lens & Flags
+
 - **Default lens is now `scheme`** (previously `sugarcoat`). Use `--sugarcoat` to start in sugarcoat mode, or toggle live with `,lens`.
 - Added `--banner <quote|wordmark|off>` to control the startup greeting.
 
@@ -165,6 +179,7 @@ arrival repl --sugarcoat
 ```
 
 ### Interactive Completion & Inspection
+
 - **Interactive `Tab` menu:** shows signatures and kinds, supports kebab-case acronym matching (`dm` → `deep-merge`), and live-filters as you type.
 - **Type-driven argument completion:** inside a call like `(deep-merge `, `Tab` ranks matching session bindings first, then shows a `── functions returning <type> ──` section with callables formatted as `(<name> …)`. Accepting a callable automatically inserts `(<name> ` (without duplicating `(` if already typed).
 - **Inline empty-argument placeholders:** unfilled parameter slots render dimmed inline hints (e.g. `extra:coll key`) directly after the cursor.

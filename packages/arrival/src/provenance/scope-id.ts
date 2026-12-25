@@ -16,7 +16,6 @@ export function siteIdOf(node: unknown): string | undefined {
   return typeof val === "string" ? val : undefined;
 }
 
-
 export function headOf(node: unknown): string {
   const car = (node as { car?: unknown } | null)?.car;
   return isSymbol(car) ? symSourceName(car) : "?";

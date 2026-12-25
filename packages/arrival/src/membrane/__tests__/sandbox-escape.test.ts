@@ -61,9 +61,7 @@ describe("CRITICAL: sandbox escape vectors", () => {
     // eval no longer exists at all — the host-language sweep deleted it from
     // wrappedOps — so the eval-escape path is closed at the source; the throw is
     // Unbound on `eval` itself, not on `+`.
-    await expect(exec("(eval (quote +))")).rejects.toThrow(
-      /eval|Unbound|not available/i,
-    );
+    await expect(exec("(eval (quote +))")).rejects.toThrow(/eval|Unbound|not available/i);
   });
 
   /**
@@ -76,9 +74,7 @@ describe("CRITICAL: sandbox escape vectors", () => {
     // Historically returned 5 (eval-escape worked). Now: throws Unbound at the
     // eval site — eval no longer exists, so the very first form `(eval ...)`
     // fails to resolve.
-    await expect(exec(`((eval (quote +)) 2 3)`)).rejects.toThrow(
-      /eval|Unbound|not available/i,
-    );
+    await expect(exec(`((eval (quote +)) 2 3)`)).rejects.toThrow(/eval|Unbound|not available/i);
   });
 
   /**
@@ -358,9 +354,7 @@ describe("registry poisoning vectors", () => {
    * this pin remains valid — AValue should never be exported.
    */
   it("AValue is NOT reachable from sandbox via (eval (quote AValue))", async () => {
-    await expect(exec("(eval (quote AValue))")).rejects.toThrow(
-      /eval|Unbound|not available/i,
-    );
+    await expect(exec("(eval (quote AValue))")).rejects.toThrow(/eval|Unbound|not available/i);
   });
 
   /**

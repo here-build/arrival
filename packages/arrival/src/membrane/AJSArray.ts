@@ -231,7 +231,10 @@ export class AJSArray<S extends readonly unknown[] = readonly unknown[]> extends
   // (so car/cdr work on it); other members box via jsToScheme with EMPTY provenance
   // (historical face choice — element reads via vector-ref carry this container's
   // provenance instead; asymmetry pinned by identity/lineage suites).
-  override ["arrival/tagless-final/get"](key: SchemeValue | string, runCtx?: RunContext): SchemeValue | Promise<SchemeValue> {
+  override ["arrival/tagless-final/get"](
+    key: SchemeValue | string,
+    runCtx?: RunContext,
+  ): SchemeValue | Promise<SchemeValue> {
     return applyMembraneClosure(runCtx, () => {
       this.freezeSource();
       const name = foldMemberName(key);

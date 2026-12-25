@@ -345,7 +345,14 @@ describe("getTypeValidCandidates — Layer T, the type-narrowed mask", () => {
     // (filter ⟨cur⟩ (list 1 2 3)) — contextual sentinel type instantiates T=number so
     // monomorphic number predicates (`odd?`, `even?`, `zero?`) are kept alongside `not`/`string?`.
     const numPredArg = new Set(
-      ls.getTypeValidCandidates("(filter  (list 1 2 3))", 8, ["odd?", "even?", "zero?", "string?", "not", "string-upcase"]),
+      ls.getTypeValidCandidates("(filter  (list 1 2 3))", 8, [
+        "odd?",
+        "even?",
+        "zero?",
+        "string?",
+        "not",
+        "string-upcase",
+      ]),
     );
     expect(numPredArg.has("odd?")).toBe(true);
     expect(numPredArg.has("even?")).toBe(true);

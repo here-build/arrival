@@ -232,7 +232,6 @@ describe("(a) Default-source & z.pipe(...) on rosetta and native (incl. gensym)"
     expect([...pipeOut.provenance]).toEqual([99]);
     expect(pipeCall.marked()).toBe(false);
   });
-
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -975,5 +974,4 @@ describe("(g) Wave B provenance & contract regressions", () => {
     await disposeRunContext(state.runCtx);
     await expect(ootCb!("disposed")).rejects.toThrow(RunDisposedError);
   });
-
 });

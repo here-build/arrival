@@ -162,11 +162,7 @@ export function createDiagnoseLens(harvested: HarvestedPrelude): DiagnoseLens {
 /** Structured payload per code. Every extraction is defensive: an un-locatable node
  *  or a checker miss yields no payload (the diagnostic still carries code + span + message) —
  *  never a crash (payload extraction failure never propagates). */
-function extractPayload(
-  checker: Checker,
-  sourceFile: SourceFile,
-  d: Diagnostic,
-): Partial<RawMappedDiagnostic> {
+function extractPayload(checker: Checker, sourceFile: SourceFile, d: Diagnostic): Partial<RawMappedDiagnostic> {
   try {
     const start = d.pos;
     if (start === undefined) return {};

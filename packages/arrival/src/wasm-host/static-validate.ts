@@ -165,9 +165,7 @@ function registerPreludeBindings(
         symbols[target.car.__name__] = pureSymbol(target.car.__name__, true);
       } else if (target instanceof ASymbol && typeof target.__name__ === "string") {
         const rhs = form.cdr.cdr instanceof APair ? form.cdr.cdr.car : undefined;
-        const callable =
-          head === "define" &&
-          (rhs instanceof APair || rhs instanceof ASymbol);
+        const callable = head === "define" && (rhs instanceof APair || rhs instanceof ASymbol);
         symbols[target.__name__] = pureSymbol(target.__name__, callable);
       }
     }
@@ -397,10 +395,7 @@ function makeOffsetMapper(
   };
 }
 
-function adaptDiagnostic(
-  raw: RawValidationDiagnostic,
-  mapOffset: (offset: number) => SourceLocation,
-): Diagnostic {
+function adaptDiagnostic(raw: RawValidationDiagnostic, mapOffset: (offset: number) => SourceLocation): Diagnostic {
   const sites: SiteRef[] = raw.sites.map((s) => ({
     symbol: s.symbol,
     span: mapOffset(s.span[0]),
@@ -453,9 +448,7 @@ function adaptDiagnostic(
         `configuration key "${key}" is missing: ${names.join(", ")} cannot run without it. ` +
         `Add "${key}" to the exec configuration to enable ${names.length === 1 ? "it" : "them"}.`;
       const cause: DoorCause | undefined =
-        owner !== undefined && key !== ""
-          ? { owner, needs: [{ kind: "configuration", key }] }
-          : undefined;
+        owner !== undefined && key !== "" ? { owner, needs: [{ kind: "configuration", key }] } : undefined;
       return {
         severity: "error",
         code: "missing-configuration",
@@ -487,8 +480,7 @@ function adaptDiagnostic(
     case "prohibited-dynamics": {
       const reason = raw.door?.reason ?? raw.message;
       const message =
-        `Prohibited dynamics — ${reason}. ` +
-        `Referenced at ${siteList} — this program would crash there.`;
+        `Prohibited dynamics — ${reason}. ` + `Referenced at ${siteList} — this program would crash there.`;
       const publicMessage = `prohibited dynamics: ${reason}`;
       return {
         severity: "error",

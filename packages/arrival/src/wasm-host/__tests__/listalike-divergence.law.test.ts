@@ -17,26 +17,21 @@ async function runOne(code: string, toolArray?: readonly unknown[]): Promise<str
       ? undefined
       : EnvCapability.define("law/listalike-fixture", {
           symbols: (symbol, z) => ({
-            "get-xs": symbol.rosetta`get-xs: return tool JSON array`(
-              { input: [], output: [z.dynamic] },
-              () => [...toolArray],
-            ),
+            "get-xs": symbol.rosetta`get-xs: return tool JSON array`({ input: [], output: [z.dynamic] }, () => [
+              ...toolArray,
+            ]),
           }),
         });
   const src = toolArray === undefined ? code : `(let ((xs (get-xs))) ${code})`;
   try {
     const values = await Promise.race([
       exec(src, cap ? { capabilities: [cap] } : {}),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("__DEADLINE__")), DEADLINE_MS),
-      ),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("__DEADLINE__")), DEADLINE_MS)),
     ]);
     return `OK ${JSON.stringify(values[0])}`;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return message.includes("__DEADLINE__")
-      ? "HANG (infinite walk)"
-      : `THREW ${message.split("\n")[0]!.slice(0, 60)}`;
+    return message.includes("__DEADLINE__") ? "HANG (infinite walk)" : `THREW ${message.split("\n")[0]!.slice(0, 60)}`;
   }
 }
 

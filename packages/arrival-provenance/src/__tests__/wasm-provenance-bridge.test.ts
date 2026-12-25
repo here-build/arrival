@@ -4,11 +4,7 @@
  * provenance helpers preserve expected contracts.
  */
 import { describe, expect, it } from "vitest";
-import {
-  collapseMdlWasm,
-  stripBranchTrackSegmentsWasm,
-  type WasmCandidateBox,
-} from "@here.build/arrival/wasm-host";
+import { collapseMdlWasm, stripBranchTrackSegmentsWasm, type WasmCandidateBox } from "@here.build/arrival/wasm-host";
 
 import { collapseMDL } from "../analysis/mdl-collapse.js";
 import type { CandidateBox } from "../analysis/trace-to-forest.js";

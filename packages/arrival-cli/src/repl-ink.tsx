@@ -27,12 +27,7 @@ import { Box, render, Static, Text, useApp, useInput, useStdout } from "ink";
 
 import { CLEAR_SCREEN, CURSOR_HOME, DISABLE_AUTOWRAP, ENABLE_AUTOWRAP } from "./ansi.js";
 import { emitForms } from "./form-emitter.js";
-import {
-  highlightScheme,
-  highlightSchemeWithCursor,
-  nextCodePointOffset,
-  prevCodePointOffset,
-} from "./highlight.js";
+import { highlightScheme, highlightSchemeWithCursor, nextCodePointOffset, prevCodePointOffset } from "./highlight.js";
 import { pushHistory, recallNext, recallPrev, type NavState } from "./history-nav.js";
 import { toLens, type Lens } from "./lens.js";
 import { looksLikeMarkdown, renderMarkdown, topLevelString } from "./markdown.js";
@@ -239,13 +234,7 @@ interface CompletionMenuState {
 
 const MENU_MAX_VISIBLE = 6;
 
-function CompletionMenuView({
-  menu,
-  mode,
-}: {
-  menu: CompletionMenuState;
-  mode: ColorMode;
-}): React.ReactElement {
+function CompletionMenuView({ menu, mode }: { menu: CompletionMenuState; mode: ColorMode }): React.ReactElement {
   const total = menu.items.length;
   const visibleCount = Math.min(MENU_MAX_VISIBLE, total);
   const start = Math.max(0, Math.min(menu.index - Math.floor(visibleCount / 2), total - visibleCount));
@@ -267,18 +256,12 @@ function CompletionMenuView({
     const entry = slice[i]!;
     const absIdx = start + i;
     const prev = i > 0 ? slice[i - 1] : undefined;
-    const showCallDivider =
-      entry.insertMode === "call" && (prev === undefined || prev.insertMode !== "call");
-    const showOtherDivider =
-      entry.insertMode === "value" && prev !== undefined && prev.insertMode === "call";
+    const showCallDivider = entry.insertMode === "call" && (prev === undefined || prev.insertMode !== "call");
+    const showOtherDivider = entry.insertMode === "value" && prev !== undefined && prev.insertMode === "call";
     if (showCallDivider) {
-      rows.push(
-        <Text key={`div-call-${absIdx}`}>{paint(`  ${callHeader}`, "gutter", mode)}</Text>,
-      );
+      rows.push(<Text key={`div-call-${absIdx}`}>{paint(`  ${callHeader}`, "gutter", mode)}</Text>);
     } else if (showOtherDivider) {
-      rows.push(
-        <Text key={`div-other-${absIdx}`}>{paint("  ── other ──", "gutter", mode)}</Text>,
-      );
+      rows.push(<Text key={`div-other-${absIdx}`}>{paint("  ── other ──", "gutter", mode)}</Text>);
     }
     const { item } = entry;
     const selected = absIdx === menu.index;
@@ -730,14 +713,12 @@ function ReplApp({
       }
       if (key.leftArrow) {
         // A word jump when Alt/Ctrl-modified (Option/Ctrl+←), else one Unicode code point.
-        st.cursor =
-          key.meta || key.ctrl ? wordLeft(st.line, st.cursor) : prevCodePointOffset(st.line, st.cursor);
+        st.cursor = key.meta || key.ctrl ? wordLeft(st.line, st.cursor) : prevCodePointOffset(st.line, st.cursor);
         redraw();
         return;
       }
       if (key.rightArrow) {
-        st.cursor =
-          key.meta || key.ctrl ? wordRight(st.line, st.cursor) : nextCodePointOffset(st.line, st.cursor);
+        st.cursor = key.meta || key.ctrl ? wordRight(st.line, st.cursor) : nextCodePointOffset(st.line, st.cursor);
         redraw();
         return;
       }
@@ -857,8 +838,11 @@ function ReplApp({
     running === null && (st.line.length > 0 || st.pending.length > 0)
       ? collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current)
       : [];
-  const { full: fullBuf, fullCursor: fullBufCursor, callCtx } =
-    running === null ? bufferCallContext(st) : { full: "", fullCursor: 0, callCtx: null };
+  const {
+    full: fullBuf,
+    fullCursor: fullBufCursor,
+    callCtx,
+  } = running === null ? bufferCallContext(st) : { full: "", fullCursor: 0, callCtx: null };
   const inStrOrComment = running === null && isCursorInStringOrComment(fullBuf, fullBufCursor);
   const paramHints = activeParamHints(callCtx, allItems);
   const ghost =
@@ -875,9 +859,7 @@ function ReplApp({
     callCtx.atEmptySlot &&
     paramHints !== null &&
     paramHints.remaining.length > 0;
-  const activeParamLabel = showParamPlaceholders
-    ? formatParamPlaceholder(paramHints.remaining[0]!)
-    : "";
+  const activeParamLabel = showParamPlaceholders ? formatParamPlaceholder(paramHints.remaining[0]!) : "";
   const restParamLabels =
     showParamPlaceholders && paramHints.remaining.length > 1
       ? " " + paramHints.remaining.slice(1).map(formatParamPlaceholder).join(" ")
@@ -887,8 +869,7 @@ function ReplApp({
   const info = `arrival ${version} · ${lens}${caps} · ? help`;
   const showInfo = st.line === "" && st.pending === "";
 
-  const runningElapsed =
-    running !== null && runningStartedAt !== null ? Math.max(0, now() - runningStartedAt) : 0;
+  const runningElapsed = running !== null && runningStartedAt !== null ? Math.max(0, now() - runningStartedAt) : 0;
   const spinner = SPINNER_FRAMES[spinnerTick] ?? "⠋";
   const runningHint =
     runningElapsed >= 300

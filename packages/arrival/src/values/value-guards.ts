@@ -13,7 +13,6 @@ import { tf } from "./tagless-final.js";
 // Type-only — erases at compile; no value→eval runtime edge.
 import type { Macro } from "../eval/Macro.js";
 
-
 /**
  * Scheme falsiness — ONLY `#f` is falsy (R7RS §6.3): raw JS `false`, JS `null`
  * (membrane's #f sibling), or boxed `ABool(false)`. Everything else — nil, 0, "",

@@ -300,9 +300,7 @@ function extractFormalNames(formals: unknown): string[] {
   return out;
 }
 
-function extractBindingClauses(
-  bindingsNode: unknown,
-): { name?: string; init?: unknown; step?: unknown }[] {
+function extractBindingClauses(bindingsNode: unknown): { name?: string; init?: unknown; step?: unknown }[] {
   if (kindOf(bindingsNode) === "vector" && (bindingsNode as { evalElements?: boolean }).evalElements === true) {
     const vec = (bindingsNode as { __vector__: unknown[] }).__vector__;
     const out: { name?: string; init?: unknown }[] = [];

@@ -31,7 +31,6 @@ class HandleBox {
   }
 }
 
-
 describe("Wave 2.1 — trace.ts spine, field isolation, R2 length, HOFs, straggler #openCount & TraceBudgetError", () => {
   it("tolerates straggler exit after beginRun(), rejects active clear(), and handles gensym/ACharacter toolNameFor", async () => {
     const trace = new EvalTrace();

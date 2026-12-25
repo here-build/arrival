@@ -87,13 +87,7 @@ export async function initBrowserSchemeLanguageService(
   return createBrowserSchemeLanguageService(opts);
 }
 
-export {
-  disposeSharedTs7Api,
-  ensureTs7BackendReady,
-  initTs7Wasm,
-  Ts7WasmUnavailableError,
-  type InitTs7WasmOptions,
-};
+export { disposeSharedTs7Api, ensureTs7BackendReady, initTs7Wasm, Ts7WasmUnavailableError, type InitTs7WasmOptions };
 
 export { scanRequires, type RequireRef } from "./service-core.js";
 
