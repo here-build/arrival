@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "arrival-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-syntax",
  "serde",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-engine-wasm"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-core",
  "arrival-eval",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-eval"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-core",
  "arrival-semantic-model",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-mercury"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-semantic-model",
  "arrival-syntax",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-mercury-wasm"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-core",
  "arrival-mercury",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-provenance"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-core",
  "arrival-eval",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-semantic-model"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-core",
  "arrival-syntax",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-stdlib"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-core",
  "arrival-eval",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "arrival-sugarcoat"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-syntax",
  "serde",
@@ -105,14 +105,14 @@ dependencies = [
 
 [[package]]
 name = "arrival-syntax"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "arrival-wasm"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arrival-sugarcoat",
  "arrival-syntax",
