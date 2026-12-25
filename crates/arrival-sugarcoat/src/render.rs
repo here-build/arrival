@@ -1111,12 +1111,16 @@ fn is_dict_lit(items: &[Node]) -> bool {
 
 /// One-line Sugarcoat rendering without width checks.
 pub fn inline_sugarcoat(nd: &Node, o: &SugarcoatOpts) -> String {
+    inline_sugarcoat_inner(nd, o, false)
+}
+
+fn inline_sugarcoat_inner(nd: &Node, o: &SugarcoatOpts, in_quote: bool) -> String {
     let l = match nd {
         Node::Atom(a) => {
             if a.is_str.unwrap_or(false) {
                 return format!("\"{}\"", a.atom);
             }
-            if a.atom == "=>" {
+            if !in_quote && a.atom == "=>" {
                 return cond_arrow(o).to_string();
             }
             return esc_sym(&a.atom);
@@ -1129,7 +1133,7 @@ pub fn inline_sugarcoat(nd: &Node, o: &SugarcoatOpts) -> String {
             "{open}{})",
             l.list
                 .iter()
-                .map(|it| inline_sugarcoat(it, o))
+                .map(|it| inline_sugarcoat_inner(it, o, in_quote))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -1138,68 +1142,70 @@ pub fn inline_sugarcoat(nd: &Node, o: &SugarcoatOpts) -> String {
     if items.is_empty() {
         return "()".to_string();
     }
-    if o.nil_glyph && is_empty_quote(items) {
+    if !in_quote && o.nil_glyph && is_empty_quote(items) {
         return "nil".to_string();
     }
     if let Some((pre, target)) = is_quote_form(items) {
-        return format!("{pre}{}", inline_sugarcoat(target, o));
+        return format!("{pre}{}", inline_sugarcoat_inner(target, o, true));
     }
-    if is_vector_lit(items) {
-        return format!(
-            "[{}]",
-            items[1..]
-                .iter()
-                .map(|it| inline_sugarcoat(it, o))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-    }
-    if is_dict_lit(items) {
-        return format!(
-            "{{{}}}",
-            items[1..]
-                .iter()
-                .map(|it| inline_sugarcoat(it, o))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-    }
-    if let Some(at) = render_at_expr(items, o) {
-        return at;
-    }
-    if let Some((glyph, operands)) = neg_comparison(items, o) {
-        return format!("{{{}}}", neg_content(glyph, operands, o));
-    }
-    if is_infix(items, o) {
-        return format!("{{{}}}", infix_content(items, o));
-    }
-    if is_arrow_lambda(items) {
-        return format!(
-            "{{{} {} {}}}",
-            inline_sugarcoat(&items[1], o),
-            lam_arrow(o),
-            inline_arrow_body(&items[2], o)
-        );
-    }
-    let (base, steps, emit) = peel_chain(nd, o);
-    if emit {
-        let mut out = inline_sugarcoat(base, o);
-        for s in &steps {
-            out.push_str(&step_text(s, o));
+    if !in_quote {
+        if is_vector_lit(items) {
+            return format!(
+                "[{}]",
+                items[1..]
+                    .iter()
+                    .map(|it| inline_sugarcoat(it, o))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         }
-        return out;
-    }
-    if o.neoteric && !is_kwarg_head(items, o) && !has_dot(items) {
-        if let Some(head) = is_sym_atom(&items[0]) {
-            if quote_prefix(head).is_none() {
-                return format!(
-                    "{head}({})",
-                    items[1..]
-                        .iter()
-                        .map(|it| inline_sugarcoat(it, o))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
+        if is_dict_lit(items) {
+            return format!(
+                "{{{}}}",
+                items[1..]
+                    .iter()
+                    .map(|it| inline_sugarcoat(it, o))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+        if let Some(at) = render_at_expr(items, o) {
+            return at;
+        }
+        if let Some((glyph, operands)) = neg_comparison(items, o) {
+            return format!("{{{}}}", neg_content(glyph, operands, o));
+        }
+        if is_infix(items, o) {
+            return format!("{{{}}}", infix_content(items, o));
+        }
+        if is_arrow_lambda(items) {
+            return format!(
+                "{{{} {} {}}}",
+                inline_sugarcoat(&items[1], o),
+                lam_arrow(o),
+                inline_arrow_body(&items[2], o)
+            );
+        }
+        let (base, steps, emit) = peel_chain(nd, o);
+        if emit {
+            let mut out = inline_sugarcoat(base, o);
+            for s in &steps {
+                out.push_str(&step_text(s, o));
+            }
+            return out;
+        }
+        if o.neoteric && !is_kwarg_head(items, o) && !has_dot(items) {
+            if let Some(head) = is_sym_atom(&items[0]) {
+                if quote_prefix(head).is_none() {
+                    return format!(
+                        "{head}({})",
+                        items[1..]
+                            .iter()
+                            .map(|it| inline_sugarcoat(it, o))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                }
             }
         }
     }
@@ -1207,7 +1213,7 @@ pub fn inline_sugarcoat(nd: &Node, o: &SugarcoatOpts) -> String {
         "({})",
         items
             .iter()
-            .map(|it| inline_sugarcoat(it, o))
+            .map(|it| inline_sugarcoat_inner(it, o, in_quote))
             .collect::<Vec<_>>()
             .join(" ")
     )
@@ -1329,6 +1335,34 @@ fn with_comments(nd: &Node, body: String, col: usize) -> String {
         }
     }
     out
+}
+
+fn format_quoted_sugarcoat(nd: &Node, col: usize, o: &SugarcoatOpts) -> String {
+    let flat = inline_sugarcoat_inner(nd, o, true);
+    let Node::List(l) = nd else {
+        return flat;
+    };
+    if col + text_width(&flat) <= o.width
+        || l.list.len() <= 1
+        || matches!(l.open, Some(ListOpen::Vector | ListOpen::Bytevector))
+    {
+        return flat;
+    }
+    let items = &l.list;
+    if let Some((pre, target)) = is_quote_form(items) {
+        return format!("{pre}{}", format_quoted_sugarcoat(target, col + pre.len(), o));
+    }
+    let head = inline_sugarcoat_inner(&items[0], o, true);
+    let pair = format!("{head} {}", inline_sugarcoat_inner(&items[1], o, true));
+    let pull = is_atom(&items[0]) && items.len() > 2 && col + 1 + text_width(&pair) <= o.width;
+    let lead = if pull { pair } else { head };
+    let pad = " ".repeat(col + 2);
+    let start = if pull { 2 } else { 1 };
+    let rest = items[start..]
+        .iter()
+        .map(|it| format!("{pad}{}", format_quoted_sugarcoat(it, col + 2, o)))
+        .collect::<Vec<_>>();
+    format!("({lead}\n{})", rest.join("\n"))
 }
 
 fn format_sugarcoat(nd: &Node, col: usize, o: &SugarcoatOpts) -> String {
@@ -1525,7 +1559,7 @@ fn format_sugarcoat_core(nd: &Node, col: usize, o: &SugarcoatOpts) -> String {
     }
 
     if let Some((pre, target)) = is_quote_form(items) {
-        return format!("{pre}{}", format_sugarcoat(target, col + pre.len(), o));
+        return format!("{pre}{}", format_quoted_sugarcoat(target, col + pre.len(), o));
     }
     if is_infix(items, o) {
         return format_infix(items, col, o);
@@ -1928,5 +1962,37 @@ fn parse_for_sugarcoat(src: &str) -> Result<Vec<Node>, SugarcoatError> {
         crate::read::read_sugarcoat(src)
     } else {
         Ok(normalize_polyglot(&parse_sexprs(src)?))
+    }
+}
+
+#[cfg(test)]
+mod wave0_regression_tests {
+    use super::*;
+    use crate::read::read_sugarcoat_expr;
+
+    #[test]
+    fn comp_03_3_double_quoted_empty_list_roundtrips_without_nil_corruption() {
+        let rendered = scheme_to_sugarcoat("''()").unwrap();
+        assert_eq!(rendered, "''()");
+        let reparsed = read_sugarcoat_expr(&rendered).unwrap();
+        assert_eq!(print_scheme(&reparsed), "(quote (quote ()))");
+
+        let nested = scheme_to_sugarcoat("'(1 '())").unwrap();
+        assert_eq!(nested, "'(1 '())");
+        let reparsed_nested = read_sugarcoat_expr(&nested).unwrap();
+        assert_eq!(print_scheme(&reparsed_nested), "(quote (1 (quote ())))");
+
+        let quoted_car = scheme_to_sugarcoat("'(car x)").unwrap();
+        assert_eq!(quoted_car, "'(car x)");
+        let reparsed_car = read_sugarcoat_expr(&quoted_car).unwrap();
+        assert_eq!(print_scheme(&reparsed_car), "(quote (car x))");
+
+        let quoted_add = scheme_to_sugarcoat("'(+ 1 2)").unwrap();
+        assert_eq!(quoted_add, "'(+ 1 2)");
+        let reparsed_add = read_sugarcoat_expr(&quoted_add).unwrap();
+        assert_eq!(print_scheme(&reparsed_add), "(quote (+ 1 2))");
+
+        // Unquoted empty list still renders as `nil` when not shadowed.
+        assert_eq!(scheme_to_sugarcoat("'()").unwrap(), "nil");
     }
 }

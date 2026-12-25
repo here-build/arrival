@@ -48,6 +48,11 @@ pub struct AtomNode {
     pub span: Option<Span>,
 }
 
+/// Maximum AST nesting depth accepted by [`parse_syntax`] / [`parse_sexprs`].
+///
+/// Guards 1 MiB Wasm call stacks against stack overflow on pathological inputs.
+pub const MAX_NESTING_DEPTH: usize = 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListNode {
     pub list: Vec<Node>,
@@ -59,6 +64,20 @@ pub struct ListNode {
     pub trail: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<Span>,
+}
+
+impl Drop for ListNode {
+    fn drop(&mut self) {
+        if self.list.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.list);
+        while let Some(mut node) = stack.pop() {
+            if let Node::List(ref mut inner) = node {
+                stack.append(&mut inner.list);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +202,32 @@ fn normalize_atom_raw(raw: &str) -> (String, Option<String>) {
     }
 }
 
+enum ParseFrame<'a> {
+    List {
+        open_tok: &'a Token,
+        spec: OpenerSpec,
+        lead: Vec<String>,
+        items: Vec<Node>,
+        sep_consumed: bool,
+        colon_consumed: bool,
+    },
+    Prefix {
+        head: &'static str,
+        start_u16: u32,
+        lead: Vec<String>,
+        prev_qq: usize,
+    },
+    DatumLabelDef {
+        label: String,
+        start_u16: u32,
+        lead: Vec<String>,
+    },
+    DatumComment {
+        saved_lead: Vec<String>,
+        saved_nl: bool,
+    },
+}
+
 struct Parser<'a> {
     src_u16_len: u32,
     toks: &'a [Token],
@@ -193,6 +238,8 @@ struct Parser<'a> {
     pending_lead: Vec<String>,
     saw_newline_since_node: bool,
     dangling_prefix: bool,
+    max_depth_reported: bool,
+    quasiquote_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -252,126 +299,282 @@ impl<'a> Parser<'a> {
         node
     }
 
-    fn read_datum(&mut self, last_sibling: Option<&mut Node>) -> Result<Node, ArrivalSyntaxError> {
-        self.skip_trivia(last_sibling);
-        while self.pos < self.toks.len() && self.toks[self.pos].kind == TokenKind::DatumComment {
-            let dc_tok = &self.toks[self.pos];
-            self.pos += 1;
-            let saved_lead = std::mem::take(&mut self.pending_lead);
-            let saved_nl = self.saw_newline_since_node;
-            self.skip_trivia(None);
-            if self.pos >= self.toks.len() || is_closing_kind(self.toks[self.pos].kind) {
-                self.dangling_prefix = true;
-                let eof = self.pos >= self.toks.len();
-                let res = self.record_syntax_error(SyntaxDiagnostic {
-                    code: if eof {
-                        "E-UNTERMINATED".to_string()
-                    } else {
-                        "E-EXPECTING-DATUM".to_string()
-                    },
-                    message: if eof {
-                        "Expecting expression, eof found after datum comment".to_string()
-                    } else {
-                        format!("expected datum after '{}'", dc_tok.raw)
-                    },
-                    span: dc_tok.span,
-                    unterminated: Some(eof),
-                    hint: None,
-                });
-                self.pending_lead = saved_lead;
-                self.saw_newline_since_node = saved_nl;
-                res?;
-                break;
-            }
-            let _discarded = self.read_datum(None)?;
-            self.pending_lead = saved_lead;
-            self.saw_newline_since_node = saved_nl;
-            self.skip_trivia(None);
+    fn check_max_depth(
+        &mut self,
+        depth: usize,
+        span: Span,
+    ) -> Result<bool, ArrivalSyntaxError> {
+        if depth < MAX_NESTING_DEPTH {
+            return Ok(false);
         }
-
-        let lead = std::mem::take(&mut self.pending_lead);
-        let Some(t) = self.toks.get(self.pos) else {
+        if !self.max_depth_reported {
+            self.max_depth_reported = true;
             self.record_syntax_error(SyntaxDiagnostic {
-                code: "E-UNTERMINATED".to_string(),
-                message: "Expecting expression, eof found".to_string(),
-                span: [self.src_u16_len, self.src_u16_len],
-                unterminated: Some(true),
-                hint: None,
-            })?;
-            return Ok(self.finish_node(
-                Node::Atom(AtomNode {
-                    atom: String::new(),
-                    is_str: None,
-                    decoded: None,
-                    raw: None,
-                    lead: None,
-                    trail: None,
-                    span: Some([self.src_u16_len, self.src_u16_len]),
-                }),
-                lead,
-            ));
-        };
-
-        if let Some(spec) = opener_spec(t.kind) {
-            let list = self.read_list(t, spec)?;
-            return Ok(self.finish_node(Node::List(list), lead));
-        }
-
-        if is_closing_kind(t.kind) {
-            self.pos += 1;
-            self.record_syntax_error(SyntaxDiagnostic {
-                code: "E-UNEXPECTED-CLOSER".to_string(),
-                message: format!("unexpected '{}' at offset {}", t.raw, t.span[0]),
-                span: t.span,
+                code: "E-MAX-DEPTH".to_string(),
+                message: format!("maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"),
+                span,
                 unterminated: None,
                 hint: None,
             })?;
-            return Ok(self.finish_node(
-                Node::Atom(AtomNode {
-                    atom: t.raw.clone(),
-                    is_str: None,
-                    decoded: None,
-                    raw: None,
-                    lead: None,
-                    trail: None,
-                    span: Some(t.span),
-                }),
-                lead,
-            ));
         }
+        self.pos = self.toks.len();
+        Ok(true)
+    }
 
-        if let Some(head) = prefix_head(t.kind) {
-            self.pos += 1;
-            self.skip_trivia(None);
-            let next_tok = self.toks.get(self.pos);
-            if next_tok.is_none() || next_tok.is_some_and(|nt| is_closing_kind(nt.kind)) {
-                self.dangling_prefix = true;
-                self.record_syntax_error(SyntaxDiagnostic {
-                    code: if next_tok.is_some() {
-                        "E-EXPECTING-DATUM".to_string()
-                    } else {
-                        "E-UNTERMINATED".to_string()
+    fn read_datum(
+        &mut self,
+        mut last_sibling: Option<&mut Node>,
+    ) -> Result<Node, ArrivalSyntaxError> {
+        let mut stack: Vec<ParseFrame<'a>> = Vec::new();
+
+        loop {
+            let mut produced: Option<Node> = None;
+
+            // If we are inside an open list frame, advance list-level trivia, closers, and
+            // JSON separators before reading the next element datum.
+            if matches!(stack.last(), Some(ParseFrame::List { .. })) {
+                enum ListAction {
+                    CloseEof { open_start: u32, open: ListOpen },
+                    CloseMatch { open_start: u32, open: ListOpen, end: u32 },
+                    CloseMismatch {
+                        open_start: u32,
+                        open: ListOpen,
+                        close_char: char,
+                        end: u32,
+                        raw: String,
+                        span: Span,
                     },
-                    message: match next_tok {
-                        Some(nt) => format!("expected datum after '{}' before '{}'", t.raw, nt.raw),
-                        None => "Expecting expression, eof found".to_string(),
-                    },
-                    span: t.span,
-                    unterminated: Some(next_tok.is_none()),
-                    hint: None,
-                })?;
-                return Ok(self.finish_node(
-                    Node::List(ListNode {
-                        list: vec![
-                            Node::Atom(AtomNode {
-                                atom: head.to_string(),
-                                is_str: None,
-                                decoded: None,
-                                raw: None,
-                                lead: None,
-                                trail: None,
-                                span: None,
-                            }),
+                    ConsumedSep,
+                    ReadElement,
+                }
+
+                let action = {
+                    let Some(ParseFrame::List {
+                        open_tok,
+                        spec,
+                        items,
+                        sep_consumed,
+                        colon_consumed,
+                        ..
+                    }) = stack.last_mut()
+                    else {
+                        unreachable!()
+                    };
+                    let open_start = open_tok.span[0];
+                    let spec = *spec;
+                    self.skip_trivia(items.last_mut());
+                    match self.toks.get(self.pos) {
+                        None => ListAction::CloseEof {
+                            open_start,
+                            open: spec.open,
+                        },
+                        Some(t) if t.kind == spec.close_kind => {
+                            self.pos += 1;
+                            ListAction::CloseMatch {
+                                open_start,
+                                open: spec.open,
+                                end: t.span[1],
+                            }
+                        }
+                        Some(t) if is_closing_kind(t.kind) => {
+                            self.pos += 1;
+                            ListAction::CloseMismatch {
+                                open_start,
+                                open: spec.open,
+                                close_char: spec.close_char,
+                                end: t.span[1],
+                                raw: t.raw.clone(),
+                                span: t.span,
+                            }
+                        }
+                        Some(t)
+                            if spec.open == ListOpen::Bracket && t.kind == TokenKind::Unquote =>
+                        {
+                            let next_sig = self.peek_sig_after_current();
+                            let attached_to_prev = items
+                                .last()
+                                .and_then(Node::span)
+                                .is_some_and(|s| s[1] == t.span[0]);
+                            let detached_from_next = next_sig.is_none_or(|ns| {
+                                ns.span[0] > t.span[1] || is_closing_kind(ns.kind)
+                            });
+                            let is_sep_comma = detached_from_next
+                                || (attached_to_prev && self.quasiquote_depth == 0);
+                            if is_sep_comma && !items.is_empty() && !*sep_consumed {
+                                self.pos += 1;
+                                *sep_consumed = true;
+                                ListAction::ConsumedSep
+                            } else {
+                                ListAction::ReadElement
+                            }
+                        }
+                        Some(t) if spec.open == ListOpen::Brace => {
+                            if t.kind == TokenKind::Unquote {
+                                let next_sig = self.peek_sig_after_current();
+                                let attached_to_prev = items
+                                    .last()
+                                    .and_then(Node::span)
+                                    .is_some_and(|s| s[1] == t.span[0]);
+                                let detached_from_next = next_sig.is_none_or(|ns| {
+                                    ns.span[0] > t.span[1] || is_closing_kind(ns.kind)
+                                });
+                                let is_sep_comma = detached_from_next
+                                    || (attached_to_prev && self.quasiquote_depth == 0);
+                                if is_sep_comma
+                                    && !items.is_empty()
+                                    && items.len() % 2 == 0
+                                    && !*sep_consumed
+                                {
+                                    self.pos += 1;
+                                    *sep_consumed = true;
+                                    ListAction::ConsumedSep
+                                } else {
+                                    ListAction::ReadElement
+                                }
+                            } else if items.len() % 2 == 1
+                                && !*colon_consumed
+                                && t.kind == TokenKind::Symbol
+                                && t.raw == ":"
+                            {
+                                self.pos += 1;
+                                *colon_consumed = true;
+                                ListAction::ConsumedSep
+                            } else {
+                                ListAction::ReadElement
+                            }
+                        }
+                        Some(_) => ListAction::ReadElement,
+                    }
+                };
+
+                match action {
+                    ListAction::ConsumedSep => continue,
+                    ListAction::ReadElement => {}
+                    ListAction::CloseEof { open_start, open } => {
+                        self.pending_lead.clear();
+                        if !self.max_depth_reported {
+                            self.record_syntax_error(SyntaxDiagnostic {
+                                code: "E-UNTERMINATED".to_string(),
+                                message: format!("unbalanced '{}'", open.as_str()),
+                                span: [open_start, self.src_u16_len],
+                                unterminated: Some(true),
+                                hint: None,
+                            })?;
+                        }
+                        if let Some(ParseFrame::List { items, lead, .. }) = stack.pop() {
+                            produced = Some(self.finish_node(
+                                Node::List(ListNode {
+                                    list: items,
+                                    open: (open != ListOpen::Paren).then_some(open),
+                                    lead: None,
+                                    trail: None,
+                                    span: Some([open_start, self.src_u16_len]),
+                                }),
+                                lead,
+                            ));
+                        }
+                    }
+                    ListAction::CloseMatch {
+                        open_start,
+                        open,
+                        end,
+                    } => {
+                        self.pending_lead.clear();
+                        if let Some(ParseFrame::List { items, lead, .. }) = stack.pop() {
+                            produced = Some(self.finish_node(
+                                Node::List(ListNode {
+                                    list: items,
+                                    open: (open != ListOpen::Paren).then_some(open),
+                                    lead: None,
+                                    trail: None,
+                                    span: Some([open_start, end]),
+                                }),
+                                lead,
+                            ));
+                        }
+                    }
+                    ListAction::CloseMismatch {
+                        open_start,
+                        open,
+                        close_char,
+                        end,
+                        raw,
+                        span,
+                    } => {
+                        self.pending_lead.clear();
+                        self.record_syntax_error(SyntaxDiagnostic {
+                            code: "E-MISMATCHED-DELIMITER".to_string(),
+                            message: format!(
+                                "mismatched delimiter: expected '{}' to close '{}', got '{}'",
+                                close_char,
+                                open.as_str(),
+                                raw
+                            ),
+                            span,
+                            unterminated: None,
+                            hint: None,
+                        })?;
+                        if let Some(ParseFrame::List { items, lead, .. }) = stack.pop() {
+                            produced = Some(self.finish_node(
+                                Node::List(ListNode {
+                                    list: items,
+                                    open: (open != ListOpen::Paren).then_some(open),
+                                    lead: None,
+                                    trail: None,
+                                    span: Some([open_start, end]),
+                                }),
+                                lead,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let sib = if stack.is_empty() {
+                    last_sibling.as_deref_mut()
+                } else {
+                    None
+                };
+                self.skip_trivia(sib);
+            }
+
+            if produced.is_none() {
+                if self
+                    .toks
+                    .get(self.pos)
+                    .is_some_and(|t| t.kind == TokenKind::DatumComment)
+                {
+                    let dc_tok = &self.toks[self.pos];
+                    self.pos += 1;
+                    let saved_lead = std::mem::take(&mut self.pending_lead);
+                    let saved_nl = self.saw_newline_since_node;
+                    self.skip_trivia(None);
+                    if self.pos >= self.toks.len() || is_closing_kind(self.toks[self.pos].kind) {
+                        self.dangling_prefix = true;
+                        let eof = self.pos >= self.toks.len();
+                        let res = self.record_syntax_error(SyntaxDiagnostic {
+                            code: if eof {
+                                "E-UNTERMINATED".to_string()
+                            } else {
+                                "E-EXPECTING-DATUM".to_string()
+                            },
+                            message: if eof {
+                                "Expecting expression, eof found after datum comment".to_string()
+                            } else {
+                                format!("expected datum after '{}'", dc_tok.raw)
+                            },
+                            span: dc_tok.span,
+                            unterminated: Some(eof),
+                            hint: None,
+                        });
+                        self.pending_lead = saved_lead;
+                        self.saw_newline_since_node = saved_nl;
+                        res?;
+                        continue;
+                    }
+                    if self.check_max_depth(stack.len(), dc_tok.span)? {
+                        self.pending_lead = saved_lead;
+                        self.saw_newline_since_node = saved_nl;
+                        produced = Some(self.finish_node(
                             Node::Atom(AtomNode {
                                 atom: String::new(),
                                 is_str: None,
@@ -379,82 +582,82 @@ impl<'a> Parser<'a> {
                                 raw: None,
                                 lead: None,
                                 trail: None,
-                                span: None,
+                                span: Some(dc_tok.span),
                             }),
-                        ],
-                        open: None,
-                        lead: None,
-                        trail: None,
-                        span: Some(t.span),
-                    }),
-                    lead,
-                ));
+                            Vec::new(),
+                        ));
+                    } else {
+                        stack.push(ParseFrame::DatumComment {
+                            saved_lead,
+                            saved_nl,
+                        });
+                        continue;
+                    }
+                }
             }
-            let target = self.read_datum(None)?;
-            let end = target.span().map_or(self.src_u16_len, |s| s[1]);
-            return Ok(self.finish_node(
-                Node::List(ListNode {
-                    list: vec![
-                        Node::Atom(AtomNode {
-                            atom: head.to_string(),
-                            is_str: None,
-                            decoded: None,
-                            raw: None,
-                            lead: None,
-                            trail: None,
-                            span: None,
-                        }),
-                        target,
-                    ],
-                    open: None,
-                    lead: None,
-                    trail: None,
-                    span: Some([t.span[0], end]),
-                }),
-                lead,
-            ));
-        }
 
-        if t.kind == TokenKind::DatumLabelDef || t.kind == TokenKind::DatumLabelRef {
-            self.pos += 1;
-            if t.kind == TokenKind::DatumLabelDef {
-                self.skip_trivia(None);
-                let next_tok = self.toks.get(self.pos);
-                if next_tok.is_none() || next_tok.is_some_and(|nt| is_closing_kind(nt.kind)) {
-                    self.dangling_prefix = true;
-                    self.record_syntax_error(SyntaxDiagnostic {
-                        code: if next_tok.is_some() {
-                            "E-EXPECTING-DATUM".to_string()
-                        } else {
-                            "E-UNTERMINATED".to_string()
-                        },
-                        message: if next_tok.is_some() {
-                            format!("expected datum after '{}'", t.raw)
-                        } else {
-                            "Expecting expression, eof found".to_string()
-                        },
-                        span: t.span,
-                        unterminated: Some(next_tok.is_none()),
-                        hint: None,
-                    })?;
-                    return Ok(self.finish_node(
+            if produced.is_none() {
+                let lead = std::mem::take(&mut self.pending_lead);
+                if self.pos >= self.toks.len() {
+                    if !self.max_depth_reported {
+                        self.record_syntax_error(SyntaxDiagnostic {
+                            code: "E-UNTERMINATED".to_string(),
+                            message: "Expecting expression, eof found".to_string(),
+                            span: [self.src_u16_len, self.src_u16_len],
+                            unterminated: Some(true),
+                            hint: None,
+                        })?;
+                    }
+                    produced = Some(self.finish_node(
                         Node::Atom(AtomNode {
-                            atom: t.raw.clone(),
+                            atom: String::new(),
                             is_str: None,
                             decoded: None,
                             raw: None,
                             lead: None,
                             trail: None,
-                            span: Some(t.span),
+                            span: Some([self.src_u16_len, self.src_u16_len]),
                         }),
                         lead,
                     ));
-                }
-                let datum = self.read_datum(None)?;
-                let end = datum.span().map_or(self.src_u16_len, |s| s[1]);
-                return Ok(self.finish_node(
-                    Node::List(ListNode {
-                        list: vec![
+                } else {
+                    let t = &self.toks[self.pos];
+                    if let Some(spec) = opener_spec(t.kind) {
+                        if self.check_max_depth(stack.len(), t.span)? {
+                            produced = Some(self.finish_node(
+                                Node::Atom(AtomNode {
+                                    atom: String::new(),
+                                    is_str: None,
+                                    decoded: None,
+                                    raw: None,
+                                    lead: None,
+                                    trail: None,
+                                    span: Some(t.span),
+                                }),
+                                lead,
+                            ));
+                        } else {
+                            self.pos += 1;
+                            stack.push(ParseFrame::List {
+                                open_tok: t,
+                                spec,
+                                lead,
+                                items: Vec::new(),
+                                sep_consumed: false,
+                                colon_consumed: false,
+                            });
+                            continue;
+                        }
+                    } else if is_closing_kind(t.kind) {
+                        self.pos += 1;
+                        self.record_syntax_error(SyntaxDiagnostic {
+                            code: "E-UNEXPECTED-CLOSER".to_string(),
+                            message: format!("unexpected '{}' at offset {}", t.raw, t.span[0]),
+                            span: t.span,
+                            unterminated: None,
+                            hint: None,
+                        })?;
+                        produced = Some(self.finish_node(
                             Node::Atom(AtomNode {
                                 atom: t.raw.clone(),
                                 is_str: None,
@@ -462,200 +665,338 @@ impl<'a> Parser<'a> {
                                 raw: None,
                                 lead: None,
                                 trail: None,
-                                span: None,
+                                span: Some(t.span),
                             }),
-                            datum,
-                        ],
-                        open: None,
-                        lead: None,
-                        trail: None,
-                        span: Some([t.span[0], end]),
-                    }),
-                    lead,
-                ));
-            }
-            return Ok(self.finish_node(
-                Node::Atom(AtomNode {
-                    atom: t.raw.clone(),
-                    is_str: None,
-                    decoded: None,
-                    raw: None,
-                    lead: None,
-                    trail: None,
-                    span: Some(t.span),
-                }),
-                lead,
-            ));
-        }
-
-        if t.kind == TokenKind::String {
-            self.pos += 1;
-            let unterminated = (t.flags & TokenFlags::UNTERMINATED) != 0;
-            if !self.tolerant && unterminated {
-                return Err(ArrivalSyntaxError::new(
-                    "E-UNTERMINATED",
-                    "unterminated string literal '\"'",
-                    t.span,
-                    true,
-                    None,
-                ));
-            }
-            let inner = if !unterminated && t.raw.len() >= 2 {
-                &t.raw[1..t.raw.len() - 1]
-            } else if !t.raw.is_empty() {
-                &t.raw[1..]
-            } else {
-                ""
-            };
-            return Ok(self.finish_node(
-                Node::Atom(AtomNode {
-                    atom: inner.to_string(),
-                    is_str: Some(true),
-                    decoded: Some(decode_scheme_string_tolerant(inner)),
-                    raw: None,
-                    lead: None,
-                    trail: None,
-                    span: Some(t.span),
-                }),
-                lead,
-            ));
-        }
-
-        self.pos += 1;
-        let unterminated = (t.flags & TokenFlags::UNTERMINATED) != 0;
-        if self.reject_invalid_tokens && t.kind == TokenKind::Invalid {
-            if let Some(code) = &t.error_code {
-                self.record_syntax_error(SyntaxDiagnostic {
-                    code: code.clone(),
-                    message: t.error_message.clone().unwrap_or_else(|| code.clone()),
-                    span: t.span,
-                    unterminated: Some(unterminated),
-                    hint: None,
-                })?;
-            }
-        } else if !self.tolerant && unterminated {
-            return Err(ArrivalSyntaxError::new(
-                t.error_code.as_deref().unwrap_or("E-UNTERMINATED"),
-                t.error_message
-                    .clone()
-                    .unwrap_or_else(|| format!("unterminated token '{}'", t.raw)),
-                t.span,
-                true,
-                None,
-            ));
-        }
-
-        let (atom, raw_original) = normalize_atom_raw(&t.raw);
-        Ok(self.finish_node(
-            Node::Atom(AtomNode {
-                atom,
-                is_str: None,
-                decoded: None,
-                raw: raw_original,
-                lead: None,
-                trail: None,
-                span: Some(t.span),
-            }),
-            lead,
-        ))
-    }
-
-    fn read_list(&mut self, open_tok: &'a Token, spec: OpenerSpec) -> Result<ListNode, ArrivalSyntaxError> {
-        self.pos += 1;
-        let mut items: Vec<Node> = Vec::new();
-        let mut sep_consumed = false;
-        let mut colon_consumed = false;
-
-        loop {
-            self.skip_trivia(items.last_mut());
-            let Some(t) = self.toks.get(self.pos) else {
-                self.pending_lead.clear();
-                self.record_syntax_error(SyntaxDiagnostic {
-                    code: "E-UNTERMINATED".to_string(),
-                    message: format!("unbalanced '{}'", spec.open.as_str()),
-                    span: [open_tok.span[0], self.src_u16_len],
-                    unterminated: Some(true),
-                    hint: None,
-                })?;
-                return Ok(ListNode {
-                    list: items,
-                    open: (spec.open != ListOpen::Paren).then_some(spec.open),
-                    lead: None,
-                    trail: None,
-                    span: Some([open_tok.span[0], self.src_u16_len]),
-                });
-            };
-
-            if t.kind == spec.close_kind {
-                self.pending_lead.clear();
-                self.pos += 1;
-                return Ok(ListNode {
-                    list: items,
-                    open: (spec.open != ListOpen::Paren).then_some(spec.open),
-                    lead: None,
-                    trail: None,
-                    span: Some([open_tok.span[0], t.span[1]]),
-                });
-            }
-
-            if is_closing_kind(t.kind) {
-                self.pending_lead.clear();
-                self.pos += 1;
-                self.record_syntax_error(SyntaxDiagnostic {
-                    code: "E-MISMATCHED-DELIMITER".to_string(),
-                    message: format!(
-                        "mismatched delimiter: expected '{}' to close '{}', got '{}'",
-                        spec.close_char,
-                        spec.open.as_str(),
-                        t.raw
-                    ),
-                    span: t.span,
-                    unterminated: None,
-                    hint: None,
-                })?;
-                return Ok(ListNode {
-                    list: items,
-                    open: (spec.open != ListOpen::Paren).then_some(spec.open),
-                    lead: None,
-                    trail: None,
-                    span: Some([open_tok.span[0], t.span[1]]),
-                });
-            }
-
-            if spec.open == ListOpen::Bracket && t.kind == TokenKind::Unquote {
-                let next_sig = self.peek_sig_after_current();
-                let detached = next_sig.is_none_or(|ns| ns.span[0] > t.span[1]);
-                if (!items.is_empty() && !sep_consumed) || detached {
-                    self.pos += 1;
-                    sep_consumed = true;
-                    continue;
-                }
-            }
-            if spec.open == ListOpen::Brace {
-                if t.kind == TokenKind::Unquote {
-                    let next_sig = self.peek_sig_after_current();
-                    let detached = next_sig.is_none_or(|ns| ns.span[0] > t.span[1]);
-                    if (!items.is_empty() && items.len() % 2 == 0 && !sep_consumed) || detached {
+                            lead,
+                        ));
+                    } else if let Some(head) = prefix_head(t.kind) {
                         self.pos += 1;
-                        sep_consumed = true;
-                        continue;
+                        self.skip_trivia(None);
+                        let next_tok = self.toks.get(self.pos);
+                        if next_tok.is_none() || next_tok.is_some_and(|nt| is_closing_kind(nt.kind))
+                        {
+                            self.dangling_prefix = true;
+                            self.record_syntax_error(SyntaxDiagnostic {
+                                code: if next_tok.is_some() {
+                                    "E-EXPECTING-DATUM".to_string()
+                                } else {
+                                    "E-UNTERMINATED".to_string()
+                                },
+                                message: match next_tok {
+                                    Some(nt) => format!(
+                                        "expected datum after '{}' before '{}'",
+                                        t.raw, nt.raw
+                                    ),
+                                    None => "Expecting expression, eof found".to_string(),
+                                },
+                                span: t.span,
+                                unterminated: Some(next_tok.is_none()),
+                                hint: None,
+                            })?;
+                            produced = Some(self.finish_node(
+                                Node::List(ListNode {
+                                    list: vec![
+                                        Node::Atom(AtomNode {
+                                            atom: head.to_string(),
+                                            is_str: None,
+                                            decoded: None,
+                                            raw: None,
+                                            lead: None,
+                                            trail: None,
+                                            span: None,
+                                        }),
+                                        Node::Atom(AtomNode {
+                                            atom: String::new(),
+                                            is_str: None,
+                                            decoded: None,
+                                            raw: None,
+                                            lead: None,
+                                            trail: None,
+                                            span: None,
+                                        }),
+                                    ],
+                                    open: None,
+                                    lead: None,
+                                    trail: None,
+                                    span: Some(t.span),
+                                }),
+                                lead,
+                            ));
+                        } else if self.check_max_depth(stack.len(), t.span)? {
+                            produced = Some(self.finish_node(
+                                Node::Atom(AtomNode {
+                                    atom: String::new(),
+                                    is_str: None,
+                                    decoded: None,
+                                    raw: None,
+                                    lead: None,
+                                    trail: None,
+                                    span: Some(t.span),
+                                }),
+                                lead,
+                            ));
+                        } else {
+                            let prev_qq = self.quasiquote_depth;
+                            match t.kind {
+                                TokenKind::Quasiquote => self.quasiquote_depth += 1,
+                                TokenKind::Unquote | TokenKind::UnquoteSplicing => {
+                                    self.quasiquote_depth =
+                                        self.quasiquote_depth.saturating_sub(1);
+                                }
+                                _ => {}
+                            }
+                            stack.push(ParseFrame::Prefix {
+                                head,
+                                start_u16: t.span[0],
+                                lead,
+                                prev_qq,
+                            });
+                            continue;
+                        }
+                    } else if t.kind == TokenKind::DatumLabelDef
+                        || t.kind == TokenKind::DatumLabelRef
+                    {
+                        self.pos += 1;
+                        if t.kind == TokenKind::DatumLabelDef {
+                            self.skip_trivia(None);
+                            let next_tok = self.toks.get(self.pos);
+                            if next_tok.is_none()
+                                || next_tok.is_some_and(|nt| is_closing_kind(nt.kind))
+                            {
+                                self.dangling_prefix = true;
+                                self.record_syntax_error(SyntaxDiagnostic {
+                                    code: if next_tok.is_some() {
+                                        "E-EXPECTING-DATUM".to_string()
+                                    } else {
+                                        "E-UNTERMINATED".to_string()
+                                    },
+                                    message: if next_tok.is_some() {
+                                        format!("expected datum after '{}'", t.raw)
+                                    } else {
+                                        "Expecting expression, eof found".to_string()
+                                    },
+                                    span: t.span,
+                                    unterminated: Some(next_tok.is_none()),
+                                    hint: None,
+                                })?;
+                                produced = Some(self.finish_node(
+                                    Node::Atom(AtomNode {
+                                        atom: t.raw.clone(),
+                                        is_str: None,
+                                        decoded: None,
+                                        raw: None,
+                                        lead: None,
+                                        trail: None,
+                                        span: Some(t.span),
+                                    }),
+                                    lead,
+                                ));
+                            } else if self.check_max_depth(stack.len(), t.span)? {
+                                produced = Some(self.finish_node(
+                                    Node::Atom(AtomNode {
+                                        atom: String::new(),
+                                        is_str: None,
+                                        decoded: None,
+                                        raw: None,
+                                        lead: None,
+                                        trail: None,
+                                        span: Some(t.span),
+                                    }),
+                                    lead,
+                                ));
+                            } else {
+                                stack.push(ParseFrame::DatumLabelDef {
+                                    label: t.raw.clone(),
+                                    start_u16: t.span[0],
+                                    lead,
+                                });
+                                continue;
+                            }
+                        } else {
+                            produced = Some(self.finish_node(
+                                Node::Atom(AtomNode {
+                                    atom: t.raw.clone(),
+                                    is_str: None,
+                                    decoded: None,
+                                    raw: None,
+                                    lead: None,
+                                    trail: None,
+                                    span: Some(t.span),
+                                }),
+                                lead,
+                            ));
+                        }
+                    } else if t.kind == TokenKind::String {
+                        self.pos += 1;
+                        let unterminated = (t.flags & TokenFlags::UNTERMINATED) != 0;
+                        if !self.tolerant && unterminated {
+                            return Err(ArrivalSyntaxError::new(
+                                "E-UNTERMINATED",
+                                "unterminated string literal '\"'",
+                                t.span,
+                                true,
+                                None,
+                            ));
+                        }
+                        let inner = if !unterminated && t.raw.len() >= 2 {
+                            &t.raw[1..t.raw.len() - 1]
+                        } else if !t.raw.is_empty() {
+                            &t.raw[1..]
+                        } else {
+                            ""
+                        };
+                        produced = Some(self.finish_node(
+                            Node::Atom(AtomNode {
+                                atom: inner.to_string(),
+                                is_str: Some(true),
+                                decoded: Some(decode_scheme_string_tolerant(inner)),
+                                raw: None,
+                                lead: None,
+                                trail: None,
+                                span: Some(t.span),
+                            }),
+                            lead,
+                        ));
+                    } else {
+                        self.pos += 1;
+                        let unterminated = (t.flags & TokenFlags::UNTERMINATED) != 0;
+                        if self.reject_invalid_tokens && t.kind == TokenKind::Invalid {
+                            if let Some(code) = &t.error_code {
+                                self.record_syntax_error(SyntaxDiagnostic {
+                                    code: code.clone(),
+                                    message: t
+                                        .error_message
+                                        .clone()
+                                        .unwrap_or_else(|| code.clone()),
+                                    span: t.span,
+                                    unterminated: Some(unterminated),
+                                    hint: None,
+                                })?;
+                            }
+                        } else if !self.tolerant && unterminated {
+                            return Err(ArrivalSyntaxError::new(
+                                t.error_code.as_deref().unwrap_or("E-UNTERMINATED"),
+                                t.error_message
+                                    .clone()
+                                    .unwrap_or_else(|| format!("unterminated token '{}'", t.raw)),
+                                t.span,
+                                true,
+                                None,
+                            ));
+                        }
+                        let (atom, raw_original) = normalize_atom_raw(&t.raw);
+                        produced = Some(self.finish_node(
+                            Node::Atom(AtomNode {
+                                atom,
+                                is_str: None,
+                                decoded: None,
+                                raw: raw_original,
+                                lead: None,
+                                trail: None,
+                                span: Some(t.span),
+                            }),
+                            lead,
+                        ));
                     }
                 }
-                if items.len() % 2 == 1
-                    && !colon_consumed
-                    && t.kind == TokenKind::Symbol
-                    && t.raw == ":"
-                {
-                    self.pos += 1;
-                    colon_consumed = true;
-                    continue;
-                }
             }
 
-            let datum = self.read_datum(items.last_mut())?;
-            items.push(datum);
-            sep_consumed = false;
-            colon_consumed = false;
+            // Ascent: deliver `produced` to parent frames until either a parent needs more
+            // items (List / DatumComment) or the stack empties and we return the top-level datum.
+            let Some(mut node) = produced else {
+                continue;
+            };
+            loop {
+                let Some(frame) = stack.pop() else {
+                    return Ok(node);
+                };
+                match frame {
+                    ParseFrame::DatumComment {
+                        saved_lead,
+                        saved_nl,
+                    } => {
+                        self.pending_lead = saved_lead;
+                        self.saw_newline_since_node = saved_nl;
+                        break;
+                    }
+                    ParseFrame::Prefix {
+                        head,
+                        start_u16,
+                        lead,
+                        prev_qq,
+                    } => {
+                        self.quasiquote_depth = prev_qq;
+                        let end = node.span().map_or(self.src_u16_len, |s| s[1]);
+                        node = self.finish_node(
+                            Node::List(ListNode {
+                                list: vec![
+                                    Node::Atom(AtomNode {
+                                        atom: head.to_string(),
+                                        is_str: None,
+                                        decoded: None,
+                                        raw: None,
+                                        lead: None,
+                                        trail: None,
+                                        span: None,
+                                    }),
+                                    node,
+                                ],
+                                open: None,
+                                lead: None,
+                                trail: None,
+                                span: Some([start_u16, end]),
+                            }),
+                            lead,
+                        );
+                    }
+                    ParseFrame::DatumLabelDef {
+                        label,
+                        start_u16,
+                        lead,
+                    } => {
+                        let end = node.span().map_or(self.src_u16_len, |s| s[1]);
+                        node = self.finish_node(
+                            Node::List(ListNode {
+                                list: vec![
+                                    Node::Atom(AtomNode {
+                                        atom: label,
+                                        is_str: None,
+                                        decoded: None,
+                                        raw: None,
+                                        lead: None,
+                                        trail: None,
+                                        span: None,
+                                    }),
+                                    node,
+                                ],
+                                open: None,
+                                lead: None,
+                                trail: None,
+                                span: Some([start_u16, end]),
+                            }),
+                            lead,
+                        );
+                    }
+                    ParseFrame::List {
+                        open_tok,
+                        spec,
+                        lead,
+                        mut items,
+                        ..
+                    } => {
+                        items.push(node);
+                        stack.push(ParseFrame::List {
+                            open_tok,
+                            spec,
+                            lead,
+                            items,
+                            sep_consumed: false,
+                            colon_consumed: false,
+                        });
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -698,6 +1039,8 @@ fn parse_syntax_inner(
         pending_lead: Vec::new(),
         saw_newline_since_node: false,
         dangling_prefix: false,
+        max_depth_reported: false,
+        quasiquote_depth: 0,
     };
 
     let mut forms: Vec<Node> = Vec::new();
@@ -834,5 +1177,145 @@ mod split_tests {
         assert_eq!(forms[0].text, "(define x \"🚀\")");
         assert_eq!(forms[1].text, "(+ 1 2)");
         assert!(forms[0].span[1] < forms[1].span[0]);
+    }
+}
+
+#[cfg(test)]
+mod wave0_regression_tests {
+    use super::*;
+
+    #[test]
+    fn vm_02_1_max_nesting_depth_strict_and_tolerant() {
+        let ok_src = format!(
+            "{}{}",
+            "(".repeat(MAX_NESTING_DEPTH),
+            ")".repeat(MAX_NESTING_DEPTH)
+        );
+        assert!(parse_sexprs(&ok_src).is_ok());
+
+        let deep_parens = format!(
+            "{}{}",
+            "(".repeat(MAX_NESTING_DEPTH + 1),
+            ")".repeat(MAX_NESTING_DEPTH + 1)
+        );
+        let err = parse_sexprs(&deep_parens).unwrap_err();
+        assert_eq!(err.code, "E-MAX-DEPTH");
+
+        let deep_quotes = format!("{}x", "'".repeat(MAX_NESTING_DEPTH + 1));
+        let err = parse_sexprs(&deep_quotes).unwrap_err();
+        assert_eq!(err.code, "E-MAX-DEPTH");
+
+        let tolerant_deep = format!(
+            "{}x{}",
+            "(".repeat(MAX_NESTING_DEPTH + 50),
+            ")".repeat(MAX_NESTING_DEPTH + 50)
+        );
+        let res = parse_sexprs_tolerant(&tolerant_deep);
+        let max_depth_diags: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E-MAX-DEPTH")
+            .collect();
+        assert_eq!(max_depth_diags.len(), 1);
+        assert!(
+            res.diagnostics.iter().all(|d| d.code != "E-UNTERMINATED"),
+            "unexpected E-UNTERMINATED spam after E-MAX-DEPTH: {:?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn vm_02_1_iterative_drop_handles_very_deep_ast() {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut node = Node::Atom(AtomNode {
+                    atom: "leaf".to_string(),
+                    is_str: None,
+                    decoded: None,
+                    raw: None,
+                    lead: None,
+                    trail: None,
+                    span: None,
+                });
+                for _ in 0..50_000 {
+                    node = Node::List(ListNode {
+                        list: vec![node],
+                        open: None,
+                        lead: None,
+                        trail: None,
+                        span: None,
+                    });
+                }
+                drop(node);
+            })
+            .expect("spawn small-stack thread");
+        handle.join().expect("deep AST drop must not overflow stack");
+    }
+
+    #[test]
+    fn comp_03_1_quasiquote_preserves_attached_unquote_in_brackets_and_braces() {
+        // `[1 ,x] -> (quasiquote [1 (unquote x)])
+        let forms = parse_sexprs("`[1 ,x]").unwrap();
+        assert_eq!(forms.len(), 1);
+        let Node::List(qq) = &forms[0] else {
+            panic!("expected quasiquote list");
+        };
+        let Node::List(vec_list) = &qq.list[1] else {
+            panic!("expected bracket list");
+        };
+        assert_eq!(vec_list.open, Some(ListOpen::Bracket));
+        assert_eq!(vec_list.list.len(), 2);
+        match &vec_list.list[1] {
+            Node::List(unq) => {
+                assert_eq!(unq.list.len(), 2);
+                assert!(matches!(&unq.list[0], Node::Atom(a) if a.atom == "unquote"));
+                assert!(matches!(&unq.list[1], Node::Atom(a) if a.atom == "x"));
+            }
+            other => panic!("expected (unquote x), got {other:?}"),
+        }
+
+        // `{:a 1 ,k 2} -> (quasiquote {:a 1 (unquote k) 2})
+        let forms = parse_sexprs("`{:a 1 ,k 2}").unwrap();
+        let Node::List(qq) = &forms[0] else {
+            panic!("expected quasiquote list");
+        };
+        let Node::List(dict_list) = &qq.list[1] else {
+            panic!("expected brace list");
+        };
+        assert_eq!(dict_list.open, Some(ListOpen::Brace));
+        assert_eq!(dict_list.list.len(), 4);
+        match &dict_list.list[2] {
+            Node::List(unq) => {
+                assert_eq!(unq.list.len(), 2);
+                assert!(matches!(&unq.list[0], Node::Atom(a) if a.atom == "unquote"));
+                assert!(matches!(&unq.list[1], Node::Atom(a) if a.atom == "k"));
+            }
+            other => panic!("expected (unquote k), got {other:?}"),
+        }
+
+        // Glued `,x` inside quasiquote also preserved
+        let forms = parse_sexprs("`[1,x]").unwrap();
+        let Node::List(qq) = &forms[0] else {
+            panic!("expected quasiquote list");
+        };
+        let Node::List(vec_list) = &qq.list[1] else {
+            panic!("expected bracket list");
+        };
+        assert!(matches!(&vec_list.list[1], Node::List(unq) if matches!(&unq.list[0], Node::Atom(a) if a.atom == "unquote")));
+
+        // JSON commas outside quasiquote still work (spaced, glued, and trailing)
+        for src in ["[1, 2]", "[1 , 2]", "[1,2]", "[1, 2,]"] {
+            let forms = parse_sexprs(src).unwrap();
+            let Node::List(l) = &forms[0] else {
+                panic!("expected list for {src}");
+            };
+            assert_eq!(l.list.len(), 2, "failed for {src}");
+        }
+        let trailing_dict = parse_sexprs("{:a 1, :b 2,}").unwrap();
+        let Node::List(d) = &trailing_dict[0] else {
+            panic!("expected brace list");
+        };
+        assert_eq!(d.list.len(), 4);
     }
 }

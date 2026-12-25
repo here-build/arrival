@@ -5,14 +5,15 @@ use arrival_sugarcoat::{
     sugarcoat_to_scheme_with_opts, surface_needs_sugar_reader,
 };
 use arrival_syntax::{
-    AtomNode, Dialect, LexOptions, LineIndex, Node, NormalizePolyglotOptions, ParseSyntaxOptions,
-    ParseSyntaxResult, Span, SyntaxDiagnostic, TokenKind, UnterminatedKind, balance_scheme_prefix,
-    close_suffix, decode_bar_symbol, decode_composed_symbol, decode_composed_symbol_segments,
-    decode_hex_scalar, decode_scheme_string, decode_scheme_string_tolerant, encode_scheme_string,
-    escape_bar_content, flip_suffix_key, format_bar_symbol, format_char_literal,
-    format_scheme_number, is_delimiter_char, is_whitespace_char, lex_scheme, lex_scheme_spans,
-    needs_bar_quoting, normalize_polyglot_scheme, parse_hex_scalar_escape, parse_sexprs,
-    parse_sexprs_tolerant, parse_syntax, token_at_offset, trailing_atom_range,
+    AtomNode, Dialect, LexOptions, LineIndex, ListNode, Node, NormalizePolyglotOptions,
+    ParseSyntaxOptions, ParseSyntaxResult, Span, SyntaxDiagnostic, TokenKind, UnterminatedKind,
+    balance_scheme_prefix, close_suffix, decode_bar_symbol, decode_composed_symbol,
+    decode_composed_symbol_segments, decode_hex_scalar, decode_scheme_string,
+    decode_scheme_string_tolerant, encode_scheme_string, escape_bar_content, flip_suffix_key,
+    format_bar_symbol, format_char_literal, format_scheme_number, is_delimiter_char,
+    is_whitespace_char, lex_scheme, lex_scheme_spans, needs_bar_quoting,
+    normalize_polyglot_scheme, parse_hex_scalar_escape, parse_sexprs, parse_sexprs_tolerant,
+    parse_syntax, token_at_offset, trailing_atom_range,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -155,40 +156,63 @@ fn write_atom_json(out: &mut String, a: &AtomNode) {
     out.push('}');
 }
 
-fn write_node_json(out: &mut String, node: &Node) {
-    match node {
-        Node::Atom(a) => write_atom_json(out, a),
-        Node::List(l) => {
-            out.push_str("{\"list\":");
-            write_nodes_json(out, &l.list);
-            if let Some(open) = l.open {
-                out.push_str(",\"open\":");
-                write_json_str(out, open.as_str());
-            }
-            if let Some(ref lead) = l.lead {
-                out.push_str(",\"lead\":");
-                write_json_str_slice(out, lead);
-            }
-            if let Some(ref trail) = l.trail {
-                out.push_str(",\"trail\":");
-                write_json_str_slice(out, trail);
-            }
-            if let Some(span) = l.span {
-                out.push_str(",\"span\":");
-                write_span_json(out, span);
-            }
-            out.push('}');
-        }
-    }
+fn json_output_capacity(src_len: usize) -> usize {
+    src_len.saturating_mul(2).min(1 << 20).max(64)
+}
+
+enum JsonFrame<'a> {
+    Node(&'a Node),
+    ListTail(&'a ListNode),
+    Slice { nodes: &'a [Node], idx: usize },
 }
 
 fn write_nodes_json(out: &mut String, nodes: &[Node]) {
     out.push('[');
-    for (i, node) in nodes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let mut stack = vec![JsonFrame::Slice { nodes, idx: 0 }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            JsonFrame::Node(Node::Atom(a)) => write_atom_json(out, a),
+            JsonFrame::Node(Node::List(l)) => {
+                out.push_str("{\"list\":[");
+                stack.push(JsonFrame::ListTail(l));
+                stack.push(JsonFrame::Slice {
+                    nodes: &l.list,
+                    idx: 0,
+                });
+            }
+            JsonFrame::ListTail(l) => {
+                out.push(']');
+                if let Some(open) = l.open {
+                    out.push_str(",\"open\":");
+                    write_json_str(out, open.as_str());
+                }
+                if let Some(ref lead) = l.lead {
+                    out.push_str(",\"lead\":");
+                    write_json_str_slice(out, lead);
+                }
+                if let Some(ref trail) = l.trail {
+                    out.push_str(",\"trail\":");
+                    write_json_str_slice(out, trail);
+                }
+                if let Some(span) = l.span {
+                    out.push_str(",\"span\":");
+                    write_span_json(out, span);
+                }
+                out.push('}');
+            }
+            JsonFrame::Slice { nodes, idx } => {
+                if idx < nodes.len() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    stack.push(JsonFrame::Slice {
+                        nodes,
+                        idx: idx + 1,
+                    });
+                    stack.push(JsonFrame::Node(&nodes[idx]));
+                }
+            }
         }
-        write_node_json(out, node);
     }
     out.push(']');
 }
@@ -518,7 +542,7 @@ pub fn wasm_parse_syntax(src: &str, opts: JsValue) -> Result<JsValue, JsValue> {
 pub fn wasm_parse_syntax_json(src: &str, opts_flags: u32) -> Result<String, JsValue> {
     match parse_syntax(src, &decode_parse_opts(opts_flags)) {
         Ok(res) => {
-            let mut out = String::with_capacity(src.len().saturating_mul(4).max(64));
+            let mut out = String::with_capacity(json_output_capacity(src.len()));
             write_parse_syntax_result_json(&mut out, &res);
             Ok(out)
         }
@@ -538,7 +562,7 @@ pub fn wasm_parse_sexprs(src: &str) -> Result<JsValue, JsValue> {
 pub fn wasm_parse_sexprs_json(src: &str) -> Result<String, JsValue> {
     match parse_sexprs(src) {
         Ok(forms) => {
-            let mut out = String::with_capacity(src.len().saturating_mul(4).max(64));
+            let mut out = String::with_capacity(json_output_capacity(src.len()));
             write_nodes_json(&mut out, &forms);
             Ok(out)
         }
@@ -554,7 +578,7 @@ pub fn wasm_parse_sexprs_tolerant(src: &str) -> Result<JsValue, JsValue> {
 #[wasm_bindgen(js_name = "parseSexprsTolerantJson")]
 pub fn wasm_parse_sexprs_tolerant_json(src: &str) -> String {
     let res = parse_sexprs_tolerant(src);
-    let mut out = String::with_capacity(src.len().saturating_mul(4).max(64));
+    let mut out = String::with_capacity(json_output_capacity(src.len()));
     write_parse_syntax_result_json(&mut out, &res);
     out
 }
@@ -697,7 +721,7 @@ pub fn wasm_read_sugarcoat(src: &str, opts: JsValue) -> Result<JsValue, JsValue>
 pub fn wasm_read_sugarcoat_json(src: &str, opts: JsValue) -> Result<String, JsValue> {
     let read_opts = parse_read_opts(opts)?;
     let forms = read_sugarcoat_with_opts(src, read_opts).map_err(sugarcoat_err_to_js)?;
-    let mut out = String::with_capacity(src.len().saturating_mul(3).max(64));
+    let mut out = String::with_capacity(json_output_capacity(src.len()));
     write_nodes_json(&mut out, &forms);
     Ok(out)
 }
@@ -724,4 +748,64 @@ pub fn wasm_align_sugarcoat_scheme(src: &str) -> Result<JsValue, JsValue> {
 #[wasm_bindgen(js_name = "surfaceNeedsSugarReader")]
 pub fn wasm_surface_needs_sugar_reader(src: &str) -> bool {
     surface_needs_sugar_reader(src)
+}
+
+#[cfg(test)]
+mod wave0_regression_tests {
+    use super::*;
+
+    #[test]
+    fn vm_02_1_json_output_capacity_is_bounded() {
+        assert_eq!(json_output_capacity(0), 64);
+        assert_eq!(json_output_capacity(100), 200);
+        assert_eq!(json_output_capacity(10_000_000), 1 << 20);
+        assert_eq!(json_output_capacity(usize::MAX), 1 << 20);
+    }
+
+    #[test]
+    fn vm_02_1_write_nodes_json_iterative_handles_deep_ast_without_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut node = Node::Atom(AtomNode {
+                    atom: "ok".to_string(),
+                    is_str: None,
+                    decoded: None,
+                    raw: None,
+                    lead: None,
+                    trail: None,
+                    span: None,
+                });
+                for _ in 0..10_000 {
+                    node = Node::List(ListNode {
+                        list: vec![node],
+                        open: None,
+                        lead: None,
+                        trail: None,
+                        span: None,
+                    });
+                }
+                let mut out = String::new();
+                write_nodes_json(&mut out, std::slice::from_ref(&node));
+                assert!(out.starts_with("[{\"list\":["));
+                assert!(out.contains("{\"atom\":\"ok\"}"));
+                assert!(out.ends_with("]}]"));
+                drop(node);
+            })
+            .expect("spawn small-stack thread");
+        handle
+            .join()
+            .expect("deep JSON serialization must not overflow stack");
+    }
+
+    #[test]
+    fn write_nodes_json_matches_expected_structure() {
+        let forms = parse_sexprs("(a [1 2])").unwrap();
+        let mut out = String::new();
+        write_nodes_json(&mut out, &forms);
+        assert_eq!(
+            out,
+            r#"[{"list":[{"atom":"a","span":[1,2]},{"list":[{"atom":"1","span":[4,5]},{"atom":"2","span":[6,7]}],"open":"[","span":[3,8]}],"span":[0,9]}]"#
+        );
+    }
 }

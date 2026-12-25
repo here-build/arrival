@@ -1420,6 +1420,12 @@ impl<'a> ElemParser<'a> {
                 },
                 _ => break,
             };
+            if glyph == "=>" || glyph == "↦" {
+                self.next();
+                let body = self.infix(p)?;
+                left = list_node(vec![plain_atom("lambda"), left, body]);
+                continue;
+            }
             let mut operands = vec![left];
             while matches!(
                 self.peek().map(|t| &t.kind),
@@ -1428,12 +1434,7 @@ impl<'a> ElemParser<'a> {
                 self.next();
                 operands.push(self.infix(p + 1)?);
             }
-            left = if glyph == "=>" || glyph == "↦" {
-                let mut iter = operands.into_iter();
-                let params = iter.next().unwrap_or_else(|| list_node(Vec::new()));
-                let body = iter.next().unwrap_or_else(|| list_node(Vec::new()));
-                list_node(vec![plain_atom("lambda"), params, body])
-            } else if let Some(relop) = neg_read(glyph) {
+            left = if let Some(relop) = neg_read(glyph) {
                 let mut inner = Vec::with_capacity(operands.len() + 1);
                 inner.push(plain_atom(relop));
                 inner.extend(operands);
@@ -1660,6 +1661,10 @@ fn bracket_depth(s: &str) -> isize {
             i = advance_block_comment(s, i);
             continue;
         }
+        if c == '#' && bytes.get(i + 1) == Some(&b';') {
+            i = advance_datum_comment(s, i);
+            continue;
+        }
         if c == '@' {
             if let Some(body_start) = match_at_head_brace_end(s, i) {
                 at_depth = 0;
@@ -1854,8 +1859,173 @@ fn parse_node(
     Ok((vec![node], j))
 }
 
-/// Blank `;` line comments and `#|...|#` block comments with ASCII spaces,
-/// preserving exact UTF-16 code-unit lengths and newlines so spans stay valid.
+/// Advance past a `#;` datum comment and the single datum it discards (including
+/// any intervening trivia, quote prefixes, or chained `#;` comments).
+fn advance_datum_comment(text: &str, hash_byte: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = hash_byte + 2;
+    let mut pending = 1usize;
+
+    while pending > 0 && i < bytes.len() {
+        let Some(c) = text[i..].chars().next() else {
+            break;
+        };
+        if c.is_whitespace() {
+            i += c.len_utf8();
+            continue;
+        }
+        if c == ';' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '#' && bytes.get(i + 1) == Some(&b'|') {
+            i = advance_block_comment(text, i);
+            continue;
+        }
+        if c == '#' && bytes.get(i + 1) == Some(&b';') {
+            pending += 1;
+            i += 2;
+            continue;
+        }
+        if matches!(c, ')' | ']' | '}') {
+            break;
+        }
+        if c == '\'' || c == '`' {
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            i += if bytes.get(i + 1) == Some(&b'@') { 2 } else { 1 };
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < bytes.len() {
+                let Some(sc) = text[i..].chars().next() else {
+                    break;
+                };
+                i += sc.len_utf8();
+                if sc == '\\' {
+                    if let Some(esc) = text[i..].chars().next() {
+                        i += esc.len_utf8();
+                    }
+                } else if sc == '"' {
+                    break;
+                }
+            }
+            pending -= 1;
+            continue;
+        }
+        if c == '#' && bytes.get(i + 1) == Some(&b'\\') {
+            i = advance_char_literal(text, i);
+            pending -= 1;
+            continue;
+        }
+        if c == '|' {
+            i = advance_bar_symbol(text, i);
+            pending -= 1;
+            continue;
+        }
+        if c == '@' {
+            if let Some(body_start) = match_at_head_brace_end_for_strip(text, i) {
+                i = read_balanced_delim(text, body_start - 1, '{', '}');
+                pending -= 1;
+                continue;
+            }
+        }
+        let open_paren_at = if c == '#' && bytes.get(i + 1) == Some(&b'(') {
+            Some((i + 1, '(', ')'))
+        } else if text[i..].starts_with("#u8(") {
+            Some((i + 3, '(', ')'))
+        } else {
+            match c {
+                '(' => Some((i, '(', ')')),
+                '[' => Some((i, '[', ']')),
+                '{' => Some((i, '{', '}')),
+                _ => None,
+            }
+        };
+        if let Some((start, open, close)) = open_paren_at {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut k = start;
+            while k < bytes.len() {
+                let Some(ch) = text[k..].chars().next() else {
+                    break;
+                };
+                if in_str {
+                    k += ch.len_utf8();
+                    if ch == '\\' {
+                        if let Some(esc) = text[k..].chars().next() {
+                            k += esc.len_utf8();
+                        }
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = true;
+                    k += 1;
+                    continue;
+                }
+                if ch == '#' && bytes.get(k + 1) == Some(&b'\\') {
+                    k = advance_char_literal(text, k);
+                    continue;
+                }
+                if ch == '|' {
+                    k = advance_bar_symbol(text, k);
+                    continue;
+                }
+                if ch == '#' && bytes.get(k + 1) == Some(&b'|') {
+                    k = advance_block_comment(text, k);
+                    continue;
+                }
+                if ch == ';' {
+                    while k < bytes.len() && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    continue;
+                }
+                if ch == open {
+                    depth += 1;
+                } else if ch == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        k += ch.len_utf8();
+                        break;
+                    }
+                }
+                k += ch.len_utf8();
+            }
+            i = k;
+            pending -= 1;
+            continue;
+        }
+        // Atom datum
+        while i < bytes.len() {
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            if ch == '|' {
+                i = advance_bar_symbol(text, i);
+                continue;
+            }
+            if ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';') {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        pending -= 1;
+    }
+
+    i
+}
+
+/// Blank `;` line comments, `#|...|#` block comments, and `#;` datum comments with ASCII
+/// spaces, preserving exact UTF-16 code-unit lengths and newlines so spans stay valid.
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_str = false;
@@ -1959,6 +2129,12 @@ fn strip_comments(text: &str) -> String {
                         i = end;
                         continue;
                     }
+                    if g == '#' && bytes.get(i + 1) == Some(&b';') {
+                        let end = advance_datum_comment(text, i);
+                        blank_range(&mut out, i, end);
+                        i = end;
+                        continue;
+                    }
                     if g == ';' {
                         let end = find_line_comment_end(i);
                         blank_range(&mut out, i, end);
@@ -2003,6 +2179,12 @@ fn strip_comments(text: &str) -> String {
             i = end;
             continue;
         }
+        if c == '#' && bytes.get(i + 1) == Some(&b';') {
+            let end = advance_datum_comment(text, i);
+            blank_range(&mut out, i, end);
+            i = end;
+            continue;
+        }
         if c == '@' {
             if let Some(body_start) = match_at_head_brace_end_for_strip(text, i) {
                 out.push_str(&text[i..body_start]);
@@ -2023,7 +2205,7 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-/// Split `text` on blank lines (`\n[ \t]*\n+`), keeping each chunk's UTF-16 base offset.
+/// Split `text` on blank lines (`\r?\n[ \t\r]*\n+`), keeping each chunk's UTF-16 base offset.
 fn split_forms_with_base(text: &str) -> Vec<(&str, u32)> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -2033,22 +2215,39 @@ fn split_forms_with_base(text: &str) -> Vec<(&str, u32)> {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if bytes[i] == b'\n' {
+        let first_nl_len = if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            2usize
+        } else if bytes[i] == b'\n' {
+            1usize
+        } else {
+            0usize
+        };
+        if first_nl_len > 0 {
             let sep_start_byte = i;
-            let sep_start_u16 = cur_u16;
-            let mut j = i + 1;
-            let mut sep_u16 = cur_u16.saturating_add(1);
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            let mut j = i + first_nl_len;
+            let mut sep_u16 = cur_u16.saturating_add(first_nl_len as u32);
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
                 j += 1;
                 sep_u16 = sep_u16.saturating_add(1);
             }
             if j < bytes.len() && bytes[j] == b'\n' {
-                while j < bytes.len() && bytes[j] == b'\n' {
+                loop {
                     j += 1;
                     sep_u16 = sep_u16.saturating_add(1);
+                    let mut k = j;
+                    let mut k_u16 = sep_u16;
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r') {
+                        k += 1;
+                        k_u16 = k_u16.saturating_add(1);
+                    }
+                    if k < bytes.len() && bytes[k] == b'\n' {
+                        j = k;
+                        sep_u16 = k_u16;
+                    } else {
+                        break;
+                    }
                 }
                 out.push((&text[last_byte..sep_start_byte], last_u16));
-                let _ = sep_start_u16;
                 last_byte = j;
                 last_u16 = sep_u16;
                 i = j;
@@ -2206,4 +2405,67 @@ pub fn sugarcoat_to_scheme_with_opts(
         out.replace_range(start_b..end_b, &replacement);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod wave0_regression_tests {
+    use super::*;
+
+    #[test]
+    fn comp_03_3_curried_arrow_right_associative() {
+        let curried = read_sugarcoat_expr("{(x) => (y) => x + y}").unwrap();
+        assert_eq!(print_scheme(&curried), "(lambda (x) (lambda (y) (+ x y)))");
+
+        let curried_math = read_sugarcoat_expr("{(x) ↦ (y) ↦ (z) ↦ x + y + z}").unwrap();
+        assert_eq!(
+            print_scheme(&curried_math),
+            "(lambda (x) (lambda (y) (lambda (z) (+ x y z))))"
+        );
+
+        let trailing = read_sugarcoat_expr("xs.map{(x) => (y) => x + y}").unwrap();
+        assert_eq!(
+            print_scheme(&trailing),
+            "(map (lambda (x) (lambda (y) (+ x y))) xs)"
+        );
+    }
+
+    #[test]
+    fn comp_03_3_datum_comment_skips_single_datum_not_rest_of_line() {
+        let f1 = read_sugarcoat("#;foo (+ 1 2)").unwrap();
+        assert_eq!(f1.len(), 1);
+        assert_eq!(print_scheme(&f1[0]), "(+ 1 2)");
+
+        let f2 = read_sugarcoat("(+ 1 #;2 3)").unwrap();
+        assert_eq!(f2.len(), 1);
+        assert_eq!(print_scheme(&f2[0]), "(+ 1 3)");
+
+        let f3 = read_sugarcoat("#;(ignored 1 2) (+ 3 4)").unwrap();
+        assert_eq!(f3.len(), 1);
+        assert_eq!(print_scheme(&f3[0]), "(+ 3 4)");
+
+        let f4 = read_sugarcoat("#;#;a b (+ 5 6)").unwrap();
+        assert_eq!(f4.len(), 1);
+        assert_eq!(print_scheme(&f4[0]), "(+ 5 6)");
+
+        let f5 = read_sugarcoat("#;(multi\n   line)\n(+ 7 8)").unwrap();
+        assert_eq!(f5.len(), 1);
+        assert_eq!(print_scheme(&f5[0]), "(+ 7 8)");
+    }
+
+    #[test]
+    fn comp_03_3_crlf_blank_line_splits_top_level_forms() {
+        let src = "define (f x)\r\n  (+ x 1)\r\n\r\ndefine (g y)\r\n  (* y 2)\r\n";
+        let forms = read_sugarcoat(src).unwrap();
+        assert_eq!(forms.len(), 2);
+        assert_eq!(print_scheme(&forms[0]), "(define (f x) (+ x 1))");
+        assert_eq!(print_scheme(&forms[1]), "(define (g y) (* y 2))");
+
+        let multi_blank = "(+ 1 2)\r\n  \r\n\r\n(+ 3 4)\r\n";
+        let forms2 = read_sugarcoat(multi_blank).unwrap();
+        assert_eq!(forms2.len(), 2);
+        assert_eq!(print_scheme(&forms2[0]), "(+ 1 2)");
+        assert_eq!(print_scheme(&forms2[1]), "(+ 3 4)");
+        let span = forms2[1].span().expect("second form span");
+        assert_eq!(&multi_blank[span[0] as usize..span[1] as usize], "(+ 3 4)");
+    }
 }

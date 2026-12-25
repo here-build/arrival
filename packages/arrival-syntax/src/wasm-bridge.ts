@@ -60,7 +60,10 @@ export async function initSyntaxWasm(input?: wasmBindings.InitInput): Promise<Sy
     await wasmBindings.default({ module_or_path: source });
     initialized = true;
     return wasmBindings;
-  })();
+  })().catch((err: unknown) => {
+    initPromise = null;
+    throw err;
+  });
   return initPromise;
 }
 
