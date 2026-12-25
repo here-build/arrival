@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { exec, execState } from "../../eval/generator-exec.js";
+import { toJS } from "../../membrane/rosetta.js";
 import { LexicalScope } from "../../eval/LexicalScope.js";
 import { disposeRunContext } from "../../run/run-lifecycle.js";
 import { EnvCapability } from "../../common/capability.js";
 import { ArityMismatchError, ArrivalError, PurityError, UnboundVariableError } from "../../errors.js";
-const overridableCapability = loadRustCapability("arrival/overridable");
-const srfi151 = loadRustCapability("scheme/srfi-151");
 import { ABytevector } from "../../values/primitives/ABytevector.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { ADict } from "../../values/primitives/ADict.js";
@@ -16,6 +15,9 @@ import { AKeywordSymbol, ASymbol } from "../../values/primitives/ASymbol.js";
 import { AVector } from "../../values/primitives/AVector.js";
 import { RustExecSession } from "../session.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
+const overridableCapability = loadRustCapability("arrival/overridable");
+const srfi151 = loadRustCapability("scheme/srfi-151");
 
 interface ParityCase {
   readonly name: string;
@@ -328,13 +330,17 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
       expect(second.scope).toBe(scope);
       expect(second.runCtx).toBe(first.runCtx);
       expect(second.values).toHaveLength(1);
-      expect(second.values[0]?.["arrival/toJS"]()).toBe(15);
+      const secondVal = second.values[0];
+      expect(secondVal).toBeDefined();
+      if (secondVal !== undefined) expect(toJS(secondVal, {})).toBe(15);
 
       await disposeRunContext(first.runCtx);
       // Disposing a RunContext winds down its run resources while preserving LexicalScope bindings across a fresh RunContext.
       const third = await execState("x", { scope });
       expect(third.runCtx).not.toBe(first.runCtx);
-      expect(third.values[0]?.["arrival/toJS"]()).toBe(10);
+      const thirdVal = third.values[0];
+      expect(thirdVal).toBeDefined();
+      if (thirdVal !== undefined) expect(toJS(thirdVal, {})).toBe(10);
     } finally {
       if (prev === undefined) {
         delete process.env.ARRIVAL_ENGINE;
@@ -450,7 +456,7 @@ describe("TS exec() vs RustExecSession.exec() parity", () => {
         expect((ch as ACharacter).__char__).toBe("a");
 
         expect(bv).toBeInstanceOf(ABytevector);
-        expect(Array.from((bv as ABytevector).__bytevector__)).toEqual([1, 255]);
+        expect([...(bv as ABytevector).__bytevector__]).toEqual([1, 255]);
 
         expect(dict).toBeInstanceOf(ADict);
         expect((dict as ADict).get("k")).toBeInstanceOf(AExact);

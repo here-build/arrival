@@ -86,7 +86,7 @@ describe("Wave 2.1 — Collection lowering EvalTap, multi-body evalTry, closureC
     });
 
     const r1 = await execState("(try (define x 10) (+ x 5) (catch (e) -1))", { capabilities: [markCap] });
-    expect(toJS(r1.values[0])).toBe(15);
+    expect(toJS(must(r1.values[0]))).toBe(15);
 
     seenMarks.length = 0;
     const r2 = await execState('(try (mark! 1) (error "boom") (mark! 2) (catch (e) \'caught))', {
@@ -96,9 +96,14 @@ describe("Wave 2.1 — Collection lowering EvalTap, multi-body evalTry, closureC
     expect(seenMarks).toEqual([1]);
 
     const r3 = await execState("(let ((catch +)) (try (catch 2 3) (finally 'ignored)))");
-    expect(toJS(r3.values[0])).toBe(5);
+    expect(toJS(must(r3.values[0]))).toBe(5);
   });
 });
+
+function must<T>(v: T | undefined): T {
+  if (v === undefined) throw new Error("expected defined value");
+  return v;
+}
 
 describe("Wave 2.1 — Membrane nested callable detection, dynamic unwrapping & cache/query shape gates", () => {
   it("contractMayCarryCallable descends into list, vector, dict, union, and optional schemas", () => {
@@ -142,7 +147,7 @@ describe("Wave 2.1 — Membrane nested callable detection, dynamic unwrapping & 
     });
 
     const r1 = await execState('(dyn-list (list (mk-box "x")))', { capabilities: [cap] });
-    expect(toJS(r1.values[0])).toEqual(["box:x"]);
+    expect(toJS(must(r1.values[0]))).toEqual(["box:x"]);
 
     await expect(execState("(dyn-list (list (lambda (x) x)))", { capabilities: [cap] })).rejects.toThrow(
       /declare this parameter z\.procedure/,
@@ -151,14 +156,14 @@ describe("Wave 2.1 — Membrane nested callable detection, dynamic unwrapping & 
     const r2 = await execState('(dyn-dict {:fn (lambda (s) (string-append "hi:" s)) :item (mk-box "y")})', {
       capabilities: [cap],
     });
-    expect(toJS(r2.values[0])).toBe("hi:y");
+    expect(toJS(must(r2.values[0]))).toBe("hi:y");
 
     await expect(
       execState("(dyn-dict {:fn (lambda (s) s) :item (lambda (x) x)})", { capabilities: [cap] }),
     ).rejects.toThrow(/declare this parameter z\.procedure/);
 
     const r3 = await execState('(dyn-opt (mk-box "z"))', { capabilities: [cap] });
-    expect(toJS(r3.values[0])).toBe("opt:z");
+    expect(toJS(must(r3.values[0]))).toBe("opt:z");
 
     await expect(execState("(dyn-opt (lambda (x) x))", { capabilities: [cap] })).rejects.toThrow(
       /declare this parameter z\.procedure/,

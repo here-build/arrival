@@ -6,7 +6,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { disposeRunContext, LexicalScope, RunContext } from "@here.build/arrival";
 import { render } from "ink-testing-library";
-import React from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { emitForms } from "../../form-emitter.js";

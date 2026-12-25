@@ -55,7 +55,6 @@ import * as sz from "../../common/scheme-zod/index.js";
 import { EnvCapability } from "../../common/capability.js";
 import { exec, parse, validateSource } from "../../eval/generator-exec.js";
 import { parseProgram } from "../../eval/exec-phases.js";
-const overridableCapability = loadRustCapability("arrival/overridable");
 import { CompiledResolutionChain } from "../../eval/CompiledResolutionChain.js";
 import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { AKernelKeyword } from "../../values/AKernelKeyword.js";
@@ -68,6 +67,8 @@ import type { DoorSymbolDef } from "../../common/symbols/_bake.js";
 import { PurityError } from "../../errors.js";
 import type { CallCtx } from "../../run/CallCtx.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
+const overridableCapability = loadRustCapability("arrival/overridable");
 
 // ── Fixture helpers ────────────────────────────────────────────────────────────────
 
@@ -140,6 +141,8 @@ describe("LAW 1 — flagship: (require …) under a doors-degraded loader-less a
     // ONE diagnostic, THREE sites, program order. Never three diagnostics.
     expect(err.diagnostics).toHaveLength(1);
     const [d] = err.diagnostics;
+    expect(d).toBeDefined();
+    if (!d) return;
     expect(d.code).toBe("missing-configuration");
     expect(d.severity).toBe("error");
     expect(d.sites.map((s) => s.symbol)).toEqual(["require", "require", "require/extension"]);
@@ -175,7 +178,7 @@ describe("LAW 1 — flagship: (require …) under a doors-degraded loader-less a
     const forms = await parse('(run-prompt "summarize" (lambda () (require "file.scm")))');
     const diagnostics = validateProgram(forms, vocab);
     expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0].message).toBe(
+    expect(diagnostics[0]?.message).toBe(
       "Configuration key `fs` (a filesystem) was not provided in the exec configuration. " +
         "It disables `require @ arrival/loader` (referenced at 1:35) — this program would crash there. " +
         "Provide `fs` to enable it.",
@@ -191,6 +194,8 @@ describe("LAW 2 — suggestions come from the SATISFIED vocabulary subset only",
   it("suggests the value `map`, never the equally-close door `mapp`", async () => {
     const vocab = vocabularyFromChain(chainOf({ map: nil, mapp: door("mapp", "not implemented here") }));
     const [d] = validateProgram(await parse("(mapq 1)"), vocab);
+    expect(d).toBeDefined();
+    if (!d) return;
     expect(d.code).toBe("unbound-symbol");
     expect(d.suggestions).toEqual(["map"]); // `mapp` is distance 1 too — excluded, door
   });
@@ -198,6 +203,8 @@ describe("LAW 2 — suggestions come from the SATISFIED vocabulary subset only",
   it("offers NO suggestion when the only close miss is a door", async () => {
     const vocab = vocabularyFromChain(chainOf({ mapp: door("mapp", "not implemented here") }));
     const [d] = validateProgram(await parse("(napp 1)"), vocab);
+    expect(d).toBeDefined();
+    if (!d) return;
     expect(d.code).toBe("unbound-symbol");
     expect(d.suggestions).toBeUndefined(); // silence beats a suggestion that re-errors
   });
@@ -221,7 +228,7 @@ describe("LAW 3 — a program with 3 distinct problems yields 3 diagnostics in O
     const forms = await parse(["(list undefined-a)", '(require "x")', "(undefined-b)"].join("\n"));
     const diagnostics = validateProgram(forms, vocab);
     expect(diagnostics.map((d) => d.code)).toEqual(["unbound-symbol", "missing-configuration", "unbound-symbol"]);
-    expect(diagnostics.map((d) => d.sites[0].symbol)).toEqual(["undefined-a", "require", "undefined-b"]);
+    expect(diagnostics.map((d) => d.sites[0]?.symbol)).toEqual(["undefined-a", "require", "undefined-b"]);
   });
 });
 
@@ -308,7 +315,7 @@ describe("LAW 7 — error-tier soundness: strict on dead branches (by design), w
     const pure = vocabularyFromChain(chainOf({}));
     expect(pure.hasImpureResolver).toBe(false); // retired mechanism — always false now
     const forms = await parse("(totally-unknown)");
-    expect(validateProgram(forms, pure)[0].severity).toBe("error");
+    expect(validateProgram(forms, pure)[0]?.severity).toBe("error");
   });
 
   // STAGE C CUT 3b: the "GLASS runs are never validated" row is DROPPED — the public glass
@@ -382,6 +389,8 @@ describe("LAW 8 — Stage 3: `requiresConfig` auto-mints a cause-carrying door, 
     const err = caught as StaticValidationError;
     expect(err.diagnostics).toHaveLength(1);
     const [d] = err.diagnostics;
+    expect(d).toBeDefined();
+    if (!d) return;
     expect(d.code).toBe("missing-configuration");
     expect(d.severity).toBe("error");
     expect(d.sites.map((s) => s.symbol)).toEqual(["fs/read"]);
@@ -493,7 +502,9 @@ describe("validateSource, define/overridable bindings, and source-attributed spa
       symbols: (symbol) => ({
         "shared-op": symbol.rosetta`shared-op: enabled in dependent`(
           { input: [sz.number], output: [sz.number] },
-          (x) => x + 1,
+          function (x) {
+            return x + 1;
+          },
         ),
       }),
     });

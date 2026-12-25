@@ -862,7 +862,7 @@ function ReplApp({
   const activeParamLabel = showParamPlaceholders ? formatParamPlaceholder(paramHints.remaining[0]!) : "";
   const restParamLabels =
     showParamPlaceholders && paramHints.remaining.length > 1
-      ? " " + paramHints.remaining.slice(1).map(formatParamPlaceholder).join(" ")
+      ? ` ${paramHints.remaining.slice(1).map(formatParamPlaceholder).join(" ")}`
       : "";
 
   const caps = capabilityCount > 0 ? ` · ${capabilityCount} cap${capabilityCount === 1 ? "" : "s"}` : "";
@@ -912,7 +912,7 @@ function ReplApp({
             </Text>
             {showInfo ? <Text>{paint(info, "gutter", mode)}</Text> : null}
           </Box>
-          {menu !== null ? <CompletionMenuView menu={menu} mode={mode} /> : null}
+          {menu === null ? null : <CompletionMenuView menu={menu} mode={mode} />}
           {menu === null && notice !== null ? <Text>{paint(`  ${notice}`, "gutter", mode)}</Text> : null}
         </Box>
       )}

@@ -9,13 +9,14 @@ import { DiagnosticCategory, TypeFormatFlags } from "typescript/sync";
 import { compile } from "../compile-host.js";
 import dedent from "dedent";
 import { signatureOf } from "../schema-to-ts.js";
-const equality = loadRustCapability("scheme/equality");
-const vectors = loadRustCapability("scheme/vectors");
 import * as symbol from "../../common/symbols/index.js";
 import { contractOf } from "../../common/capability-internals.js";
 import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
 import * as z from "../../common/scheme-zod/index.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
+const equality = loadRustCapability("scheme/equality");
+const vectors = loadRustCapability("scheme/vectors");
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 
@@ -82,17 +83,19 @@ function narrowedType(opts: { guardSig: string; inputType: string }): string {
 }
 
 describe("harvested list?/pair?/vector? signatures are dual guards (inline dedent)", () => {
+  const contractIn = (pack: { spec: { symbols?: unknown } }, name: string) => {
+    const entry = harvestContracts(pack.spec.symbols)[name];
+    if (!entry) throw new Error(`missing contract for ${name}`);
+    return entry;
+  };
   it("list?", () => {
-    const def = harvestContracts(equality.spec.symbols)["list?"];
-    expect(norm(signatureOf(def))).toBe(norm(LIST_DUAL));
+    expect(norm(signatureOf(contractIn(equality, "list?")))).toBe(norm(LIST_DUAL));
   });
   it("pair?", () => {
-    const def = harvestContracts(equality.spec.symbols)["pair?"];
-    expect(norm(signatureOf(def))).toBe(norm(PAIR_DUAL));
+    expect(norm(signatureOf(contractIn(equality, "pair?")))).toBe(norm(PAIR_DUAL));
   });
   it("vector?", () => {
-    const def = harvestContracts(vectors.spec.symbols)["vector?"];
-    expect(norm(signatureOf(def))).toBe(norm(VECTOR_DUAL));
+    expect(norm(signatureOf(contractIn(vectors, "vector?")))).toBe(norm(VECTOR_DUAL));
   });
 });
 

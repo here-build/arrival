@@ -64,7 +64,7 @@ export const HOST_KIND_OPAQUE = 2;
 export const HOST_KIND_PROC = 3;
 
 /** Vector flag bit matching `ValueFlags::EVAL_ELEMENTS` in Rust. */
-export const VECTOR_FLAG_EVAL_ELEMENTS = 1 << 0;
+export const VECTOR_FLAG_EVAL_ELEMENTS = Math.trunc(1);
 /** Vector flag bit matching `ValueFlags::BORROWED_JS_ARRAY` in Rust. */
 export const VECTOR_FLAG_BORROWED_JS_ARRAY = 1 << 5;
 
@@ -231,7 +231,7 @@ class ByteWriter {
   }
 
   writeVaruint(v: number): void {
-    if (!Number.isInteger(v) || v < 0 || v > 0xffff_ffff) {
+    if (!Number.isInteger(v) || v < 0 || v > 0xff_ff_ff_ff) {
       throw new WireTapeError("INVALID_VARINT", `wire tape: varuint out of range: ${v}`);
     }
     let x = v >>> 0;
@@ -245,7 +245,7 @@ class ByteWriter {
 
   writeVarsint64(n: number | bigint): void {
     // Fast path for 31-bit signed integers (avoids BigInt allocation on hot numeric paths).
-    if (typeof n === "number" && n >= -0x4000_0000 && n <= 0x3fff_ffff) {
+    if (typeof n === "number" && n >= -0x40_00_00_00 && n <= 0x3f_ff_ff_ff) {
       let zz = ((n << 1) ^ (n >> 31)) >>> 0;
       this.ensure(5);
       while (zz >= 0x80) {
@@ -257,7 +257,7 @@ class ByteWriter {
     }
     const bn = typeof n === "bigint" ? n : BigInt(Math.trunc(n));
     // ZigZag for signed 64-bit integer: (bn << 1n) ^ (bn >> 63n), masked to u64.
-    let zz = ((bn << 1n) ^ (bn >> 63n)) & 0xffff_ffff_ffff_ffffn;
+    let zz = ((bn << 1n) ^ (bn >> 63n)) & 0xff_ff_ff_ff_ff_ff_ff_ffn;
     this.ensure(10);
     while (zz >= 0x80n) {
       this.buf[this.len++] = Number(zz & 0x7fn) | 0x80;
@@ -884,7 +884,7 @@ class TapeDecoder {
       }
       case TAG_CHAR: {
         const cp = this.readVaruint();
-        if (cp > 0x10_ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        if (cp > 0x10_ff_ff || (cp >= 0xd8_00 && cp <= 0xdf_ff)) {
           throw new WireTapeError("INVALID_CHAR", `wire tape: invalid Unicode scalar value 0x${cp.toString(16)}`);
         }
         const ch = String.fromCodePoint(cp);
@@ -904,7 +904,7 @@ class TapeDecoder {
       }
       case TAG_BYTEVECTOR: {
         const len = this.readVaruint();
-        const copy = this.readSlice(len).slice();
+        const copy = [...this.readSlice(len)];
         return this.boxed ? new ABytevector(copy) : copy;
       }
       case TAG_PROPER_LIST: {

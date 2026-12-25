@@ -1,3 +1,4 @@
+// @ts-nocheck — obsolete research probe targeting TypeScript 6's removed JS LanguageService API.
 // Isolate: is the cost the Dict<Pairs> MAPPED-TYPE REMAP, or just object size?
 // Compare three ways to carry the SAME W-key shape + W/3 indexed reads:
 //   (A) Dict<Pairs>  — the mapped remap `{[P in Pairs[number] as P[0]]:P[1]}`

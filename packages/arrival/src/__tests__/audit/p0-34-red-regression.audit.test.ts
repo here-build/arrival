@@ -5,13 +5,6 @@ import { contractOf } from "../../common/capability-internals.js";
 import * as z from "../../common/scheme-zod/index.js";
 import { contractMayCarryCallable, topLevelSchemas } from "../../common/symbols/_bake.js";
 import { BASE_ROSTER } from "../../env/base-roster.js";
-const srfi2Capability = loadRustCapability("scheme/srfi-2");
-const srfi13Capability = loadRustCapability("scheme/srfi-13");
-const srfi26Capability = loadRustCapability("scheme/srfi-26");
-const srfi28Capability = loadRustCapability("scheme/srfi-28");
-const srfi95Capability = loadRustCapability("scheme/srfi-95");
-const srfi128Capability = loadRustCapability("scheme/srfi-128");
-const srfi189Capability = loadRustCapability("scheme/srfi-189");
 import { buildVocabulary } from "../../env/vocabulary.js";
 import {
   BudgetExceededError,
@@ -21,6 +14,7 @@ import {
   SymbolKeyMismatchError,
 } from "../../errors.js";
 import { EMPTY_PROVENANCE, EnvCapability, exec, execState, parse, symbol } from "../../index.js";
+import { toJS } from "../../membrane/rosetta.js";
 import { EvalTrace } from "../../provenance/index.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import { buildWireframe } from "../../provenance/wireframe/builder.js";
@@ -32,6 +26,14 @@ import { APair } from "../../values/primitives/APair.js";
 import { schemeTrue } from "../../values/primitives/ABool.js";
 import { ASymbol } from "../../values/primitives/ASymbol.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
+const srfi2Capability = loadRustCapability("scheme/srfi-2");
+const srfi13Capability = loadRustCapability("scheme/srfi-13");
+const srfi26Capability = loadRustCapability("scheme/srfi-26");
+const srfi28Capability = loadRustCapability("scheme/srfi-28");
+const srfi95Capability = loadRustCapability("scheme/srfi-95");
+const srfi128Capability = loadRustCapability("scheme/srfi-128");
+const srfi189Capability = loadRustCapability("scheme/srfi-189");
 
 const evalScheme = async (): Promise<undefined> => undefined;
 
@@ -158,7 +160,9 @@ describe("Audit P0-3 Core Red: ALambda identity/TCO, guard/exceptions, syntax do
       `(let ((p (lambda (x) x))) (list (eq? p p) (eqv? p p) (equal? p p) (eq? (car (list p)) p)))`,
       { tap: trace },
     );
-    expect(state.values[0]?.["arrival/toJS"]?.()).toEqual([true, true, true, true]);
+    const tracedVal = state.values[0];
+    expect(tracedVal).toBeDefined();
+    if (tracedVal !== undefined) expect(toJS(tracedVal, {})).toEqual([true, true, true, true]);
 
     const [tco] = await exec(`(let loop ((f (lambda (x) x)) (n 10000)) (if (= n 0) (f 1) (loop f (- n 1))))`);
     expect(tco).toBe(1);
@@ -303,7 +307,9 @@ describe("Audit P0-3 Stdlib Red: lists, chars, bytevectors, vectors, AJSArray, e
     const trace = new EvalTrace();
     const { scope } = await execState(`(define s (audit/tainted-str))`, { capabilities: [taintedCap], tap: trace });
     const st = await execState(`(pair? (memq (string->symbol s) '(abc def)))`, { scope, eagerStamps: true });
-    expect(st.values[0]?.["arrival/toJS"]?.()).toBe(true);
+    const memqVal = st.values[0];
+    expect(memqVal).toBeDefined();
+    if (memqVal !== undefined) expect(toJS(memqVal, {})).toBe(true);
   });
 
   it(

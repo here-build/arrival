@@ -11,7 +11,7 @@ import * as z from "../common/scheme-zod/index.js";
 import * as symbol from "../common/symbols/index.js";
 import { attest, attestDeep, freshIfSingleton, isAttested } from "../values/attestation.js";
 import { exec, execState, parseSync } from "../eval/generator-exec.js";
-import { schemeFalse, schemeTrue } from "../values/primitives/ABool.js";
+import { schemeFalse, schemeTrue, ABool } from "../values/primitives/ABool.js";
 import { AJSArray } from "../membrane/AJSArray.js";
 import { AJSObject } from "../membrane/AJSObject.js";
 import { ANil, nil } from "../values/primitives/ANil.js";
@@ -22,7 +22,6 @@ import { theVoid } from "../values/primitives/AVoid.js";
 import { tf } from "../values/tagless-final.js";
 import { testCallCtx, type CallCtx } from "../run/CallCtx.js";
 import { EnvCapability } from "../common/capability.js";
-import { ABool } from "../values/primitives/ABool.js";
 import { ADict } from "../values/primitives/ADict.js";
 import { AExact } from "../values/primitives/AExact.js";
 import { AString } from "../values/primitives/AString.js";
@@ -282,8 +281,8 @@ describe("Wasm YieldHostCall attestation propagation & datum serialization", () 
     });
   });
 
-  it("datumToSchemeSource preserves character literal syntax (#\\l)", async () => {
-    const [form] = parseSync('(string-index "hello" #\\l)');
+  it(String.raw`datumToSchemeSource preserves character literal syntax (#\l)`, async () => {
+    const [form] = parseSync(String.raw`(string-index "hello" #\l)`);
     const [idx] = await exec(form!);
     expect(idx).toBe(2);
   });

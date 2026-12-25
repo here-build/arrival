@@ -60,11 +60,7 @@ export interface NativeSymbolDef {
  * Primary is {@link NativeSymbolDef}; sequence/tagless/define share this class until kind-split.
  */
 export type ANativeProcedureContract =
-  | NativeSymbolDef
-  | SequenceSymbolDef
-  | TaglessSymbolDef
-  | TaglessGuardSymbolDef
-  | DefineSymbolDef;
+  NativeSymbolDef | SequenceSymbolDef | TaglessSymbolDef | TaglessGuardSymbolDef | DefineSymbolDef;
 
 const callableEquals = (self: object, other: unknown): boolean => other === self;
 

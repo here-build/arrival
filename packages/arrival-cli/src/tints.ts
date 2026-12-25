@@ -58,15 +58,7 @@ export const CHROMA = { primary: 0.15, tertiary: 0.08, neutral: 0 } as const;
 export type ColorMode = "truecolor" | "256" | "16" | "none";
 
 export type TintName =
-  | "pending"
-  | "running"
-  | "done"
-  | "error"
-  | "warning"
-  | "skipped"
-  | "accent"
-  | "gutter"
-  | "variant";
+  "pending" | "running" | "done" | "error" | "warning" | "skipped" | "accent" | "gutter" | "variant";
 
 export type TintTier = "alarm" | "recede" | "differentiate";
 

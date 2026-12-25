@@ -66,13 +66,14 @@ import { AValue } from "../../values/primitives/AValue.js";
 import { AVoid, theVoid } from "../../values/primitives/AVoid.js";
 import { tf } from "../../values/tagless-final.js";
 import type { SchemeValue } from "../../values/types.js";
+import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
 const lists = loadRustCapability("scheme/lists");
 const strings = loadRustCapability("scheme/strings");
 const vectors = loadRustCapability("scheme/vectors");
 const srfi1 = loadRustCapability("scheme/srfi-1");
 const srfi95 = loadRustCapability("scheme/srfi-95");
-import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
-import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 function contractOf<T>(v: { contract: unknown }): T {
   return v.contract as T;

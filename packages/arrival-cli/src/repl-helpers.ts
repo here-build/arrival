@@ -17,18 +17,7 @@ import { lexScheme, TokenKind } from "@here.build/arrival-syntax";
 export type CompletionKind = "cmd" | "form" | "fn" | "def" | "cap";
 
 export type ValueTypeTag =
-  | "fn"
-  | "list"
-  | "vec"
-  | "coll"
-  | "dict"
-  | "str"
-  | "num"
-  | "int"
-  | "bool"
-  | "key"
-  | "any"
-  | "expr";
+  "fn" | "list" | "vec" | "coll" | "dict" | "str" | "num" | "int" | "bool" | "key" | "any" | "expr";
 
 export interface ParamSpec {
   readonly name: string;
@@ -551,7 +540,7 @@ function completionItemFromContract(
   if (contract?.inputRest !== undefined) {
     params.push(p(contract.inputRest.name ?? "rest", schemaToValueTypeTag(contract.inputRest.schema), { rest: true }));
   }
-  const returnType = contract?.output !== undefined ? schemaToValueTypeTag(contract.output) : "any";
+  const returnType = contract?.output === undefined ? "any" : schemaToValueTypeTag(contract.output);
   const detail =
     typeof contract?.doc === "string" && contract.doc.trim() !== ""
       ? contract.doc.trim().split("\n")[0]!.slice(0, 72)
@@ -821,12 +810,8 @@ export function callContextAtCursor(line: string, cursor: number): CallContext |
     const top = stack.at(-1);
     if (top === undefined || !top.isCall) continue;
     if (top.callee === null) {
-      if (tok.kind === TokenKind.Symbol || tok.kind === TokenKind.Keyword) {
-        top.callee = tok.raw;
-      } else {
-        // Non-callable head (e.g. `((foo) ...)` or `(1 2)`).
-        top.callee = "";
-      }
+      // Non-callable head (e.g. `((foo) ...)` or `(1 2)`) records `""`.
+      top.callee = tok.kind === TokenKind.Symbol || tok.kind === TokenKind.Keyword ? tok.raw : "";
     } else {
       top.argCount += 1;
     }

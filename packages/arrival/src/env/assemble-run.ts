@@ -40,7 +40,7 @@ import type { EffectLog } from "../run/effect-log.js";
 import type { ReadGuard } from "../run/read-guard.js";
 import type { ResourcePathLog } from "../run/resource-paths.js";
 import { RunContext, type MembraneClosure, type RunEmission, type RunPlayback } from "../run/RunContext.js";
-import { buildVocabulary, type Vocabulary } from "./vocabulary.js";
+import { buildVocabulary } from "./vocabulary.js";
 import { type EnvWithInternals, ResolvingAmbient } from "./AmbientRuntime.js";
 import invariant from "tiny-invariant";
 
@@ -79,16 +79,6 @@ export interface AssembleRunOptions {
    *  `capabilities`/`config` are ignored on this path and no prelude re-runs. */
   readonly runCtx?: RunContext;
 }
-
-/** The `Vocabulary` a RunContext was spawned against.
- *
- *  A WeakMap rather than a `RunContext` field: `RunContext.vocabulary` is deliberately an opaque
- *  `ReadonlyMap` so the run leaf never imports the env layer (`run/CallCtx.ts`), and the full
- *  `Vocabulary` would break that opacity. Same shape as `sealedChainByVocabulary`'s own memo.
- *
- *  Absent for a RunContext minted outside this function (`CONSTANT_CTX`, the internal live-frame
- *  family) — a reusing caller falls back to assembling from its tuple. */
-const vocabularyByRunCtx = new WeakMap<RunContext, Vocabulary>();
 
 /** preludeOnly dies with the seed; `(define …)` persists; invocation survives, reference does not. */
 const preludeDefinesByRunCtx = new WeakMap<RunContext, ResolvingAmbient>();
@@ -138,7 +128,6 @@ export async function assembleRun(opts: AssembleRunOptions): Promise<RunContext>
     vocabulary: vocabulary.map,
     degraded: vocabulary.degraded,
   });
-  vocabularyByRunCtx.set(runCtx, vocabulary);
 
   // The run's prelude-define frame exists for EVERY owned mint (even a prelude-less
   // tuple): mid-run `(require/extension …)` may append extension-prelude defines later,

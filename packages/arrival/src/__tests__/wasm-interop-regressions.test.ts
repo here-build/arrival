@@ -6,6 +6,7 @@ import { applyCallback, type ACallable } from "../values/primitives/ACallable.js
 import { exec, execState } from "../eval/generator-exec.js";
 import { EvalTrace } from "../provenance/trace.js";
 import { AExact } from "../values/primitives/AExact.js";
+import { schemeTrue } from "../values/primitives/ABool.js";
 import { APair } from "../values/primitives/APair.js";
 import { ASymbol } from "../values/primitives/ASymbol.js";
 import { AValue } from "../values/primitives/AValue.js";
@@ -28,10 +29,13 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
     let captured: unknown[] = [];
     const cap = EnvCapability.define("test/native-rest", {
       symbols: (symbol, sz) => ({
-        capture: symbol.native`capture`({ input: [], inputRest: sz.schemeValue, output: [sz.boolean] }, (...args) => {
-          captured = args;
-          return true;
-        }),
+        capture: symbol.native`capture`(
+          { input: [], inputRest: sz.schemeValue, output: [sz.boolean] },
+          function (...args) {
+            captured = args;
+            return schemeTrue;
+          },
+        ),
       }),
     });
 
@@ -52,15 +56,21 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
       symbols: (symbol, sz) => ({
         "make-thing": symbol.rosetta`make-thing`(
           { input: [sz.string], output: [sz.box.pipe(boxed)] },
-          (label) => new CustomBoxedThing(label),
+          function (label) {
+            return new CustomBoxedThing(label);
+          },
         ),
         "read-direct": symbol.rosetta`read-direct`(
           { input: [sz.box.pipe(boxed)], output: [sz.string] },
-          (thing) => thing.label,
+          function (thing) {
+            return thing.label;
+          },
         ),
         "read-union": symbol.rosetta`read-union`(
           { input: [sz.union([sz.string, sz.box.pipe(boxed)])], output: [sz.string] },
-          (v) => (typeof v === "string" ? v : v.label),
+          function (v) {
+            return typeof v === "string" ? v : v.label;
+          },
         ),
       }),
     });
@@ -79,14 +89,16 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
   it("retains boxed AValue (WeakRef-compatible) in EvalTrace.exitCrossing for primitive string returns", async () => {
     const cap = EnvCapability.define("test/trace-weakref", {
       symbols: (symbol, sz) => ({
-        "fetch-str": symbol.rosetta`fetch-str`({ input: [], output: [sz.string] }, () => "hello-trace"),
+        "fetch-str": symbol.rosetta`fetch-str`({ input: [], output: [sz.string] }, function () {
+          return "hello-trace";
+        }),
       }),
     });
 
     const trace = new EvalTrace();
     const out = await exec("(fetch-str)", { capabilities: [cap], tap: trace });
     expect(out).toEqual(["hello-trace"]);
-    const point = Array.from(trace.points()).find((p) => p.invocation.value !== undefined);
+    const point = [...trace.points()].find((p) => p.invocation.value !== undefined);
     expect(point).toBeDefined();
     expect(point!.invocation.value).toBeInstanceOf(AValue);
     expect(() => new WeakRef(point!.invocation.value as object)).not.toThrow();
@@ -101,7 +113,7 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
 
     const cap = EnvCapability.define("test/raced-fanout", {
       symbols: (symbol, sz) => ({
-        read_item: symbol.rosetta`read_item`({ input: [sz.string], output: [sz.string] }, async (path) => {
+        read_item: symbol.rosetta`read_item`({ input: [sz.string], output: [sz.string] }, async function (path) {
           if (path === "a") {
             await bReachedSame;
             return "a";
@@ -124,7 +136,7 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
     });
     expect(out).toEqual([["2", "1"]]);
 
-    const points = Array.from(trace.points());
+    const points = [...trace.points()];
     expect(points).toHaveLength(4);
     const fan = points[0]!.invocation.parent?.parent;
     expect(fan).toBeDefined();

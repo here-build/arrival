@@ -236,7 +236,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
     const arr = Array.isArray(array) ? array : [...(array as Iterable<unknown>)];
     if (deep === false) {
       let list: AListAlike = nil;
-      for (let i = arr.length; i--; ) {
+      for (let i = arr.length; i--;) {
         list = new APair(arr[i], list);
       }
       return list as AListAlike<T>;
@@ -679,7 +679,7 @@ function traversePair(
     node = node.cdr;
   }
   let acc: SchemeValue = of(nil);
-  for (let i = heads.length; i--; ) {
+  for (let i = heads.length; i--;) {
     const mappedCar = heads[i];
     const apFn = (mappedCar as AValue | null | undefined)?.[tf("ap")];
     acc = apFn ? (apFn.call(mappedCar, acc) as SchemeValue) : of(new APair(mappedCar as SchemeValue, acc));
@@ -705,7 +705,7 @@ export function concatPair<Car extends SchemeValue, Cdr extends AListAlike>(a: C
     node = node.cdr;
   }
   let result: AListAlike = b ?? nil;
-  for (let i = cars.length; i--; ) {
+  for (let i = cars.length; i--;) {
     result = new APair(cars[i]!, result);
   }
   if (result instanceof APair) {

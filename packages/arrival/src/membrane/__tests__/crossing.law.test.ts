@@ -318,8 +318,10 @@ describe.each(CROSSINGS.map((r) => [r.type, r] as const))("crossing: %s", (_t, r
         expect(stamped).toBeInstanceOf(AJSArray);
         expect([...stamped.provenance]).toEqual([...PROV]);
         const elems = (stamped as AJSArray).__vector__ as AString[];
-        expect(elems[0]).toBeInstanceOf(AString);
-        expect([...elems[0].provenance]).toEqual([...PROV]);
+        const first = elems[0];
+        expect(first).toBeInstanceOf(AString);
+        if (!first) return;
+        expect([...first.provenance]).toEqual([...PROV]);
         expectNoProvenanceProperty(toJS(stamped));
       });
       break;
@@ -921,7 +923,7 @@ describe("egress membrane exit — the two modes and their identity laws", () =>
     const viaDict = toJS(outerDict) as { inner: { f: unknown } };
     expect(typeof viaDict.inner.f).toBe("function");
     const viaVec = toJS(outerVec) as unknown as ReadonlyArray<{ f: unknown }>;
-    expect(typeof viaVec[0].f).toBe("function");
+    expect(typeof viaVec[0]?.f).toBe("function");
     // Bare protocol answers the SAME faithful crossing (previously the print string —
     // the display/membrane conflation this law now pins the fix of). Display is
     // `arrival/print`'s job; a callable's toJS is host-callable at every depth.

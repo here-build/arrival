@@ -73,7 +73,7 @@ export function stripGlobalValues(_name: string, text: string): string {
     if (depth === 0) {
       // Match top-level `[declare ]var <ident>` or `[declare ]function <ident>`
       const slice = text.slice(i);
-      const varMatch = /^(?:declare\s+)?var\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/.exec(slice);
+      const varMatch = /^(?:declare\s+)?var\s+([A-Za-z_$][\w$]*)\b/.exec(slice);
       if (varMatch) {
         const ident = varMatch[1]!;
         const end = findStatementEnd(i);
@@ -83,7 +83,7 @@ export function stripGlobalValues(_name: string, text: string): string {
         i = end;
         continue;
       }
-      const fnMatch = /^(?:declare\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/.exec(slice);
+      const fnMatch = /^(?:declare\s+)?function\s+([A-Za-z_$][\w$]*)\b/.exec(slice);
       if (fnMatch) {
         const end = findStatementEnd(i);
         i = end;

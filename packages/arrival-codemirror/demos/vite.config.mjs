@@ -24,6 +24,10 @@ export default {
       // to yield strings rather than module objects.
       name: "type-lens-glob-shim",
       enforce: "pre",
+      /**
+       * @param {string} code
+       * @param {string} id
+       */
       transform(code, id) {
         if (!id.includes("arrival-lsp") || !code.includes('query: "?raw"')) return null;
         return code

@@ -45,8 +45,7 @@ export function parseHexScalarEscape(
   return callWasm(
     (wasm) =>
       wasm.parseHexScalarEscape(src, startAfterX, errorCode) as
-        | { readonly ok: true; readonly value: string; readonly nextIndex: number }
-        | DecodeFailure,
+        { readonly ok: true; readonly value: string; readonly nextIndex: number } | DecodeFailure,
   );
 }
 
@@ -72,8 +71,7 @@ export function decodeComposedSymbolSegments(
   return callWasm(
     (wasm) =>
       wasm.decodeComposedSymbolSegments(raw) as
-        | { readonly ok: true; readonly segments: readonly SymbolSegment[] }
-        | DecodeFailure,
+        { readonly ok: true; readonly segments: readonly SymbolSegment[] } | DecodeFailure,
   );
 }
 

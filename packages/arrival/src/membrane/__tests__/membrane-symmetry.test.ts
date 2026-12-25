@@ -109,7 +109,7 @@ describe("AValue.fromJs — boxer dispatch produces the expected subtype per typ
     const result = jsToScheme(CONSTANT_CTX, [1, 2, 3]);
     expect(result).toBeInstanceOf(AJSArray);
     expect((result as { kind: string }).kind).toBe("vector");
-    expect((result as unknown as { __vector__: AExact[] }).__vector__[0].num).toBe(1);
+    expect((result as unknown as { __vector__: AExact[] }).__vector__[0]?.num).toBe(1);
   });
 
   it("plain object → AJSObject borrow via jsToScheme", () => {

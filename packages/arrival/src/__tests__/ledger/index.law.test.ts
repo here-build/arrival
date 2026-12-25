@@ -174,16 +174,16 @@ function scanSrc(): Scan {
     const lines = readFileSync(file, "utf8").split("\n");
     lines.forEach((line, idx) => {
       const tag = line.match(LEDGER_COMMENT_RE);
-      if (tag) scan.tags.add(tag[1].trim());
+      if (tag?.[1]) scan.tags.add(tag[1].trim());
       const trimmed = line.trim();
       if (trimmed.startsWith("*") || trimmed.startsWith("//")) return; // doc-comment mentions don't count
       if (!IT_FAILS_RE.test(line) || CHIBI_DISPATCH_SPECS.has(rel)) return;
       let id: string | undefined;
       for (let back = idx - 1; back >= 0; back--) {
         const prev = lines[back];
-        if (prev.trim() === "") continue; // blank lines don't break the search
+        if (prev === undefined || prev.trim() === "") continue; // blank lines don't break the search
         const match = prev.match(LEDGER_COMMENT_RE);
-        if (match) id = match[1].trim();
+        if (match?.[1]) id = match[1].trim();
         break; // first non-blank line decides it either way
       }
       if (id) scan.failTags.add(id);

@@ -45,7 +45,11 @@ function makeEcho(): ANativeProcedure {
     name: "echo",
     arity: { min: 1, max: 1 },
     contract: undefined,
-    impl: (args) => args[0],
+    impl: (args) => {
+      const arg = args[0];
+      if (arg === undefined) throw new Error("echo requires 1 argument");
+      return arg;
+    },
   });
 }
 

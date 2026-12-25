@@ -21,13 +21,7 @@ import type { PayloadHash, RecordId, RegionSeq } from "./ids.js";
  *  are the table's one "track open/close" row split into two kinds (the
  *  completion invariant needs them distinguishable). */
 export type RecordKind =
-  | "mint"
-  | "mux-decision"
-  | "fan-instantiation"
-  | "ingress-binding"
-  | "track-open"
-  | "track-close"
-  | "host-schedule";
+  "mint" | "mux-decision" | "fan-instantiation" | "ingress-binding" | "track-open" | "track-close" | "host-schedule";
 
 /** Fields every record kind shares: its deterministic `id` (the idempotent-
  *  upsert key) and its emission-order `seq` (allocated via

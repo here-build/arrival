@@ -57,7 +57,7 @@ describe("Wave 0 (0.14.7) TypeScript regressions", () => {
 
   it("attestDeep traverses ADict values", () => {
     const leaf = new AString("secret");
-    const d = new ADict(new Map([["k", leaf]]));
+    const d = new ADict([[new AString("k"), leaf]]);
     attestDeep(d);
     expect(isAttested(d)).toBe(true);
     expect(isAttested(leaf)).toBe(true);
@@ -125,7 +125,7 @@ describe("Wave 0 (0.14.7) TypeScript regressions", () => {
   it("ReplayDivergenceError is uncatchable by Scheme guard", async () => {
     const cap = EnvCapability.define("test/replay-err", {
       symbols: (symbol, z) => ({
-        diverge: symbol.rosetta`diverge: throws ReplayDivergenceError`({ input: [], output: [z.dynamic] }, () => {
+        diverge: symbol.rosetta`diverge: throws ReplayDivergenceError`({ input: [], output: [z.dynamic] }, function () {
           throw new ReplayDivergenceError({ op: "diverge", track: [0], reason: "args-mismatch" });
         }),
       }),
@@ -150,9 +150,9 @@ describe("Wave 0 (0.14.7) TypeScript regressions", () => {
     });
     const cap = EnvCapability.define("test/ext-cap", {
       symbols: (symbol, z) => ({
-        mintTagged: symbol.rosetta`mintTagged: mints tagged string`({ input: [], output: [z.dynamic] }, () =>
-          ext.mint("hello", "v1"),
-        ),
+        mintTagged: symbol.rosetta`mintTagged: mints tagged string`({ input: [], output: [z.dynamic] }, function () {
+          return ext.mint("hello", "v1");
+        }),
       }),
     });
     const state = await execState(`(mintTagged)`, {
@@ -179,8 +179,12 @@ describe("Wave 0 (0.14.7) TypeScript regressions", () => {
     const errObj = new Error("boom");
     const cap = EnvCapability.define("test/worker-sec", {
       symbols: (symbol, z) => ({
-        getSecret: symbol.rosetta`getSecret: returns private object`({ input: [], output: [z.dynamic] }, () => secret),
-        getErr: symbol.rosetta`getErr: returns Error`({ input: [], output: [z.dynamic] }, () => errObj),
+        getSecret: symbol.rosetta`getSecret: returns private object`({ input: [], output: [z.dynamic] }, function () {
+          return secret;
+        }),
+        getErr: symbol.rosetta`getErr: returns Error`({ input: [], output: [z.dynamic] }, function () {
+          return errObj;
+        }),
       }),
     });
 
@@ -237,12 +241,18 @@ describe("Wave 0 (0.14.7) TypeScript regressions", () => {
 
     const cap = EnvCapability.define("test/o1-pushdown", {
       symbols: (symbol, z) => ({
-        getRows: symbol.rosetta`getRows: returns 100 plain dict rows`({ input: [], output: [z.dynamic] }, () => rows),
-        getOrgs: symbol.rosetta`getOrgs: returns 5 org rows`({ input: [], output: [z.dynamic] }, () => orgs),
-        getSecretRows: symbol.rosetta`getSecretRows: returns private rows`({ input: [], output: [z.dynamic] }, () => [
-          secretRow,
-          secretRow,
-        ]),
+        getRows: symbol.rosetta`getRows: returns 100 plain dict rows`({ input: [], output: [z.dynamic] }, function () {
+          return rows;
+        }),
+        getOrgs: symbol.rosetta`getOrgs: returns 5 org rows`({ input: [], output: [z.dynamic] }, function () {
+          return orgs;
+        }),
+        getSecretRows: symbol.rosetta`getSecretRows: returns private rows`(
+          { input: [], output: [z.dynamic] },
+          function () {
+            return [secretRow, secretRow];
+          },
+        ),
       }),
     });
 

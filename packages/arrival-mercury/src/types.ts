@@ -36,11 +36,7 @@ export interface ViewStats {
 
 /** Closed taxonomy of compile-time / static-validation door refusals. */
 export type DoorCategory =
-  | "prohibited-dynamics"
-  | "not-implemented"
-  | "missing-configuration"
-  | "unsupported-form"
-  | "opaque";
+  "prohibited-dynamics" | "not-implemented" | "missing-configuration" | "unsupported-form" | "opaque";
 
 /** Metadata carried by a declared door binding. */
 export interface DoorMeta {
@@ -55,11 +51,7 @@ export type DiagnosticSeverity = "error" | "warning";
 
 /** Closed static-validation diagnostic code taxonomy. */
 export type DiagnosticCode =
-  | "unbound-symbol"
-  | "bound-to-door"
-  | "missing-configuration"
-  | "prohibited-dynamics"
-  | "syntax-error";
+  "unbound-symbol" | "bound-to-door" | "missing-configuration" | "prohibited-dynamics" | "syntax-error";
 
 /** One source reference site explained by a diagnostic (cascade fusion). */
 export interface SiteRef {

@@ -1146,8 +1146,7 @@ export function procedure(
 export function procedure(input: z.ZodTypeAny, output?: z.ZodTypeAny, opts?: CallableSchemaOptions): ProcedureSchema;
 export function procedure(
   inputOrOpts?:
-    | z.ZodTypeAny
-    | (CallableSchemaOptions & { readonly input?: z.ZodTypeAny; readonly output?: z.ZodTypeAny }),
+    z.ZodTypeAny | (CallableSchemaOptions & { readonly input?: z.ZodTypeAny; readonly output?: z.ZodTypeAny }),
   output?: z.ZodTypeAny,
   opts?: CallableSchemaOptions,
 ): ProcedureSchema {

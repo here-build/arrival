@@ -32,7 +32,6 @@ import { appendOrdinal, type OrdinalPath, type RecordId } from "../provenance/st
 import { AValue } from "../values/primitives/AValue.js";
 import { _linkRosettaExitHook } from "../values/primitives/ARosettaProcedure.js";
 import { peelSnapshotValue } from "../provenance/trace-snapshot.js";
-import { ArrivalError } from "../errors.js";
 import { isCrossingRaise, raiseMessage } from "../membrane/crossing-raise.js";
 import type { RunContext, RunEmission } from "../run/RunContext.js";
 import type { SchemeValue } from "../values/types.js";
@@ -179,18 +178,6 @@ export interface RosettaExitMeta {
   readonly mintsPoint?: boolean;
 }
 
-const crossingRaiseRecords = new WeakMap<object, { readonly recordId: RecordId }>();
-
-/** Associate a thrown crossing-raise error object (and its unwrapped cause, if any) with its emitted `RecordId`. */
-export function bindCrossingRaiseRecord(error: unknown, recordId: RecordId): void {
-  if (error === null || typeof error !== "object") return;
-  const entry = { recordId };
-  crossingRaiseRecords.set(error, entry);
-  if (error instanceof ArrivalError && error.cause !== undefined && typeof error.cause === "object") {
-    crossingRaiseRecords.set(error.cause, entry);
-  }
-}
-
 export function emitCrossingMint(opts: {
   readonly runCtx: RunContext;
   readonly id: RecordId;
@@ -285,7 +272,6 @@ export function notePotentialRosettaExit(
     // Only a HOST crossing's throw is a recorded raise; validation/abort errors mint nothing.
     if (!isCrossingRaise(error)) return;
     const id = started ?? mintId(emission, window, runCtx);
-    bindCrossingRaiseRecord(error, id);
     trackEmission(
       emission,
       emitMint({
@@ -312,8 +298,3 @@ export function notePotentialRosettaExit(
 _linkRosettaExitHook((runCtx, inv, result, window) => {
   notePotentialRosettaExit(runCtx, inv as Invocation, result, window as ClosureCallWindow | undefined);
 });
-
-export {
-  type RecordCoordinate as RecordCoordinate,
-  type ClosureSite as ClosureSite,
-} from "../provenance/store/coordinates.js";

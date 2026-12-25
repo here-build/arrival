@@ -80,7 +80,8 @@ export {
 } from "./lineage.js";
 export { slotsOf, type AutoBindings } from "./lineage-auto-bindings.js";
 export { parseProgram, type ParsedProgram, type SourceParsedProgram } from "../eval/exec-phases.js";
-export { flushEmission, type ClosureSite, type RecordCoordinate } from "../eval/provenance-hooks.js";
+export { flushEmission } from "../eval/provenance-hooks.js";
+export type { ClosureSite, RecordCoordinate } from "./store/coordinates.js";
 export type { RunEmission } from "../run/RunContext.js";
 export { ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
 export {

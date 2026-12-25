@@ -60,7 +60,6 @@ function scalarTagToJsonSchema(tag: string): JsonSchema {
       return { type: "object" };
     case "list":
       return { type: "array" };
-    case "any":
     default:
       return {};
   }

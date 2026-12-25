@@ -26,7 +26,8 @@ import { MemoryResourcePathLog, type ResourcePathLog } from "./resource-paths.js
 import { disposeRunContext } from "./run-lifecycle.js";
 import { ArrivalError, RunContextBusyError, type ErrorClass } from "../errors.js";
 import type { Invocation } from "../eval/dynamic-call-site.js";
-import type { ClosureCallWindow, ClosureSite, RecordCoordinate } from "../eval/provenance-hooks.js";
+import type { ClosureCallWindow } from "../eval/provenance-hooks.js";
+import type { ClosureSite, RecordCoordinate } from "../provenance/store/coordinates.js";
 import type { RegionScope } from "../membrane/region-scope.js";
 import type { RegionId } from "../provenance/store/ids.js";
 import type { PayloadStore, ProvenanceStore } from "../provenance/store/interfaces.js";

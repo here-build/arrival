@@ -1,7 +1,7 @@
 // resources — the ResourceCell factory: lazy / single-flight / reconstruct / abort.
 import { describe, expect, it, vi } from "vitest";
 
-import { port, Resource, ResourceCell } from "../resources.js";
+import { port, type Resource, ResourceCell } from "../resources.js";
 
 interface Socket {
   id: number;

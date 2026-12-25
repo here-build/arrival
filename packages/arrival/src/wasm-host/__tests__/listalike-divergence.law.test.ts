@@ -17,9 +17,9 @@ async function runOne(code: string, toolArray?: readonly unknown[]): Promise<str
       ? undefined
       : EnvCapability.define("law/listalike-fixture", {
           symbols: (symbol, z) => ({
-            "get-xs": symbol.rosetta`get-xs: return tool JSON array`({ input: [], output: [z.dynamic] }, () => [
-              ...toolArray,
-            ]),
+            "get-xs": symbol.rosetta`get-xs: return tool JSON array`({ input: [], output: [z.dynamic] }, function () {
+              return [...toolArray];
+            }),
           }),
         });
   const src = toolArray === undefined ? code : `(let ((xs (get-xs))) ${code})`;

@@ -544,14 +544,7 @@ export type SerializeOpts = {
 };
 
 export type SExprSerializable =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | symbol
-  | SExprSerializable[]
-  | { [key: string | symbol]: unknown };
+  string | number | bigint | boolean | null | symbol | SExprSerializable[] | { [key: string | symbol]: unknown };
 
 export type SExpr = string | number | bigint | boolean | null | SExpr[] | { [key: symbol]: unknown };
 export type SExprDefinition = [typeof SEXPR_TAG, string, ...unknown[]];

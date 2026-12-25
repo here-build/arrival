@@ -203,7 +203,7 @@ describe("read-guard wired through exec (W2 glue: the eval-loop region + guard-c
       exec('(read! "x") (write! "x")', { capabilities: [cap], effects, reads: { tracker, writeSetOf } }),
     ).resolves.toBeDefined();
     expect(effects.entries).toHaveLength(1);
-    expect(effects.entries[0].enqueuedAtReadClock).toBe(1); // one read had already happened
+    expect(effects.entries[0]?.enqueuedAtReadClock).toBe(1); // one read had already happened
   });
 
   it("enqueue-then-read-same crashes with the teaching door, naming the effect + the read", async () => {

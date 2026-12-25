@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { encodeSchemeString } from "@here.build/arrival-syntax";
 import { execState, parse } from "../../eval/generator-exec.js";
-import { notePotentialRosettaExit, type RecordCoordinate } from "../../eval/provenance-hooks.js";
+import { notePotentialRosettaExit } from "../../eval/provenance-hooks.js";
+import type { RecordCoordinate } from "../store/coordinates.js";
 import { ACharacter } from "../../values/primitives/ACharacter.js";
 import { ADict } from "../../values/primitives/ADict.js";
 import { nil } from "../../values/primitives/ANil.js";
@@ -20,7 +21,7 @@ import { EvalTrace } from "../trace.js";
 
 let gensymCount = 0;
 function makeGensym(name?: string): ASymbol {
-  const sym = new ASymbol(Symbol(name !== undefined ? `#:${name}` : `#:g${++gensymCount}`));
+  const sym = new ASymbol(Symbol(name === undefined ? `#:g${++gensymCount}` : `#:${name}`));
   hidden_prop(sym, "__literal__", name ?? gensymCount);
   return sym;
 }
@@ -38,6 +39,8 @@ describe("Wave 1 — writeForm / writeDatum R7RS serialization & DAG handling", 
     expect(writeForm(vecDag)).toBe("(#(v) #(v))");
 
     const [dictLit] = await parse("{:a 1}");
+    expect(dictLit).toBeDefined();
+    if (dictLit === undefined) return;
     const dictDag = new APair(dictLit, new APair(dictLit, nil));
     expect(writeForm(dictDag)).toBe("({:a 1} {:a 1})");
   });

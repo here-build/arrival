@@ -84,11 +84,7 @@ export interface Activation<C extends ZodMap, R extends Record<string, Resource<
  *  `AmbientValue` admits ACallable (a class instance, not `typeof "function"`) and
  *  excludes a bare `{ fn }` host function. Matches `capability.test-d.ts`. */
 export type SymbolDeclaration =
-  | AmbientValue
-  | MacroSymbolDef
-  | DefineSymbolDef
-  | DefineSyntaxSymbolDef
-  | AliasSymbolDef;
+  AmbientValue | MacroSymbolDef | DefineSymbolDef | DefineSyntaxSymbolDef | AliasSymbolDef;
 
 // Bind-loop helpers (`isAliasDef`, `contractOf`, `missingRequiresConfig`, …) live in
 // `./capability-internals.js` — sibling contract with `env/vocabulary.ts`, not authoring surface.

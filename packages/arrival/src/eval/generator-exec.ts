@@ -382,7 +382,7 @@ export function datumToSchemeSource(value: unknown): string {
     return `#(${Array.from(value, (el) => datumToSchemeSource(el)).join(" ")})`;
   }
   if (value instanceof ABytevector) {
-    return `#u8(${Array.from(value.__bytevector__).join(" ")})`;
+    return `#u8(${[...value.__bytevector__].join(" ")})`;
   }
   if (value instanceof ADict) {
     const parts = value.keys().map((k) => `:${k} ${datumToSchemeSource(value.get(k))}`);

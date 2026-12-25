@@ -790,7 +790,7 @@ export function createSchemeLanguageServiceCore(
   let narrowsRoster: ReadonlySet<string> | null = null;
   const emitterNarrowsMembers = (): ReadonlySet<string> => {
     if (narrowsRoster === null) {
-      const names = new Set<string>(opts?.host?.narrows ?? []);
+      const names = new Set<string>(opts?.host?.narrows);
       const addDecoded = (enc: string): void => {
         try {
           names.add(decodeSchemeIdent(enc));
@@ -1659,11 +1659,14 @@ export function createSchemeLanguageServiceCore(
   }
 
   function stringLiteralMembers(elem: Type): string[] | null {
-    const consts = (elem.flags & TypeFlags.Union) !== 0 ? (elem as UnionType).getTypes() : [elem];
+    const consts = (elem.flags & TypeFlags.Union) === 0 ? [elem] : (elem as UnionType).getTypes();
     const out: string[] = [];
     for (const t of consts) {
-      if ((t.flags & TypeFlags.StringLiteral) !== 0) out.push((t as StringLiteralType).value);
-      else return null;
+      if ((t.flags & TypeFlags.StringLiteral) === 0) {
+        return null;
+      } else {
+        out.push((t as StringLiteralType).value);
+      }
     }
     return out;
   }

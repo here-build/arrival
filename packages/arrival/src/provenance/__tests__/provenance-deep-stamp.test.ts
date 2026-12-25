@@ -38,9 +38,9 @@ describe("jsToScheme deep-stamps every constructed AValue", () => {
     expect([...(result as AJSArray).provenance]).toEqual([42]);
     const elems = (result as unknown as { __vector__: AString[] }).__vector__;
     expect(elems[0]).toBeInstanceOf(AString);
-    expect([...elems[0].provenance]).toEqual([42]);
+    expect([...(elems[0]?.provenance ?? [])]).toEqual([42]);
     expect(elems[1]).toBeInstanceOf(AString);
-    expect([...elems[1].provenance]).toEqual([42]);
+    expect([...(elems[1]?.provenance ?? [])]).toEqual([42]);
   });
 
   it("nested array → nested borrowed AJSArray; leaves carry provenance through the lazy borrow", () => {
@@ -49,10 +49,11 @@ describe("jsToScheme deep-stamps every constructed AValue", () => {
     expect([...(result as AJSArray).provenance]).toEqual([42]);
     const inner = (result as unknown as { __vector__: AJSArray[] }).__vector__[0];
     expect(inner).toBeInstanceOf(AJSArray);
+    if (!inner) return;
     expect([...inner.provenance]).toEqual([42]);
     const innerElems = (inner as unknown as { __vector__: AExact[] }).__vector__;
     expect(innerElems[0]).toBeInstanceOf(AExact);
-    expect([...innerElems[0].provenance]).toEqual([42]);
+    expect([...(innerElems[0]?.provenance ?? [])]).toEqual([42]);
   });
 
   it("plain object → SchemeJSObject with provenance; entries lazy-boxed", () => {

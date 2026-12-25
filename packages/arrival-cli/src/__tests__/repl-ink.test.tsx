@@ -4,7 +4,6 @@
 // `(+ 1 2)` genuinely evaluates through emitForms/foldReplEvent.
 import { disposeRunContext } from "@here.build/arrival";
 import { render } from "ink-testing-library";
-import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ReplApp } from "../repl-ink.js";
@@ -13,7 +12,6 @@ import { loaderSession, type LoaderSession } from "../session.js";
 import { stripAnsi } from "./ansi-strip.js";
 
 const UP = "[A";
-const DOWN = "[B";
 
 /** The live input line (last line carrying the `>` / `.` prompt), stripped of color/cursor
  *  escapes. When at a fresh prompt it also carries the right-aligned `arrival …` status. */
@@ -326,7 +324,7 @@ describe("replInk power commands and Tab completion", () => {
     expect(promptLine(completed)).toContain("my-unique-var");
 
     // Clear line (Ctrl-U) and check `,env`
-    stdin.write("\x15");
+    stdin.write("\u0015");
     await waitUntil(lastFrame, (f) => !promptLine(f).includes("my-unique-var"));
     stdin.write(",env\r");
     const envFrame = await waitUntil(lastFrame, (f) => stripAnsi(f).includes("env ("));
@@ -413,7 +411,7 @@ describe("replInk power commands and Tab completion", () => {
     expect(promptLine(insertedCall)).toContain("(deep-merge (dict");
 
     // Clear (Ctrl-U), verify that typing `(` already does not double-insert `(` on Tab + Enter
-    stdin.write("\x15");
+    stdin.write("\u0015");
     await waitUntil(lastFrame, (f) => !promptLine(f).includes("deep-merge"));
     stdin.write("(deep-merge (as");
     await waitUntil(lastFrame, (f) => promptLine(f).includes("(deep-merge (as"));
@@ -427,7 +425,7 @@ describe("replInk power commands and Tab completion", () => {
     expect(promptLine(noDoubleParen)).not.toContain("((assoc");
 
     // Clear (Ctrl-U), try `(map ` (expects fn) -> offers `my-fn` first with `expected fn`
-    stdin.write("\x15");
+    stdin.write("\u0015");
     await waitUntil(lastFrame, (f) => !promptLine(f).includes("deep-merge"));
     stdin.write("(map ");
     await waitUntil(lastFrame, (f) => promptLine(f).includes("(map"));
@@ -453,9 +451,9 @@ describe("replInk power commands and Tab completion", () => {
     stdin.write('"🚀a"');
     await waitUntil(lastFrame, (f) => promptLine(f).includes('"🚀a"'));
     // Move left past `"` and `a`, then Backspace deletes the full 🚀 surrogate pair cleanly.
-    stdin.write("\x1b[D");
-    stdin.write("\x1b[D");
-    stdin.write("\x7f");
+    stdin.write("\u001B[D");
+    stdin.write("\u001B[D");
+    stdin.write("\u007F");
     const afterDel = await waitUntil(lastFrame, (f) => promptLine(f).includes('"a"') && !promptLine(f).includes("🚀"));
     const line = promptLine(afterDel);
     expect(line).toContain('"a"');

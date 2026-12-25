@@ -20,13 +20,7 @@ import {
   type SchemeLanguageService,
   type SchemeLanguageServiceOptions,
 } from "./service-core.js";
-import {
-  disposeSharedTs7Api,
-  ensureTs7BackendReady,
-  initTs7Wasm,
-  Ts7WasmUnavailableError,
-  type InitTs7WasmOptions,
-} from "./ts7-backend.js";
+import { ensureTs7BackendReady, type InitTs7WasmOptions } from "./ts7-backend.js";
 
 import { stripLibFiles } from "./ts-lib-strip.js";
 import { TS_LIB_RAW } from "./ts-libs-raw.generated.js";
@@ -87,8 +81,14 @@ export async function initBrowserSchemeLanguageService(
   return createBrowserSchemeLanguageService(opts);
 }
 
-export { disposeSharedTs7Api, ensureTs7BackendReady, initTs7Wasm, Ts7WasmUnavailableError, type InitTs7WasmOptions };
-
 export { scanRequires, type RequireRef } from "./service-core.js";
 
 export { TS_LIB_FILES }; // for the coherence test
+
+export {
+  disposeSharedTs7Api,
+  type InitTs7WasmOptions,
+  initTs7Wasm,
+  ensureTs7BackendReady,
+  Ts7WasmUnavailableError,
+} from "./ts7-backend.js";

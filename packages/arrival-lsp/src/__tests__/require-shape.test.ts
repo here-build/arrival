@@ -51,7 +51,11 @@ const hbsType: ExtensionHandler = {
 };
 
 function editorLoader(files: Record<string, string>): Loader {
-  const loader = loaderFromResolver((p) => files[p] ?? null);
+  const loader = loaderFromResolver((p) => {
+    const content = files[p];
+    if (content === undefined) throw new Error(`missing fixture: ${p}`);
+    return content;
+  });
   loader.resolvers.set(".yaml", yamlType);
   loader.resolvers.set(".yml", yamlType);
   loader.resolvers.set(".hbs", hbsType);

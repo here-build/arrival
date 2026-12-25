@@ -31,7 +31,6 @@ import { scopeId, siteIdOf } from "../../provenance/scope-id.js";
 import { currentCallNode, currentClosureCall } from "../../eval/dynamic-call-site.js";
 import {
   advanceLogicalStep,
-  bindCrossingRaiseRecord,
   bumpRunStampCounter,
   claimCrossingCoordinate,
   claimRunStampId,
@@ -815,7 +814,6 @@ _installRosettaMembraneApply(async (proc, m, args, callCtx) => {
             stampIds: [],
             raised: true,
           });
-          bindCrossingRaiseRecord(error, startedId);
         }
         emission.onCrossing?.({
           phase: "reject",

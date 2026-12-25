@@ -41,6 +41,8 @@ describe("EvalTrace.toolNameFor — deepProvenance ordinals resolve to verb name
       capabilities: [weather],
       tap: trace,
     });
+    expect(line).toBeDefined();
+    if (line === undefined) return;
     expect(toJS(line)).toBe("today: cloudy in berlin");
     const ids = [...deepProvenance(line)];
     expect(ids).toHaveLength(1);

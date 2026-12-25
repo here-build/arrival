@@ -7,9 +7,10 @@
 import { describe, expect, it } from "vitest";
 import { EnvCapability } from "../capability.js";
 import { collectPrelude, collectSymbolDefines } from "../capability-internals.js";
-const polyglot = loadRustCapability("scheme/polyglot");
 import { BASE_ROSTER } from "../../env/base-roster.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
+const polyglot = loadRustCapability("scheme/polyglot");
 
 describe("collectPrelude", () => {
   it("returns a single capability's own prelude", () => {

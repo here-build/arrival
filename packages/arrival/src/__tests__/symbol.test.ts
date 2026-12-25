@@ -305,7 +305,7 @@ describe("variadic + multiple values", () => {
     expect(Array.isArray(out)).toBe(true);
     const vec = out as AString[];
     expect(vec).toHaveLength(2);
-    expect(vec[0]["arrival/toJS"]()).toBe("a");
+    expect(vec[0]?.["arrival/toJS"]()).toBe("a");
   });
 });
 

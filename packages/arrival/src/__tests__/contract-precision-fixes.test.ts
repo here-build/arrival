@@ -17,10 +17,6 @@
 // every case is: a value that used to slip through an unconstrained `z.schemeValue`/
 // `z.unknown()` rest (or an unbounded `z.tuple(fixed, rest)` tail) now correctly fails.
 import { describe, expect, it } from "vitest";
-const listsPack = loadRustCapability("scheme/lists");
-const stringsPack = loadRustCapability("scheme/strings");
-const srfi1Pack = loadRustCapability("scheme/srfi-1");
-const equalityPack = loadRustCapability("scheme/equality");
 import type { AEntity } from "../common/symbols/_bake.js";
 import { APair } from "../values/primitives/APair.js";
 import { nil } from "../values/primitives/ANil.js";
@@ -31,6 +27,11 @@ import { AExact } from "../values/primitives/AExact.js";
 import { harvestContracts } from "./_symbols-harvest.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { loadRustCapability } from "../env/rust-capability-loader.js";
+
+const listsPack = loadRustCapability("scheme/lists");
+const stringsPack = loadRustCapability("scheme/strings");
+const srfi1Pack = loadRustCapability("scheme/srfi-1");
+const equalityPack = loadRustCapability("scheme/equality");
 
 /** W8: z.lambda only admits ACallable — bare host fns fail safeParse. */
 const fn = new ANativeProcedure({

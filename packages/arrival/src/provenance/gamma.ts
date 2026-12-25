@@ -57,9 +57,9 @@ async function getHermeticRustSession(): Promise<RustExecSession> {
     hermeticSessionCache.promise = (async () => {
       const { RustExecSession: Session } = await import("../wasm-host/session.js");
       return Session.create();
-    })().catch((err) => {
+    })().catch((error) => {
       hermeticSessionCache.promise = null;
-      throw err;
+      throw error;
     });
   }
   return hermeticSessionCache.promise;

@@ -1959,8 +1959,11 @@ function emitDatumCollection(
       d.list[0].atom === "unquote-splicing"
     ) {
       ctx.buf.raw("...(");
-      if (d.list[1] !== undefined) emitExpr(d.list[1], ctx);
-      else ctx.buf.raw("[] as never[]");
+      if (d.list[1] === undefined) {
+        ctx.buf.raw("[] as never[]");
+      } else {
+        emitExpr(d.list[1], ctx);
+      }
       ctx.buf.raw(")");
       return;
     }

@@ -19,6 +19,10 @@ import type { Expression, Node, ObjectLiteralExpression, SourceFile } from "type
 import type * as TsAstIs from "typescript/ast/is";
 import type { Checker, Diagnostic, SignatureKind, Type } from "typescript/sync";
 
+import { compile } from "./compile-host.js";
+import { lower, type LoweredStatement } from "./lower.js";
+import type { HarvestedPrelude } from "./prelude.js";
+
 type Ts7DiagnoseModules = {
   readonly isCallExpression: typeof TsAstIs.isCallExpression;
   readonly isElementAccessExpression: typeof TsAstIs.isElementAccessExpression;
@@ -51,10 +55,6 @@ function tsAst(): Ts7DiagnoseModules {
   }
   return cachedAst;
 }
-
-import { compile } from "./compile-host.js";
-import { lower, type LoweredStatement } from "./lower.js";
-import type { HarvestedPrelude } from "./prelude.js";
 
 /** One diagnostic, span-mapped to lowered-unit scheme coordinates. Arrival-native
  *  (tuple spans); manifold spine adapter maps to `MappedDiagnostic` (pre-renders
@@ -166,7 +166,7 @@ function extractPayload(checker: Checker, sourceFile: SourceFile, d: Diagnostic)
   try {
     const start = d.pos;
     if (start === undefined) return {};
-    const length = d.end !== undefined ? Math.max(0, d.end - start) : 0;
+    const length = d.end === undefined ? 0 : Math.max(0, d.end - start);
     const node = nodeAt(sourceFile, start, length);
     if (node === undefined) return {};
     switch (d.code) {

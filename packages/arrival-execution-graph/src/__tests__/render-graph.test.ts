@@ -74,19 +74,6 @@ function wellFormed(g: RenderGraph): void {
   }
 }
 
-/** Everything the layout reads — ids, parents, kinds, labels, collapsed flags, ports, edges,
- *  transform texts — and nothing it paints. */
-function structureOf(g: RenderGraph): string {
-  const shape = (n: RenderGraph["nodes"][number]) => {
-    if (n.kind === "frame") return [n.frame, n.label, n.caption, n.collapsed === true];
-    return n.kind === "transform" ? n.text : n.symbol;
-  };
-  return JSON.stringify({
-    nodes: g.nodes.map((n) => [n.kind, n.id, n.parent, shape(n), n.ports.map((p) => `${p.id}/${p.side}`)]),
-    edges: g.edges.map((e) => [e.id, e.kind, e.from, e.to, e.path]),
-  });
-}
-
 const MAP = `(let* ((plan (ask "plan"))
        (steps (map (lambda (s) (ask s)) (list plan "b" "c"))))
   (fetch (car steps)))`;

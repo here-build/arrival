@@ -50,8 +50,9 @@ describe("exec seam overhead — one evaluator, parse + continuity are the two r
   let warmRunCtx: RunContext;
 
   beforeAll(async () => {
-    const parsed = await parse(SOURCE);
-    ast = parsed[0];
+    const [parsedAst] = await parse(SOURCE);
+    if (!parsedAst) throw new Error("expected parsed AST");
+    ast = parsedAst;
     // Warm the run ONCE outside every measured loop below — mints the `scope`/`runCtx`
     // pair layer 3 reuses, and JIT-warms the shared vocabulary/chain memo every layer
     // benefits from (the memo is process-global, not per-layer).
@@ -90,7 +91,8 @@ describe("exec seam overhead — one evaluator, parse + continuity are the two r
   it("deeply nested expression, layer 1 vs layer 3 (same shape as the old file's nested-expr case)", async () => {
     let code = "(+ 1 0)";
     for (let i = 0; i < 100; i++) code = `(+ 1 ${code})`;
-    const nestedAst = (await parse(code))[0];
+    const [nestedAst] = await parse(code);
+    if (!nestedAst) throw new Error("expected nested AST");
 
     const fullSeamStart = performance.now();
     for (let i = 0; i < 100; i++) {

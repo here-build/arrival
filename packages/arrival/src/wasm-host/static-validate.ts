@@ -232,8 +232,8 @@ function buildManifest(
             symbols[name] = doorSymbol(name, {
               category: firstCfgNeed ? "missing-configuration" : "not-implemented",
               reason: rawDef.door.reason,
-              ...(doorCause?.owner !== undefined ? { owner: doorCause.owner } : { owner: cap.name }),
-              ...(firstCfgNeed !== undefined ? { needsConfig: firstCfgNeed.key } : {}),
+              ...(doorCause?.owner === undefined ? { owner: cap.name } : { owner: doorCause.owner }),
+              ...(firstCfgNeed === undefined ? {} : { needsConfig: firstCfgNeed.key }),
             });
             continue;
           }
@@ -246,7 +246,7 @@ function buildManifest(
                 category: "missing-configuration",
                 reason: requiresConfigReason(missing, entity.doc),
                 owner: cap.name,
-                ...(needs[0] !== undefined ? { needsConfig: needs[0] } : {}),
+                ...(needs[0] === undefined ? {} : { needsConfig: needs[0] }),
               });
               continue;
             }
@@ -270,8 +270,8 @@ function buildManifest(
         symbols[boundName] = doorSymbol(boundName, {
           category: firstCfgNeed ? "missing-configuration" : "not-implemented",
           reason: val.door.reason,
-          ...(doorCause?.owner !== undefined ? { owner: doorCause.owner } : {}),
-          ...(firstCfgNeed !== undefined ? { needsConfig: firstCfgNeed.key } : {}),
+          ...(doorCause?.owner === undefined ? {} : { owner: doorCause.owner }),
+          ...(firstCfgNeed === undefined ? {} : { needsConfig: firstCfgNeed.key }),
         });
       } else if (val instanceof AKernelKeyword || val instanceof Macro || is_macro_value(val)) {
         keywords.add(boundName);
@@ -323,7 +323,7 @@ function offsetToLocation(offset: number, lineStarts: readonly number[], sourceN
     line: lo + 1,
     col: offset - lineStarts[lo]!,
     offset,
-    ...(sourceName !== undefined ? { source: sourceName } : {}),
+    ...(sourceName === undefined ? {} : { source: sourceName }),
   };
 }
 
@@ -375,7 +375,7 @@ function makeOffsetMapper(
     indexed.push({
       startOffset,
       endOffset: cursor,
-      ...(seg.sourceName !== undefined ? { sourceName: seg.sourceName } : {}),
+      ...(seg.sourceName === undefined ? {} : { sourceName: seg.sourceName }),
       lineStarts: buildLineStarts(seg.source),
     });
   }
@@ -422,7 +422,7 @@ function adaptDiagnostic(raw: RawValidationDiagnostic, mapOffset: (offset: numbe
         sites,
         message,
         publicMessage,
-        ...(suggestions !== undefined ? { suggestions } : {}),
+        ...(suggestions === undefined ? {} : { suggestions }),
       };
     }
     case "missing-configuration": {
@@ -455,7 +455,7 @@ function adaptDiagnostic(raw: RawValidationDiagnostic, mapOffset: (offset: numbe
         sites,
         message,
         publicMessage,
-        ...(cause !== undefined ? { cause } : {}),
+        ...(cause === undefined ? {} : { cause }),
       };
     }
     case "bound-to-door": {
@@ -467,14 +467,14 @@ function adaptDiagnostic(raw: RawValidationDiagnostic, mapOffset: (offset: numbe
         `${identity} is not available in this assembly — ${reason}. ` +
         `Referenced at ${siteList} — this program would crash there.`;
       const publicMessage = `${name} is not available: ${reason}`;
-      const cause: DoorCause | undefined = owner !== undefined ? { owner, needs: [] } : undefined;
+      const cause: DoorCause | undefined = owner === undefined ? undefined : { owner, needs: [] };
       return {
         severity: "error",
         code: "bound-to-door",
         sites,
         message,
         publicMessage,
-        ...(cause !== undefined ? { cause } : {}),
+        ...(cause === undefined ? {} : { cause }),
       };
     }
     case "prohibited-dynamics": {

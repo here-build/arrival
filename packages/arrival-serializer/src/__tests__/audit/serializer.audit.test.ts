@@ -237,7 +237,7 @@ describe("Audit 3: arrival-serializer contracts & parseability", () => {
     });
 
     // Direct subclass instance with an identifier-like string payload
-    const direct = new FilePathString("hello", { path: "/tmp/a.txt" });
+    const direct = new FilePathString("hello", { path: "/fixtures/a.txt" });
     expect(toSExprString(direct)).toBe('"hello"');
 
     // Round-tripped through execState with a capability returning the ValueExtension
@@ -246,7 +246,7 @@ describe("Audit 3: arrival-serializer contracts & parseability", () => {
         "audit/read-word": symbol.rosetta`audit/read-word: returns extended string`(
           { input: [], output: [z.dynamic] },
           function () {
-            return FilePathExt.mint("identifier-like", { path: "/tmp/b.txt" });
+            return FilePathExt.mint("identifier-like", { path: "/fixtures/b.txt" });
           },
         ),
       }),

@@ -504,7 +504,7 @@ function useStepper(ref: React.RefObject<HTMLDivElement | null>, count: number, 
     const tail = ref.current?.parentElement;
     if (stepper || !tail) return;
     // A layout measurement: the overflow is only known after the tabs paint.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
+
     if (tail.scrollWidth > tail.clientWidth + 1) setOverflowed({ count, width: tail.clientWidth });
   }, [ref, stepper, count, width, content]);
   return stepper;

@@ -286,12 +286,18 @@ describe("vector? / vector-ref dispatch via the tagless protocol (no instanceof 
   // out: z.schemeValue skips any generic codec crossing here, so this WAS the one raw-boolean
   // escape hatch a taglessGuard predicate had; `.valueOf()` reads the boxed truth.
   it("vector? (taglessGuard): a SchemeVector and a borrowed AJSArray both answer #t", async () => {
-    expect(((await vectorSymbols["vector?"].run!.call(eagerCallCtx(), mkVec())) as ABool).valueOf()).toBe(true);
-    expect(((await vectorSymbols["vector?"].run!.call(eagerCallCtx(), mkArr())) as ABool).valueOf()).toBe(true);
+    const vectorQ = vectorSymbols["vector?"]?.run;
+    expect(vectorQ).toBeDefined();
+    if (!vectorQ) return;
+    expect(((await vectorQ.call(eagerCallCtx(), mkVec())) as ABool).valueOf()).toBe(true);
+    expect(((await vectorQ.call(eagerCallCtx(), mkArr())) as ABool).valueOf()).toBe(true);
   });
   it("vector? (taglessGuard): a non-vector declares no method → graceful #f, NOT a throw", async () => {
-    expect(((await vectorSymbols["vector?"].run!.call(eagerCallCtx(), mkPair())) as ABool).valueOf()).toBe(false);
-    expect(((await vectorSymbols["vector?"].run!.call(eagerCallCtx(), el("x", 1))) as ABool).valueOf()).toBe(false);
+    const vectorQ = vectorSymbols["vector?"]?.run;
+    expect(vectorQ).toBeDefined();
+    if (!vectorQ) return;
+    expect(((await vectorQ.call(eagerCallCtx(), mkPair())) as ABool).valueOf()).toBe(false);
+    expect(((await vectorQ.call(eagerCallCtx(), el("x", 1))) as ABool).valueOf()).toBe(false);
   });
   it("z.vector accepts a borrowed AJSArray as well as a boxed AVector (the union codec), rejects a pair", () => {
     // This assertion is the one that surfaced a LIVE, PRE-EXISTING BUG — worth recording, because it

@@ -745,7 +745,7 @@ describe("resource-path CQS — producer shape + strictCQSstrings", () => {
       effects: () => shared as never,
       log,
     });
-    shared[0].push("evil");
+    shared[0]?.push("evil");
     shared.push(["d", "2"]);
     expect(produced.queries).toEqual([["d", "1"]]);
     expect(produced.effects).toEqual([["d", "1"]]);

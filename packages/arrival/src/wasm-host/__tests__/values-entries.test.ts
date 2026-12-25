@@ -12,7 +12,9 @@ import { exec } from "../../eval/generator-exec.js";
 function capWith(value: unknown): EnvCapability {
   return EnvCapability.define("test/values-entries-fixture", {
     symbols: (symbol, z) => ({
-      "get-obj": symbol.rosetta`get-obj: return fixture receiver`({ input: [], output: [z.dynamic] }, () => value),
+      "get-obj": symbol.rosetta`get-obj: return fixture receiver`({ input: [], output: [z.dynamic] }, function () {
+        return value;
+      }),
     }),
   });
 }

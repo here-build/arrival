@@ -52,7 +52,11 @@ function makeEcho(): ANativeProcedure {
     name: "echo",
     arity: { min: 1, max: 1 },
     contract: undefined,
-    impl: (args) => args[0],
+    impl: (args) => {
+      const arg = args[0];
+      if (arg === undefined) throw new Error("echo requires 1 argument");
+      return arg;
+    },
   });
 }
 
@@ -89,10 +93,10 @@ describe("track-open/track-close: real B3 counters through withRegionCall", () =
     const closes = stream.filter((r) => r.kind === "track-close");
     expect(opens).toHaveLength(1);
     expect(closes).toHaveLength(1);
-    expect(closes[0].kind === "track-close" && closes[0].settled).toBe(true);
+    expect(closes[0]?.kind === "track-close" && closes[0].settled).toBe(true);
     // Distinct ids — see region-scope.ts's `mintTrackId` doc: sharing one id would
     // collapse the pair into one record under the store's id-only dedup.
-    expect(opens[0].id).not.toEqual(closes[0].id);
+    expect(opens[0]?.id).not.toEqual(closes[0]?.id);
   });
 
   it("TWO calls through the SAME scope claim four DISTINCT track ordinals (2 opens + 2 closes, never colliding)", async () => {
@@ -135,7 +139,7 @@ describe("track-open/track-close: real B3 counters through withRegionCall", () =
     expect(stream.filter((r) => r.kind === "track-open")).toHaveLength(1);
     const closes = stream.filter((r) => r.kind === "track-close");
     expect(closes).toHaveLength(1);
-    expect(closes[0].kind === "track-close" && closes[0].settled).toBe(true);
+    expect(closes[0]?.kind === "track-close" && closes[0].settled).toBe(true);
   });
 
   it("no `emission`: the SAME calls produce the SAME results, and NOTHING lands in the store — byte-identical, sunset", async () => {
@@ -182,7 +186,7 @@ describe("host-schedule: accumulate-then-flush-at-close (§5 D5)", () => {
     const stream = await store.readStream(REGION);
     const schedules = stream.filter((r) => r.kind === "host-schedule");
     expect(schedules).toHaveLength(1); // ONE record for the whole schedule
-    expect(schedules[0].kind === "host-schedule" && schedules[0].triples).toEqual([
+    expect(schedules[0]?.kind === "host-schedule" && schedules[0].triples).toEqual([
       { left: [0], right: [1], verdict: -1 },
       { left: [1], right: [2], verdict: 1 },
       { left: [0], right: [2], verdict: -1 },

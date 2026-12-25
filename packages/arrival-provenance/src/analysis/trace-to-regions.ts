@@ -1201,8 +1201,7 @@ export function attributeFieldEdges(edges: RegionEdge[], ctx: FinalizeCtx): Regi
   for (const e of edges) {
     const consumer = pointById.get(e.to);
     const meta = consumer?.metadata as
-      | { kind?: string; inputs?: Record<string, unknown>; inputsProvenance?: Record<string, number[]> }
-      | undefined;
+      { kind?: string; inputs?: Record<string, unknown>; inputsProvenance?: Record<string, number[]> } | undefined;
     if (meta?.kind !== "prompt" || !meta.inputs) {
       out.push(e);
       continue;

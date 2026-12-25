@@ -669,7 +669,7 @@ class Builder {
     const chain = [inst];
     this.#depthCache.set(inst, chain);
     const stubs = this.index.stubsOf.get(f.key) ?? [];
-    for (let cur: FrameInstanceLike | undefined = inst; cur && chain.length < MAX_DEPTH; ) {
+    for (let cur: FrameInstanceLike | undefined = inst; cur && chain.length < MAX_DEPTH;) {
       const body = cur.bodies.at(0);
       const level = [...depths, chain.length - 1];
       const next: FrameInstanceLike[] = body

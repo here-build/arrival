@@ -24,9 +24,10 @@ import { describe, expect, it } from "vitest";
 import type { AEntity } from "../../../common/symbols/_bake.js";
 import type { EmitCtx } from "../../../emit/emit-rule.js";
 import { Binding, Bin, Call, Lit, Member, Ref, Un, type R } from "../../../emit/residual-lite.js";
-const equalityPack = loadRustCapability("scheme/equality");
 import { harvestContracts } from "../../../__tests__/_symbols-harvest.js";
 import { loadRustCapability } from "../../rust-capability-loader.js";
+
+const equalityPack = loadRustCapability("scheme/equality");
 
 const symbols = harvestContracts(equalityPack.spec.symbols);
 

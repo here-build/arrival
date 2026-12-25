@@ -9,7 +9,6 @@
  */
 import { contentHash } from "./hash.js";
 import {
-  ordinalPathKey,
   PARALLEL_BRANCH_MARKER,
   type OrdinalPath,
   type PayloadHash,
@@ -31,14 +30,6 @@ import type { RunEmission } from "../../run/RunContext.js";
 /** Next free instance ordinal per emission target. WeakMap keyed by the run's `RunEmission`
  *  (keyed residency, P19 — lifetime = the emission's, never a module counter). */
 const instanceOrdinals = new WeakMap<RunEmission, number>();
-
-export interface TrackResumeSeed {
-  readonly hasOpen: boolean;
-  readonly hasClose: boolean;
-  readonly nextOrdinal: number;
-}
-
-const resumeTracksByEmission = new WeakMap<RunEmission, ReadonlyMap<string, TrackResumeSeed>>();
 
 const pendingEmissions = new WeakMap<RunEmission, Set<Promise<unknown>>>();
 
@@ -66,9 +57,9 @@ export function seedInstanceOrdinal(emission: RunEmission, minNextOrdinal: numbe
 }
 
 /**
- * Seed ordinal floors and `track-open`/`track-close` suppression state on `emission` from durable history.
+ * Seed ordinal floor on `emission` from durable history.
  * Parallel forks emit no record directly at `[...parent, forkOrd]`, so interior `PARALLEL_BRANCH_MARKER` triples
- * must advance `maxRoot` / `forkParentKey.nextOrdinal` past recorded `forkOrd`s to prevent post-resume fork collisions.
+ * must advance `maxRoot` past recorded `forkOrd`s to prevent post-resume fork collisions.
  */
 export function seedResumeEmission(
   emission: RunEmission,
@@ -76,7 +67,6 @@ export function seedResumeEmission(
   root: OrdinalPath,
 ): void {
   let maxRoot = -1;
-  const perTrack = new Map<string, { hasOpen: boolean; hasClose: boolean; nextOrdinal: number }>();
   for (const record of records) {
     const path = record.id.ordinalPath;
     if (path.length <= root.length) continue;
@@ -91,36 +81,16 @@ export function seedResumeEmission(
     for (let j = root.length + 1; j < path.length; j++) {
       if (path[j] !== PARALLEL_BRANCH_MARKER) continue;
       const forkOrd = path[j - 1]!;
-      if (j - 1 === root.length) {
-        if (forkOrd > maxRoot) maxRoot = forkOrd;
-      } else {
-        const forkParentKey = ordinalPathKey(path.slice(0, j - 1));
-        let forkEntry = perTrack.get(forkParentKey);
-        if (forkEntry === undefined) {
-          forkEntry = { hasOpen: false, hasClose: false, nextOrdinal: 0 };
-          perTrack.set(forkParentKey, forkEntry);
-        }
-        if (forkOrd + 1 > forkEntry.nextOrdinal) forkEntry.nextOrdinal = forkOrd + 1;
+      if (j - 1 === root.length && forkOrd > maxRoot) {
+        maxRoot = forkOrd;
       }
     }
     if (path.length === root.length + 1) {
       const ord = path[root.length]!;
       if (ord > maxRoot) maxRoot = ord;
-      continue;
     }
-    const trackKey = ordinalPathKey(path.slice(0, -1));
-    const trailing = path.at(-1)!;
-    let entry = perTrack.get(trackKey);
-    if (entry === undefined) {
-      entry = { hasOpen: false, hasClose: false, nextOrdinal: 0 };
-      perTrack.set(trackKey, entry);
-    }
-    if (record.kind === "track-open") entry.hasOpen = true;
-    else if (record.kind === "track-close" && record.settled) entry.hasClose = true;
-    if (trailing + 1 > entry.nextOrdinal) entry.nextOrdinal = trailing + 1;
   }
   seedInstanceOrdinal(emission, maxRoot + 1);
-  if (perTrack.size > 0) resumeTracksByEmission.set(emission, perTrack);
 }
 
 /**

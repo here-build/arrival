@@ -175,9 +175,9 @@ export function findMatchingDelimiter(tokens: readonly Token[], cursor: number):
 export function nextCodePointOffset(str: string, offset: number): number {
   if (offset >= str.length) return str.length;
   const hi = str.charCodeAt(offset);
-  if (hi >= 0xd800 && hi <= 0xdbff && offset + 1 < str.length) {
+  if (hi >= 0xd8_00 && hi <= 0xdb_ff && offset + 1 < str.length) {
     const lo = str.charCodeAt(offset + 1);
-    if (lo >= 0xdc00 && lo <= 0xdfff) return offset + 2;
+    if (lo >= 0xdc_00 && lo <= 0xdf_ff) return offset + 2;
   }
   return offset + 1;
 }
@@ -186,9 +186,9 @@ export function nextCodePointOffset(str: string, offset: number): number {
 export function prevCodePointOffset(str: string, offset: number): number {
   if (offset <= 0) return 0;
   const lo = str.charCodeAt(offset - 1);
-  if (lo >= 0xdc00 && lo <= 0xdfff && offset >= 2) {
+  if (lo >= 0xdc_00 && lo <= 0xdf_ff && offset >= 2) {
     const hi = str.charCodeAt(offset - 2);
-    if (hi >= 0xd800 && hi <= 0xdbff) return offset - 2;
+    if (hi >= 0xd8_00 && hi <= 0xdb_ff) return offset - 2;
   }
   return offset - 1;
 }

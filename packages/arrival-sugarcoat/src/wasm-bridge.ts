@@ -73,7 +73,7 @@ function serializeSugarcoatOpts(opts: Partial<SugarcoatOpts> | undefined): Recor
   if (opts.width !== undefined) (out ??= {}).width = opts.width;
   if (opts.neoteric !== undefined) (out ??= {}).neoteric = opts.neoteric;
   if (opts.curly !== undefined) (out ??= {}).curly = opts.curly;
-  if (opts.kwargHeads !== undefined) (out ??= {}).kwargHeads = Array.from(opts.kwargHeads);
+  if (opts.kwargHeads !== undefined) (out ??= {}).kwargHeads = [...opts.kwargHeads];
   if (opts.skin !== undefined) (out ??= {}).skin = opts.skin;
   if (opts.nilGlyph !== undefined) (out ??= {}).nilGlyph = opts.nilGlyph;
   if (opts.strTolerant !== undefined) (out ??= {}).strTolerant = opts.strTolerant;

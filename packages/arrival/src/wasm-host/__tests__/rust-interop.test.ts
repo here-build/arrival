@@ -118,17 +118,28 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "get-entities": symbol.rosetta`get-entities: returns class instances`(
             { input: [], output: [z.dynamic] },
-            () => [e1, e2, e3],
+            function () {
+              return [e1, e2, e3];
+            },
           ),
-          "get-plain": symbol.rosetta`get-plain: returns plain object`({ input: [], output: [z.dynamic] }, () => plain),
-          "get-map": symbol.rosetta`get-map: returns Map`({ input: [], output: [z.dynamic] }, () => mapObj),
-          "get-set": symbol.rosetta`get-set: returns Set`({ input: [], output: [z.dynamic] }, () => setObj),
-          "get-date": symbol.rosetta`get-date: returns Date`({ input: [], output: [z.dynamic] }, () => dateObj),
-          "get-bytes": symbol.rosetta`get-bytes: returns Uint8Array`(
-            { input: [], output: [z.dynamic] },
-            () => bytesObj,
-          ),
-          "get-fn": symbol.rosetta`get-fn: returns JS function`({ input: [], output: [z.dynamic] }, () => fnObj),
+          "get-plain": symbol.rosetta`get-plain: returns plain object`({ input: [], output: [z.dynamic] }, function () {
+            return plain;
+          }),
+          "get-map": symbol.rosetta`get-map: returns Map`({ input: [], output: [z.dynamic] }, function () {
+            return mapObj;
+          }),
+          "get-set": symbol.rosetta`get-set: returns Set`({ input: [], output: [z.dynamic] }, function () {
+            return setObj;
+          }),
+          "get-date": symbol.rosetta`get-date: returns Date`({ input: [], output: [z.dynamic] }, function () {
+            return dateObj;
+          }),
+          "get-bytes": symbol.rosetta`get-bytes: returns Uint8Array`({ input: [], output: [z.dynamic] }, function () {
+            return bytesObj;
+          }),
+          "get-fn": symbol.rosetta`get-fn: returns JS function`({ input: [], output: [z.dynamic] }, function () {
+            return fnObj;
+          }),
         }),
       });
 
@@ -193,11 +204,15 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "native-map": symbol.native`native-map: returns Map via native contract`(
             { input: [], output: [z.schemeValue] },
-            () => AOpaqueHandle.for(CONSTANT_CTX, mapObj),
+            function () {
+              return AOpaqueHandle.for(CONSTANT_CTX, mapObj);
+            },
           ),
           "native-date": symbol.native`native-date: returns Date via native contract`(
             { input: [], output: [z.schemeValue] },
-            () => AOpaqueHandle.for(CONSTANT_CTX, dateObj),
+            function () {
+              return AOpaqueHandle.for(CONSTANT_CTX, dateObj);
+            },
           ),
         }),
       });
@@ -223,7 +238,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const capA = EnvCapability.define("interop/cap-a", {
         symbols: (symbol, z) => ({
-          "cap-a": symbol.rosetta`cap-a: emit live entities`({ input: [], output: [z.dynamic] }, async () => {
+          "cap-a": symbol.rosetta`cap-a: emit live entities`({ input: [], output: [z.dynamic] }, async function () {
             await Promise.resolve();
             return [alpha, beta, gamma];
           }),
@@ -234,7 +249,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "cap-b": symbol.rosetta`cap-b: verify live entity identity`(
             { input: [z.dynamic], output: [z.dynamic] },
-            (arg: unknown) => {
+            function (arg: unknown) {
               receivedByB = arg;
               expect(arg).toBe(beta);
               expect(arg).toBeInstanceOf(DomainEntity);
@@ -274,7 +289,9 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "list-candidates": symbol.rosetta`list-candidates: return candidates`(
             { input: [], output: [z.dynamic] },
-            () => [inactive, runnerUp, winner],
+            function () {
+              return [inactive, runnerUp, winner];
+            },
           ),
         }),
       });
@@ -312,10 +329,9 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const capA = EnvCapability.define("interop/live-a", {
         symbols: (symbol, z) => ({
-          "get-live": symbol.rosetta`get-live: return mutable object`(
-            { input: [], output: [z.dynamic] },
-            () => liveObj,
-          ),
+          "get-live": symbol.rosetta`get-live: return mutable object`({ input: [], output: [z.dynamic] }, function () {
+            return liveObj;
+          }),
         }),
       });
 
@@ -323,7 +339,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "mutate-live": symbol.rosetta`mutate-live: mutate count to 42`(
             { input: [z.dynamic], output: [z.dynamic] },
-            (target: unknown) => {
+            function (target: unknown) {
               expect(target).toBe(liveObj);
               (target as { count: number }).count = 42;
               return target;
@@ -368,8 +384,12 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const cap = EnvCapability.define("interop/containers", {
         symbols: (symbol, z) => ({
-          "get-a": symbol.rosetta`get-a`({ input: [], output: [z.dynamic] }, () => a),
-          "get-b": symbol.rosetta`get-b`({ input: [], output: [z.dynamic] }, () => b),
+          "get-a": symbol.rosetta`get-a`({ input: [], output: [z.dynamic] }, function () {
+            return a;
+          }),
+          "get-b": symbol.rosetta`get-b`({ input: [], output: [z.dynamic] }, function () {
+            return b;
+          }),
         }),
       });
 
@@ -418,10 +438,18 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const cap = EnvCapability.define("interop/identity", {
         symbols: (symbol, z) => ({
-          "get-shared-1": symbol.rosetta`get-shared-1`({ input: [], output: [z.dynamic] }, () => shared),
-          "get-shared-2": symbol.rosetta`get-shared-2`({ input: [], output: [z.dynamic] }, () => shared),
-          "get-clone-1": symbol.rosetta`get-clone-1`({ input: [], output: [z.dynamic] }, () => clone1),
-          "get-clone-2": symbol.rosetta`get-clone-2`({ input: [], output: [z.dynamic] }, () => clone2),
+          "get-shared-1": symbol.rosetta`get-shared-1`({ input: [], output: [z.dynamic] }, function () {
+            return shared;
+          }),
+          "get-shared-2": symbol.rosetta`get-shared-2`({ input: [], output: [z.dynamic] }, function () {
+            return shared;
+          }),
+          "get-clone-1": symbol.rosetta`get-clone-1`({ input: [], output: [z.dynamic] }, function () {
+            return clone1;
+          }),
+          "get-clone-2": symbol.rosetta`get-clone-2`({ input: [], output: [z.dynamic] }, function () {
+            return clone2;
+          }),
         }),
       });
 
@@ -461,19 +489,22 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const cap = EnvCapability.define("interop/async-guard", {
         symbols: (symbol, z) => ({
-          "get-live": symbol.rosetta`get-live`({ input: [], output: [z.dynamic] }, async () => {
+          "get-live": symbol.rosetta`get-live`({ input: [], output: [z.dynamic] }, async function () {
             await Promise.resolve();
             return liveObj;
           }),
-          "get-fallback": symbol.rosetta`get-fallback`({ input: [], output: [z.dynamic] }, async () => {
+          "get-fallback": symbol.rosetta`get-fallback`({ input: [], output: [z.dynamic] }, async function () {
             await Promise.resolve();
             return fallbackObj;
           }),
-          "boom-with": symbol.rosetta`boom-with`({ input: [z.dynamic], output: [z.dynamic] }, async (arg: unknown) => {
-            seenBeforeThrow.push(arg);
-            await Promise.resolve();
-            throw new Error("async boom");
-          }),
+          "boom-with": symbol.rosetta`boom-with`(
+            { input: [z.dynamic], output: [z.dynamic] },
+            async function (arg: unknown) {
+              seenBeforeThrow.push(arg);
+              await Promise.resolve();
+              throw new Error("async boom");
+            },
+          ),
         }),
       });
 
@@ -517,7 +548,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "fetch-worker-entities": symbol.rosetta`fetch-worker-entities`(
             { input: [], output: [z.dynamic] },
-            async () => {
+            async function () {
               await Promise.resolve();
               return [e1, e2];
             },
@@ -529,7 +560,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "verify-worker-entity": symbol.rosetta`verify-worker-entity`(
             { input: [z.dynamic], output: [z.dynamic] },
-            (arg: unknown) => {
+            function (arg: unknown) {
               capBArg = arg;
               expect(arg).toBe(e1);
               expect(arg).toBeInstanceOf(DomainEntity);
@@ -591,8 +622,10 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       const makeCap = (name: string, obj: DomainEntity) =>
         EnvCapability.define(name, {
           symbols: (symbol, z) => ({
-            "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, () => obj),
-            "echo-obj": symbol.rosetta`echo-obj`({ input: [z.dynamic], output: [z.dynamic] }, (x: unknown) => {
+            "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, function () {
+              return obj;
+            }),
+            "echo-obj": symbol.rosetta`echo-obj`({ input: [z.dynamic], output: [z.dynamic] }, function (x: unknown) {
               expect(x).toBe(obj);
               return x;
             }),
@@ -640,11 +673,16 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       const makeCap = (name: string, target: DomainEntity, onVerify?: (v: unknown) => void) =>
         EnvCapability.define(name, {
           symbols: (symbol, z) => ({
-            "get-target": symbol.rosetta`get-target`({ input: [], output: [z.dynamic] }, () => target),
-            "check-target": symbol.rosetta`check-target`({ input: [z.dynamic], output: [z.dynamic] }, (v: unknown) => {
-              onVerify?.(v);
-              return v;
+            "get-target": symbol.rosetta`get-target`({ input: [], output: [z.dynamic] }, function () {
+              return target;
             }),
+            "check-target": symbol.rosetta`check-target`(
+              { input: [z.dynamic], output: [z.dynamic] },
+              function (v: unknown) {
+                onVerify?.(v);
+                return v;
+              },
+            ),
           }),
         });
 
@@ -714,9 +752,15 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const cap = EnvCapability.define("hostproc/direct", {
         symbols: (symbol, z) => ({
-          "get-sync-add": symbol.rosetta`get-sync-add`({ input: [], output: [z.dynamic] }, () => syncAdd),
-          "get-async-mul": symbol.rosetta`get-async-mul`({ input: [], output: [z.dynamic] }, () => asyncMul),
-          "cap-sentinel": symbol.rosetta`cap-sentinel`({ input: [], output: [z.number] }, () => 999),
+          "get-sync-add": symbol.rosetta`get-sync-add`({ input: [], output: [z.dynamic] }, function () {
+            return syncAdd;
+          }),
+          "get-async-mul": symbol.rosetta`get-async-mul`({ input: [], output: [z.dynamic] }, function () {
+            return asyncMul;
+          }),
+          "cap-sentinel": symbol.rosetta`cap-sentinel`({ input: [], output: [z.number] }, function () {
+            return 999;
+          }),
         }),
       });
 
@@ -773,13 +817,27 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const cap = EnvCapability.define("hostproc/hofs", {
         symbols: (symbol, z) => ({
-          "get-items": symbol.rosetta`get-items`({ input: [], output: [z.dynamic] }, () => [e1, e2, e3]),
-          "get-pred": symbol.rosetta`get-pred`({ input: [], output: [z.dynamic] }, () => pred),
-          "get-transform": symbol.rosetta`get-transform`({ input: [], output: [z.dynamic] }, () => transform),
-          "get-visit": symbol.rosetta`get-visit`({ input: [], output: [z.dynamic] }, () => visit),
-          "get-combine": symbol.rosetta`get-combine`({ input: [], output: [z.dynamic] }, () => combine),
-          "get-sum": symbol.rosetta`get-sum`({ input: [], output: [z.dynamic] }, () => sumScore),
-          "get-right": symbol.rosetta`get-right`({ input: [], output: [z.dynamic] }, () => rightTag),
+          "get-items": symbol.rosetta`get-items`({ input: [], output: [z.dynamic] }, function () {
+            return [e1, e2, e3];
+          }),
+          "get-pred": symbol.rosetta`get-pred`({ input: [], output: [z.dynamic] }, function () {
+            return pred;
+          }),
+          "get-transform": symbol.rosetta`get-transform`({ input: [], output: [z.dynamic] }, function () {
+            return transform;
+          }),
+          "get-visit": symbol.rosetta`get-visit`({ input: [], output: [z.dynamic] }, function () {
+            return visit;
+          }),
+          "get-combine": symbol.rosetta`get-combine`({ input: [], output: [z.dynamic] }, function () {
+            return combine;
+          }),
+          "get-sum": symbol.rosetta`get-sum`({ input: [], output: [z.dynamic] }, function () {
+            return sumScore;
+          }),
+          "get-right": symbol.rosetta`get-right`({ input: [], output: [z.dynamic] }, function () {
+            return rightTag;
+          }),
         }),
       });
 
@@ -830,7 +888,9 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       const cap = EnvCapability.define("hostproc/curried", {
         symbols: (symbol, z) => ({
           "make-adder": symbol.rosetta`make-adder`({ input: [z.number], output: [z.dynamic] }, makeAdder),
-          "get-make-adder": symbol.rosetta`get-make-adder`({ input: [], output: [z.dynamic] }, () => makeAdder),
+          "get-make-adder": symbol.rosetta`get-make-adder`({ input: [], output: [z.dynamic] }, function () {
+            return makeAdder;
+          }),
         }),
       });
 
@@ -863,8 +923,12 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
       const cap = EnvCapability.define("hostproc/errors", {
         symbols: (symbol, z) => ({
-          "get-sync-fail": symbol.rosetta`get-sync-fail`({ input: [], output: [z.dynamic] }, () => syncFail),
-          "get-async-fail": symbol.rosetta`get-async-fail`({ input: [], output: [z.dynamic] }, () => asyncFail),
+          "get-sync-fail": symbol.rosetta`get-sync-fail`({ input: [], output: [z.dynamic] }, function () {
+            return syncFail;
+          }),
+          "get-async-fail": symbol.rosetta`get-async-fail`({ input: [], output: [z.dynamic] }, function () {
+            return asyncFail;
+          }),
         }),
       });
 
@@ -918,9 +982,15 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
 
         const cap = EnvCapability.define(`worker/hostproc-${workerRealmId}-${clientRealmId}`, {
           symbols: (symbol, z) => ({
-            "get-entities": symbol.rosetta`get-entities`({ input: [], output: [z.dynamic] }, () => [e1, e2, e3]),
-            "get-pred": symbol.rosetta`get-pred`({ input: [], output: [z.dynamic] }, () => pred),
-            "get-mapper": symbol.rosetta`get-mapper`({ input: [], output: [z.dynamic] }, () => mapper),
+            "get-entities": symbol.rosetta`get-entities`({ input: [], output: [z.dynamic] }, function () {
+              return [e1, e2, e3];
+            }),
+            "get-pred": symbol.rosetta`get-pred`({ input: [], output: [z.dynamic] }, function () {
+              return pred;
+            }),
+            "get-mapper": symbol.rosetta`get-mapper`({ input: [], output: [z.dynamic] }, function () {
+              return mapper;
+            }),
           }),
         });
 
@@ -998,10 +1068,14 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("treats empty JS [] as null? in loose mode, rejects it in strict mode, and keeps #()/#f disjoint", async () => {
       const cap = EnvCapability.define("interop/borrowed-array-null", {
         symbols: (symbol, z) => ({
-          "empty-js-array": symbol.rosetta`empty-js-array: returns []`({ input: [], output: [z.dynamic] }, () => []),
+          "empty-js-array": symbol.rosetta`empty-js-array: returns []`({ input: [], output: [z.dynamic] }, function () {
+            return [];
+          }),
           "nonempty-js-array": symbol.rosetta`nonempty-js-array: returns [1]`(
             { input: [], output: [z.dynamic] },
-            () => [1],
+            function () {
+              return [1];
+            },
           ),
         }),
       });
@@ -1073,7 +1147,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "js-apply-twice": symbol.rosetta`js-apply-twice`(
             { input: [z.dynamic, z.number], output: [z.dynamic] },
-            async (cb: unknown, init: number) => {
+            async function (cb: unknown, init: number) {
               const fn = cb as (x: number) => Promise<number>;
               const first = await fn(init);
               return fn(first);
@@ -1081,7 +1155,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
           ),
           "async-add-one": symbol.rosetta`async-add-one`(
             { input: [z.number], output: [z.number] },
-            async (n: number) => {
+            async function (n: number) {
               await Promise.resolve();
               return n + 1;
             },
@@ -1107,13 +1181,15 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("re-admits exported Scheme lambdas back into Scheme without double-wrapping", async () => {
       const cap = EnvCapability.define("scheme-callable/readmit", {
         symbols: (symbol, z) => ({
-          "echo-fn": symbol.rosetta`echo-fn`({ input: [z.dynamic], output: [z.dynamic] }, (cb: unknown) => {
+          "echo-fn": symbol.rosetta`echo-fn`({ input: [z.dynamic], output: [z.dynamic] }, function (cb: unknown) {
             expect(typeof cb).toBe("function");
             return cb;
           }),
           "call-proc": symbol.rosetta`call-proc`(
             { input: [z.procedure(z.number, z.number), z.number], output: [z.number] },
-            async (fn, n) => Number(await fn(n)),
+            async function (fn, n) {
+              return Number(await fn(n));
+            },
           ),
         }),
       });
@@ -1157,15 +1233,18 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
           symbols: (symbol, z) => ({
             "js-apply-twice": symbol.rosetta`js-apply-twice`(
               { input: [z.dynamic, z.number], output: [z.dynamic] },
-              async (cb: unknown, init: number) => {
+              async function (cb: unknown, init: number) {
                 const fn = cb as (x: number) => Promise<number>;
                 return fn(await fn(init));
               },
             ),
-            "async-bump": symbol.rosetta`async-bump`({ input: [z.number], output: [z.number] }, async (n: number) => {
-              await Promise.resolve();
-              return n + 1;
-            }),
+            "async-bump": symbol.rosetta`async-bump`(
+              { input: [z.number], output: [z.number] },
+              async function (n: number) {
+                await Promise.resolve();
+                return n + 1;
+              },
+            ),
           }),
         });
 
@@ -1257,7 +1336,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "require-mod": symbol.rosetta`require-mod`(
             { input: [z.string], output: [z.boolean] },
-            async (modName: string) => {
+            async function (modName: string) {
               if (modName === "lib.scm") {
                 await sessionRef!.execInFrame("(define helper (lambda (x) (+ x 10)))");
                 return true;
@@ -1288,11 +1367,11 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       const events: CrossingLifecycleEventLite[] = [];
       const cap = EnvCapability.define("interop/crossing-obs", {
         symbols: (symbol, z) => ({
-          "ok-op": symbol.rosetta`ok-op`({ input: [z.number], output: [z.number] }, async (n: number) => {
+          "ok-op": symbol.rosetta`ok-op`({ input: [z.number], output: [z.number] }, async function (n: number) {
             await Promise.resolve();
             return n + 1;
           }),
-          "fail-op": symbol.rosetta`fail-op`({ input: [], output: [z.number] }, async () => {
+          "fail-op": symbol.rosetta`fail-op`({ input: [], output: [z.number] }, async function () {
             await Promise.resolve();
             throw new Error("crossing failed");
           }),
@@ -1322,7 +1401,9 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("exposes buildSliceWasm, stripBranchTrackSegmentsWasm, collapseMdlWasm, and wireframeToFlowGraphWasm", async () => {
       const cap = EnvCapability.define("interop/wf-cap", {
         symbols: (symbol, z) => ({
-          "fetch-item": symbol.rosetta`fetch-item`({ input: [z.string], output: [z.number] }, () => 7),
+          "fetch-item": symbol.rosetta`fetch-item`({ input: [z.string], output: [z.number] }, function () {
+            return 7;
+          }),
         }),
       });
       const session = await RustExecSession.create({ capabilities: [cap] });
@@ -1352,7 +1433,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
               distinctShapes: 1,
             },
           ],
-          1.0,
+          1,
         );
         expect(collapsed.totalBits).toBeLessThanOrEqual(collapsed.rawBits);
         expect(collapsed.decisions["loop-1"]).toBe("collapsed");
@@ -1402,7 +1483,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       let calls = 0;
       const cap = EnvCapability.define("interop/hermetic-cap", {
         symbols: (symbol, z) => ({
-          "secret-fetch": symbol.rosetta`secret-fetch`({ input: [], output: [z.number] }, () => {
+          "secret-fetch": symbol.rosetta`secret-fetch`({ input: [], output: [z.number] }, function () {
             calls += 1;
             return 999;
           }),
@@ -1436,11 +1517,11 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       let secondCalls = 0;
       const cap = EnvCapability.define("interop/resume-cap", {
         symbols: (symbol, z) => ({
-          "fetch-first": symbol.rosetta`fetch-first`({ input: [z.string], output: [z.number] }, (k: string) => {
+          "fetch-first": symbol.rosetta`fetch-first`({ input: [z.string], output: [z.number] }, function (k: string) {
             firstCalls += 1;
             return k === "a" ? 10 : -1;
           }),
-          "fetch-second": symbol.rosetta`fetch-second`({ input: [z.string], output: [z.number] }, (k: string) => {
+          "fetch-second": symbol.rosetta`fetch-second`({ input: [z.string], output: [z.number] }, function (k: string) {
             secondCalls += 1;
             return k === "b" ? 20 : -1;
           }),
@@ -1479,7 +1560,7 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
     it("preserves provenance stamps through SigmaStore on replayFromSigma with boxedResults + includeProv", async () => {
       const cap = EnvCapability.define("interop/stamped-replay", {
         symbols: (symbol, z) => ({
-          "mint-val": symbol.native`mint-val`({ input: [z.schemeValue], output: [z.schemeValue] }, (arg) => {
+          "mint-val": symbol.native`mint-val`({ input: [z.schemeValue], output: [z.schemeValue] }, function (arg) {
             const n = arg instanceof AExact ? arg.num : Number(arg);
             return new AExact(n, 1, new Set([n === 10 ? 101 : 202]));
           }),
@@ -1552,7 +1633,9 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
         symbols: (symbol, z) => ({
           "get-payload": symbol.rosetta`get-payload: return foreign JSON object`(
             { input: [], output: [z.dynamic] },
-            () => payload,
+            function () {
+              return payload;
+            },
           ),
         }),
       });
@@ -1578,11 +1661,15 @@ describe("JS ↔ Rust/Wasm pass-by-reference interop (HostSlab)", () => {
       const opaquePtr = { secret: true };
       const cap = EnvCapability.define("interop/dict-predicate-foreign", {
         symbols: (symbol, z) => ({
-          "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, () => plainObj),
-          "get-arr": symbol.rosetta`get-arr`({ input: [], output: [z.dynamic] }, () => plainArr),
-          "get-opaque": symbol.native`get-opaque`({ input: [], output: [z.schemeValue] }, () =>
-            AOpaqueHandle.for(CONSTANT_CTX, opaquePtr),
-          ),
+          "get-obj": symbol.rosetta`get-obj`({ input: [], output: [z.dynamic] }, function () {
+            return plainObj;
+          }),
+          "get-arr": symbol.rosetta`get-arr`({ input: [], output: [z.dynamic] }, function () {
+            return plainArr;
+          }),
+          "get-opaque": symbol.native`get-opaque`({ input: [], output: [z.schemeValue] }, function () {
+            return AOpaqueHandle.for(CONSTANT_CTX, opaquePtr);
+          }),
         }),
       });
 

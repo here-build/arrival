@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 const chibi = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../vendor/chibi-scheme");
 if (!existsSync(path.join(chibi, ".git"))) process.exit(0);
 
+/** @param {string[]} args */
 function git(...args) {
   // eslint-disable-next-line sonarjs/no-os-command-from-path -- dev-only script deliberately invokes the developer's own `git` from PATH
   const r = spawnSync("git", args, { cwd: chibi, encoding: "utf8" });

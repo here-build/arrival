@@ -187,8 +187,8 @@ export class AVector<T extends SchemeValue = SchemeValue> extends AValue {
 
     const results = this.__vector__.map((v) => applyCallback(fn, [v], makeCallCtx(runCtx)));
     if (results.some(is_promise)) {
-      return (promise_all(results) as Promise<SchemeValue[]>).then(
-        (resolved): AVector => withInputProvenance(runCtx, [this], new AVector(resolved)),
+      return (promise_all(results) as Promise<SchemeValue[]>).then((resolved): AVector =>
+        withInputProvenance(runCtx, [this], new AVector(resolved)),
       );
     }
     return withInputProvenance(runCtx, [this], new AVector(results as SchemeValue[]));

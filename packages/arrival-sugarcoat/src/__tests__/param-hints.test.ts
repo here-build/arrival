@@ -8,7 +8,13 @@ import { describe, expect, it } from "vitest";
 import { paramHints, paramHintsSugarcoat, schemeToSugarcoat, sugarcoatToScheme } from "../index.js";
 
 /** The char immediately at a hint's pos — should be the first char of its arg. */
-const charAt = (src: string, pos: number): string => src[pos];
+const charAt = (src: string, pos: number): string | undefined => src[pos];
+
+const hintPos = (hints: readonly { pos: number }[], index: number): number => {
+  const hint = hints[index];
+  if (hint === undefined) throw new Error(`expected hint at index ${index}`);
+  return hint.pos;
+};
 
 describe("paramHints", () => {
   it("hints each positional arg of a call to a function-define, in order, at the arg's start", () => {
@@ -17,10 +23,10 @@ describe("paramHints", () => {
     const hints = paramHints(src);
     expect(hints.map((h) => h.name)).toEqual(["pool", "budget", "rng", "iter"]);
     // Each pos lands on the start of the arg it labels.
-    expect(src.startsWith("(list seed)", hints[0].pos)).toBe(true);
-    expect(src.startsWith("(- BUDGET 1)", hints[1].pos)).toBe(true);
-    expect(src.startsWith("SEED-RNG", hints[2].pos)).toBe(true);
-    expect(charAt(src, hints[3].pos)).toBe("0");
+    expect(src.startsWith("(list seed)", hintPos(hints, 0))).toBe(true);
+    expect(src.startsWith("(- BUDGET 1)", hintPos(hints, 1))).toBe(true);
+    expect(src.startsWith("SEED-RNG", hintPos(hints, 2))).toBe(true);
+    expect(charAt(src, hintPos(hints, 3))).toBe("0");
   });
 
   it("reads the (define f (lambda …)) shape too", () => {
@@ -65,9 +71,9 @@ describe("paramHints — built-in control forms", () => {
     const src = `(if (> x 3) (a) (b))`;
     const hints = paramHints(src);
     expect(hints.map((h) => h.name)).toEqual(["cond", "then", "else"]);
-    expect(src.startsWith("(> x 3)", hints[0].pos)).toBe(true);
-    expect(src.startsWith("(a)", hints[1].pos)).toBe(true);
-    expect(src.startsWith("(b)", hints[2].pos)).toBe(true);
+    expect(src.startsWith("(> x 3)", hintPos(hints, 0))).toBe(true);
+    expect(src.startsWith("(a)", hintPos(hints, 1))).toBe(true);
+    expect(src.startsWith("(b)", hintPos(hints, 2))).toBe(true);
   });
 
   it("`if` without an else → cond/then only", () => {
@@ -78,9 +84,9 @@ describe("paramHints — built-in control forms", () => {
     const src = `(let* ((a 1) (b 2)) (+ a b))`;
     const hints = paramHints(src);
     expect(hints.map((h) => h.name)).toEqual(["let", "let", "return"]);
-    expect(src.startsWith("(a 1)", hints[0].pos)).toBe(true);
-    expect(src.startsWith("(b 2)", hints[1].pos)).toBe(true);
-    expect(src.startsWith("(+ a b)", hints[2].pos)).toBe(true);
+    expect(src.startsWith("(a 1)", hintPos(hints, 0))).toBe(true);
+    expect(src.startsWith("(b 2)", hintPos(hints, 1))).toBe(true);
+    expect(src.startsWith("(+ a b)", hintPos(hints, 2))).toBe(true);
   });
 
   it("plain `let` too — single binding + return", () => {
@@ -91,15 +97,15 @@ describe("paramHints — built-in control forms", () => {
     const src = `(let loop ((a 1) (b 2)) (loop a b))`;
     const hints = paramHints(src);
     expect(hints.map((h) => h.name)).toEqual(["let", "let", "return"]);
-    expect(src.startsWith("(a 1)", hints[0].pos)).toBe(true);
-    expect(src.startsWith("(loop a b)", hints[2].pos)).toBe(true);
+    expect(src.startsWith("(a 1)", hintPos(hints, 0))).toBe(true);
+    expect(src.startsWith("(loop a b)", hintPos(hints, 2))).toBe(true);
   });
 
   it("`return:` lands on the LAST body form when there are several", () => {
     const src = `(let ((a 1)) (side a) (final a))`;
     const hints = paramHints(src);
     expect(hints.map((h) => h.name)).toEqual(["let", "return"]);
-    expect(src.startsWith("(final a)", hints[1].pos)).toBe(true);
+    expect(src.startsWith("(final a)", hintPos(hints, 1))).toBe(true);
   });
 
   it("nests: an `if` inside a `let` body gets both layers of labels", () => {
@@ -126,7 +132,7 @@ describe("paramHintsSugarcoat — the sugarcoat lens", () => {
     let prev = -1;
     for (const h of hints) {
       expect(h.pos).toBeGreaterThan(prev);
-      expect(/\S/.test(sugarcoat[h.pos])).toBe(true);
+      expect(/\S/.test(sugarcoat[h.pos] ?? "")).toBe(true);
       prev = h.pos;
     }
   });
@@ -138,10 +144,10 @@ describe("paramHintsSugarcoat — the sugarcoat lens", () => {
 evolve (list seed) {BUDGET - (length paretoset)} SEED-RNG 0`;
     const hints = paramHintsSugarcoat(sugarcoat);
     expect(hints.map((h) => h.name)).toEqual(["pool", "budget", "rng", "iter"]);
-    expect(sugarcoat.startsWith("(list seed)", hints[0].pos)).toBe(true);
-    expect(sugarcoat.startsWith("{BUDGET", hints[1].pos)).toBe(true);
-    expect(sugarcoat.startsWith("SEED-RNG", hints[2].pos)).toBe(true);
-    expect(sugarcoat[hints[3].pos]).toBe("0");
+    expect(sugarcoat.startsWith("(list seed)", hintPos(hints, 0))).toBe(true);
+    expect(sugarcoat.startsWith("{BUDGET", hintPos(hints, 1))).toBe(true);
+    expect(sugarcoat.startsWith("SEED-RNG", hintPos(hints, 2))).toBe(true);
+    expect(sugarcoat[hintPos(hints, 3)]).toBe("0");
   });
 
   it("returns [] on malformed sugarcoat", () => {
@@ -176,6 +182,6 @@ evolve (list seed) {BUDGET - (length paretoset)} SEED-RNG 0`;
     const sugarcoat = schemeToSugarcoat(scheme);
     const hints = paramHintsSugarcoat(sugarcoat);
     expect(hints.map((h) => h.name)).toEqual(["let", "let", "return"]);
-    for (const h of hints) expect(/\S/.test(sugarcoat[h.pos])).toBe(true); // lands on a binding start, not whitespace
+    for (const h of hints) expect(/\S/.test(sugarcoat[h.pos] ?? "")).toBe(true); // lands on a binding start, not whitespace
   });
 });

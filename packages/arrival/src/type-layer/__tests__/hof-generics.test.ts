@@ -6,16 +6,21 @@ import { DiagnosticCategory, TypeFormatFlags } from "typescript/sync";
 import { compile } from "../compile-host.js";
 import dedent from "dedent";
 import { signatureOf } from "../schema-to-ts.js";
+import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
+import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
 const lists = loadRustCapability("scheme/lists");
 const vectors = loadRustCapability("scheme/vectors");
 const strings = loadRustCapability("scheme/strings");
 const srfi1 = loadRustCapability("scheme/srfi-1");
-import { harvestContracts } from "../../__tests__/_symbols-harvest.js";
-import { loadRustCapability } from "../../env/rust-capability-loader.js";
 
 const norm = (s: string) => s.replaceAll(/\s+/g, " ").trim();
 // harvestContracts / contractOf pulls the AEntity CONTRACT off each pack's minted `spec.symbols` entries.
-const contractsOf = (pack: { spec: { symbols?: unknown } }) => harvestContracts(pack.spec.symbols);
+const contractIn = (pack: { spec: { symbols?: unknown } }, name: string) => {
+  const entry = harvestContracts(pack.spec.symbols)[name];
+  if (!entry) throw new Error(`missing contract for ${name}`);
+  return entry;
+};
 
 const MAP = dedent`
   {
@@ -110,25 +115,25 @@ function infer(hofSig: string, bindings: string, call: string): string {
 
 describe("harvested HOF signatures are faithful generics (inline dedent)", () => {
   it("map", () => {
-    expect(norm(signatureOf(contractsOf(lists).map))).toBe(norm(MAP));
+    expect(norm(signatureOf(contractIn(lists, "map")))).toBe(norm(MAP));
   });
   it("filter", () => {
-    expect(norm(signatureOf(contractsOf(srfi1).filter))).toBe(norm(FILTER));
+    expect(norm(signatureOf(contractIn(srfi1, "filter")))).toBe(norm(FILTER));
   });
   it("reduce", () => {
-    expect(norm(signatureOf(contractsOf(srfi1).reduce))).toBe(norm(REDUCE));
+    expect(norm(signatureOf(contractIn(srfi1, "reduce")))).toBe(norm(REDUCE));
   });
   it("find", () => {
-    expect(norm(signatureOf(contractsOf(srfi1).find))).toBe(norm(FIND));
+    expect(norm(signatureOf(contractIn(srfi1, "find")))).toBe(norm(FIND));
   });
   it("vector-map", () => {
-    expect(norm(signatureOf(contractsOf(vectors)["vector-map"]))).toBe(norm(VECTOR_MAP));
+    expect(norm(signatureOf(contractIn(vectors, "vector-map")))).toBe(norm(VECTOR_MAP));
   });
   it("string-map", () => {
-    expect(norm(signatureOf(contractsOf(strings)["string-map"]))).toBe(norm(STRING_MAP));
+    expect(norm(signatureOf(contractIn(strings, "string-map")))).toBe(norm(STRING_MAP));
   });
   it("take-while", () => {
-    expect(norm(signatureOf(contractsOf(srfi1)["take-while"]))).toBe(norm(TAKE_WHILE));
+    expect(norm(signatureOf(contractIn(srfi1, "take-while")))).toBe(norm(TAKE_WHILE));
   });
 });
 

@@ -119,7 +119,7 @@ describe("groundingVerdict — attestation: reported by default, a gate on deman
 
     const reported = groundingVerdict(bag);
     expect(reported.verdict).toBe("signable");
-    expect(reported.leaves[0].attested).toBe(false); // reported as data, not gated
+    expect(reported.leaves[0]?.attested).toBe(false); // reported as data, not gated
 
     const required = groundingVerdict({ ...bag, attestation: "required" });
     expect(required.verdict).toBe("unsigned");
@@ -131,7 +131,7 @@ describe("groundingVerdict — attestation: reported by default, a gate on deman
     attestDeep(bag.result); // the explicit re-assertion the door coaches toward
     const reasserted = groundingVerdict({ ...bag, attestation: "required" });
     expect(reasserted.verdict).toBe("signable");
-    expect(reasserted.leaves[0].attested).toBe(true);
+    expect(reasserted.leaves[0]?.attested).toBe(true);
     expect(reasserted.checks.attestation).toBe("pass");
   });
 });

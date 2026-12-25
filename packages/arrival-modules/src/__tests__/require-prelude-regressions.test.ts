@@ -21,11 +21,14 @@ describe("0.13.1 arrival-modules regressions", () => {
     const extCap = EnvCapability.define("test/prelude-loader-ext", {
       deps: [arrivalLoaderCapability],
       symbols: (symbol, sz) => ({
-        "test/install-ext": symbol.native`install`({ input: [], output: [sz.boolean], preludeOnly: true }, function () {
-          const res = getCapabilityResources(this.runCtx, arrivalLoaderCapability);
-          sawLoaderInPrelude = res.loader !== undefined;
-          return sawLoaderInPrelude;
-        }),
+        "test/install-ext": symbol.rosetta`install`(
+          { input: [], output: [sz.boolean], preludeOnly: true },
+          function () {
+            const res = getCapabilityResources(this.runCtx, arrivalLoaderCapability);
+            sawLoaderInPrelude = typeof res === "object" && res !== null && "loader" in res && res.loader !== undefined;
+            return sawLoaderInPrelude;
+          },
+        ),
       }),
       prelude: "(test/install-ext)",
     });

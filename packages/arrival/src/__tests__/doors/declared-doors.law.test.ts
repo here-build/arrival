@@ -130,7 +130,7 @@ describe("F6 doors — every DECLARED notImplemented door fires at apply with te
   function expectSubstantiveWhy(message: string): void {
     const whyMatch = message.match(/\bWhy:(.+)$/s);
     expect(whyMatch, `expected a "Why:" reason clause in: ${message}`).not.toBeNull();
-    expect(whyMatch![1].trim().length).toBeGreaterThan(15);
+    expect((whyMatch?.[1] ?? "").trim().length).toBeGreaterThan(15);
   }
 
   // INVARIANT: every stub symbol doors with "is not available." in the DEFAULT env, because

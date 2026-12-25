@@ -67,8 +67,7 @@ export type AListAlike<T extends SchemeValue | [...SchemeValue[]] = SchemeValue>
 
 export type AListAlikeValue<T extends AListAlike> = T extends AListAlike<infer V> ? V : never;
 export type APairAsListValue<Car extends SchemeValue, Cdr extends SchemeValue> =
-  | Car
-  | (Cdr extends AListAlike ? AListAlikeValue<Cdr> : never);
+  Car | (Cdr extends AListAlike ? AListAlikeValue<Cdr> : never);
 
 export type SchemeValue =
   | AExact

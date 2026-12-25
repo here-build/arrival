@@ -437,6 +437,8 @@ describe("Wave 2.2 Group 9 — free-vars.ts & quasiquote cdr parity", () => {
     expect([...freeVars(head)]).toEqual(["a"]);
 
     const [shared] = await parse("(+ x 1)");
+    expect(shared).toBeDefined();
+    if (shared === undefined) return;
     const dag = new APair(
       new ASymbol("list"),
       new APair(

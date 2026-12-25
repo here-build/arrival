@@ -62,6 +62,7 @@ describe("default exec — Stage C Cut 2 isolation", () => {
     // …yet a builtin still resolves — through the self-hosted vocabulary chain, not any
     // lexical write.
     const [sum] = (await execState("(+ 1 2)")).values;
-    expect(toJS(sum, {})).toBe(3);
+    expect(sum).toBeDefined();
+    if (sum !== undefined) expect(toJS(sum, {})).toBe(3);
   });
 });

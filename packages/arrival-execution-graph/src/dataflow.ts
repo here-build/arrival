@@ -307,7 +307,7 @@ function liveOutside({ kind, bindings }: LetFrame, live: Set<string>): Set<strin
   const kept = bindings.filter((b) => live.has(b.name));
   if (kind !== "let") {
     // letrec: a binding is live when the body or another live binding's rhs uses it.
-    for (let grew = true; grew; ) {
+    for (let grew = true; grew;) {
       const used = symbolsOf(
         kept.map((b) => b.init),
         new Set(),
@@ -1543,15 +1543,13 @@ class Join {
       return exits.length === 0
         ? [e]
         : exits.flatMap((x) =>
-            x.producers.map(
-              (p): PlanEdge => ({
-                from: { key: p.key, port: p.port },
-                to: e.to,
-                kind: p.control === true ? "control" : e.kind,
-                ...(e.via === undefined ? (x.via === undefined ? {} : { via: x.via }) : { via: e.via }),
-                wire: e.wire ?? { ...x.wire, id: `${x.wire.id}→${e.to.key}:${e.to.port}` },
-              }),
-            ),
+            x.producers.map((p): PlanEdge => ({
+              from: { key: p.key, port: p.port },
+              to: e.to,
+              kind: p.control === true ? "control" : e.kind,
+              ...(e.via === undefined ? (x.via === undefined ? {} : { via: x.via }) : { via: e.via }),
+              wire: e.wire ?? { ...x.wire, id: `${x.wire.id}→${e.to.key}:${e.to.port}` },
+            })),
           );
     });
   }

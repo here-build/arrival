@@ -20,7 +20,7 @@ import { EvalTrace } from "../../provenance/trace.js";
 import { EnvCapability } from "../../common/capability.js";
 import { PayloadStoreFake, ProvenanceStoreFake } from "../../provenance/store/fakes.js";
 import type { ProvenanceRecord } from "../../provenance/store/records.js";
-import type { RecordCoordinate } from "../../eval/provenance-hooks.js";
+import type { RecordCoordinate } from "../../provenance/store/coordinates.js";
 import { currentDynamicCallSite, enterDynamicCallSite, withDynamicCallSite } from "../../eval/dynamic-call-site.js";
 import { closeRegionScope, currentRegionScope, openRegionScope, withRegionScope } from "../../membrane/region-scope.js";
 import { currentRun } from "../current-run.js";
@@ -28,9 +28,6 @@ import { RunContext, type RunEmission } from "../RunContext.js";
 import { toJS } from "../../membrane/rosetta.js";
 
 const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/** The exporting invocation of each `call-later` crossing, keyed by its `ms` (40 → run A, 5 → run B). */
-const exported = new Map<number, unknown>();
 
 const ports = EnvCapability.define("law/concurrent-ports", {
   symbols: (symbol, z) => ({
@@ -57,7 +54,6 @@ const ports = EnvCapability.define("law/concurrent-ports", {
     "call-later": symbol.rosetta`call-later: yields, then re-enters the scheme callback`(
       { input: [z.number, z.procedure()], output: [z.number] },
       async function (this: CallCtx, ms: number, fn: (...a: unknown[]) => unknown) {
-        exported.set(ms, this.invocation.currentInvocation);
         await sleep(ms);
         await fn();
         return ms;
@@ -98,8 +94,13 @@ describe("law 1 — RunContext.silent is per run, never a module flag", () => {
     await sleep(15); // the silent run is now parked on its async port
     const loud = await execState("(silent? 10)", { capabilities: [ports] });
     const silent = await silentReplay;
-    expect(toJS(loud.values[0])).toBe(false);
-    expect(toJS(silent.values[0])).toBe(true); // control: the flag is real, just not shared
+    const loudVal = loud.values[0];
+    const silentVal = silent.values[0];
+    expect(loudVal).toBeDefined();
+    expect(silentVal).toBeDefined();
+    if (loudVal === undefined || silentVal === undefined) return;
+    expect(toJS(loudVal)).toBe(false);
+    expect(toJS(silentVal)).toBe(true); // control: the flag is real, just not shared
   });
 });
 

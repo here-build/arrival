@@ -409,10 +409,10 @@ export interface SourceLiterals {
 }
 
 const NAMED_SCHEME_CHARS: Readonly<Record<string, string>> = {
-  alarm: "\x07",
+  alarm: "\u0007",
   backspace: "\b",
-  delete: "\x7f",
-  escape: "\x1b",
+  delete: "\u007F",
+  escape: "\u001B",
   newline: "\n",
   null: "\0",
   return: "\r",
@@ -426,9 +426,9 @@ function parseSourceChar(atom: string): string | undefined {
   if (body.length === 0) return undefined;
   const named = NAMED_SCHEME_CHARS[body.toLowerCase()];
   if (named !== undefined) return named;
-  if ((body[0] === "x" || body[0] === "X") && body.length > 1 && /^[0-9a-fA-F]+$/.test(body.slice(1))) {
+  if ((body[0] === "x" || body[0] === "X") && body.length > 1 && /^[0-9a-f]+$/i.test(body.slice(1))) {
     const cp = Number.parseInt(body.slice(1), 16);
-    if (cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+    if (cp >= 0 && cp <= 0x10_ff_ff && !(cp >= 0xd8_00 && cp <= 0xdf_ff)) {
       return String.fromCodePoint(cp);
     }
     return undefined;
@@ -456,8 +456,8 @@ function parseSourceNumber(atom: string): number | undefined {
     if (den !== 0 && Number.isFinite(num) && Number.isFinite(den)) return num / den;
     return undefined;
   }
-  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEsSfFdDlL][+-]?\d+)?$/.test(atom)) {
-    const normalized = atom.replace(/[sSfFdDlL]/, "e");
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[esfdl][+-]?\d+)?$/i.test(atom)) {
+    const normalized = atom.replace(/[sfdl]/i, "e");
     const n = Number(normalized);
     return Number.isNaN(n) ? undefined : n;
   }

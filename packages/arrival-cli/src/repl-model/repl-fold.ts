@@ -58,14 +58,12 @@ export const EMPTY_REPL_MODEL: ReplFoldModel = { blocks: [] };
  *  synthetic statement event (below) supplies the one block that follows it. */
 function foldTopology(event: Extract<ReplEvent, { kind: "topology" }>): ReplFoldModel {
   return {
-    blocks: event.forms.map(
-      (form, i): ReplBlock => ({
-        index: form.index,
-        source: form.source,
-        state: i === 0 && event.total > 0 ? "running" : "pending",
-        content: [],
-      }),
-    ),
+    blocks: event.forms.map((form, i): ReplBlock => ({
+      index: form.index,
+      source: form.source,
+      state: i === 0 && event.total > 0 ? "running" : "pending",
+      content: [],
+    })),
   };
 }
 

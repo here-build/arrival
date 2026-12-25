@@ -6,8 +6,7 @@
 // lightweight layered snapshot via `createFileSystemFromSnapshot` + `createFileSystemLayer`
 // so only the edited program (and any virtual require modules) cross the IPC boundary.
 
-import type { Declaration, Node, SourceFile } from "typescript/ast";
-import { SyntaxKind } from "typescript/ast";
+import { type Declaration, type Node, type SourceFile, SyntaxKind } from "typescript/ast";
 import { isIdentifier } from "typescript/ast/is";
 import { createFileSystem, createFileSystemFromSnapshot, createFileSystemLayer } from "typescript/fs";
 import {
@@ -70,14 +69,14 @@ async function resolveDefaultTsWasmUrl(): Promise<URL> {
     const mod = (await import(/* @vite-ignore */ WASM_PKG)) as { wasmURL?: URL };
     if (mod.wasmURL instanceof URL) return mod.wasmURL;
     throw new Error(`Module "${WASM_PKG}" did not export a valid wasmURL.`);
-  } catch (cause) {
+  } catch (error) {
     throw new Ts7WasmUnavailableError(
       `[arrival-lsp] Browser/Wasm TypeScript 7 backend requires the optional peer dependency "${WASM_PKG}", ` +
         `which is not installed or could not be loaded.\n` +
         `Install it with:\n` +
         `  pnpm add ${WASM_PKG}\n` +
         `Or pass a custom \`wasmSource\` to \`initTs7Wasm()\`, or configure \`syntaxOnly: true\` for Layer S mode.`,
-      { cause },
+      { cause: error },
     );
   }
 }
@@ -293,6 +292,8 @@ function semanticKindOfSymbol(sym: TsSymbol, checker: Checker): string | undefin
         if (checker.getSignaturesOfType(t, SignatureKind.Call).length > 0) return "function";
         return "variable";
       }
+      default:
+        break;
     }
   }
   const flags = sym.flags;
@@ -526,7 +527,9 @@ export class Ts7Session {
     let displayText: string;
     let documentation = "";
 
-    if (sym !== undefined) {
+    if (sym === undefined) {
+      displayText = typeStr;
+    } else {
       const decls = sym.declarations;
       const firstDecl = decls?.[0];
       if (firstDecl !== undefined) {
@@ -536,11 +539,10 @@ export class Ts7Session {
       const sigs = checker.getSignaturesOfType(type, SignatureKind.Call);
       const firstKind = firstDecl?.kind;
       if (firstKind === SyntaxKind.FunctionDeclaration || (sym.flags & SymbolFlags.Function) !== 0) {
-        if (sigs.length > 0) {
-          displayText = `function ${name}${checker.signatureToString(sigs[0]!, node, TypeFormatFlags.NoTruncation)}`;
-        } else {
-          displayText = `function ${name}: ${typeStr}`;
-        }
+        displayText =
+          sigs.length > 0
+            ? `function ${name}${checker.signatureToString(sigs[0]!, node, TypeFormatFlags.NoTruncation)}`
+            : `function ${name}: ${typeStr}`;
       } else if (firstKind === SyntaxKind.Parameter) {
         displayText = `(parameter) ${name}: ${typeStr}`;
       } else if (
@@ -553,8 +555,6 @@ export class Ts7Session {
       } else {
         displayText = `const ${name}: ${typeStr}`;
       }
-    } else {
-      displayText = typeStr;
     }
 
     const start = node.getStart(sf);

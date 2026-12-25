@@ -15,6 +15,7 @@ import { DoorProcedure } from "../../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { PurityError, SymbolKeyMismatchError } from "../../errors.js";
 import { nil } from "../../values/primitives/ANil.js";
+import type { SchemeValue } from "../../values/types.js";
 import type { DefineSymbolDef } from "../../common/symbols/_bake.js";
 
 /** A stub `evalScheme` — `buildVocabulary` ignores it (Rust executes natively). */
@@ -34,8 +35,8 @@ describe("buildVocabulary — C3 precedence", () => {
     });
 
     const vocab = await buildVocabulary([root], undefined, noopEvalScheme);
-    expect(toJS(vocab.map.get("shared") as never)).toBe("root");
-    expect(toJS(vocab.map.get("dep-only") as never)).toBe("dep-only");
+    expect(toJS(vocab.map.get("shared") as SchemeValue)).toBe("root");
+    expect(toJS(vocab.map.get("dep-only") as SchemeValue)).toBe("dep-only");
   });
 });
 

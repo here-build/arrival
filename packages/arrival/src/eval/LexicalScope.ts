@@ -77,7 +77,7 @@ export class LexicalScope<E extends AmbientRuntime = AmbientRuntime> {
     return new LexicalScope(ResolvingAmbient.root(name), true);
   }
 
-  private _env: E;
+  private readonly _env: E;
   readonly isSessionHandle: boolean;
 
   constructor(env: E, isSessionHandle = false) {

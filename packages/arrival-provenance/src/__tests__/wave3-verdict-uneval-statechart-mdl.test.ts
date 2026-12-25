@@ -169,7 +169,7 @@ describe("Wave 3.1 — verdict.ts", () => {
     expect(vNum.verdict).toBe("unsigned");
 
     // PROV-05: Gate 2 catches char literals
-    const bagChar = await runTraced(`(begin #\\S (string-ref (evidence-read "a") 0))`);
+    const bagChar = await runTraced(String.raw`(begin #\S (string-ref (evidence-read "a") 0))`);
     const vChar = groundingVerdict(bagChar);
     expect(vChar.checks.grounding).toBe("pass");
     expect(vChar.checks.typedLiteral).toBe("fail");

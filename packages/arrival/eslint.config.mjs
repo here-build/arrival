@@ -38,9 +38,9 @@ const TEST_FILES = [
 // Module-`let` allowlist — shared with the drift-alarm test (src/run/__tests__/concurrent-runs.law.test.ts)
 // via module-let-allowlist.json. Each entry is NOT run state and carries its classification
 // (docs/execution.md §1); remove an entry when its holder is gone.
-const MODULE_LET_ALLOWLIST = JSON.parse(
-  readFileSync(new URL("module-let-allowlist.json", import.meta.url), "utf8"),
-).map((entry) => entry.path);
+/** @type {{ path: string }[]} */
+const allowlistEntries = JSON.parse(readFileSync(new URL("module-let-allowlist.json", import.meta.url), "utf8"));
+const MODULE_LET_ALLOWLIST = allowlistEntries.map((entry) => entry.path);
 
 export default [
   { ignores: ["wasm/**"] },

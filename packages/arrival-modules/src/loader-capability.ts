@@ -52,30 +52,30 @@ function encodeSchemeLiteral(contents: string | Uint8Array): string {
     let out = '"';
     for (let i = 0; i < contents.length; i++) {
       const code = contents.codePointAt(i)!;
-      if (code > 0xffff) i++;
+      if (code > 0xff_ff) i++;
       switch (code) {
         case 0x22:
-          out += '\\"';
+          out += String.raw`\"`;
           break;
         case 0x5c:
           out += "\\\\";
           break;
         case 0x0a:
-          out += "\\n";
+          out += String.raw`\n`;
           break;
         case 0x0d:
-          out += "\\r";
+          out += String.raw`\r`;
           break;
         case 0x09:
-          out += "\\t";
+          out += String.raw`\t`;
           break;
         default:
-          out += code < 0x20 || code === 0x7f ? `\\x${code.toString(16)};` : String.fromCodePoint(code);
+          out += code < 0x20 || code === 0x7f ? String.raw`\x${code.toString(16)};` : String.fromCodePoint(code);
       }
     }
     return `${out}"`;
   }
-  return `#u8(${Array.from(contents).join(" ")})`;
+  return `#u8(${[...contents].join(" ")})`;
 }
 
 interface LoaderConfigSlice {
@@ -245,7 +245,7 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
           },
           function (suffix, resolverName) {
             const resources = this.resources as LoaderRunResources | undefined;
-            const registry = resources !== undefined ? resources.extensionResolvers : loaderRegistryOf(this.runCtx);
+            const registry = resources === undefined ? loaderRegistryOf(this.runCtx) : resources.extensionResolvers;
             registerExtensionIn(registry, suffix, resolverName);
           },
         ),
@@ -288,7 +288,7 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
             const { execInFrame: cfgExecInFrame, rustSession } = this.configuration as LoaderConfigSlice;
             const execInFrameFn =
               cfgExecInFrame ??
-              (rustSession !== undefined ? (source: string) => rustSession.execInFrame(source) : undefined) ??
+              (rustSession === undefined ? undefined : (source: string) => rustSession.execInFrame(source)) ??
               rustExecInFrameOf(this.runCtx);
 
             if (execInFrameFn !== undefined && this.resolver === undefined) {

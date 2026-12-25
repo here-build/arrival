@@ -132,8 +132,8 @@ describe("Rosetta AmbientRuntime (capability-authored)", () => {
       invariant(result instanceof AValue, "invoke returns a boxed scheme value");
       const jsResult = toJS(result as SchemeValue) as Array<{ name: string }>;
       expect(jsResult).toHaveLength(2);
-      expect(jsResult[0].name).toBe("div1");
-      expect(jsResult[1].name).toBe("div3");
+      expect(jsResult[0]?.name).toBe("div1");
+      expect(jsResult[1]?.name).toBe("div3");
     });
 
     // INVARIANT: a rosetta verb can aggregate scheme-converted JS objects into a stats object

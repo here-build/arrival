@@ -151,7 +151,9 @@ describe("Wave 0.3 — provenance non-interference law via .origin (Ruling 2b)",
     const eager = (await exec(program, { capabilities: [srcCap], eagerStamps: true })).at(-1);
 
     expect(unarmed).toEqual([true, true, true, true, false]);
-    expect(tracedState.values.at(-1)?.["arrival/toJS"]?.()).toEqual([true, true, true, true, false]);
+    const tracedLast = tracedState.values.at(-1);
+    expect(tracedLast).toBeDefined();
+    if (tracedLast !== undefined) expect(toJS(tracedLast, {})).toEqual([true, true, true, true, false]);
     expect(eager).toEqual([true, true, true, true, false]);
   });
 

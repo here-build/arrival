@@ -83,7 +83,7 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
     const dict = new ADict([
       [new AKeywordSymbol(":a"), new AExact(42, 1)],
       [new AKeywordSymbol(":b"), new AExact(-1, 3)],
-      [new AKeywordSymbol(":c"), new AInexact(-0.0)],
+      [new AKeywordSymbol(":c"), new AInexact(-0)],
       [new AKeywordSymbol(":d"), new AString("hi")],
     ]);
 
@@ -131,7 +131,7 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
       0x04, // :d => "hi"
     ]);
 
-    expect(Array.from(encoded)).toEqual(Array.from(expected));
+    expect([...encoded]).toEqual([...expected]);
 
     const decoded = decodeWireTape(expected) as ADict;
     expect(decoded).toBeInstanceOf(ADict);
@@ -141,7 +141,7 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
     expect((decoded.get("b") as AExact).denom).toBe(3);
     const cVal = decoded.get("c") as AInexact;
     expect(cVal).toBeInstanceOf(AInexact);
-    expect(Object.is(cVal.real, -0.0)).toBe(true);
+    expect(Object.is(cVal.real, -0)).toBe(true);
     expect((decoded.get("d") as AString).__string__).toBe("hi");
   });
 
@@ -185,8 +185,8 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
       new AExact(Number.MAX_SAFE_INTEGER),
       new AExact(Number.MIN_SAFE_INTEGER),
       new AExact(-7, 13),
-      new AInexact(-0.0),
-      new AInexact(42.0),
+      new AInexact(-0),
+      new AInexact(42),
       new AInexact(Number.NaN),
       new AInexact(Number.POSITIVE_INFINITY),
       new AInexact(Number.NEGATIVE_INFINITY),
@@ -209,7 +209,7 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
 
     const root = new AVector(items as SchemeValue[]);
     const tape = encodeWireTape(root, { slab, extensionsByName: extMap });
-    expect(Array.from(tape.subarray(0, 4))).toEqual(Array.from(WIRE_TAPE_MAGIC));
+    expect([...tape.subarray(0, 4)]).toEqual([...WIRE_TAPE_MAGIC]);
     expect(tape[4]).toBe(WIRE_TAPE_VERSION);
 
     let wrappedCallable: { exportId: number; gen: number } | undefined;
@@ -238,9 +238,9 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
     expect((out[7] as AExact).denom).toBe(13);
 
     expect(out[8]).toBeInstanceOf(AInexact);
-    expect(Object.is((out[8] as AInexact).real, -0.0)).toBe(true);
+    expect(Object.is((out[8] as AInexact).real, -0)).toBe(true);
     expect(out[9]).toBeInstanceOf(AInexact);
-    expect((out[9] as AInexact).real).toBe(42.0);
+    expect((out[9] as AInexact).real).toBe(42);
     expect(Number.isNaN((out[10] as AInexact).real)).toBe(true);
     expect((out[11] as AInexact).real).toBe(Number.POSITIVE_INFINITY);
     expect((out[12] as AInexact).real).toBe(Number.NEGATIVE_INFINITY);
@@ -256,7 +256,7 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
     expect((out[17] as ASymbol).__name__).toBe(":bar-quoted-sym");
     expect(out[18]).toBeInstanceOf(AKeywordSymbol);
     expect((out[18] as AKeywordSymbol).__name__).toBe(":score");
-    expect(Array.from((out[19] as ABytevector).__bytevector__)).toEqual([0xde, 0xad, 0xbe, 0xef]);
+    expect([...(out[19] as ABytevector).__bytevector__]).toEqual([0xde, 0xad, 0xbe, 0xef]);
 
     const dProper = out[20] as APair<SchemeValue, SchemeValue>;
     expect(dProper).toBeInstanceOf(APair);
@@ -361,11 +361,11 @@ describe("ArrivalWireTape v1 codec (TS)", () => {
       expect(() => decodeWireTape(valid.subarray(0, cut))).toThrow(WireTapeError);
     }
 
-    const badMagic = valid.slice();
+    const badMagic = new Uint8Array(valid);
     badMagic[0] = 0x58;
     expect(() => decodeWireTape(badMagic)).toThrow(/invalid magic/i);
 
-    const badVersion = valid.slice();
+    const badVersion = new Uint8Array(valid);
     badVersion[4] = 99;
     expect(() => decodeWireTape(badVersion)).toThrow(/unsupported version/i);
 

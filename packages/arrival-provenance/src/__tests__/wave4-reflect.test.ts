@@ -83,18 +83,14 @@ describe("Wave 4 — 1. Polyglot :at & positional <path> decoding", () => {
     const circuitSpy = vi.fn((path?: readonly (string | number)[]) =>
       path ? `(circuit-field ${JSON.stringify(path)})` : "(circuit-root)",
     );
-    const fieldSpy = vi.fn(
-      async (path: readonly (string | number)[]): Promise<AttestedField> => ({
-        at: path,
-        verdict: { kind: "content-attested" },
-        cone: `(cone ${JSON.stringify(path)})`,
-      }),
-    );
-    const attestAllSpy = vi.fn(
-      async (): Promise<readonly AttestedLeaf[]> => [
-        { path: 0, at: ["root"], display: '"ok"', verdict: { kind: "content-attested" } },
-      ],
-    );
+    const fieldSpy = vi.fn(async (path: readonly (string | number)[]): Promise<AttestedField> => ({
+      at: path,
+      verdict: { kind: "content-attested" },
+      cone: `(cone ${JSON.stringify(path)})`,
+    }));
+    const attestAllSpy = vi.fn(async (): Promise<readonly AttestedLeaf[]> => [
+      { path: 0, at: ["root"], display: '"ok"', verdict: { kind: "content-attested" } },
+    ]);
 
     const handle = new ResultHandle({ a: ["ok"] }, undefined, {
       circuitProvider: circuitSpy,
@@ -429,11 +425,9 @@ describe("Wave 4 — 4. ResultHandle sealing, single-flight, and AbortSignal", (
 
   it("single-flights teleological() and attested() across concurrent callers", async () => {
     const buildSpy = vi.fn(async () => ({ trace: new EvalTrace(), outputNode: null }));
-    const attestSpy = vi.fn(
-      async (): Promise<readonly AttestedLeaf[]> => [
-        { path: 0, at: [], display: "1", verdict: { kind: "content-attested" } },
-      ],
-    );
+    const attestSpy = vi.fn(async (): Promise<readonly AttestedLeaf[]> => [
+      { path: 0, at: [], display: "1", verdict: { kind: "content-attested" } },
+    ]);
     const h = new ResultHandle(1, buildSpy, { attestProvider: attestSpy });
 
     const [t1, t2] = await Promise.all([h.teleological(), h.teleological()]);
@@ -509,11 +503,9 @@ describe("Wave 4 — 4. ResultHandle sealing, single-flight, and AbortSignal", (
 
   it("propagates signal to providers and rethrows cancellation from groundedOf / attestOf", async () => {
     const circuitSpy = vi.fn((_path?: readonly (string | number)[], _signal?: AbortSignal) => "(circuit)");
-    const attestSpy = vi.fn(
-      async (_signal?: AbortSignal): Promise<readonly AttestedLeaf[]> => [
-        { path: 0, at: [], display: "1", verdict: { kind: "content-attested" } },
-      ],
-    );
+    const attestSpy = vi.fn(async (_signal?: AbortSignal): Promise<readonly AttestedLeaf[]> => [
+      { path: 0, at: [], display: "1", verdict: { kind: "content-attested" } },
+    ]);
     const fieldSpy = vi.fn(
       async (path: readonly (string | number)[], _signal?: AbortSignal): Promise<AttestedField> => ({
         at: path,

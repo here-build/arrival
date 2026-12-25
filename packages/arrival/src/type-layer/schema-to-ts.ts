@@ -53,7 +53,7 @@ const IMAGE_BY_NAME: ReadonlyMap<string, string> = new Map<string, string>([
   ["undefinedResult", "void"], // R7RS "unspecified" → void
 ]);
 
-const VALID_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const VALID_IDENT = /^[A-Z_$][\w$]*$/i;
 
 function formatPropKey(key: string): string {
   return VALID_IDENT.test(key) ? key : JSON.stringify(key);
@@ -224,7 +224,7 @@ function renderZodType(schema: z.ZodTypeAny, seen: WeakSet<object>): string {
         const fDef = rawDefOf(field);
         const isOpt = fDef?.type === "optional";
         const desc = descriptionOf(field) ?? (isOpt ? descriptionOf(fDef?.innerType) : undefined);
-        const doc = desc !== undefined ? `/** ${desc.replaceAll("*/", "*\\/")} */ ` : "";
+        const doc = desc === undefined ? "" : `/** ${desc.replaceAll("*/", String.raw`*\/`)} */ `;
         const fieldType = renderZodType(field, seen);
         members.push(`${doc}${formatPropKey(k)}${isOpt ? "?" : ""}: ${fieldType}`);
       }

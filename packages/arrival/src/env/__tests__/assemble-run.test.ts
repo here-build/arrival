@@ -15,7 +15,7 @@ import { assembleRun } from "../assemble-run.js";
 import { exec } from "../../eval/generator-exec.js";
 import { UnboundVariableError } from "../../errors.js";
 import type { SchemeValue } from "../../values/types.js";
-import { ACallable, applyCallback } from "../../values/primitives/ACallable.js";
+import { type ACallable, applyCallback } from "../../values/primitives/ACallable.js";
 
 /** Stub `evalScheme` — `buildVocabulary` ignores it (Rust executes natively). */
 const realEvalScheme: EvalSchemeInto = async () => undefined;

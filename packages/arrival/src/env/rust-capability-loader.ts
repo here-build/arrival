@@ -48,15 +48,7 @@ interface NarrowsMetadataJson {
 interface SymbolMetadataJson {
   readonly name: string;
   readonly arm:
-    | "keyword"
-    | "native"
-    | "rosetta"
-    | "define"
-    | "define-syntax"
-    | "alias"
-    | "door"
-    | "sequence"
-    | "taglessGuard";
+    "keyword" | "native" | "rosetta" | "define" | "define-syntax" | "alias" | "door" | "sequence" | "taglessGuard";
   readonly doc?: string;
   readonly effectful?: boolean;
   readonly type?: string;
@@ -114,9 +106,7 @@ export function jsonSchemaToSchemeZod(schema: ArrivalJsonSchema): sz.ZodTypeAny 
 
   if (tag !== undefined) {
     const scalar = SCALAR_SCHEMAS.get(tag);
-    if (scalar !== undefined) {
-      base = scalar;
-    } else {
+    if (scalar === undefined) {
       switch (tag) {
         case "lambda": {
           const opts: sz.CallableSchemaOptions = {
@@ -139,42 +129,42 @@ export function jsonSchemaToSchemeZod(schema: ArrivalJsonSchema): sz.ZodTypeAny 
           base = sz.dict();
           break;
         case "vector": {
-          if (schema.items !== undefined) {
+          if (schema.items === undefined) {
+            base = sz.vector();
+          } else {
             if (Array.isArray(schema.items)) {
-              throw new Error(`jsonSchemaToSchemeZod: vector items must be a single schema`);
+              throw new TypeError(`jsonSchemaToSchemeZod: vector items must be a single schema`);
             }
             base = sz.vector(jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema));
-          } else {
-            base = sz.vector();
           }
           break;
         }
         case "array": {
-          if (schema.items !== undefined) {
+          if (schema.items === undefined) {
+            base = sz.array(sz.schemeValue);
+          } else {
             if (Array.isArray(schema.items)) {
-              throw new Error(`jsonSchemaToSchemeZod: array items must be a single schema`);
+              throw new TypeError(`jsonSchemaToSchemeZod: array items must be a single schema`);
             }
             base = sz.array(jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema));
-          } else {
-            base = sz.array(sz.schemeValue);
           }
           break;
         }
         case "list": {
           const heads = Array.isArray(schema.prefixItems) ? schema.prefixItems.map(jsonSchemaToSchemeZod) : undefined;
           if (Array.isArray(schema.items)) {
-            throw new Error(`jsonSchemaToSchemeZod: list items must be a single schema`);
+            throw new TypeError(`jsonSchemaToSchemeZod: list items must be a single schema`);
           }
           const elemOrTail =
-            schema.items !== undefined ? jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema) : undefined;
+            schema.items === undefined ? undefined : jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema);
           if (heads !== undefined && elemOrTail !== undefined) {
             base = sz.list(heads, elemOrTail);
           } else if (heads !== undefined) {
             base = sz.list(heads);
-          } else if (elemOrTail !== undefined) {
-            base = sz.list(elemOrTail);
-          } else {
+          } else if (elemOrTail === undefined) {
             base = sz.list();
+          } else {
+            base = sz.list(elemOrTail);
           }
           break;
         }
@@ -190,19 +180,21 @@ export function jsonSchemaToSchemeZod(schema: ArrivalJsonSchema): sz.ZodTypeAny 
             throw new Error(`jsonSchemaToSchemeZod: tuple requires non-empty prefixItems`);
           }
           const heads = schema.prefixItems.map(jsonSchemaToSchemeZod) as [sz.ZodTypeAny, ...sz.ZodTypeAny[]];
-          if (schema.items !== undefined) {
+          if (schema.items === undefined) {
+            base = sz.tuple(heads);
+          } else {
             if (Array.isArray(schema.items)) {
-              throw new Error(`jsonSchemaToSchemeZod: tuple items must be a single schema`);
+              throw new TypeError(`jsonSchemaToSchemeZod: tuple items must be a single schema`);
             }
             base = sz.tuple(heads, jsonSchemaToSchemeZod(schema.items as ArrivalJsonSchema));
-          } else {
-            base = sz.tuple(heads);
           }
           break;
         }
         default:
           throw new Error(`jsonSchemaToSchemeZod: unknown x-arrival tag "${tag}"`);
       }
+    } else {
+      base = scalar;
     }
   } else if (Array.isArray(schema.oneOf)) {
     if (schema.oneOf.length < 2) {
@@ -211,7 +203,7 @@ export function jsonSchemaToSchemeZod(schema: ArrivalJsonSchema): sz.ZodTypeAny 
     const branches = schema.oneOf.map(jsonSchemaToSchemeZod) as [sz.ZodTypeAny, sz.ZodTypeAny, ...sz.ZodTypeAny[]];
     base = sz.union(branches);
   } else {
-    throw new Error(`jsonSchemaToSchemeZod: unsupported JSON Schema shape: ${JSON.stringify(schema)}`);
+    throw new TypeError(`jsonSchemaToSchemeZod: unsupported JSON Schema shape: ${JSON.stringify(schema)}`);
   }
 
   let result: sz.ZodTypeAny = base;
@@ -388,17 +380,13 @@ function hydrateRustCapability(name: string): EnvCapability {
             if (sym.body === undefined || sym.body === null) {
               throw new Error(`rust-capability-loader: define symbol "${sym.name}" missing body`);
             }
-            if (sym.bareOutSchema !== undefined && sym.bareOutSchema !== null) {
-              out[sym.name] = symbol.define(makeTpl(sym.name, sym.doc ?? undefined))(
-                jsonSchemaToSchemeZod(sym.bareOutSchema) as never,
-                sym.body,
-              );
-            } else {
-              out[sym.name] = symbol.define(makeTpl(sym.name, sym.doc ?? undefined))(
-                hydrateContract(sym) as never,
-                sym.body,
-              );
-            }
+            out[sym.name] =
+              sym.bareOutSchema !== undefined && sym.bareOutSchema !== null
+                ? symbol.define(makeTpl(sym.name, sym.doc ?? undefined))(
+                    jsonSchemaToSchemeZod(sym.bareOutSchema) as never,
+                    sym.body,
+                  )
+                : symbol.define(makeTpl(sym.name, sym.doc ?? undefined))(hydrateContract(sym) as never, sym.body);
             break;
           }
           case "define-syntax": {

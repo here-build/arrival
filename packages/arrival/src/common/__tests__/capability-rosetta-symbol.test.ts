@@ -65,8 +65,10 @@ async function wireRosetta(def: ARosettaProcedure): Promise<ARosettaProcedure> {
   });
   const { env, verbs } = recordingEnv();
   await applyCapability(env, [cap]);
-  expect(verbs.verb).toBeInstanceOf(ARosettaProcedure);
-  return verbs.verb;
+  const verb = verbs.verb;
+  expect(verb).toBeInstanceOf(ARosettaProcedure);
+  if (!(verb instanceof ARosettaProcedure)) throw new Error("expected ARosettaProcedure");
+  return verb;
 }
 
 /** Invoke a bound verb the way the REAL evaluator does post-binder-cut: build the whole

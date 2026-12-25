@@ -8,12 +8,7 @@ import { AVector } from "../values/primitives/AVector.js";
 export type ValueExtensionBaseKind = "string" | "bool" | "exact" | "inexact" | "dict" | "vector";
 
 export type ValueExtensionBaseCtor =
-  | typeof AString
-  | typeof ABool
-  | typeof AExact
-  | typeof AInexact
-  | typeof ADict
-  | typeof AVector;
+  typeof AString | typeof ABool | typeof AExact | typeof AInexact | typeof ADict | typeof AVector;
 
 export type ValueExtensionPropagation =
   | "drop-on-derive"

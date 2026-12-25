@@ -79,14 +79,7 @@ declare global {
    */
 
   type SExprSerializable =
-    | string
-    | number
-    | bigint
-    | boolean
-    | null
-    | symbol
-    | SExprSerializable[]
-    | { [key: string]: any };
+    string | number | bigint | boolean | null | symbol | SExprSerializable[] | { [key: string]: any };
 }
 
 // Define the Symbol.toSExpr protocol globally

@@ -2,13 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import { contractOf } from "../../common/capability-internals.js";
 import { defOf } from "../../common/scheme-zod/index.js";
-const srfi128Capability = loadRustCapability("scheme/srfi-128");
-const srfi189Capability = loadRustCapability("scheme/srfi-189");
 import { deepProvenance, EnvCapability, exec, execState, symbol } from "../../index.js";
 import { makeOracle } from "../../lsp-internals/index.js";
 import { EvalTrace } from "../../provenance/index.js";
 import { AValue } from "../../values/primitives/AValue.js";
 import { loadRustCapability } from "../../env/rust-capability-loader.js";
+
+const srfi128Capability = loadRustCapability("scheme/srfi-128");
+const srfi189Capability = loadRustCapability("scheme/srfi-189");
 
 describe("Audit 2.1: common/symbols/* contract preservation", () => {
   it("positive: symbol.native preserves doc and emit on contract", () => {

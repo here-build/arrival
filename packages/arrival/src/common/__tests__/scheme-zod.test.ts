@@ -394,7 +394,11 @@ describe("scheme-zod z.procedure — contract-aware marshaling", () => {
       name: "identity",
       arity: { min: 1, max: 1 },
       contract: undefined,
-      impl: (args) => args[0],
+      impl: (args) => {
+        const first = args[0];
+        if (first === undefined) throw new Error("identity: expected 1 argument");
+        return first;
+      },
     });
     const decoded = z.procedure().parse(identityNative);
     const rawArg = makeExact(5);

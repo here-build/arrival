@@ -5,6 +5,12 @@ import { AExact, AString, ASymbol, APair } from "@here.build/arrival/reflect-int
 
 type Val = Awaited<ReturnType<typeof execState>>["values"][number];
 
+function firstValue(values: readonly Val[]): Val {
+  const [first] = values;
+  if (first === undefined) throw new Error("expected at least one value");
+  return first;
+}
+
 async function serializeForm(expr: string): Promise<string> {
   // Raw scheme values (execState), not exec's toJS-collapsed ones — nil must stay ANil
   // for the serializer's isNil check to render `[nil]` instead of a plain `[]`.
@@ -42,7 +48,7 @@ describe("exec with proper environment", () => {
     // scheme number's JS face a plain `number`; exactness is a box-class distinction
     // (AExact/AInexact), never a payload type — there is no bigint face left to force.
     const { values } = await execState("(+ 1 2)");
-    const result = toJS(values[0]);
+    const result = toJS(firstValue(values));
     expect(result).toBe(3);
   });
 
@@ -95,7 +101,7 @@ describe("exec with proper environment", () => {
   });
 
   it("should have access to Ramda functions", async () => {
-    const result = (await execState("(map (lambda (x) (+ x 1)) (list 1 2 3))")).values[0];
+    const result = firstValue((await execState("(map (lambda (x) (+ x 1)) (list 1 2 3))")).values);
     expect(result).toBeInstanceOf(APair);
 
     // Convert to JS values for easier testing
@@ -105,7 +111,7 @@ describe("exec with proper environment", () => {
 
   it("should have access to functional composition", async () => {
     const { values } = await execState("((compose (lambda (x) (+ x 1)) (lambda (x) (+ x 1))) 5)");
-    const result = toJS(values[0]);
+    const result = toJS(firstValue(values));
     expect(result).toBe(7);
   });
 
@@ -118,7 +124,7 @@ describe("exec with proper environment", () => {
       symbols: (symbol) => ({ x: symbol.value`x: test constant`(10), y: symbol.value`y: test constant`(20) }),
     });
     const { values } = await execState("(+ x y)", { scope, capabilities: [envVars] });
-    const result = toJS(values[0]);
+    const result = toJS(firstValue(values));
     expect(result).toBe(30);
   });
 });

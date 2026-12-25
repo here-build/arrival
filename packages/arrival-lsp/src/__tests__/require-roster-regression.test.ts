@@ -30,8 +30,14 @@ const FILES: Record<string, string> = {
   "personas.json": `[{"name":"Ada","age":36}]`,
 };
 
+const resolveFile = (p: string): string => {
+  const content = FILES[p];
+  if (content === undefined) throw new Error(`missing fixture: ${p}`);
+  return content;
+};
+
 // Stub: this session never executes requires (the lens only checks its vocabulary).
-const stubLoader = loaderFromResolver((p) => FILES[p] ?? null);
+const stubLoader = loaderFromResolver(resolveFile);
 
 /** Live session mint over the in-repo loader pack. `require` is bound as a
  *  `symbol.native` verb on the run's vocabulary, so we check `runCtx.vocabulary`
@@ -51,7 +57,7 @@ beforeAll(async () => {
 
 // The seam studio synthesizes host-side: route a file's source through the
 // SAME loader registry the runtime parses with → a TS type string.
-const dataLoader = loaderFromResolver((p) => FILES[p] ?? null);
+const dataLoader = loaderFromResolver(resolveFile);
 const resolveReqType = (p: string): string | null =>
   FILES[p] === undefined ? null : resolveRequireType(dataLoader, p, FILES[p]!);
 

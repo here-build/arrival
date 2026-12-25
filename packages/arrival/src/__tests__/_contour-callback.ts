@@ -23,8 +23,14 @@ export function contourCallback(
   });
 }
 
+function firstArg(args: readonly SchemeValue[], name: string): SchemeValue {
+  const arg = args[0];
+  if (arg === undefined) throw new Error(`${name}: expected at least 1 argument`);
+  return arg;
+}
+
 export function unaryContour(f: (x: SchemeValue) => SchemeValue | CallResult, name = "unary-cb"): ANativeProcedure {
-  return contourCallback((args) => f(args[0]), name);
+  return contourCallback((args) => f(firstArg(args, name)), name);
 }
 
 /** Identity map callback — preserves the element box. */
@@ -33,7 +39,7 @@ export const idContour = unaryContour((x) => x, "id");
 export const keepAllContour = contourCallback(() => schemeTrue, "keep-all");
 
 export function filterContour(pred: (x: SchemeValue) => boolean, name = "filter-pred"): ANativeProcedure {
-  return contourCallback((args) => (pred(args[0]) ? schemeTrue : schemeFalse), name);
+  return contourCallback((args) => (pred(firstArg(args, name)) ? schemeTrue : schemeFalse), name);
 }
 
 /** Reduce callback: scheme convention `fn(element, acc)`. Acc may be a host value. */

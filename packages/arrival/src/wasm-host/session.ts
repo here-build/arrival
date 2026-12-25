@@ -16,6 +16,7 @@ import {
   type DefineSymbolDef,
   type DefineSyntaxSymbolDef,
   type RosettaSymbolDef,
+  type CacheClass,
 } from "../common/symbols/_bake.js";
 import { formatPositionalRejection } from "../common/symbols/positional-rejection.js";
 import {
@@ -59,11 +60,9 @@ import type { ResourcePath } from "../run/path-algebra.js";
 import { penetrateThroughCache } from "../run/penetration.js";
 import { checkReadWriteGuard } from "../run/read-guard.js";
 import { runCacheKey } from "../run/run-cache.js";
-import type { CacheClass } from "../common/symbols/_bake.js";
 import { isCrossingRaise, markCrossingRaise, raiseMessage } from "../membrane/crossing-raise.js";
 import {
   advanceLogicalStep,
-  bindCrossingRaiseRecord,
   bumpRunStampCounter,
   claimCrossingCoordinate,
   claimRunStampId,
@@ -121,11 +120,7 @@ import {
 } from "./value-extension.js";
 
 export type DoorCategoryWire =
-  | "prohibited-dynamics"
-  | "not-implemented"
-  | "missing-configuration"
-  | "unsupported-form"
-  | "opaque";
+  "prohibited-dynamics" | "not-implemented" | "missing-configuration" | "unsupported-form" | "opaque";
 
 export interface HostFnSpecWire {
   readonly hostFnId: number;
@@ -230,8 +225,7 @@ export interface RustExecSessionOptions {
   readonly runCtx?: RunContext;
   readonly signal?: AbortSignal;
   readonly capabilityConfigs?:
-    | ReadonlyMap<EnvCapability, Record<string, unknown>>
-    | Record<string, Record<string, unknown>>;
+    ReadonlyMap<EnvCapability, Record<string, unknown>> | Record<string, Record<string, unknown>>;
   readonly invokeRemoteHostFn?: (capName: string, fnName: string, args: unknown[]) => Promise<unknown>;
   readonly invokeRemoteHostProc?: (realmId: number, handleId: number, args: unknown[]) => Promise<unknown>;
   readonly readRemoteField?: (realmId: number, handleId: number, key: string) => Promise<unknown>;
@@ -483,10 +477,10 @@ function isSyntaxRulesMessage(message: string): boolean {
 }
 
 export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCode?: string): Error {
-  const location = sourceCode !== undefined ? spanToSourceLocation(sourceCode, err.span) : undefined;
+  const location = sourceCode === undefined ? undefined : spanToSourceLocation(sourceCode, err.span);
   switch (true) {
     case err.code === "E-UNBOUND" || err.kind === "unboundVariable": {
-      const m = err.message.match(/^unbound variable:\s*(.+)$/);
+      const m = err.message.match(/^unbound variable:\s*(\S.*)$/);
       const name = m ? m[1]!.trim() : err.message;
       return attachRustMeta(new UnboundVariableError(name, [], err.hint, err.code), err);
     }
@@ -496,7 +490,7 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
       return attachRustMeta(new LetrecUnassignedError(name), err);
     }
     case err.code === "E-REDEFINE" || err.kind === "redefinitionError": {
-      const m = err.message.match(/^cannot redefine immutable binding:\s*(.+)$/);
+      const m = err.message.match(/^cannot redefine immutable binding:\s*(\S.*)$/);
       const name = m ? m[1]!.trim() : err.message;
       return attachRustMeta(new RedefinitionError(name), err);
     }
@@ -557,7 +551,7 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
         hint: effectiveHint,
         location,
       });
-      if (colonIdx > 0 && colonIdx < 32 && /^[a-zA-Z0-9_*\-+!?]+$/.test(cleanMessage.slice(0, colonIdx))) {
+      if (colonIdx > 0 && colonIdx < 32 && /^[\w*\-+!?]+$/.test(cleanMessage.slice(0, colonIdx))) {
         const form = cleanMessage.slice(0, colonIdx);
         const problem = cleanMessage.slice(colonIdx + 1).trimStart();
         const shapeErr = new SpecialFormShapeError(form, problem, err.code, location);
@@ -711,7 +705,7 @@ function validateOverridableSchemaTag(tag: unknown, val: unknown, bindingName: s
         return;
       }
       case "array": {
-        if (rest.length < 1) {
+        if (rest.length === 0) {
           throw makeTypeTagError(`define/overridable ${bindingName}: s/array requires an element tag`);
         }
         if (val !== null && !Array.isArray(val)) {
@@ -1089,7 +1083,7 @@ function wrapSchemeCallableForSlab(
   callCtx?: CallCtx,
 ): (...callArgs: unknown[]) => Promise<unknown> {
   return async (...callArgs: unknown[]) => {
-    const effectiveCallCtx = callCtx ?? makeCallCtx(runCtx, undefined);
+    const effectiveCallCtx = callCtx ?? makeCallCtx(runCtx);
     const schemeCallArgs = callArgs.map((x) => jsToScheme(effectiveCallCtx.runCtx, x) as SchemeValue);
     const out = await callable["arrival/tagless-final/apply"](schemeCallArgs, effectiveCallCtx);
     if (out instanceof AOpaqueHandle) return out.instance;
@@ -1266,9 +1260,8 @@ function boxWireValue(
     if (Array.isArray(value)) {
       if (value.length === 0) {
         if (schemaName === "nil" || schemaName === "list") return nil;
-        if (def?.type === "union" && def.options) {
-          if (def.options.some((opt) => schemeZod.lookupName(opt) === "nil")) return nil;
-        }
+        if (def?.type === "union" && def.options && def.options.some((opt) => schemeZod.lookupName(opt) === "nil"))
+          return nil;
       }
       seen.add(value);
       if (
@@ -1626,7 +1619,6 @@ async function invokeRosettaThroughMembrane(
             stampIds: [],
             raised: true,
           });
-          bindCrossingRaiseRecord(error, startedId);
         }
         emission.onCrossing?.({
           phase: "reject",
@@ -2411,10 +2403,10 @@ function encodePlainOrHandle(
     return out;
   }
   if (value instanceof ABytevector) {
-    return { __bv: Array.from(value.__bytevector__) };
+    return { __bv: [...value.__bytevector__] };
   }
   if (value instanceof Uint8Array && !internObjects) {
-    return { __bv: Array.from(value) };
+    return { __bv: [...value] };
   }
   if (value instanceof AValue) {
     if (value.kind === "void") return { __void: true };
@@ -2425,7 +2417,7 @@ function encodePlainOrHandle(
     if (is_callable_value(value)) {
       const runCtx =
         currentRegionScope()?.runCtx ??
-        (schemeCallableOwner !== undefined ? sessionRunCtxByOwner.get(schemeCallableOwner) : undefined) ??
+        (schemeCallableOwner === undefined ? undefined : sessionRunCtxByOwner.get(schemeCallableOwner)) ??
         CONSTANT_CTX;
       return slab.internWire(wrapSchemeCallableForSlab(value, runCtx), "proc");
     }
@@ -2784,7 +2776,7 @@ function unwrapHostHandleWire(raw: unknown): UnwrappedHostHandleWire | undefined
 function readerErrorToArrivalError(err: StepOutcomeError["error"], location?: SourceLocation): Error {
   switch (err.code) {
     case "E-UNTERMINATED":
-      if (err.message.includes("character literal '#\\'")) {
+      if (err.message.includes(String.raw`character literal '#\'`)) {
         return new ParseError(err.message, location, "E-CHAR-INVALID");
       }
       return new Unterminated(err.message, location);
@@ -2808,14 +2800,14 @@ export function parseProgramViaWasm(source: string, sourceName?: string, strict 
   let rawForms: unknown[];
   try {
     rawForms = api.parseProgramBoxed(source, strict) as unknown[];
-  } catch (err) {
-    if (typeof err === "object" && err !== null && "code" in err && "message" in err && "kind" in err) {
-      const wasmErr = err as StepOutcomeError["error"];
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && "message" in error && "kind" in error) {
+      const wasmErr = error as StepOutcomeError["error"];
       const loc = spanToSourceLocation(source, wasmErr.span);
       if (loc && sourceName !== undefined) loc.source = sourceName;
       throw readerErrorToArrivalError(wasmErr, loc);
     }
-    throw err;
+    throw error;
   }
   READER_STATE.slab ??= new HostSlab(0);
   READER_STATE.runCtx ??= new RunContext({ strict: false });
@@ -3382,11 +3374,11 @@ function splitExecWireOpts(opts: ExecOptions): {
     if (v !== undefined) wireOpts[k] = v;
   }
   const effectiveSlice =
-    sliceSteps !== undefined
-      ? sliceSteps
-      : signal !== undefined || budgetMs !== undefined
+    sliceSteps === undefined
+      ? signal !== undefined || budgetMs !== undefined
         ? DEFAULT_SLICE_STEPS
-        : undefined;
+        : undefined
+      : sliceSteps;
   if (effectiveSlice !== undefined) {
     wireOpts.sliceSteps = effectiveSlice;
   }
@@ -3695,9 +3687,9 @@ export class RustExecSession {
     if (session.runtimePreludes.length > 0) {
       try {
         await session.runRuntimePreludes(options.signal);
-      } catch (err) {
+      } catch (error) {
         await session.disposeAsync();
-        throw err;
+        throw error;
       }
     }
     return session;
@@ -3705,7 +3697,7 @@ export class RustExecSession {
 
   private async runRuntimePreludes(signal?: AbortSignal): Promise<void> {
     this.assertAlive();
-    const wireOpts: Record<string, unknown> = signal !== undefined ? { sliceSteps: DEFAULT_SLICE_STEPS } : {};
+    const wireOpts: Record<string, unknown> = signal === undefined ? {} : { sliceSteps: DEFAULT_SLICE_STEPS };
     this.inPrelude = true;
     try {
       for (const entry of this.runtimePreludes) {
@@ -3769,7 +3761,7 @@ export class RustExecSession {
     let unwinding = false;
     let finallyDeadline: number | undefined;
     let terminalBound: BoundHit | undefined;
-    const traceStepBudget = traceCap !== undefined ? Math.max(200, traceCap * 4) : undefined;
+    const traceStepBudget = traceCap === undefined ? undefined : Math.max(200, traceCap * 4);
     let traceSteps = 0;
 
     const checkBound = (): BoundHit | null => {
@@ -4021,18 +4013,8 @@ export class RustExecSession {
           try {
             const decodedArgs = fnEntry.isRemote
               ? outcome.args.map(unwrapKeywordWireDeep)
-              : !fnEntry.isRosetta
+              : fnEntry.isRosetta
                 ? outcome.args.map((arg) =>
-                    decodeBoxedWireValue(
-                      arg,
-                      this.slab,
-                      this.extensionsByName,
-                      this.runCtx,
-                      new Map(),
-                      this.callableInvoker,
-                    ),
-                  )
-                : outcome.args.map((arg) =>
                     decodeValueFromWasm(
                       arg,
                       this.slab,
@@ -4040,6 +4022,16 @@ export class RustExecSession {
                       true,
                       this.callableInvoker,
                       this.strictMembrane && fnEntry.isRosetta,
+                    ),
+                  )
+                : outcome.args.map((arg) =>
+                    decodeBoxedWireValue(
+                      arg,
+                      this.slab,
+                      this.extensionsByName,
+                      this.runCtx,
+                      new Map(),
+                      this.callableInvoker,
                     ),
                   );
             const rawResult = await raceExecBound(
@@ -4200,13 +4192,13 @@ export class RustExecSession {
                 throw new TypeError(`cannot read fields on opaque handle #<${label}>`);
               }
               const keysToRead: readonly string[] =
-                requestedKeys !== null
-                  ? requestedKeys
-                  : hasLookup && typeof lookup.keys === "function"
+                requestedKeys === null
+                  ? hasLookup && typeof lookup.keys === "function"
                     ? [...lookup.keys()]
                     : isObj
                       ? Object.keys(target)
-                      : [];
+                      : []
+                  : requestedKeys;
               for (const k of keysToRead) {
                 if (BATCH_BLOCKED_KEYS.has(k)) continue;
                 if (target instanceof Error && k === "stack") continue;
@@ -4233,9 +4225,8 @@ export class RustExecSession {
               }
             } else if (this.readRemoteField) {
               const keysToRead: readonly string[] =
-                requestedKeys !== null
-                  ? requestedKeys
-                  : ((await raceExecBound(
+                requestedKeys === null
+                  ? ((await raceExecBound(
                       applyMembraneClosure(this.runCtx, () =>
                         this.readRemoteField!(handle.realmId, handle.handleId, "\0__keys__"),
                       ),
@@ -4243,7 +4234,8 @@ export class RustExecSession {
                       activeDeadline,
                       budgetMs,
                       unwinding,
-                    )) as string[]);
+                    )) as string[])
+                  : requestedKeys;
               for (const k of keysToRead) {
                 if (BATCH_BLOCKED_KEYS.has(k)) continue;
                 if (requestedKeys !== null) {
@@ -4296,7 +4288,7 @@ export class RustExecSession {
         } else if (outcome.kind === "yieldReadMultiFieldsBatch") {
           const { handles, keys: requestedKeys } = outcome;
           try {
-            const allBatches: [string, unknown][][] = new Array(handles.length);
+            const allBatches: [string, unknown][][] = Array.from({ length: handles.length });
             for (let hi = 0; hi < handles.length; hi++) {
               const handle = handles[hi]!;
               const entries: [string, unknown][] = [];
@@ -4314,13 +4306,13 @@ export class RustExecSession {
                   throw new TypeError(`cannot read fields on opaque handle #<${label}>`);
                 }
                 const keysToRead: readonly string[] =
-                  requestedKeys !== null
-                    ? requestedKeys
-                    : hasLookup && typeof lookup.keys === "function"
+                  requestedKeys === null
+                    ? hasLookup && typeof lookup.keys === "function"
                       ? [...lookup.keys()]
                       : isObj
                         ? Object.keys(target)
-                        : [];
+                        : []
+                    : requestedKeys;
                 for (const k of keysToRead) {
                   if (BATCH_BLOCKED_KEYS.has(k)) continue;
                   if (target instanceof Error && k === "stack") continue;
@@ -4347,9 +4339,8 @@ export class RustExecSession {
                 }
               } else if (this.readRemoteField) {
                 const keysToRead: readonly string[] =
-                  requestedKeys !== null
-                    ? requestedKeys
-                    : ((await raceExecBound(
+                  requestedKeys === null
+                    ? ((await raceExecBound(
                         applyMembraneClosure(this.runCtx, () =>
                           this.readRemoteField!(handle.realmId, handle.handleId, "\0__keys__"),
                         ),
@@ -4357,7 +4348,8 @@ export class RustExecSession {
                         activeDeadline,
                         budgetMs,
                         unwinding,
-                      )) as string[]);
+                      )) as string[])
+                    : requestedKeys;
                 for (const k of keysToRead) {
                   if (BATCH_BLOCKED_KEYS.has(k)) continue;
                   if (requestedKeys !== null) {
@@ -4722,7 +4714,7 @@ export class RustExecSession {
       return encoded.ext ? { value: encoded.value, ext: encoded.ext } : encoded.value;
     });
     const signal = this.exportSignal;
-    const sliceSteps = signal !== undefined ? DEFAULT_SLICE_STEPS : undefined;
+    const sliceSteps = signal === undefined ? undefined : DEFAULT_SLICE_STEPS;
     const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
       perFormResults: false,
       ...(sliceSteps === undefined ? {} : { sliceSteps }),

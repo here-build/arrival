@@ -54,7 +54,6 @@ function parseList(env: string | undefined, fallback: string[]): string[] {
 
 function which(cmd: string): boolean {
   try {
-    // eslint-disable-next-line sonarjs/os-command -- `cmd` is only ever a hard-coded CLI name from this file (grok/claude); opt-in dev tool
     execSync(`command -v ${cmd}`, { stdio: "pipe" });
     return true;
   } catch {

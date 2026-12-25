@@ -37,7 +37,8 @@
 import { R7RSError, ReplayDivergenceError, ReplayRaise, ReplayScopeError } from "../errors.js";
 import { execState } from "../eval/generator-exec.js";
 import { type EvalTap } from "../eval-types.js";
-import { flushEmission, type ClosureSite } from "../eval/provenance-hooks.js";
+import { flushEmission } from "../eval/provenance-hooks.js";
+import type { ClosureSite } from "./store/coordinates.js";
 import { type AmbientValue } from "../env/AmbientRuntime.js";
 import { type LexicalScope } from "../eval/LexicalScope.js";
 import { buildVocabularyMetadata } from "../env/vocabulary.js";
@@ -754,8 +755,7 @@ export function fanTemplateValue(
 
 /** Outcome of evaluating a guard's protected body. */
 export type GuardOutcome =
-  | { readonly raised: false; readonly value: SchemeValue }
-  | { readonly raised: true; readonly condition: SchemeValue };
+  { readonly raised: false; readonly value: SchemeValue } | { readonly raised: true; readonly condition: SchemeValue };
 
 /**
  * γ of a guard's `body` wire, catching a Scheme raise. The catch is done BY THE EVALUATOR (a
@@ -1321,8 +1321,7 @@ export async function defaultWireframeBuildOptions(opts?: {
     op: string,
   ): { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue } | undefined =>
     (vocabMap?.get(op) ?? baseVocab.map.get(op)) as
-      | { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue }
-      | undefined;
+      { provenanceMeta?: SymbolProvenanceMeta; defineTemplateForm?: SchemeValue } | undefined;
 
   return {
     classifier: {

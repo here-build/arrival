@@ -53,6 +53,12 @@ const REGISTER_ALLOWLIST = new Set(["PRINCIPLES", "RULINGS", "PROVENANCE", "GLOS
 const errors = [];
 
 // ── fs walk ───────────────────────────────────────────────────────────────
+/**
+ * @param {string} dir
+ * @param {string} ext
+ * @param {string[]} [out]
+ * @returns {string[]}
+ */
 function walk(dir, ext, out = []) {
   for (const name of readdirSync(dir)) {
     const p = path.join(dir, name);
@@ -63,20 +69,24 @@ function walk(dir, ext, out = []) {
   return out;
 }
 
+/** @param {string} p */
 const rel = (p) => p.slice(PKG_ROOT.length + 1);
 
 // ── Parse ledgers: defined-ID set + uniqueness (check 3) ────────────────────
+/** @type {Record<string, Set<number>>} */
 const defined = { P: new Set(), R: new Set(), F: new Set() };
 for (const [letter, { file, mint, label }] of Object.entries(LEDGERS)) {
   const text = readFileSync(file, "utf8");
   const seen = new Set();
+  const bucket = defined[letter];
+  if (!bucket) continue;
   for (const m of text.matchAll(mint)) {
     const n = Number(m[1]);
     if (seen.has(n)) errors.push(`[uniqueness] ${label}: duplicate minting heading for ${letter}${n}`);
     seen.add(n);
-    defined[letter].add(n);
+    bucket.add(n);
   }
-  if (defined[letter].size === 0)
+  if (bucket.size === 0)
     errors.push(`[uniqueness] ${label}: no ${letter}# minting headings found — parser or file drift`);
 }
 
@@ -86,22 +96,33 @@ for (const [letter, { file, mint, label }] of Object.entries(LEDGERS)) {
 // (P10/P11, R1/R8). This skips local `Rn` numbers, R7RS/SRFI, version strings.
 const SIGNAL = /RULINGS|PRINCIPLES|PROVENANCE|test-suite-architecture|\bprinciple\b|\bruling\b|\blaw\b/i;
 
+/** @param {string} text */
 function citationsIn(text) {
+  /** @type {{ letter: "P" | "R" | "F"; num: number }[]} */
   const found = []; // { letter, num }
   for (const line of text.split("\n")) {
-    const push = (letter, num) => found.push({ letter, num: Number(num) });
+    /**
+     * @param {string} letter
+     * @param {string} num
+     */
+    const push = (letter, num) => {
+      if (letter === "P" || letter === "R" || letter === "F") {
+        found.push({ letter, num: Number(num) });
+      }
+    };
     // bold cites: **R2**, **P4**, **F3**
-    for (const m of line.matchAll(/\*\*([PRF])(\d+)\*\*/g)) push(m[1], m[2]);
+    for (const m of line.matchAll(/\*\*([PRF])(\d+)\*\*/g)) push(m[1] ?? "", m[2] ?? "");
     // slash-runs: P10/P11, R1/R8 (each token is a cite)
     for (const m of line.matchAll(/\b[PRF]\d+(?:\/[PRF]\d+)+\b/g))
-      for (const tok of m[0].match(/[PRF]\d+/g)) push(tok[0], tok.slice(1));
+      for (const tok of m[0].match(/[PRF]\d+/g) ?? []) push(tok[0] ?? "", tok.slice(1));
     // signal-line bare tokens
-    if (SIGNAL.test(line)) for (const m of line.matchAll(/\b([PRF])(\d+)\b/g)) push(m[1], m[2]);
+    if (SIGNAL.test(line)) for (const m of line.matchAll(/\b([PRF])(\d+)\b/g)) push(m[1] ?? "", m[2] ?? "");
   }
   return found;
 }
 
 // TS comment extractor — scan only comments, never code identifiers.
+/** @param {string} tsText */
 function commentsOf(tsText) {
   let out = "";
   for (const m of tsText.matchAll(/\/\*[\s\S]*?\*\//g)) out += `${m[0]}\n`;
@@ -109,9 +130,13 @@ function commentsOf(tsText) {
   return out;
 }
 
+/**
+ * @param {string} sourceLabel
+ * @param {{ letter: "P" | "R" | "F"; num: number }[]} cites
+ */
 function checkCites(sourceLabel, cites) {
   for (const { letter, num } of cites) {
-    if (!defined[letter].has(num)) {
+    if (!defined[letter]?.has(num)) {
       errors.push(`[dangling-id] ${sourceLabel}: cite ${letter}${num} resolves to no ${LEDGERS[letter].label} heading`);
     }
   }
@@ -137,21 +162,28 @@ const docBasenames = new Set(walk(DOCS, ".md").map((p) => path.basename(p)));
 // Collect .md references: markdown-link targets and bare/prefixed path mentions.
 // The lookbehind stops a cross-package suffix (`other-pkg/docs/x.md`) from matching its
 // `docs/x.md` tail — only a full, package-rooted path or a bare name is captured.
+/** @param {string} text */
 function mdRefsIn(text) {
+  /** @type {Set<string>} */
   const refs = new Set();
-  for (const m of text.matchAll(/\]\(([^)]+?\.md)(?:#[^)]*)?\)/g)) refs.add(m[1]);
-  for (const m of text.matchAll(/(?<![\w/.-])((?:\.\.?\/|docs\/|reference\/)?[\w-]+\.md)\b/g)) refs.add(m[1]);
+  for (const m of text.matchAll(/\]\(([^)]+?\.md)(?:#[^)]*)?\)/g)) if (m[1]) refs.add(m[1]);
+  for (const m of text.matchAll(/(?<![\w/.-])((?:\.\.?\/|docs\/|reference\/)?[\w-]+\.md)\b/g)) if (m[1]) refs.add(m[1]);
   return refs;
 }
 
+/** @param {string} p */
 function inScopeRef(p) {
   if (/^[a-z]+:\/\//i.test(p)) return false; // URL scheme
-  const seg0 = p.split("/")[0];
+  const seg0 = p.split("/")[0] ?? "";
   // cross-package: has a slash and its first segment is not a docs-internal dir or relative
   if (p.includes("/") && !["docs", "reference", ".", ".."].includes(seg0)) return false;
   return true;
 }
 
+/**
+ * @param {string} fromDir
+ * @param {string} p
+ */
 function resolvesRef(fromDir, p) {
   // a bare mention resolves if a doc of that basename exists anywhere under docs/
   if (docBasenames.has(path.basename(p))) return true;
@@ -183,10 +215,15 @@ for (const f of allDocs) {
 // configs (whose rule messages are user-facing). The lookbehind skips cross-package
 // prefixes (`other-pkg/docs/x.md`); a doc cited only by bare name stays a docs-prose concern.
 const CODE_DOC_REF = /(?<![\w/.-])(docs\/[\w./-]+?\.md)\b/g;
+/**
+ * @param {string} label
+ * @param {string} text
+ */
 function checkCodeRefs(label, text) {
   for (const m of text.matchAll(CODE_DOC_REF)) {
-    if (!existsSync(path.resolve(PKG_ROOT, m[1])))
-      errors.push(`[dead-link] ${label}: reference "${m[1]}" resolves to no existing file`);
+    const ref = m[1];
+    if (ref && !existsSync(path.resolve(PKG_ROOT, ref)))
+      errors.push(`[dead-link] ${label}: reference "${ref}" resolves to no existing file`);
   }
 }
 if (existsSync(SRC)) {

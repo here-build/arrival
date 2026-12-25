@@ -501,13 +501,13 @@ function loadIde(): Promise<SchemeIdeBackend | null> {
         ...connectWith,
         resolveModule: (path) =>
           lookupProjectFile(projectFiles, path, {
-            fromFile: localFromFileOverride !== undefined ? localFromFileOverride : openPath,
+            fromFile: localFromFileOverride === undefined ? openPath : localFromFileOverride,
             log: true,
             logLabel: "scheme-ide-require",
           }),
         resolveRequireType: (path) =>
           lookupProjectRequireType(requireTypes, path, {
-            fromFile: localFromFileOverride !== undefined ? localFromFileOverride : openPath,
+            fromFile: localFromFileOverride === undefined ? openPath : localFromFileOverride,
             log: false,
             logLabel: "scheme-ide-require-type",
           }),

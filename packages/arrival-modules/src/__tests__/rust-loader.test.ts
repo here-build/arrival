@@ -133,7 +133,7 @@ describe("arrivalLoaderCapability inside RustExecSession", () => {
         resolve: (contents) => ({
           kind: "eval",
           forms: [],
-          source: `(lambda (who) (string-append ${JSON.stringify(contentsToText(contents) + " ")} who))`,
+          source: `(lambda (who) (string-append ${JSON.stringify(`${contentsToText(contents)} `)} who))`,
         }),
       }),
     };

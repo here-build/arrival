@@ -53,8 +53,7 @@ export type LsMessage = LsInit | LsCall | LsFiles | LsRequireTypes | LsOpenPath 
  *  Intersection distributes over the union, so every member keeps its own keys. */
 export type LsRequest = LsMessage & { id: number };
 export type LsReply =
-  | { kind: "reply"; id: number; ok: true; value: unknown }
-  | { kind: "reply"; id: number; ok: false; error: string };
+  { kind: "reply"; id: number; ok: true; value: unknown } | { kind: "reply"; id: number; ok: false; error: string };
 
 /** The port shape both sides need — Worker, SharedWorker.port, and
  *  MessageChannel ports all satisfy it structurally. */
@@ -195,7 +194,7 @@ export function connectSchemeLs(
       try {
         await call({ kind: "init", options });
         clearTimeout(timer);
-        resolve(buildView(undefined));
+        resolve(buildView());
       } catch (error) {
         clearTimeout(timer);
         reject(error instanceof Error ? error : new Error(String(error)));

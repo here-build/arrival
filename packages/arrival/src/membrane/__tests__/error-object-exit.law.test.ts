@@ -51,6 +51,8 @@ describe("error-object exit arm (value position)", () => {
     const {
       values: [boxed],
     } = await execState(`(make-error-object "drift" 42 "tag")`);
+    expect(boxed).toBeDefined();
+    if (boxed === undefined) return;
     const viaToJS = toJS(boxed) as R7RSError;
     expect(viaToJS).toBeInstanceOf(R7RSError);
     expect(viaToJS.message).toBe("drift");

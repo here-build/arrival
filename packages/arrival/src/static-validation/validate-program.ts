@@ -62,7 +62,8 @@ export interface SiteRef {
  *  bucket c, the door for bucket b, the unknown NAME for bucket a. */
 export interface Diagnostic {
   readonly severity: "error" | "warning";
-  readonly code: // closed vocabulary, additive
+  readonly code:
+    // closed vocabulary, additive
     | "unbound-symbol" // bucket a (key: the unknown name)
     | "bound-to-door" // bucket b (key: the door — a cause-less/needs-less door's own teaching reason is the cure)
     | "missing-configuration" // bucket c (key: the config key — assembled mode: a door whose need is config)
