@@ -2,8 +2,10 @@ import type { EnvCapability } from "../common/capability.js";
 import type { InitInput, WasmSemanticModel } from "../../wasm/arrival_engine_wasm.js";
 import { initArrivalWasm, isArrivalWasmReady } from "./engine-loader.js";
 import {
+  collectTransferables,
   isEngineRpcRequest,
   isHostReverseRpcResponse,
+  postMessageWithTransfer,
   type CreateSessionRpcPayload,
   type EngineRpcRequest,
   type EngineRpcResponse,
@@ -114,6 +116,7 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
       | Omit<Extract<HostReverseRpcRequest, { op: "hostCall" }>, "kind" | "id">
       | Omit<Extract<HostReverseRpcRequest, { op: "callHostProc" }>, "kind" | "id">
       | Omit<Extract<HostReverseRpcRequest, { op: "readField" }>, "kind" | "id">,
+    transfer?: readonly Transferable[],
   ): Promise<unknown> => {
     const id = nextHostReqId++;
     return new Promise((resolve, reject) => {
@@ -123,7 +126,8 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
         id,
         ...payload,
       } as HostReverseRpcRequest;
-      port.postMessage(msg);
+      const xfer = transfer ?? collectTransferables(msg);
+      postMessageWithTransfer(port, msg, xfer);
     });
   };
 
@@ -183,6 +187,14 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
         if (!session) throw new Error(`Unknown Arrival worker session '${sessionId}'`);
         const value = await session.invokeSchemeCallableWire(handleId, [...args]);
         return { value };
+      }
+      case "releaseCallableExport": {
+        const [sessionId, handleId] = req.args as readonly [string, number];
+        const session = sessions.get(sessionId);
+        if (session) {
+          (session as { releaseCallableExport?: (id: number) => void }).releaseCallableExport?.(handleId);
+        }
+        return true;
       }
       case "exportSigmaJson": {
         const [sessionId] = req.args as readonly [string];
@@ -322,7 +334,7 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
     void dispatch(data).then(
       (value) => {
         const res: EngineRpcResponse = { kind: "arrival-engine-rpc:res", id: data.id, ok: true, value };
-        port.postMessage(res);
+        postMessageWithTransfer(port, res, collectTransferables(value));
       },
       (error: unknown) => {
         const res: EngineRpcResponse = {
@@ -331,7 +343,7 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
           ok: false,
           error: serializeError(error),
         };
-        port.postMessage(res);
+        postMessageWithTransfer(port, res);
       },
     );
   };

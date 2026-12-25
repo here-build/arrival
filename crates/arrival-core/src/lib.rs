@@ -12,6 +12,7 @@ pub mod numbers;
 pub mod provenance;
 pub mod reader;
 pub mod value;
+pub mod wire_tape;
 
 pub use arena::{
     EpochFrame, ExtensionTable, FastIntBuildHasher, FastIntHasher, FastIntMap, OriginReadCache,

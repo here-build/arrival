@@ -9,8 +9,10 @@ import { InteropAccessError, RunDisposedError } from "../errors.js";
 import { isMarkedInteropPrivate } from "../membrane/interop-access.js";
 import { HostSlab, isHostHandleWire } from "./host-slab.js";
 import {
+  collectTransferables,
   isEngineRpcResponse,
   isHostReverseRpcRequest,
+  postMessageWithTransfer,
   type EngineRpcMethod,
   type EngineRpcRequest,
   type EngineRpcRequestMap,
@@ -51,6 +53,7 @@ export interface ArrivalWorkerSessionClient {
   exportSigmaJson(): Promise<string>;
   importSigmaJson(json: string): Promise<void>;
   replayFromSigma(code: string, regionId: string): Promise<ReplayOutcome>;
+  releaseCallableExport(handleId: number): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -332,8 +335,8 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
     const data = event.data;
     if (isHostReverseRpcRequest(data)) {
       const bridge = hostSessions.get(data.sessionId);
-      const reply = (res: HostReverseRpcResponse): void => {
-        port.postMessage(res);
+      const reply = (res: HostReverseRpcResponse, transfer?: readonly Transferable[]): void => {
+        postMessageWithTransfer(port, res, transfer ?? collectTransferables(res));
       };
       if (!bridge) {
         reply({
@@ -489,7 +492,7 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
         reject,
       });
       const req: EngineRpcRequest<M> = { kind: "arrival-engine-rpc:req", id, method, args };
-      port.postMessage(req);
+      postMessageWithTransfer(port, req, collectTransferables(args));
     });
   };
 
@@ -554,6 +557,9 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
             values: raw.values.map((v) => decodeClientValue(v, slab, extensionsByName, true, bridge.callableInvoker)),
           };
         },
+        releaseCallableExport: async (handleId) => {
+          await call("releaseCallableExport", sessionId, handleId);
+        },
         dispose: async () => {
           bridge.disposed = true;
           hostSessions.delete(sessionId);
@@ -589,7 +595,7 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
           method: "disconnect",
           args: [],
         };
-        port.postMessage(req);
+        postMessageWithTransfer(port, req);
       } catch {
         // Port may already be closed or terminated.
       }

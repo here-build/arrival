@@ -3,10 +3,73 @@ import type { WasmValueExtensionSpec } from "./value-extension.js";
 
 /** Minimal structural MessagePort / Worker interface working in Browser Worker, SharedWorker, and Node MessageChannel. */
 export interface MessagePortLike {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
   addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
   removeEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
   start?(): void;
+}
+
+/**
+ * Post an RPC message across `port`, passing `transfer` only when non-empty so
+ * simple single-argument mock ports remain compatible while real Worker/MessagePort
+ * instances transfer `ArrivalWireTape` `ArrayBuffer`s zero-copy.
+ */
+export function postMessageWithTransfer(
+  port: MessagePortLike,
+  message: unknown,
+  transfer?: readonly Transferable[],
+): void {
+  if (transfer && transfer.length > 0) {
+    port.postMessage(message, [...transfer]);
+  } else {
+    port.postMessage(message);
+  }
+}
+
+/**
+ * Collect unique transferable `ArrayBuffer`s owned by `Uint8Array` wire-tape buffers
+ * embedded in an RPC payload (shallowly or nested inside plain arrays/records).
+ */
+export function collectTransferables(value: unknown, maxDepth = 4): Transferable[] {
+  const seen = new Set<ArrayBuffer>();
+  const out: Transferable[] = [];
+  const visit = (v: unknown, depth: number): void => {
+    if (depth > maxDepth || v === null || v === undefined || typeof v !== "object") return;
+    if (v instanceof Uint8Array) {
+      const buf = v.buffer;
+      if (
+        buf instanceof ArrayBuffer &&
+        v.byteOffset === 0 &&
+        v.byteLength === buf.byteLength &&
+        !seen.has(buf)
+      ) {
+        seen.add(buf);
+        out.push(buf);
+      }
+      return;
+    }
+    if (v instanceof ArrayBuffer) {
+      if (!seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        visit(item, depth + 1);
+      }
+      return;
+    }
+    const proto = Object.getPrototypeOf(v) as object | null;
+    if (proto === Object.prototype || proto === null) {
+      for (const key of Object.keys(v)) {
+        visit((v as Record<string, unknown>)[key], depth + 1);
+      }
+    }
+  };
+  visit(value, 0);
+  return out;
 }
 
 export interface SharedWorkerScopeLike {
@@ -25,6 +88,7 @@ export type EngineRpcMethod =
   | "createSession"
   | "execWire"
   | "callSchemeCallable"
+  | "releaseCallableExport"
   | "exportSigmaJson"
   | "importSigmaJson"
   | "replayFromSigmaWire"
@@ -45,6 +109,7 @@ export interface EngineRpcRequestMap {
   readonly createSession: readonly [payload: CreateSessionRpcPayload];
   readonly execWire: readonly [sessionId: string, code: string, opts?: ExecOptions];
   readonly callSchemeCallable: readonly [sessionId: string, handleId: number, args: readonly unknown[]];
+  readonly releaseCallableExport: readonly [sessionId: string, handleId: number];
   readonly exportSigmaJson: readonly [sessionId: string];
   readonly importSigmaJson: readonly [sessionId: string, json: string];
   readonly replayFromSigmaWire: readonly [sessionId: string, code: string, regionId: string];
@@ -66,6 +131,7 @@ export interface EngineRpcResponseMap {
   readonly createSession: { readonly sessionId: string; readonly workerRealmId: number };
   readonly execWire: { readonly values: unknown[] };
   readonly callSchemeCallable: { readonly value: unknown };
+  readonly releaseCallableExport: true;
   readonly exportSigmaJson: string;
   readonly importSigmaJson: true;
   readonly replayFromSigmaWire: ReplayOutcome;
