@@ -41,3 +41,74 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      - name: Workerd tests
+        run: pnpm --filter @here.build/arrival run workerd
+
+      - name: Doc anchors
+        run: pnpm --filter @here.build/arrival run check:doc-anchors
+
+      - name: Tarball & sourcemap check
+        run: |
+          pnpm build
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const pkgsDir = path.resolve("packages");
+            const errors = [];
+            function walk(dir, out = []) {
+              if (!fs.existsSync(dir)) return out;
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(p, out);
+                else if (ent.name.endsWith(".d.ts.map") || ent.name.endsWith(".js.map")) out.push(p);
+              }
+              return out;
+            }
+            for (const dir of fs.readdirSync(pkgsDir)) {
+              const pkgRoot = path.join(pkgsDir, dir);
+              const pkgJsonPath = path.join(pkgRoot, "package.json");
+              if (!fs.existsSync(pkgJsonPath)) continue;
+              const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+              if (pkg.private) continue;
+              const files = new Set((pkg.files ?? []).filter((f) => !f.startsWith("!")).map((f) => f.replace(/^\.\//, "").replace(/\/$/, "")));
+              for (const mapFile of walk(path.join(pkgRoot, "dist"))) {
+                const map = JSON.parse(fs.readFileSync(mapFile, "utf8"));
+                const sources = Array.isArray(map.sources) ? map.sources : [];
+                const contents = Array.isArray(map.sourcesContent) ? map.sourcesContent : [];
+                const embedded = contents.length === sources.length && contents.every((c) => typeof c === "string");
+                if (embedded) continue;
+                for (const src of sources) {
+                  const target = path.resolve(path.dirname(mapFile), src);
+                  const rel = path.relative(pkgRoot, target).split(path.sep).join("/");
+                  if (!fs.existsSync(target)) {
+                    errors.push(`${pkg.name}: ${path.relative(pkgRoot, mapFile)} -> missing ${rel}`);
+                    continue;
+                  }
+                  const top = rel.split("/")[0];
+                  if (!files.has(top) && !files.has(rel)) {
+                    errors.push(`${pkg.name}: ${path.relative(pkgRoot, mapFile)} -> ${rel} not included in package.json "files"`);
+                  }
+                }
+              }
+            }
+            if (errors.length > 0) {
+              console.error(`Sourcemap tarball check failed (${errors.length}):\n` + errors.slice(0, 30).join("\n"));
+              process.exit(1);
+            }
+            console.log("✓ tarball-check: all published .d.ts.map and .js.map sources resolve cleanly.");
+          '
+
+  rust-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install stable --target wasm32-unknown-unknown
+          rustup default stable
+
+      - name: Cargo test
+        run: cargo test --workspace

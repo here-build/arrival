@@ -24,11 +24,11 @@ eval.reset_host_calls();
 ```
 
 ### TypeScript / Wasm (`ExecOptionsJson`)
-Pass `host_call_budget` alongside `step_budget` on `WasmEngineSession.start_exec` (also accepted by `startExecInFrame`, `startExecPrelude`, and `startApply`):
+Pass `hostCallBudget` alongside `stepBudget` on `WasmEngineSession.start_exec` (also accepted by `startExecInFrame`, `startExecPrelude`, and `startApply`; `snake_case` aliases `step_budget` and `host_call_budget` are also accepted in `0.14.7`):
 ```ts
 const outcome = wasmSession.start_exec(source, {
-  step_budget: 100_000,
-  host_call_budget: 20,
+  stepBudget: 100_000,
+  hostCallBudget: 20,
 });
 ```
 

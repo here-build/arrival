@@ -39,6 +39,11 @@
   ],
   "files": [
     "dist",
+    "src",
+    "!src/**/__tests__",
+    "!src/**/*.test.*",
+    "!src/**/__visual__",
+    "!src/**/*.stories.*",
     "!**/__tests__",
     "!**/__fixtures__",
     "!**/__research__",

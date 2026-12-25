@@ -35,7 +35,11 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src/prelude",
+    "src",
+    "!src/**/__tests__",
+    "!src/**/*.test.*",
+    "!src/**/__visual__",
+    "!src/**/*.stories.*",
     "!**/__tests__",
     "!**/*.test.*",
     "!**/*.cases.ts"

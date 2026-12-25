@@ -9,6 +9,8 @@ storybook-static/
 .DS_Store
 .idea/
 .claude/
+.harness/
+sessions/
 .env
 .env.*
 .wrangler/

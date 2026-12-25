@@ -37,13 +37,19 @@
     "./client": {
       "types": "./dist/client.d.ts",
       "import": "./dist/client.js"
-    }
+    },
+    "./wasm/*": "./wasm/*"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "src",
     "wasm",
+    "!src/**/__tests__",
+    "!src/**/*.test.*",
+    "!src/**/__visual__",
+    "!src/**/*.stories.*",
     "!**/__tests__",
     "!**/__research__",
     "!**/__benchmarks__",
@@ -54,7 +60,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "build:wasm": "cargo build --manifest-path ../../Cargo.toml -p arrival-wasm --target wasm32-unknown-unknown --release && wasm-bindgen ../../target/wasm32-unknown-unknown/release/arrival_wasm.wasm --target web --out-dir ./wasm && wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --strip-debug ./wasm/arrival_wasm_bg.wasm -o ./wasm/arrival_wasm_bg.wasm",
+    "build:wasm": "cargo build --manifest-path ../../Cargo.toml -p arrival-wasm --target wasm32-unknown-unknown --release && wasm-bindgen ../../target/wasm32-unknown-unknown/release/arrival_wasm.wasm --target web --out-dir ./wasm && wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int --strip-debug ./wasm/arrival_wasm_bg.wasm -o ./wasm/arrival_wasm_bg.wasm",
     "dev": "tsc -p tsconfig.build.json --watch",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
