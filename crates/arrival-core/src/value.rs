@@ -38,6 +38,9 @@ impl ValueFlags {
     pub const BORROWED_JS_ARRAY: u16 = 1 << 5;
     /// Value's content is grounded in attested provenance (e.g. from Sigma).
     pub const CONTENT_GROUNDED: u16 = 1 << 6;
+    // Note: bit 7 (`1 << 7`) is reserved by `arrival_eval::trampoline::HOST_PLAIN_DICT_FLAG`.
+    /// Node was allocated while parsing/expanding user program AST (immune to slot-reuse range shifts).
+    pub const USER_AST: u16 = 1 << 8;
 }
 
 /// Discriminant for every Arrival Scheme value representation.

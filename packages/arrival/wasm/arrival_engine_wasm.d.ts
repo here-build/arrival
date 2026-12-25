@@ -49,6 +49,15 @@ export class WasmEngineSession {
      */
     export_sigma_json(): string;
     /**
+     * Run a non-moving mark-sweep GC cycle over Epoch 1 slots, side pools, and frames,
+     * returning updated diagnostic statistics.
+     */
+    gcCollect(): any;
+    /**
+     * Return current GC and arena/frame/side-pool memory telemetry.
+     */
+    gcStats(): any;
+    /**
      * Evaluate a closed pure wire lambda hermetically in a disposable `WireScratchArena`
      * with zero `SigmaStore` emission, promoting only the egress value into `SessionSlab`.
      */
@@ -67,6 +76,11 @@ export class WasmEngineSession {
      * + custom TS `HostCapabilitySpec[]` + `ValueExtension[]`.
      */
     constructor(host_caps_json: any, extensions_json: any, overridable_params_json: any);
+    /**
+     * Release an exported `__schemeCallable` handle `(export_id, generation)` so its
+     * closure and captured lexical environment can be collected on the next GC cycle.
+     */
+    releaseCallableExport(export_id: number, generation: number): boolean;
     /**
      * Replay `source` strictly against the recorded `SigmaStore` stream for `region_id`,
      * returning `{ values, extDegraded, degradedExtensions, replayedCount, liveCount }`.
@@ -251,10 +265,13 @@ export interface InitOutput {
     readonly wasmenginesession_continueSlice: (a: number, b: number) => [number, number, number];
     readonly wasmenginesession_dispose: (a: number) => void;
     readonly wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
+    readonly wasmenginesession_gcCollect: (a: number) => [number, number, number];
+    readonly wasmenginesession_gcStats: (a: number) => [number, number, number];
     readonly wasmenginesession_hermeticApplyWire: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];
     readonly wasmenginesession_lookupBindingBoxed: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmenginesession_new: (a: any, b: any, c: any) => [number, number, number];
+    readonly wasmenginesession_releaseCallableExport: (a: number, b: number, c: number) => number;
     readonly wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_resumeParallelMap: (a: number, b: number, c: any) => [number, number, number];
     readonly wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

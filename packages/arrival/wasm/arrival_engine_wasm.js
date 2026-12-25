@@ -174,6 +174,29 @@ export class WasmEngineSession {
         }
     }
     /**
+     * Run a non-moving mark-sweep GC cycle over Epoch 1 slots, side pools, and frames,
+     * returning updated diagnostic statistics.
+     * @returns {any}
+     */
+    gcCollect() {
+        const ret = wasm.wasmenginesession_gcCollect(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Return current GC and arena/frame/side-pool memory telemetry.
+     * @returns {any}
+     */
+    gcStats() {
+        const ret = wasm.wasmenginesession_gcStats(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Evaluate a closed pure wire lambda hermetically in a disposable `WireScratchArena`
      * with zero `SigmaStore` emission, promoting only the egress value into `SessionSlab`.
      * @param {string} wire_expr
@@ -232,6 +255,17 @@ export class WasmEngineSession {
         this.__wbg_ptr = ret[0];
         WasmEngineSessionFinalization.register(this, this.__wbg_ptr, this);
         return this;
+    }
+    /**
+     * Release an exported `__schemeCallable` handle `(export_id, generation)` so its
+     * closure and captured lexical environment can be collected on the next GC cycle.
+     * @param {number} export_id
+     * @param {number} generation
+     * @returns {boolean}
+     */
+    releaseCallableExport(export_id, generation) {
+        const ret = wasm.wasmenginesession_releaseCallableExport(this.__wbg_ptr, export_id, generation);
+        return ret !== 0;
     }
     /**
      * Replay `source` strictly against the recorded `SigmaStore` stream for `region_id`,

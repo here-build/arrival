@@ -24,10 +24,13 @@ export const wasmenginesession_commitResumeLiveError: (a: number, b: number, c: 
 export const wasmenginesession_continueSlice: (a: number, b: number) => [number, number, number];
 export const wasmenginesession_dispose: (a: number) => void;
 export const wasmenginesession_export_sigma_json: (a: number) => [number, number, number, number];
+export const wasmenginesession_gcCollect: (a: number) => [number, number, number];
+export const wasmenginesession_gcStats: (a: number) => [number, number, number];
 export const wasmenginesession_hermeticApplyWire: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
 export const wasmenginesession_import_sigma_json: (a: number, b: number, c: number) => [number, number];
 export const wasmenginesession_lookupBindingBoxed: (a: number, b: number, c: number) => [number, number, number];
 export const wasmenginesession_new: (a: any, b: any, c: any) => [number, number, number];
+export const wasmenginesession_releaseCallableExport: (a: number, b: number, c: number) => number;
 export const wasmenginesession_replay_from_sigma: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
 export const wasmenginesession_resumeParallelMap: (a: number, b: number, c: any) => [number, number, number];
 export const wasmenginesession_resume_with_error: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

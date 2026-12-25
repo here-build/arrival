@@ -457,6 +457,109 @@ impl RecordingCursor {
 }
 
 // ---------------------------------------------------------------------------
+// Generational table for exported `__schemeCallable` handles (GC roots)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CallableExportSlot {
+    generation: u32,
+    value: Option<ValueId>,
+}
+
+/// Generational `(export_id, gen)` root table pinning exported `__schemeCallable`
+/// handles across GC cycles until JS explicitly calls `release_callable_export`.
+#[derive(Debug, Default, Clone)]
+struct CallableExportTable {
+    slots: Vec<CallableExportSlot>,
+    free_ids: Vec<u32>,
+    live_count: usize,
+}
+
+impl CallableExportTable {
+    fn export(&mut self, value: ValueId) -> (u32, u32) {
+        if let Some(id) = self.free_ids.pop() {
+            let slot = &mut self.slots[id as usize];
+            slot.value = Some(value);
+            self.live_count += 1;
+            return (id, slot.generation);
+        }
+        let id = u32::try_from(self.slots.len()).expect("CallableExportTable overflow");
+        self.slots.push(CallableExportSlot {
+            generation: 1,
+            value: Some(value),
+        });
+        self.live_count += 1;
+        (id, 1)
+    }
+
+    fn release(&mut self, export_id: u32, generation: u32) -> bool {
+        let Some(slot) = self.slots.get_mut(export_id as usize) else {
+            return false;
+        };
+        if slot.generation != generation || slot.value.is_none() {
+            return false;
+        }
+        slot.value = None;
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_ids.push(export_id);
+        self.live_count = self.live_count.saturating_sub(1);
+        true
+    }
+
+    #[cfg(test)]
+    fn get(&self, export_id: u32, generation: u32) -> Option<ValueId> {
+        let slot = self.slots.get(export_id as usize)?;
+        if slot.generation == generation {
+            slot.value
+        } else {
+            None
+        }
+    }
+
+    fn live_values(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.slots.iter().filter_map(|s| s.value)
+    }
+
+    fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.free_ids.clear();
+        self.live_count = 0;
+    }
+}
+
+/// Default Epoch 1 allocation count between automatic quantum-boundary GC sweeps.
+const DEFAULT_GC_ALLOC_THRESHOLD: u64 = 32_768;
+
+/// Diagnostic snapshot returned by `gcCollect()` and `gcStats()`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GcStatsJson {
+    cycles: u64,
+    total_allocations: u64,
+    slot_count: usize,
+    delta_slot_count: usize,
+    live_delta_slots: usize,
+    free_slots: usize,
+    reclaimed_slots_last: usize,
+    reclaimed_frames_last: usize,
+    frame_count: usize,
+    free_frames: usize,
+    delta_strings: usize,
+    delta_string_bytes: usize,
+    delta_value_pool: usize,
+    delta_byte_pool: usize,
+    delta_dict_entries: usize,
+    delta_lambdas: usize,
+    origin_read_cache: usize,
+    callable_exports: usize,
+    sigma_evicted_count: u64,
+}
+
+// ---------------------------------------------------------------------------
 // Value <-> JSON conversion (preserving HostHandles, exact ints, extensions)
 // ---------------------------------------------------------------------------
 
@@ -472,7 +575,7 @@ fn host_handle_to_json(handle: HostHandle, kind: &str) -> JsonValue {
 }
 
 fn value_to_wire_json(arena: &ValueArena, exts: &ExtensionRegistry, id: ValueId) -> JsonValue {
-    value_to_wire_json_opts(arena, exts, id, false)
+    value_to_wire_json_opts(arena, exts, id, false, None)
 }
 
 fn value_to_wire_json_opts(
@@ -480,14 +583,30 @@ fn value_to_wire_json_opts(
     exts: &ExtensionRegistry,
     id: ValueId,
     void_sentinel: bool,
+    callable_exports: Option<&mut CallableExportTable>,
 ) -> JsonValue {
     let mut active = HashSet::new();
-    value_to_wire_json_with_ext(arena, exts, id, &mut active, void_sentinel, false)
+    let mut exports = callable_exports;
+    value_to_wire_json_with_ext(
+        arena,
+        exts,
+        id,
+        &mut active,
+        void_sentinel,
+        false,
+        &mut exports,
+    )
 }
 
-fn value_to_wire_json_keywords(arena: &ValueArena, exts: &ExtensionRegistry, id: ValueId) -> JsonValue {
+fn value_to_wire_json_keywords(
+    arena: &ValueArena,
+    exts: &ExtensionRegistry,
+    id: ValueId,
+    callable_exports: Option<&mut CallableExportTable>,
+) -> JsonValue {
     let mut active = HashSet::new();
-    value_to_wire_json_with_ext(arena, exts, id, &mut active, false, true)
+    let mut exports = callable_exports;
+    value_to_wire_json_with_ext(arena, exts, id, &mut active, false, true, &mut exports)
 }
 
 fn value_to_wire_json_with_ext(
@@ -497,8 +616,17 @@ fn value_to_wire_json_with_ext(
     active: &mut HashSet<OriginId>,
     void_sentinel: bool,
     preserve_keywords: bool,
+    callable_exports: &mut Option<&mut CallableExportTable>,
 ) -> JsonValue {
-    let base = value_to_wire_json_inner(arena, exts, id, active, void_sentinel, preserve_keywords);
+    let base = value_to_wire_json_inner(
+        arena,
+        exts,
+        id,
+        active,
+        void_sentinel,
+        preserve_keywords,
+        callable_exports,
+    );
     if let Some(entry) = arena.extension_of(id) {
         let type_name = exts
             .get(entry.tag)
@@ -528,6 +656,7 @@ fn value_to_wire_json_inner(
     active: &mut HashSet<OriginId>,
     void_sentinel: bool,
     preserve_keywords: bool,
+    callable_exports: &mut Option<&mut CallableExportTable>,
 ) -> JsonValue {
     let slot = arena.slot(id);
     match slot.payload {
@@ -586,10 +715,26 @@ fn value_to_wire_json_inner(
             let (items, tail) = arena.split_list(id);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(value_to_wire_json_with_ext(arena, exts, item, active, void_sentinel, preserve_keywords));
+                out.push(value_to_wire_json_with_ext(
+                    arena,
+                    exts,
+                    item,
+                    active,
+                    void_sentinel,
+                    preserve_keywords,
+                    callable_exports,
+                ));
             }
             if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
-                let tail_json = value_to_wire_json_with_ext(arena, exts, tail, active, void_sentinel, preserve_keywords);
+                let tail_json = value_to_wire_json_with_ext(
+                    arena,
+                    exts,
+                    tail,
+                    active,
+                    void_sentinel,
+                    preserve_keywords,
+                    callable_exports,
+                );
                 active.remove(&slot.origin);
                 if preserve_keywords {
                     return serde_json::json!({ "__improperPair": { "items": out, "tail": tail_json } });
@@ -607,7 +752,15 @@ fn value_to_wire_json_inner(
             let elems = arena.as_vector(id).unwrap_or(&[]);
             let mut out = Vec::with_capacity(elems.len());
             for &el in elems {
-                out.push(value_to_wire_json_with_ext(arena, exts, el, active, void_sentinel, preserve_keywords));
+                out.push(value_to_wire_json_with_ext(
+                    arena,
+                    exts,
+                    el,
+                    active,
+                    void_sentinel,
+                    preserve_keywords,
+                    callable_exports,
+                ));
             }
             active.remove(&slot.origin);
             JsonValue::Array(out)
@@ -632,7 +785,15 @@ fn value_to_wire_json_inner(
                 }
                 pairs.push((
                     key,
-                    value_to_wire_json_with_ext(arena, exts, v, active, void_sentinel, preserve_keywords),
+                    value_to_wire_json_with_ext(
+                        arena,
+                        exts,
+                        v,
+                        active,
+                        void_sentinel,
+                        preserve_keywords,
+                        callable_exports,
+                    ),
                 ));
             }
             active.remove(&slot.origin);
@@ -678,6 +839,11 @@ fn value_to_wire_json_inner(
             if let Some(n) = name {
                 inner["name"] = JsonValue::String(n);
             }
+            if let Some(table) = callable_exports.as_deref_mut() {
+                let (export_id, export_gen) = table.export(id);
+                inner["exportId"] = JsonValue::from(export_id);
+                inner["exportGen"] = JsonValue::from(export_gen);
+            }
             serde_json::json!({ "__schemeCallable": inner })
         }
         ValuePayload::NativeProc(_) => {
@@ -701,6 +867,11 @@ fn value_to_wire_json_inner(
             }
             if let Some(n) = name {
                 inner["name"] = JsonValue::String(n);
+            }
+            if let Some(table) = callable_exports.as_deref_mut() {
+                let (export_id, export_gen) = table.export(id);
+                inner["exportId"] = JsonValue::from(export_id);
+                inner["exportGen"] = JsonValue::from(export_gen);
             }
             serde_json::json!({ "__schemeCallable": inner })
         }
@@ -968,9 +1139,10 @@ fn value_to_boxed_wire_json(
     exts: &ExtensionRegistry,
     root: ValueId,
 ) -> JsonValue {
-    value_to_boxed_wire_json_opts(arena, exts, root, false, false, &[], None)
+    value_to_boxed_wire_json_opts(arena, exts, root, false, false, &[], None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn value_to_boxed_wire_json_opts(
     arena: &ValueArena,
     exts: &ExtensionRegistry,
@@ -979,6 +1151,7 @@ fn value_to_boxed_wire_json_opts(
     include_prov: bool,
     site_prefix_ranges: &[(u32, u32, String)],
     attested_origins: Option<&HashSet<OriginId>>,
+    mut callable_exports: Option<&mut CallableExportTable>,
 ) -> JsonValue {
     let mut active: FastIntMap<OriginId, u32> = HashMap::with_hasher(FastIntBuildHasher);
     let mut used_refs: HashSet<u32> = HashSet::new();
@@ -1224,6 +1397,11 @@ fn value_to_boxed_wire_json_opts(
                         if let Some(n) = name {
                             inner["name"] = JsonValue::String(n.to_owned());
                         }
+                        if let Some(table) = callable_exports.as_deref_mut() {
+                            let (export_id, export_gen) = table.export(id);
+                            inner["exportId"] = JsonValue::from(export_id);
+                            inner["exportGen"] = JsonValue::from(export_gen);
+                        }
                         Some((
                             serde_json::json!({ "__schemeCallable": inner }),
                             None,
@@ -1252,6 +1430,11 @@ fn value_to_boxed_wire_json_opts(
                         }
                         if let Some(n) = name {
                             inner["name"] = JsonValue::String(n.to_owned());
+                        }
+                        if let Some(table) = callable_exports.as_deref_mut() {
+                            let (export_id, export_gen) = table.export(id);
+                            inner["exportId"] = JsonValue::from(export_id);
+                            inner["exportGen"] = JsonValue::from(export_gen);
                         }
                         Some((
                             serde_json::json!({ "__schemeCallable": inner }),
@@ -1919,6 +2102,7 @@ fn build_extension_registry(
 fn ensure_macros_seeded(
     macros: &mut MacroEnv,
     macros_seeded: &mut bool,
+    macro_roots: &mut Vec<ValueId>,
     has_overridable: bool,
     macro_preludes: &[String],
     arena: &mut ValueArena,
@@ -1931,12 +2115,19 @@ fn ensure_macros_seeded(
         prelude.push('\n');
         prelude.push_str(OVERRIDABLE_MACRO_PRELUDE);
     }
-    let prelude_forms = read_program(&prelude, arena)?;
-    expand_program_with_env(&prelude_forms, arena, macros)?;
-    for cap_macro in macro_preludes {
-        let forms = read_program(cap_macro, arena)?;
-        expand_program_with_env(&forms, arena, macros)?;
-    }
+    arena.begin_alloc_log();
+    let res = (|| -> Result<(), ArrivalError> {
+        let prelude_forms = read_program(&prelude, arena)?;
+        expand_program_with_env(&prelude_forms, arena, macros)?;
+        for cap_macro in macro_preludes {
+            let forms = read_program(cap_macro, arena)?;
+            expand_program_with_env(&forms, arena, macros)?;
+        }
+        Ok(())
+    })();
+    let logged = arena.end_alloc_log();
+    res?;
+    macro_roots.extend(logged);
     *macros_seeded = true;
     Ok(())
 }
@@ -1957,6 +2148,7 @@ impl BaseTemplate {
         let mut envs = EnvStore::new();
         let extensions = Arc::new(ExtensionRegistry::new());
         let compiled = assemble_base_vocabulary(&[], slab.arena_mut(), &mut envs, &extensions)?;
+        envs.pin_epoch0_floor();
         let chain = Arc::new(compiled);
         let top_frame = arrival_eval::FrameId(envs.frame_count().saturating_sub(1) as u32);
         let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
@@ -2027,6 +2219,7 @@ fn assemble_session_state(
         Arc::clone(&extensions),
     )? {
         Some((compiled, top_frame)) => {
+            envs.pin_epoch0_floor();
             let chain = Arc::new(compiled);
             let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
             Ok((slab, envs, chain, scope))
@@ -2057,6 +2250,8 @@ fn assemble_session_state(
                 )?;
                 Arc::new(compiled)
             };
+            full_slab.arena_mut().pin_epoch0_watermark();
+            full_envs.pin_epoch0_floor();
             let top_frame = arrival_eval::FrameId(full_envs.frame_count().saturating_sub(1) as u32);
             let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
             Ok((full_slab, full_envs, chain, scope))
@@ -2136,12 +2331,14 @@ struct EngineSessionCore {
     base_frame: arrival_eval::FrameId,
     macros: MacroEnv,
     macros_seeded: bool,
+    macro_roots: Vec<ValueId>,
     macro_preludes: Vec<String>,
     prelude_seed_frame: Option<arrival_eval::FrameId>,
     prelude_eval_frame: Option<arrival_eval::FrameId>,
     prelude_committed_defines: Vec<(arrival_core::SymbolId, ValueId)>,
     site_prefix_ranges: Vec<(u32, u32, String)>,
     attested_origins: HashSet<OriginId>,
+    callable_exports: CallableExportTable,
     eval_runs: HashMap<u32, ActiveEval>,
     eval_order: Vec<u32>,
     next_run_id: u32,
@@ -2150,6 +2347,11 @@ struct EngineSessionCore {
     active_resume: Option<ActiveResume>,
     wire_scratch: Option<WireScratchArena>,
     sigma: SigmaStore,
+    gc_cycles: u64,
+    last_gc_allocs: u64,
+    gc_alloc_threshold: u64,
+    last_reclaimed_slots: usize,
+    last_reclaimed_frames: usize,
     has_overridable: bool,
     disposed: bool,
 }
@@ -2179,12 +2381,14 @@ impl EngineSessionCore {
             base_frame,
             macros: MacroEnv::new(),
             macros_seeded: false,
+            macro_roots: Vec::new(),
             macro_preludes,
             prelude_seed_frame: None,
             prelude_eval_frame: None,
             prelude_committed_defines: Vec::new(),
             site_prefix_ranges: Vec::new(),
             attested_origins: HashSet::new(),
+            callable_exports: CallableExportTable::default(),
             eval_runs: HashMap::new(),
             eval_order: Vec::new(),
             next_run_id: 1,
@@ -2193,6 +2397,11 @@ impl EngineSessionCore {
             active_resume: None,
             wire_scratch: None,
             sigma: SigmaStore::new(),
+            gc_cycles: 0,
+            last_gc_allocs: 0,
+            gc_alloc_threshold: DEFAULT_GC_ALLOC_THRESHOLD,
+            last_reclaimed_slots: 0,
+            last_reclaimed_frames: 0,
             has_overridable,
             disposed: false,
         })
@@ -2279,6 +2488,191 @@ impl EngineSessionCore {
         let (arena, envs) = active.evaluator.into_arena_and_envs();
         self.restore_live_state(arena, envs);
         self.remove_run_order(run_id);
+        self.maybe_auto_gc();
+    }
+
+    fn maybe_auto_gc(&mut self) {
+        if self.gc_alloc_threshold == 0 {
+            return;
+        }
+        let allocs = self.slab.arena().total_allocations();
+        if allocs.saturating_sub(self.last_gc_allocs) >= self.gc_alloc_threshold {
+            let _ = self.gc_collect();
+        }
+    }
+
+    fn release_callable_export(&mut self, export_id: u32, generation: u32) -> bool {
+        self.callable_exports.release(export_id, generation)
+    }
+
+    fn gc_stats(&self) -> GcStatsJson {
+        let arena = self.slab.arena();
+        GcStatsJson {
+            cycles: self.gc_cycles,
+            total_allocations: arena.total_allocations(),
+            slot_count: arena.slot_count(),
+            delta_slot_count: arena.delta_slot_count(),
+            live_delta_slots: arena.live_delta_slot_count(),
+            free_slots: arena.free_slot_count(),
+            reclaimed_slots_last: self.last_reclaimed_slots,
+            reclaimed_frames_last: self.last_reclaimed_frames,
+            frame_count: self.envs.frame_count(),
+            free_frames: self.envs.free_frame_count(),
+            delta_strings: arena.delta_string_count(),
+            delta_string_bytes: arena.delta_string_bytes(),
+            delta_value_pool: arena.delta_value_pool_len(),
+            delta_byte_pool: arena.delta_byte_pool_len(),
+            delta_dict_entries: arena.delta_dict_entries_len(),
+            delta_lambdas: arena.delta_lambda_count(),
+            origin_read_cache: arena.origin_read_cache_len(),
+            callable_exports: self.callable_exports.live_count(),
+            sigma_evicted_count: self.sigma.evicted_count(),
+        }
+    }
+
+    /// Run a non-moving mark-sweep GC cycle over Epoch 1 `ValueArena` slots, side pools,
+    /// `EnvStore` frames, `origin_read_cache`, and `attested_origins`.
+    ///
+    /// Preserves 100% of Epoch 0 data and NEVER relocates live `ValueId`s or `FrameId`s.
+    fn gc_collect(&mut self) -> Result<GcStatsJson, ArrivalError> {
+        self.ensure_alive()?;
+
+        let arena = self.slab.arena();
+        let envs = &self.envs;
+        let base_slots = arena.base_slot_count();
+        let slot_floor = arena.gc_floor_slots();
+        let delta_len = arena.delta_slot_count();
+        let frame_floor = envs.gc_floor();
+        let frame_len = envs.frame_count();
+
+        let mut live_local_slots = vec![false; delta_len];
+        for slot in live_local_slots.iter_mut().take(slot_floor.min(delta_len)) {
+            *slot = true;
+        }
+        let mut live_frames = vec![false; frame_len];
+        for frame in live_frames.iter_mut().take(frame_floor.min(frame_len)) {
+            *frame = true;
+        }
+        let mut live_origins: FastIntMap<OriginId, ()> = HashMap::with_hasher(FastIntBuildHasher);
+        let mut val_worklist: Vec<ValueId> = Vec::new();
+        let mut frame_worklist: Vec<arrival_eval::FrameId> = Vec::new();
+
+        macro_rules! mark_val {
+            ($id:expr) => {{
+                let vid: ValueId = $id;
+                if vid.0 >= base_slots {
+                    let local = (vid.0 - base_slots) as usize;
+                    if local < delta_len && !live_local_slots[local] {
+                        live_local_slots[local] = true;
+                        live_origins.insert(arena.origin(vid), ());
+                        val_worklist.push(vid);
+                    }
+                }
+            }};
+        }
+
+        macro_rules! mark_frame {
+            ($fid:expr) => {{
+                let fid: arrival_eval::FrameId = $fid;
+                let idx = fid.0 as usize;
+                if idx < frame_len && !live_frames[idx] {
+                    live_frames[idx] = true;
+                    frame_worklist.push(fid);
+                }
+            }};
+        }
+
+        // Root 1: All active/parked evaluators in `self.eval_runs`.
+        for active in self.eval_runs.values() {
+            active.evaluator.visit_gc_roots(
+                |v| mark_val!(v),
+                |f| mark_frame!(f),
+            );
+        }
+
+        // Root 2: Session scope, base frame, prelude frames, and committed defines.
+        mark_frame!(self.scope.current_frame());
+        mark_frame!(self.base_frame);
+        if let Some(f) = self.prelude_seed_frame {
+            mark_frame!(f);
+        }
+        if let Some(f) = self.prelude_eval_frame {
+            mark_frame!(f);
+        }
+        for &(_, v) in &self.prelude_committed_defines {
+            mark_val!(v);
+        }
+        for &v in self.chain.bindings().values() {
+            mark_val!(v);
+        }
+
+        // Root 3: MacroEnv transformer ASTs & minted env nodes.
+        for &v in &self.macro_roots {
+            mark_val!(v);
+        }
+
+        // Root 4: Parked parallel map branch results.
+        for &v in self.parallel_branch_results.values() {
+            mark_val!(v);
+        }
+
+        // Root 5: Exported `__schemeCallable` handles.
+        for v in self.callable_exports.live_values() {
+            mark_val!(v);
+        }
+
+        // Transitive mark closure + ephemeral `origin_read_cache` fixpoint.
+        let origin_floor = arena.epoch0_origin_floor();
+        loop {
+            while let Some(vid) = val_worklist.pop() {
+                arena.trace_value_children(
+                    vid,
+                    |child| mark_val!(child),
+                    |env_id| mark_frame!(arrival_eval::FrameId(env_id)),
+                );
+            }
+            while let Some(fid) = frame_worklist.pop() {
+                envs.trace_frame(
+                    fid,
+                    |parent| mark_frame!(parent),
+                    |val| mark_val!(val),
+                );
+            }
+            if !val_worklist.is_empty() {
+                continue;
+            }
+            let mut promoted = false;
+            for (origin, cached_val) in arena.origin_read_cache_iter() {
+                if origin.0 < origin_floor || live_origins.contains_key(&origin) {
+                    let before = val_worklist.len();
+                    mark_val!(cached_val);
+                    if val_worklist.len() > before {
+                        promoted = true;
+                    }
+                }
+            }
+            if !promoted {
+                break;
+            }
+        }
+
+        // Sweep arena (non-moving slot freelist + full Epoch 1 side-pool compaction)
+        // and EnvStore frames, plus ephemeral `attested_origins`.
+        let arena_stats = self
+            .slab
+            .arena_mut()
+            .epoch1_gc_sweep(&live_local_slots, &live_origins);
+        let reclaimed_frames = self.envs.gc_sweep(&live_frames);
+        let origin_floor = self.slab.arena().epoch0_origin_floor();
+        self.attested_origins
+            .retain(|origin| origin.0 < origin_floor || live_origins.contains_key(origin));
+
+        self.gc_cycles = self.gc_cycles.saturating_add(1);
+        self.last_gc_allocs = self.slab.arena().total_allocations();
+        self.last_reclaimed_slots = arena_stats.reclaimed_slots;
+        self.last_reclaimed_frames = reclaimed_frames;
+
+        Ok(self.gc_stats())
     }
 
     fn start_exec(
@@ -2326,6 +2720,7 @@ impl EngineSessionCore {
         if let Err(err) = ensure_macros_seeded(
             &mut self.macros,
             &mut self.macros_seeded,
+            &mut self.macro_roots,
             self.has_overridable,
             &self.macro_preludes,
             eval.arena_mut(),
@@ -2366,9 +2761,13 @@ impl EngineSessionCore {
             ..Default::default()
         };
         let user_ast_start = eval.arena().slot_count() as u32;
+        eval.arena_mut().set_default_alloc_flags(ValueFlags::USER_AST);
+        eval.arena_mut().begin_alloc_log();
         let raw_forms = match read_program_with_options(source, eval.arena_mut(), &read_opts) {
             Ok(f) => f,
             Err(err) => {
+                eval.arena_mut().set_default_alloc_flags(ValueFlags::NONE);
+                let _ = eval.arena_mut().end_alloc_log();
                 let (a, e) = eval.into_arena_and_envs();
                 self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
@@ -2381,6 +2780,8 @@ impl EngineSessionCore {
         {
             Ok(ex) => ex,
             Err(err) => {
+                eval.arena_mut().set_default_alloc_flags(ValueFlags::NONE);
+                let _ = eval.arena_mut().end_alloc_log();
                 let (a, e) = eval.into_arena_and_envs();
                 self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
@@ -2388,6 +2789,11 @@ impl EngineSessionCore {
                 });
             }
         };
+        eval.arena_mut().set_default_alloc_flags(ValueFlags::NONE);
+        let logged_ast = eval.arena_mut().end_alloc_log();
+        if expanded.macro_count > 0 {
+            self.macro_roots.extend(logged_ast);
+        }
         let user_ast_end = eval.arena().slot_count() as u32;
         eval.set_user_ast_range(Some((user_ast_start, user_ast_end)));
         if let Some(prefix) = opts.site_prefix {
@@ -2489,6 +2895,7 @@ impl EngineSessionCore {
         if let Err(err) = ensure_macros_seeded(
             &mut self.macros,
             &mut self.macros_seeded,
+            &mut self.macro_roots,
             self.has_overridable,
             &self.macro_preludes,
             eval.arena_mut(),
@@ -2503,9 +2910,17 @@ impl EngineSessionCore {
             ..Default::default()
         };
         let user_ast_start = eval.arena().slot_count() as u32;
+        eval.arena_mut().set_default_alloc_flags(ValueFlags::USER_AST);
+        if in_frame {
+            eval.arena_mut().begin_alloc_log();
+        }
         let raw_forms = match read_program_with_options(source, eval.arena_mut(), &read_opts) {
             Ok(f) => f,
             Err(err) => {
+                eval.arena_mut().set_default_alloc_flags(ValueFlags::NONE);
+                if in_frame {
+                    let _ = eval.arena_mut().end_alloc_log();
+                }
                 let (a, e) = eval.into_arena_and_envs();
                 self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
@@ -2518,6 +2933,10 @@ impl EngineSessionCore {
         {
             Ok(ex) => ex,
             Err(err) => {
+                eval.arena_mut().set_default_alloc_flags(ValueFlags::NONE);
+                if in_frame {
+                    let _ = eval.arena_mut().end_alloc_log();
+                }
                 let (a, e) = eval.into_arena_and_envs();
                 self.restore_live_state(a, e);
                 return Ok(StepOutcomeJson::Error {
@@ -2525,6 +2944,13 @@ impl EngineSessionCore {
                 });
             }
         };
+        eval.arena_mut().set_default_alloc_flags(ValueFlags::NONE);
+        if in_frame {
+            let logged_ast = eval.arena_mut().end_alloc_log();
+            if expanded.macro_count > 0 {
+                self.macro_roots.extend(logged_ast);
+            }
+        }
         let user_ast_end = eval.arena().slot_count() as u32;
         eval.set_user_ast_range(Some((user_ast_start, user_ast_end)));
         if let Some(prefix) = opts.site_prefix {
@@ -3069,7 +3495,12 @@ impl EngineSessionCore {
                     .iter()
                     .map(|&v| {
                         if is_rosetta {
-                            value_to_wire_json_keywords(arena, &self.extensions, v)
+                            value_to_wire_json_keywords(
+                                arena,
+                                &self.extensions,
+                                v,
+                                Some(&mut self.callable_exports),
+                            )
                         } else {
                             value_to_boxed_wire_json_opts(
                                 arena,
@@ -3079,6 +3510,7 @@ impl EngineSessionCore {
                                 active.include_prov,
                                 &[],
                                 Some(&self.attested_origins),
+                                Some(&mut self.callable_exports),
                             )
                         }
                     })
@@ -3130,7 +3562,15 @@ impl EngineSessionCore {
             } => {
                 let js_args: Vec<JsonValue> = args
                     .iter()
-                    .map(|&v| value_to_wire_json(arena, &self.extensions, v))
+                    .map(|&v| {
+                        value_to_wire_json_opts(
+                            arena,
+                            &self.extensions,
+                            v,
+                            false,
+                            Some(&mut self.callable_exports),
+                        )
+                    })
                     .collect();
                 Ok(StepOutcomeJson::YieldHostProcCall {
                     run_id,
@@ -3181,6 +3621,7 @@ impl EngineSessionCore {
                 None => {
                     active.slice_steps_used = active.slice_steps_used.saturating_add(slice);
                     self.park_run(run_id, active);
+                    self.maybe_auto_gc();
                     return Ok(StepOutcomeJson::YieldTimeSlice { run_id });
                 }
             }
@@ -3236,6 +3677,7 @@ impl EngineSessionCore {
                                     active.include_prov,
                                     &self.site_prefix_ranges,
                                     Some(&self.attested_origins),
+                                    Some(&mut self.callable_exports),
                                 )
                             } else {
                                 value_to_wire_json_opts(
@@ -3243,6 +3685,7 @@ impl EngineSessionCore {
                                     &self.extensions,
                                     v,
                                     active.per_form,
+                                    Some(&mut self.callable_exports),
                                 )
                             }
                         })
@@ -3312,6 +3755,7 @@ impl EngineSessionCore {
                         true,
                         &[],
                         Some(&self.attested_origins),
+                        None,
                     ));
                 }
                 self.finish_run(run_id, active);
@@ -3460,6 +3904,7 @@ impl EngineSessionCore {
                 true,
                 &[],
                 Some(&self.attested_origins),
+                None,
             )
         }))
     }
@@ -3546,9 +3991,16 @@ impl EngineSessionCore {
                 opts.include_prov || has_ingress_stamps,
                 &self.site_prefix_ranges,
                 None,
+                Some(&mut self.callable_exports),
             )
         } else {
-            value_to_wire_json(self.slab.arena(), &self.extensions, val_id)
+            value_to_wire_json_opts(
+                self.slab.arena(),
+                &self.extensions,
+                val_id,
+                false,
+                Some(&mut self.callable_exports),
+            )
         })
     }
 
@@ -3668,6 +4120,7 @@ impl EngineSessionCore {
                                 false,
                                 active.include_prov,
                                 &self.site_prefix_ranges,
+                                None,
                                 None,
                             )
                         } else {
@@ -3895,6 +4348,7 @@ impl EngineSessionCore {
                         opts.include_prov,
                         &self.site_prefix_ranges,
                         None,
+                        None,
                     )
                 } else {
                     value_to_wire_json(eval.arena(), &self.extensions, v)
@@ -3918,6 +4372,9 @@ impl EngineSessionCore {
         self.eval_order.clear();
         self.last_run_id = None;
         self.parallel_branch_results.clear();
+        self.callable_exports.clear();
+        self.macro_roots.clear();
+        self.attested_origins.clear();
         self.active_resume = None;
         self.slab = SessionSlab::new();
         self.envs = EnvStore::new();
@@ -4154,6 +4611,30 @@ impl WasmEngineSession {
         self.inner.dispose();
     }
 
+    /// Release an exported `__schemeCallable` handle `(export_id, generation)` so its
+    /// closure and captured lexical environment can be collected on the next GC cycle.
+    #[wasm_bindgen(js_name = "releaseCallableExport")]
+    pub fn release_callable_export(&mut self, export_id: u32, generation: u32) -> bool {
+        self.inner.release_callable_export(export_id, generation)
+    }
+
+    /// Run a non-moving mark-sweep GC cycle over Epoch 1 slots, side pools, and frames,
+    /// returning updated diagnostic statistics.
+    #[wasm_bindgen(js_name = "gcCollect")]
+    pub fn gc_collect(&mut self) -> Result<JsValue, JsValue> {
+        let stats = self
+            .inner
+            .gc_collect()
+            .map_err(|e| arrival_err_to_js(&e))?;
+        to_js(&stats)
+    }
+
+    /// Return current GC and arena/frame/side-pool memory telemetry.
+    #[wasm_bindgen(js_name = "gcStats")]
+    pub fn gc_stats(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.gc_stats())
+    }
+
     /// Look up a top-level lexical binding by name in the session's live scope and return
     /// its boxed Scheme wire representation (or `null` if unbound).
     #[wasm_bindgen(js_name = lookupBindingBoxed)]
@@ -4367,7 +4848,7 @@ fn parse_program_boxed_json(source: &str, strict: bool) -> Result<Vec<JsonValue>
         .map_err(|e| WasmErrorJson::from_arrival(&e))?;
     Ok(forms
         .into_iter()
-        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false, &[], None))
+        .map(|id| value_to_boxed_wire_json_opts(&arena, &exts, id, true, false, &[], None, None))
         .collect())
 }
 
@@ -6646,6 +7127,228 @@ mod tests {
         assert_eq!(
             d1_vals,
             vec![json!([true, false, false, ["alpha", "beta"], 10, 20])]
+        );
+    }
+
+    #[test]
+    fn gc_collect_reclaims_100k_temps_and_compacts_side_pools_across_quanta() {
+        let mut session = EngineSessionCore::new(vec![], vec![], None).expect("init session");
+
+        // Pin a small live structure in session scope.
+        match session
+            .start_exec(
+                r#"(define keep (list "survivor" [1 2 3] {:tag "ok"}))"#,
+                ExecOptionsJson::default(),
+            )
+            .expect("define keep")
+        {
+            StepOutcomeJson::Done { .. } => {}
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Run 4 turns × 25,000 iterations = 100,000 temporary strings + vectors + dicts
+        // using time-sliced quanta so automatic quantum-boundary GC also exercises.
+        let loop_src = r#"
+            (let loop ((i 0) (acc 0))
+              (if (= i 25000)
+                  acc
+                  (let ((s (string-append "tmp-" (number->string i)))
+                        (v (vector i (+ i 1)))
+                        (d {:k i :s "x"}))
+                    (loop (+ i 1) (+ acc (string-length s) (vector-length v) (dict-ref d :k))))))
+        "#;
+
+        for _ in 0..4 {
+            let mut outcome = session
+                .start_exec(
+                    loop_src,
+                    ExecOptionsJson {
+                        slice_steps: Some(25_000),
+                        ..Default::default()
+                    },
+                )
+                .expect("start loop turn");
+            loop {
+                match outcome {
+                    StepOutcomeJson::YieldTimeSlice { run_id } => {
+                        outcome = session.continue_slice(Some(run_id)).expect("continue slice");
+                    }
+                    StepOutcomeJson::Done { values, .. } => {
+                        assert_eq!(values.len(), 1);
+                        break;
+                    }
+                    other => panic!("unexpected outcome: {other:?}"),
+                }
+            }
+        }
+
+        let stats = session.gc_collect().expect("gc_collect");
+        assert!(stats.cycles >= 2, "expected auto + explicit GC cycles: {stats:?}");
+        assert!(
+            stats.total_allocations >= 100_000,
+            "expected >= 100k allocations, got {}",
+            stats.total_allocations
+        );
+        // >90% of Epoch 1 delta slots must be reclaimed into free_slots (non-moving!).
+        assert!(
+            stats.free_slots * 100 >= stats.delta_slot_count * 90,
+            "expected >90% dead slots reclaimed, got stats={stats:?}"
+        );
+        // Side pools must be compacted back down to O(live) (a few hundred vs 100,000+).
+        assert!(
+            stats.delta_strings < 1_000,
+            "expected strings compacted to O(live), got {}",
+            stats.delta_strings
+        );
+        assert!(
+            stats.delta_value_pool < 1_000,
+            "expected value_pool compacted to O(live), got {}",
+            stats.delta_value_pool
+        );
+        assert!(
+            stats.delta_dict_entries < 1_000,
+            "expected dict_entries compacted to O(live), got {}",
+            stats.delta_dict_entries
+        );
+
+        // Live session binding survived GC completely intact.
+        match session
+            .start_exec("keep", ExecOptionsJson::default())
+            .expect("read keep")
+        {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(values, vec![json!(["survivor", [1, 2, 3], { "tag": "ok" }])]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gc_preserves_parked_runs_macros_and_callable_exports_then_collects_on_release() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/gc-host".to_string(),
+            preludes: vec![],
+            macro_preludes: vec![],
+            host_fns: vec![HostFnSpecJson {
+                host_fn_id: 1,
+                name: "pause-host".to_string(),
+                min_arity: 1,
+                max_arity: Some(1),
+                is_rosetta: true,
+                out_of_time: false,
+                prelude_only: false,
+                manifest: None,
+            }],
+            doors: vec![],
+            keywords: vec![],
+        }];
+
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init session");
+
+        // 1. Register a session macro via `start_exec_in_frame`.
+        match session
+            .start_exec_in_frame(
+                "(define-syntax-rule (gc-inc x) (+ x 1))",
+                ExecOptionsJson::default(),
+            )
+            .expect("define macro")
+        {
+            StepOutcomeJson::Done { .. } => {}
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // 2. Start a parked YieldHostCall run holding local heap values on its stack/env.
+        let parked_run_id = match session
+            .start_exec(
+                r#"(let ((prefix (string-append "parked-" "value-")) (vec [10 20])) (string-append prefix (pause-host "go") "-" (number->string (vector-ref vec 1))))"#,
+                ExecOptionsJson::default(),
+            )
+            .expect("start parked run")
+        {
+            StepOutcomeJson::YieldHostCall { run_id, .. } => run_id,
+            other => panic!("expected YieldHostCall, got {other:?}"),
+        };
+
+        // 3. Export a closure capturing a 20 KB string via CallableExportTable.
+        let (handle_id, export_id, export_gen) = match session
+            .start_exec(
+                r#"(let ((big (make-string 20000 #\z))) (lambda (n) (+ (string-length big) n)))"#,
+                ExecOptionsJson::default(),
+            )
+            .expect("export closure")
+        {
+            StepOutcomeJson::Done { values, .. } => {
+                let callable = values[0]
+                    .get("__schemeCallable")
+                    .expect("expected __schemeCallable");
+                (
+                    callable["handleId"].as_u64().unwrap() as u32,
+                    callable["exportId"].as_u64().unwrap() as u32,
+                    callable["exportGen"].as_u64().unwrap() as u32,
+                )
+            }
+            other => panic!("expected Done, got {other:?}"),
+        };
+        assert_eq!(
+            session.callable_exports.get(export_id, export_gen),
+            Some(ValueId(handle_id))
+        );
+
+        // 4. Allocate garbage and trigger explicit GC while everything above is live.
+        let _ = session
+            .start_exec(
+                r#"(let loop ((i 0)) (if (= i 2000) #t (let ((_ (make-string 64 #\a))) (loop (+ i 1)))))"#,
+                ExecOptionsJson::default(),
+            )
+            .expect("garbage turn");
+        let stats_while_pinned = session.gc_collect().expect("gc while pinned");
+        assert!(
+            stats_while_pinned.delta_string_bytes >= 20_000,
+            "exported closure's 20 KB captured string must stay alive: {stats_while_pinned:?}"
+        );
+        assert_eq!(stats_while_pinned.callable_exports, 1);
+
+        // 5. Verify exported closure, custom macro, and parked eval run all survived uncorrupted.
+        match session
+            .start_call_callable(handle_id, &json!([5]), ExecOptionsJson::default())
+            .expect("call exported closure")
+        {
+            StepOutcomeJson::Done { values, .. } => assert_eq!(values, vec![json!(20005)]),
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        match session
+            .start_exec("(gc-inc 41)", ExecOptionsJson::default())
+            .expect("invoke macro")
+        {
+            StepOutcomeJson::Done { values, .. } => assert_eq!(values, vec![json!(42)]),
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        match session
+            .resume_with_value(&json!("resumed"), None, None, Some(parked_run_id))
+            .expect("resume parked run")
+        {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(values, vec![json!("parked-value-resumed-20")]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // 6. Release the callable export (generational safety) and verify its 20 KB string + frame are collected.
+        assert!(session.release_callable_export(export_id, export_gen));
+        assert!(!session.release_callable_export(export_id, export_gen));
+        assert_eq!(session.callable_exports.get(export_id, export_gen), None);
+
+        let stats_after_release = session.gc_collect().expect("gc after release");
+        assert_eq!(stats_after_release.callable_exports, 0);
+        assert!(
+            stats_after_release.delta_string_bytes < 5_000,
+            "20 KB captured string should be reclaimed after release: {stats_after_release:?}"
+        );
+        assert!(
+            stats_after_release.reclaimed_frames_last > 0 || stats_after_release.free_frames > 0,
+            "captured closure frame should be reclaimed: {stats_after_release:?}"
         );
     }
 }

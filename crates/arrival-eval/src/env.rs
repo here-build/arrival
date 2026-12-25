@@ -438,6 +438,8 @@ impl EnvFrame {
 pub struct EnvStore {
     frames: Vec<EnvFrame>,
     free_frames: Vec<FrameId>,
+    /// Epoch 0 immortal frame floor; frames `< gc_floor` are never swept by [`Self::gc_sweep`].
+    gc_floor: usize,
 }
 
 impl EnvStore {
@@ -776,6 +778,71 @@ impl EnvStore {
         self.frames.len().saturating_sub(self.free_frames.len())
     }
 
+    /// Freeze all existing frames as immortal Epoch 0 so [`Self::gc_sweep`] never reclaims them.
+    pub fn pin_epoch0_floor(&mut self) {
+        self.gc_floor = self.frames.len();
+    }
+
+    #[inline]
+    pub fn gc_floor(&self) -> usize {
+        self.gc_floor
+    }
+
+    /// Visit the lexical parent chain pointers and bound `ValueId`s stored in `id`.
+    pub fn trace_frame(
+        &self,
+        id: FrameId,
+        mut on_parent: impl FnMut(FrameId),
+        mut on_value: impl FnMut(ValueId),
+    ) {
+        let Some(frame) = self.frames.get(id.0 as usize) else {
+            return;
+        };
+        if let Some(p) = frame.parent {
+            on_parent(p);
+        }
+        if let Some(lp) = frame.lookup_parent
+            && frame.lookup_parent != frame.parent
+        {
+            on_parent(lp);
+        }
+        for (_, cell) in frame.bindings_iter() {
+            if let BindingCell::Bound(val) = cell {
+                on_value(val);
+            }
+        }
+    }
+
+    /// Non-moving Epoch 1 sweep: return every unmarked, non-sealed frame at or above
+    /// `self.gc_floor` (that is not already parked on `self.free_frames`) to `self.free_frames`.
+    ///
+    /// Returns the number of newly reclaimed frames.
+    pub fn gc_sweep(&mut self, live_frames: &[bool]) -> usize {
+        debug_assert_eq!(live_frames.len(), self.frames.len());
+        let floor = self.gc_floor.min(self.frames.len());
+        let mut already_free = vec![false; self.frames.len()];
+        for &fid in &self.free_frames {
+            if let Some(slot) = already_free.get_mut(fid.0 as usize) {
+                *slot = true;
+            }
+        }
+        let mut reclaimed = 0usize;
+        for idx in floor..self.frames.len() {
+            if live_frames[idx] || already_free[idx] || self.frames[idx].sealed {
+                continue;
+            }
+            let f = &mut self.frames[idx];
+            f.parent = None;
+            f.lookup_parent = None;
+            f.storage = FrameStorage::Empty;
+            f.sealed = false;
+            f.escaped = true;
+            self.free_frames.push(FrameId(idx as u32));
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
     /// Collect all bound `SymbolId`s visible from `start` along the lexical parent chain.
     pub fn collect_bound_symbols(&self, start: FrameId, out: &mut Vec<SymbolId>) {
         let mut cursor = Some(start);
@@ -1013,5 +1080,58 @@ impl LexicalScope {
             self.current_frame = turn_frame;
         }
         self.turn_count = self.turn_count.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrival_core::SymbolId;
+
+    #[test]
+    fn env_store_gc_sweep_reclaims_unmarked_non_sealed_frames_without_duplicates() {
+        let mut envs = EnvStore::new();
+        let epoch0 = envs.alloc_frame(None);
+        envs.seal(epoch0);
+        envs.pin_epoch0_floor();
+
+        let live_frame = envs.alloc_frame(Some(epoch0));
+        envs.bind_once_raw(live_frame, SymbolId(1), ValueId(10)).unwrap();
+
+        let sealed_frame = envs.alloc_frame(Some(epoch0));
+        envs.seal(sealed_frame);
+
+        let recycled_frame = envs.alloc_frame(Some(epoch0));
+        envs.recycle_unescaped_chain(recycled_frame);
+
+        let mut dead_escaped = Vec::new();
+        for i in 0..50u32 {
+            let f = envs.alloc_frame(Some(epoch0));
+            envs.bind_once_raw(f, SymbolId(2), ValueId(100 + i)).unwrap();
+            envs.mark_escaped_chain(f);
+            dead_escaped.push(f);
+        }
+
+        let mut live_mask = vec![false; envs.frame_count()];
+        live_mask[epoch0.0 as usize] = true;
+        live_mask[live_frame.0 as usize] = true;
+
+        let reclaimed = envs.gc_sweep(&live_mask);
+        assert_eq!(reclaimed, 50);
+        assert_eq!(envs.free_frame_count(), 50); // recycled_frame was popped by first dead_escaped alloc
+        assert_eq!(envs.lookup(live_frame, SymbolId(1)), Some(ValueId(10)));
+        assert!(envs.frame(sealed_frame).is_sealed());
+
+        // Second sweep is an idempotent no-op (zero duplicates).
+        assert_eq!(envs.gc_sweep(&live_mask), 0);
+        assert_eq!(envs.free_frame_count(), 50);
+
+        // Re-allocating 50 frames pops from free_frames without growing frames.len().
+        let count_before = envs.frame_count();
+        for _ in 0..50 {
+            let _ = envs.alloc_frame(Some(epoch0));
+        }
+        assert_eq!(envs.frame_count(), count_before);
+        assert_eq!(envs.free_frame_count(), 0);
     }
 }

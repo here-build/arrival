@@ -1073,6 +1073,9 @@ impl Evaluator {
 
     #[inline]
     fn is_user_ast(&self, id: ValueId) -> bool {
+        if (self.arena.flags(id) & ValueFlags::USER_AST) != 0 {
+            return true;
+        }
         match self.user_ast_range {
             Some((start, end)) => id.0 >= start && id.0 < end,
             None => true,
@@ -1195,6 +1198,527 @@ impl Evaluator {
             self.turn_frame = frame;
             self.envs.mark_escaped_chain(frame);
             self.turn_defines.extend(defines);
+        }
+    }
+
+    /// Visit every `ValueId` and `FrameId` directly reachable from this evaluator's
+    /// live/parked trampoline state (control register, stack frames, handlers, turn frame,
+    /// offending value, and origin batch cache).
+    ///
+    /// Uses exhaustive matches with no catch-all arms so adding a new `Frame`/`Control`
+    /// variant without tracing its roots is a compile-time error.
+    pub fn visit_gc_roots(
+        &self,
+        mut on_value: impl FnMut(ValueId),
+        mut on_frame: impl FnMut(FrameId),
+    ) {
+        on_frame(self.turn_frame);
+        for &h in self.handlers.iter() {
+            on_value(h);
+        }
+        if let Some(v) = self.last_offending_value {
+            on_value(v);
+        }
+        for &v in self.origin_batch_cache.values() {
+            on_value(v);
+        }
+
+        let visit_raised = |rv: &RaisedValue, on_value: &mut dyn FnMut(ValueId)| match rv {
+            RaisedValue::Scheme(v) => on_value(*v),
+            RaisedValue::Host(_) => {}
+        };
+
+        match &self.control {
+            Control::Eval { expr, env, .. } => {
+                on_value(*expr);
+                on_frame(*env);
+            }
+            Control::Apply {
+                callee,
+                args,
+                tail_env,
+                ..
+            } => {
+                on_value(*callee);
+                for &a in args.as_slice() {
+                    on_value(a);
+                }
+                if let Some(env) = *tail_env {
+                    on_frame(env);
+                }
+            }
+            Control::Return(v) => on_value(*v),
+            Control::ReturnValues(vs) => {
+                for &v in vs {
+                    on_value(v);
+                }
+            }
+            Control::Raise(rv) => visit_raised(rv, &mut on_value),
+            Control::Idle(outcome) => match outcome {
+                StepOutcome::Done(vs) => {
+                    for &v in vs {
+                        on_value(v);
+                    }
+                }
+                StepOutcome::YieldHostCall { args, .. }
+                | StepOutcome::YieldHostProcCall { args, .. } => {
+                    for &v in args {
+                        on_value(v);
+                    }
+                }
+                StepOutcome::YieldReadField { .. }
+                | StepOutcome::YieldReadFieldsBatch { .. }
+                | StepOutcome::Err(_) => {}
+            },
+        }
+
+        for frame in &self.frames {
+            match frame {
+                Frame::TopLevelForms {
+                    remaining, results, ..
+                } => {
+                    for &v in remaining {
+                        on_value(v);
+                    }
+                    for &v in results {
+                        on_value(v);
+                    }
+                }
+                Frame::Sequence { remaining, env, .. } => {
+                    for &v in remaining {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::If {
+                    consequent,
+                    alternate,
+                    env,
+                    ..
+                } => {
+                    on_value(*consequent);
+                    if let Some(alt) = *alternate {
+                        on_value(alt);
+                    }
+                    on_frame(*env);
+                }
+                Frame::DefineValue { env, .. } => {
+                    on_frame(*env);
+                }
+                Frame::AttachProv(_) => {}
+                Frame::EvalCallHead { arg_list, env, .. } => {
+                    on_value(*arg_list);
+                    on_frame(*env);
+                }
+                Frame::EvalCallArgs {
+                    callee,
+                    evaluated,
+                    remaining_list,
+                    env,
+                    ..
+                } => {
+                    on_value(*callee);
+                    for &v in evaluated.as_slice() {
+                        on_value(v);
+                    }
+                    on_value(*remaining_list);
+                    on_frame(*env);
+                }
+                Frame::EvalVector {
+                    evaluated,
+                    remaining,
+                    env,
+                } => {
+                    for &v in evaluated {
+                        on_value(v);
+                    }
+                    for &v in remaining {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::EvalDict {
+                    evaluated,
+                    pending_key,
+                    remaining,
+                    env,
+                } => {
+                    for &(k, v) in evaluated {
+                        on_value(k);
+                        on_value(v);
+                    }
+                    if let Some(k) = *pending_key {
+                        on_value(k);
+                    }
+                    for &(k, v) in remaining {
+                        on_value(k);
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::LetInit {
+                    evaluated,
+                    remaining_exprs,
+                    body,
+                    eval_env,
+                    body_parent,
+                    ..
+                } => {
+                    for &v in evaluated {
+                        on_value(v);
+                    }
+                    for &v in remaining_exprs {
+                        on_value(v);
+                    }
+                    for &v in body {
+                        on_value(v);
+                    }
+                    on_frame(*eval_env);
+                    on_frame(*body_parent);
+                }
+                Frame::LetrecInit {
+                    remaining_exprs,
+                    body,
+                    env,
+                    ..
+                } => {
+                    for &v in remaining_exprs {
+                        on_value(v);
+                    }
+                    for &v in body {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::CondTest {
+                    rest_clauses,
+                    current_clause,
+                    env,
+                    fallback_reraise,
+                    ..
+                } => {
+                    for &v in rest_clauses {
+                        on_value(v);
+                    }
+                    for &v in current_clause {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                    if let Some(rv) = fallback_reraise {
+                        visit_raised(rv, &mut on_value);
+                    }
+                }
+                Frame::CondArrow { tested_val, .. } => {
+                    on_value(*tested_val);
+                }
+                Frame::CaseKey { clauses, env, .. } => {
+                    for &v in clauses {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::CaseArrow { key_val, .. } => {
+                    on_value(*key_val);
+                }
+                Frame::And {
+                    remaining,
+                    env,
+                    prev_ext,
+                    ..
+                }
+                | Frame::Or {
+                    remaining,
+                    env,
+                    prev_ext,
+                    ..
+                } => {
+                    for &v in remaining {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                    if let Some(v) = *prev_ext {
+                        on_value(v);
+                    }
+                }
+                Frame::DoInit {
+                    vars,
+                    init_vals,
+                    test_expr,
+                    result_exprs,
+                    commands,
+                    outer_env,
+                    ..
+                } => {
+                    for dv in vars {
+                        on_value(dv.init);
+                        if let Some(s) = dv.step {
+                            on_value(s);
+                        }
+                    }
+                    for &v in init_vals {
+                        on_value(v);
+                    }
+                    on_value(*test_expr);
+                    for &v in result_exprs {
+                        on_value(v);
+                    }
+                    for &v in commands {
+                        on_value(v);
+                    }
+                    on_frame(*outer_env);
+                }
+                Frame::DoTest {
+                    vars,
+                    test_expr,
+                    result_exprs,
+                    commands,
+                    env,
+                    ..
+                }
+                | Frame::DoCommands {
+                    vars,
+                    test_expr,
+                    result_exprs,
+                    commands,
+                    env,
+                    ..
+                } => {
+                    for dv in vars {
+                        on_value(dv.init);
+                        if let Some(s) = dv.step {
+                            on_value(s);
+                        }
+                    }
+                    on_value(*test_expr);
+                    for &v in result_exprs {
+                        on_value(v);
+                    }
+                    for &v in commands {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::DoStep {
+                    vars,
+                    next_vals,
+                    test_expr,
+                    result_exprs,
+                    commands,
+                    env,
+                    ..
+                } => {
+                    for dv in vars {
+                        on_value(dv.init);
+                        if let Some(s) = dv.step {
+                            on_value(s);
+                        }
+                    }
+                    for &v in next_vals {
+                        on_value(v);
+                    }
+                    on_value(*test_expr);
+                    for &v in result_exprs {
+                        on_value(v);
+                    }
+                    for &v in commands {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::WhileTest { test, body, env }
+                | Frame::WhileBody {
+                    test, body, env, ..
+                } => {
+                    on_value(*test);
+                    for &v in body {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::Quasiquote { tasks, values, env } => {
+                    for task in tasks {
+                        match task {
+                            QqTask::EvalNode { node, .. } => on_value(*node),
+                            QqTask::BuildList {
+                                remaining,
+                                tail,
+                                acc,
+                                ..
+                            } => {
+                                for &v in remaining {
+                                    on_value(v);
+                                }
+                                on_value(*tail);
+                                for &v in acc {
+                                    on_value(v);
+                                }
+                            }
+                            QqTask::BuildPairTail { acc } => {
+                                for &v in acc {
+                                    on_value(v);
+                                }
+                            }
+                            QqTask::BuildVector { remaining, acc, .. } => {
+                                for &v in remaining {
+                                    on_value(v);
+                                }
+                                for &v in acc {
+                                    on_value(v);
+                                }
+                            }
+                            QqTask::BuildDict {
+                                remaining,
+                                acc,
+                                pending_pair,
+                                ..
+                            } => {
+                                for &(k, v) in remaining {
+                                    on_value(k);
+                                    on_value(v);
+                                }
+                                for &(k, v) in acc {
+                                    on_value(k);
+                                    on_value(v);
+                                }
+                                if let Some(k) = *pending_pair {
+                                    on_value(k);
+                                }
+                            }
+                            QqTask::FinishQuotedHead { head } => on_value(*head),
+                        }
+                    }
+                    for &v in values {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                }
+                Frame::Guard {
+                    clauses,
+                    env,
+                    saved_handlers,
+                    ..
+                } => {
+                    for &v in clauses {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                    for &h in saved_handlers.iter() {
+                        on_value(h);
+                    }
+                }
+                Frame::Try {
+                    catch_body,
+                    finally_body,
+                    env,
+                    saved_handlers,
+                    ..
+                } => {
+                    if let Some(body) = catch_body {
+                        for &v in body {
+                            on_value(v);
+                        }
+                    }
+                    if let Some(body) = finally_body {
+                        for &v in body {
+                            on_value(v);
+                        }
+                    }
+                    on_frame(*env);
+                    for &h in saved_handlers.iter() {
+                        on_value(h);
+                    }
+                }
+                Frame::Finally {
+                    body,
+                    env,
+                    saved_handlers,
+                } => {
+                    for &v in body {
+                        on_value(v);
+                    }
+                    on_frame(*env);
+                    for &h in saved_handlers.iter() {
+                        on_value(h);
+                    }
+                }
+                Frame::FinishFinally { pending } => match pending {
+                    PendingFinally::Return(v) => on_value(*v),
+                    PendingFinally::ReturnValues(vs) => {
+                        for &v in vs {
+                            on_value(v);
+                        }
+                    }
+                    PendingFinally::Reraise(rv) => visit_raised(rv, &mut on_value),
+                },
+                Frame::RestoreHandlers { prev_handlers, .. } => {
+                    for &h in prev_handlers.iter() {
+                        on_value(h);
+                    }
+                }
+                Frame::RaiseNonContinuableResult | Frame::AwaitHostCall { .. } => {}
+                Frame::AwaitReadField { default, .. } => {
+                    if let Some(v) = *default {
+                        on_value(v);
+                    }
+                }
+                Frame::AwaitReadFieldsBatch { callee, args, .. } => {
+                    on_value(*callee);
+                    for &v in args {
+                        on_value(v);
+                    }
+                }
+                Frame::AwaitCollectionElements { args, .. } => {
+                    for &v in args {
+                        on_value(v);
+                    }
+                }
+                Frame::MapStep {
+                    proc, inputs, acc, ..
+                } => {
+                    on_value(*proc);
+                    for &v in inputs {
+                        on_value(v);
+                    }
+                    for &v in acc {
+                        on_value(v);
+                    }
+                }
+                Frame::AwaitParallelMap { prefix, .. } => {
+                    for &v in prefix {
+                        on_value(v);
+                    }
+                }
+                Frame::FilterStep {
+                    proc,
+                    inputs,
+                    acc,
+                    current_item,
+                    ..
+                } => {
+                    on_value(*proc);
+                    for &v in inputs {
+                        on_value(v);
+                    }
+                    for &v in acc {
+                        on_value(v);
+                    }
+                    on_value(*current_item);
+                }
+                Frame::FoldStep { proc, inputs, .. } => {
+                    on_value(*proc);
+                    for &v in inputs {
+                        on_value(v);
+                    }
+                }
+                Frame::ForEachStep { proc, lists, .. } => {
+                    on_value(*proc);
+                    for list in lists {
+                        for &v in list {
+                            on_value(v);
+                        }
+                    }
+                }
+            }
         }
     }
 

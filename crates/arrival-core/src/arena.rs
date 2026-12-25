@@ -135,6 +135,42 @@ pub struct EpochFrame {
     pub origin_mark: u32,
 }
 
+/// Diagnostic summary returned by [`ValueArena::epoch1_gc_sweep`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArenaGcStats {
+    pub live_slots: usize,
+    pub reclaimed_slots: usize,
+    pub free_slots_total: usize,
+    pub strings_before: usize,
+    pub strings_after: usize,
+    pub string_bytes_before: usize,
+    pub string_bytes_after: usize,
+    pub value_pool_before: usize,
+    pub value_pool_after: usize,
+    pub byte_pool_before: usize,
+    pub byte_pool_after: usize,
+    pub dict_entries_before: usize,
+    pub dict_entries_after: usize,
+    pub lambdas_before: usize,
+    pub lambdas_after: usize,
+    pub origin_cache_before: usize,
+    pub origin_cache_after: usize,
+}
+
+/// Local Epoch 0 watermark inside `ValueArena`'s own vectors (used when `base` is `None`
+/// or when a standalone arena explicitly pins its stdlib prelude as Epoch 0).
+#[derive(Debug, Clone, Copy, Default)]
+struct GcLocalFloor {
+    slots: usize,
+    strings: usize,
+    value_pool: usize,
+    byte_pool: usize,
+    dict_entries: usize,
+    lambdas: usize,
+    native_procs: usize,
+    origin: u32,
+}
+
 const SINGLETON_COUNT: usize = 5;
 const SMALL_INT_BASE: u32 = SINGLETON_COUNT as u32;
 const SMALL_INT_COUNT: usize =
@@ -170,6 +206,12 @@ pub struct ValueArena {
     extensions: ExtensionTable,
     origin_read_cache: OriginReadCache,
     next_origin: u32,
+    /// Non-moving freelist of local indices into `self.slots` reclaimed by Epoch 1 GC.
+    free_slots: Vec<u32>,
+    gc_floor: GcLocalFloor,
+    total_allocations: u64,
+    default_alloc_flags: u16,
+    alloc_log: Option<Vec<ValueId>>,
 }
 
 impl Default for ValueArena {
@@ -216,6 +258,15 @@ impl ValueArena {
             extensions: HashMap::with_hasher(FastIntBuildHasher),
             origin_read_cache: HashMap::with_hasher(FastIntBuildHasher),
             next_origin: 0,
+            free_slots: Vec::new(),
+            gc_floor: GcLocalFloor {
+                slots: CANONICAL_POOL_COUNT,
+                origin: CANONICAL_POOL_COUNT as u32,
+                ..GcLocalFloor::default()
+            },
+            total_allocations: 0,
+            default_alloc_flags: ValueFlags::NONE,
+            alloc_log: None,
         };
         let nil_id = arena.push_slot(ValuePayload::Nil, EMPTY_PROVENANCE, None, ValueFlags::NONE);
         let true_id =
@@ -285,6 +336,14 @@ impl ValueArena {
             extensions: HashMap::with_hasher(FastIntBuildHasher),
             origin_read_cache: HashMap::with_hasher(FastIntBuildHasher),
             next_origin: base_origin,
+            free_slots: Vec::new(),
+            gc_floor: GcLocalFloor {
+                origin: base_origin,
+                ..GcLocalFloor::default()
+            },
+            total_allocations: 0,
+            default_alloc_flags: ValueFlags::NONE,
+            alloc_log: None,
         }
     }
 
@@ -334,6 +393,116 @@ impl ValueArena {
     #[inline]
     pub fn delta_slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    #[inline]
+    pub fn base_slot_count(&self) -> u32 {
+        self.base_slots
+    }
+
+    #[inline]
+    pub fn gc_floor_slots(&self) -> usize {
+        self.gc_floor.slots
+    }
+
+    #[inline]
+    pub fn epoch0_origin_floor(&self) -> u32 {
+        self.gc_floor.origin
+    }
+
+    #[inline]
+    pub fn free_slot_count(&self) -> usize {
+        self.free_slots.len()
+    }
+
+    #[inline]
+    pub fn live_delta_slot_count(&self) -> usize {
+        self.slots
+            .len()
+            .saturating_sub(self.gc_floor.slots)
+            .saturating_sub(self.free_slots.len())
+    }
+
+    #[inline]
+    pub fn total_allocations(&self) -> u64 {
+        self.total_allocations
+    }
+
+    #[inline]
+    pub fn delta_string_count(&self) -> usize {
+        self.strings.len()
+    }
+
+    #[inline]
+    pub fn delta_string_bytes(&self) -> usize {
+        self.strings.iter().map(String::len).sum()
+    }
+
+    #[inline]
+    pub fn delta_value_pool_len(&self) -> usize {
+        self.value_pool.len()
+    }
+
+    #[inline]
+    pub fn delta_byte_pool_len(&self) -> usize {
+        self.byte_pool.len()
+    }
+
+    #[inline]
+    pub fn delta_dict_entries_len(&self) -> usize {
+        self.dict_entries.len()
+    }
+
+    #[inline]
+    pub fn delta_lambda_count(&self) -> usize {
+        self.lambdas.len()
+    }
+
+    #[inline]
+    pub fn delta_native_proc_count(&self) -> usize {
+        self.native_procs.len()
+    }
+
+    #[inline]
+    pub fn origin_read_cache_len(&self) -> usize {
+        self.origin_read_cache.len()
+    }
+
+    #[inline]
+    pub fn extension_count(&self) -> usize {
+        self.extensions.len()
+    }
+
+    /// Freeze all currently allocated local slots and side-pool slices as immortal Epoch 0
+    /// (used when a standalone arena without a `base` overlay finishes stdlib assembly).
+    pub fn pin_epoch0_watermark(&mut self) {
+        self.gc_floor = GcLocalFloor {
+            slots: self.slots.len(),
+            strings: self.strings.len(),
+            value_pool: self.value_pool.len(),
+            byte_pool: self.byte_pool.len(),
+            dict_entries: self.dict_entries.len(),
+            lambdas: self.lambdas.len(),
+            native_procs: self.native_procs.len(),
+            origin: self.next_origin,
+        };
+    }
+
+    /// Temporarily OR `flags` into every newly allocated slot (e.g. `ValueFlags::USER_AST`
+    /// while parsing/expanding user code).
+    #[inline]
+    pub fn set_default_alloc_flags(&mut self, flags: u16) {
+        self.default_alloc_flags = flags;
+    }
+
+    /// Begin recording every newly allocated `ValueId` into an internal log.
+    pub fn begin_alloc_log(&mut self) {
+        self.alloc_log = Some(Vec::new());
+    }
+
+    /// Stop recording allocations and return all `ValueId`s allocated since [`Self::begin_alloc_log`].
+    pub fn end_alloc_log(&mut self) -> Vec<ValueId> {
+        self.alloc_log.take().unwrap_or_default()
     }
 
     #[inline]
@@ -396,12 +565,22 @@ impl ValueArena {
         flags: u16,
     ) -> ValueId {
         let origin = self.alloc_origin();
-        let id = ValueId(u32::try_from(self.slot_count()).expect("ValueArena slot overflow"));
         let mut slot = ValueSlot::new(origin, payload);
         slot.prov = prov;
         slot.span = span;
-        slot.flags = flags;
-        self.slots.push(slot);
+        slot.flags = flags | self.default_alloc_flags;
+        let id = if let Some(local) = self.free_slots.pop() {
+            self.slots[local as usize] = slot;
+            ValueId(self.base_slots + local)
+        } else {
+            let id = ValueId(u32::try_from(self.slot_count()).expect("ValueArena slot overflow"));
+            self.slots.push(slot);
+            id
+        };
+        self.total_allocations = self.total_allocations.wrapping_add(1);
+        if let Some(log) = &mut self.alloc_log {
+            log.push(id);
+        }
         id
     }
 
@@ -714,8 +893,19 @@ impl ValueArena {
     pub fn with_provenance(&mut self, id: ValueId, new_prov: ProvSetId) -> ValueId {
         let mut slot = *self.slot(id);
         slot.prov = new_prov;
-        let new_id = ValueId(u32::try_from(self.slot_count()).expect("ValueArena slot overflow"));
-        self.slots.push(slot);
+        let new_id = if let Some(local) = self.free_slots.pop() {
+            self.slots[local as usize] = slot;
+            ValueId(self.base_slots + local)
+        } else {
+            let new_id =
+                ValueId(u32::try_from(self.slot_count()).expect("ValueArena slot overflow"));
+            self.slots.push(slot);
+            new_id
+        };
+        self.total_allocations = self.total_allocations.wrapping_add(1);
+        if let Some(log) = &mut self.alloc_log {
+            log.push(new_id);
+        }
         new_id
     }
 
@@ -801,6 +991,309 @@ impl ValueArena {
         self.base
             .as_deref()
             .and_then(|b| b.get_cached_origin_field(origin, field))
+    }
+
+    /// Iterate over local `(OriginId, ValueId)` entries in `origin_read_cache` (used by GC
+    /// ephemeral-cache fixpoint tracing).
+    pub fn origin_read_cache_iter(&self) -> impl Iterator<Item = (OriginId, ValueId)> + '_ {
+        self.origin_read_cache
+            .iter()
+            .map(|(&(origin, _), &val)| (origin, val))
+    }
+
+    /// Visit all direct child `ValueId`s and closure `env_id`s referenced by `id`.
+    pub fn trace_value_children(
+        &self,
+        id: ValueId,
+        mut on_value: impl FnMut(ValueId),
+        mut on_lambda_env: impl FnMut(u32),
+    ) {
+        match self.slot(id).payload {
+            ValuePayload::Pair { car, cdr } => {
+                on_value(car);
+                on_value(cdr);
+            }
+            ValuePayload::Vector { start, len } => {
+                for &elem in self.value_slice(start, len) {
+                    on_value(elem);
+                }
+            }
+            ValuePayload::Dict { start, len } => {
+                for &(k, v) in self.dict_slice(start, len) {
+                    on_value(k);
+                    on_value(v);
+                }
+            }
+            ValuePayload::Lambda(idx) => {
+                let lam = self.lambda_by_idx(idx);
+                on_lambda_env(lam.env_id);
+                for &expr in &lam.body {
+                    on_value(expr);
+                }
+            }
+            ValuePayload::Nil
+            | ValuePayload::Bool(_)
+            | ValuePayload::Exact(_)
+            | ValuePayload::Inexact(_)
+            | ValuePayload::Char(_)
+            | ValuePayload::Symbol(_)
+            | ValuePayload::Keyword(_)
+            | ValuePayload::KernelKeyword(_)
+            | ValuePayload::String(_)
+            | ValuePayload::Bytevector { .. }
+            | ValuePayload::NativeProc(_)
+            | ValuePayload::HostProc(_)
+            | ValuePayload::HostObject(_)
+            | ValuePayload::HostArray(_)
+            | ValuePayload::OpaqueHandle(_)
+            | ValuePayload::Void
+            | ValuePayload::Eof => {}
+        }
+    }
+
+    /// Non-moving Epoch 1 sweep + full Epoch 1 side-pool compaction.
+    ///
+    /// - **NON-MOVING**: live `ValueId`s are NEVER relocated. Dead local slots in
+    ///   `gc_floor.slots .. self.slots.len()` are cleared and returned to `self.free_slots`.
+    /// - **SIDE-POOL COMPACTION**: compacts `strings`, `value_pool`, `byte_pool`,
+    ///   `dict_entries`, `lambdas`, and `native_procs` above the Epoch 0 floor, rewriting
+    ///   indices inside live Epoch 1 `ValueSlot`s (safely preserving shared indices created
+    ///   by `with_provenance` / `tie_knot` and leaving Epoch 0 slices untouched).
+    /// - **EPHEMERAL SWEEP**: drops dead entries from `keyword_cache`, `origin_read_cache`,
+    ///   and `extensions`.
+    pub fn epoch1_gc_sweep(
+        &mut self,
+        live_local_slots: &[bool],
+        live_origins: &FastIntMap<OriginId, ()>,
+    ) -> ArenaGcStats {
+        debug_assert_eq!(live_local_slots.len(), self.slots.len());
+
+        let strings_before = self.strings.len();
+        let string_bytes_before = self.delta_string_bytes();
+        let value_pool_before = self.value_pool.len();
+        let byte_pool_before = self.byte_pool.len();
+        let dict_entries_before = self.dict_entries.len();
+        let lambdas_before = self.lambdas.len();
+        let origin_cache_before = self.origin_read_cache.len();
+
+        let slot_floor = self.gc_floor.slots.min(self.slots.len());
+        let prev_free_count = self.free_slots.len();
+
+        // 1. Non-moving slot sweep: rebuild `free_slots` from dead Epoch 1 slots.
+        self.free_slots.clear();
+        let mut live_slots = 0usize;
+        for local in (slot_floor..self.slots.len()).rev() {
+            if live_local_slots[local] {
+                live_slots += 1;
+            } else {
+                self.slots[local] = ValueSlot::new(OriginId(0), ValuePayload::Void);
+                self.free_slots.push(local as u32);
+            }
+        }
+        let free_slots_total = self.free_slots.len();
+        let reclaimed_slots = free_slots_total.saturating_sub(prev_free_count);
+
+        // 2. Compact all Epoch 1 side pools while leaving Epoch 0 slices untouched.
+        let string_floor_global = self.base_strings + self.gc_floor.strings as u32;
+        let value_pool_floor_global = self.base_value_pool + self.gc_floor.value_pool as u32;
+        let byte_pool_floor_global = self.base_byte_pool + self.gc_floor.byte_pool as u32;
+        let dict_floor_global = self.base_dict_entries + self.gc_floor.dict_entries as u32;
+        let lambda_floor_global = self.base_lambdas + self.gc_floor.lambdas as u32;
+        let native_floor_global = self.base_native_procs + self.gc_floor.native_procs as u32;
+
+        let mut old_strings = std::mem::take(&mut self.strings);
+        let mut new_strings = Vec::with_capacity(self.gc_floor.strings);
+        for s in old_strings.iter_mut().take(self.gc_floor.strings) {
+            new_strings.push(std::mem::take(s));
+        }
+        let mut string_remap = vec![u32::MAX; old_strings.len()];
+
+        let old_value_pool = std::mem::take(&mut self.value_pool);
+        let mut new_value_pool = Vec::with_capacity(self.gc_floor.value_pool);
+        new_value_pool.extend_from_slice(&old_value_pool[..self.gc_floor.value_pool]);
+        let mut value_pool_remap: FastIntMap<(u32, u32), u32> =
+            HashMap::with_hasher(FastIntBuildHasher);
+
+        let old_byte_pool = std::mem::take(&mut self.byte_pool);
+        let mut new_byte_pool = Vec::with_capacity(self.gc_floor.byte_pool);
+        new_byte_pool.extend_from_slice(&old_byte_pool[..self.gc_floor.byte_pool]);
+        let mut byte_pool_remap: FastIntMap<(u32, u32), u32> =
+            HashMap::with_hasher(FastIntBuildHasher);
+
+        let old_dict_entries = std::mem::take(&mut self.dict_entries);
+        let mut new_dict_entries = Vec::with_capacity(self.gc_floor.dict_entries);
+        new_dict_entries.extend_from_slice(&old_dict_entries[..self.gc_floor.dict_entries]);
+        let mut dict_remap: FastIntMap<(u32, u32), u32> =
+            HashMap::with_hasher(FastIntBuildHasher);
+
+        let mut old_lambdas = std::mem::take(&mut self.lambdas);
+        let mut new_lambdas = Vec::with_capacity(self.gc_floor.lambdas);
+        for lam in old_lambdas.iter_mut().take(self.gc_floor.lambdas) {
+            new_lambdas.push(std::mem::replace(
+                lam,
+                LambdaValue {
+                    name: None,
+                    params: Vec::new(),
+                    rest_param: None,
+                    body: Vec::new(),
+                    env_id: 0,
+                },
+            ));
+        }
+        let mut lambda_remap = vec![u32::MAX; old_lambdas.len()];
+
+        let old_natives = std::mem::take(&mut self.native_procs);
+        let mut new_natives = Vec::with_capacity(self.gc_floor.native_procs);
+        new_natives.extend_from_slice(&old_natives[..self.gc_floor.native_procs]);
+        let mut native_remap = vec![u32::MAX; old_natives.len()];
+
+        for local in slot_floor..self.slots.len() {
+            if !live_local_slots[local] {
+                continue;
+            }
+            match self.slots[local].payload {
+                ValuePayload::String(idx) if idx >= string_floor_global => {
+                    let li = (idx - self.base_strings) as usize;
+                    let mapped = if string_remap[li] != u32::MAX {
+                        string_remap[li]
+                    } else {
+                        let new_global = self.base_strings + new_strings.len() as u32;
+                        new_strings.push(std::mem::take(&mut old_strings[li]));
+                        string_remap[li] = new_global;
+                        new_global
+                    };
+                    self.slots[local].payload = ValuePayload::String(mapped);
+                }
+                ValuePayload::Vector { start, len } if start >= value_pool_floor_global => {
+                    let new_start = if len == 0 {
+                        value_pool_floor_global
+                    } else {
+                        *value_pool_remap.entry((start, len)).or_insert_with(|| {
+                            let ns = self.base_value_pool + new_value_pool.len() as u32;
+                            let s = (start - self.base_value_pool) as usize;
+                            new_value_pool.extend_from_slice(&old_value_pool[s..s + len as usize]);
+                            ns
+                        })
+                    };
+                    self.slots[local].payload = ValuePayload::Vector {
+                        start: new_start,
+                        len,
+                    };
+                }
+                ValuePayload::Bytevector { start, len } if start >= byte_pool_floor_global => {
+                    let new_start = if len == 0 {
+                        byte_pool_floor_global
+                    } else {
+                        *byte_pool_remap.entry((start, len)).or_insert_with(|| {
+                            let ns = self.base_byte_pool + new_byte_pool.len() as u32;
+                            let s = (start - self.base_byte_pool) as usize;
+                            new_byte_pool.extend_from_slice(&old_byte_pool[s..s + len as usize]);
+                            ns
+                        })
+                    };
+                    self.slots[local].payload = ValuePayload::Bytevector {
+                        start: new_start,
+                        len,
+                    };
+                }
+                ValuePayload::Dict { start, len } if start >= dict_floor_global => {
+                    let new_start = if len == 0 {
+                        dict_floor_global
+                    } else {
+                        *dict_remap.entry((start, len)).or_insert_with(|| {
+                            let ns = self.base_dict_entries + new_dict_entries.len() as u32;
+                            let s = (start - self.base_dict_entries) as usize;
+                            new_dict_entries
+                                .extend_from_slice(&old_dict_entries[s..s + len as usize]);
+                            ns
+                        })
+                    };
+                    self.slots[local].payload = ValuePayload::Dict {
+                        start: new_start,
+                        len,
+                    };
+                }
+                ValuePayload::Lambda(idx) if idx >= lambda_floor_global => {
+                    let li = (idx - self.base_lambdas) as usize;
+                    let mapped = if lambda_remap[li] != u32::MAX {
+                        lambda_remap[li]
+                    } else {
+                        let new_global = self.base_lambdas + new_lambdas.len() as u32;
+                        new_lambdas.push(std::mem::replace(
+                            &mut old_lambdas[li],
+                            LambdaValue {
+                                name: None,
+                                params: Vec::new(),
+                                rest_param: None,
+                                body: Vec::new(),
+                                env_id: 0,
+                            },
+                        ));
+                        lambda_remap[li] = new_global;
+                        new_global
+                    };
+                    self.slots[local].payload = ValuePayload::Lambda(mapped);
+                }
+                ValuePayload::NativeProc(idx) if idx >= native_floor_global => {
+                    let li = (idx - self.base_native_procs) as usize;
+                    let mapped = if native_remap[li] != u32::MAX {
+                        native_remap[li]
+                    } else {
+                        let new_global = self.base_native_procs + new_natives.len() as u32;
+                        new_natives.push(old_natives[li].clone());
+                        native_remap[li] = new_global;
+                        new_global
+                    };
+                    self.slots[local].payload = ValuePayload::NativeProc(mapped);
+                }
+                _ => {}
+            }
+        }
+
+        self.strings = new_strings;
+        self.value_pool = new_value_pool;
+        self.byte_pool = new_byte_pool;
+        self.dict_entries = new_dict_entries;
+        self.lambdas = new_lambdas;
+        self.native_procs = new_natives;
+
+        // 3. Sweep weak keyword_cache, ephemeral origin_read_cache, and dead extensions.
+        let base_slots = self.base_slots;
+        let is_id_live = |id: ValueId| -> bool {
+            if id.0 < base_slots {
+                return true;
+            }
+            let local = (id.0 - base_slots) as usize;
+            local < slot_floor || live_local_slots.get(local).copied().unwrap_or(false)
+        };
+        let origin_floor = self.gc_floor.origin;
+
+        self.keyword_cache.retain(|_, id| is_id_live(*id));
+        self.origin_read_cache.retain(|(origin, _), val_id| {
+            (origin.0 < origin_floor || live_origins.contains_key(origin)) && is_id_live(*val_id)
+        });
+        self.extensions
+            .retain(|origin, _| origin.0 < origin_floor || live_origins.contains_key(origin));
+
+        ArenaGcStats {
+            live_slots,
+            reclaimed_slots,
+            free_slots_total,
+            strings_before,
+            strings_after: self.strings.len(),
+            string_bytes_before,
+            string_bytes_after: self.delta_string_bytes(),
+            value_pool_before,
+            value_pool_after: self.value_pool.len(),
+            byte_pool_before,
+            byte_pool_after: self.byte_pool.len(),
+            dict_entries_before,
+            dict_entries_after: self.dict_entries.len(),
+            lambdas_before,
+            lambdas_after: self.lambdas.len(),
+            origin_cache_before,
+            origin_cache_after: self.origin_read_cache.len(),
+        }
     }
 
     #[inline]
@@ -1370,6 +1863,9 @@ impl ValueArena {
         self.keyword_cache.clear();
         self.extensions.clear();
         self.origin_read_cache.clear();
+        self.free_slots.clear();
+        self.alloc_log = None;
+        self.default_alloc_flags = ValueFlags::NONE;
     }
 
     fn promote_value(&self, root: ValueId, target: &mut ValueArena) -> Result<ValueId, ArrivalError> {
@@ -2067,5 +2563,107 @@ mod tests {
         assert_eq!(scratch.delta_slot_count(), 0);
         assert_eq!(scratch.slot_count(), base_total);
         assert_eq!(scratch.as_string(base_str), Some("epoch0-value"));
+    }
+
+    #[test]
+    fn epoch1_gc_sweep_reclaims_slots_compacts_side_pools_and_preserves_sharing() {
+        let mut base = ValueArena::new();
+        let epoch0_str = base.alloc_string("immortal-epoch0");
+        let epoch0_vec = base.alloc_vector(&[epoch0_str], 0);
+        let base_arc = Arc::new(base);
+
+        let mut arena = ValueArena::fork_overlay(Arc::clone(&base_arc));
+
+        // Allocate live Epoch 1 values including a provenance-stamped alias sharing the same string index.
+        let live_str = arena.alloc_string("survivor-string");
+        let p = arena.prov.mint(42);
+        let live_str_stamped = arena.with_provenance(live_str, p);
+        let live_bv = arena.alloc_bytevector(&[1, 2, 3, 4]);
+        let live_kw = arena.alloc_keyword("k");
+        let live_dict = arena.alloc_dict(&[(live_kw, live_str)], 0);
+        let live_vec = arena.alloc_vector(&[live_str_stamped, live_bv, live_dict], 0);
+
+        let live_host = arena.alloc_host_object(HostHandle {
+            realm_id: 1,
+            handle_id: 1,
+            origin_id: 1,
+        });
+        let field_sym = arena.intern_symbol("cached");
+        let cached_live_val = arena.alloc_string("cached-for-live-host");
+        arena.cache_origin_field(arena.origin(live_host), field_sym, cached_live_val);
+
+        let dead_host = arena.alloc_host_object(HostHandle {
+            realm_id: 1,
+            handle_id: 2,
+            origin_id: 2,
+        });
+        let cached_dead_val = arena.alloc_string("cached-for-dead-host");
+        arena.cache_origin_field(arena.origin(dead_host), field_sym, cached_dead_val);
+
+        // Allocate 10,000 dead strings, vectors, bytevectors, and dicts.
+        for i in 0..2_500u32 {
+            let s = arena.alloc_string(format!("temp-garbage-string-{i:06}"));
+            let bv = arena.alloc_bytevector(&[0xaa; 16]);
+            let v = arena.alloc_vector(&[s, bv], 0);
+            let _d = arena.alloc_dict(&[(live_kw, v)], 0);
+        }
+
+        let delta_before = arena.delta_slot_count();
+        assert!(delta_before > 10_000);
+        assert!(arena.delta_string_count() > 2_500);
+        assert!(arena.delta_value_pool_len() > 5_000);
+        assert!(arena.delta_byte_pool_len() > 40_000);
+        assert!(arena.delta_dict_entries_len() > 2_500);
+
+        // Mark only live roots + reachable children + live host's cached field.
+        let base_slots = arena.base_slot_count();
+        let mut live_local = vec![false; arena.delta_slot_count()];
+        let mut live_origins: FastIntMap<OriginId, ()> = HashMap::with_hasher(FastIntBuildHasher);
+        let mut work = vec![live_vec, live_host, cached_live_val, live_str];
+        while let Some(id) = work.pop() {
+            if id.0 < base_slots {
+                continue;
+            }
+            let local = (id.0 - base_slots) as usize;
+            if !live_local[local] {
+                live_local[local] = true;
+                live_origins.insert(arena.origin(id), ());
+                arena.trace_value_children(id, |c| work.push(c), |_| {});
+            }
+        }
+
+        let stats = arena.epoch1_gc_sweep(&live_local, &live_origins);
+        assert!(stats.reclaimed_slots > 9_900, "stats={stats:?}");
+        assert_eq!(stats.strings_after, 2); // live_str + cached_live_val (live_str_stamped shares live_str)
+        assert_eq!(stats.value_pool_after, 3);
+        assert_eq!(stats.byte_pool_after, 4);
+        assert_eq!(stats.dict_entries_after, 1);
+        assert_eq!(stats.origin_cache_before, 2);
+        assert_eq!(stats.origin_cache_after, 1);
+
+        // Non-moving invariant: every live ValueId is still valid at its original index.
+        assert_eq!(arena.as_string(epoch0_str), Some("immortal-epoch0"));
+        assert_eq!(arena.as_vector(epoch0_vec), Some(&[epoch0_str][..]));
+        assert_eq!(arena.as_string(live_str), Some("survivor-string"));
+        assert_eq!(arena.as_string(live_str_stamped), Some("survivor-string"));
+        assert_eq!(arena.prov(live_str_stamped), p);
+        assert_eq!(arena.as_bytevector(live_bv), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(arena.as_dict(live_dict), Some(&[(live_kw, live_str)][..]));
+        assert_eq!(
+            arena.as_vector(live_vec),
+            Some(&[live_str_stamped, live_bv, live_dict][..])
+        );
+        assert_eq!(
+            arena.get_cached_origin_field(arena.origin(live_host), field_sym),
+            Some(cached_live_val)
+        );
+        assert_eq!(arena.as_string(cached_live_val), Some("cached-for-live-host"));
+
+        // Subsequent allocations reuse free_slots without growing slots.len().
+        let slots_after_gc = arena.delta_slot_count();
+        for _ in 0..100 {
+            let _ = arena.alloc_string("reused");
+        }
+        assert_eq!(arena.delta_slot_count(), slots_after_gc);
     }
 }
