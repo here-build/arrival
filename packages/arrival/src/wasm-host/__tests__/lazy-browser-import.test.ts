@@ -58,9 +58,10 @@ describe("browser-safe lazy module evaluation (no eager top-level Wasm calls)", 
     expect(capsMod.schemaCapability).toBe(schemaMod.schemaCapability);
     expect(capsMod.overridableCapability).toBe(overridableMod.overridableCapability);
 
-    // Actually touching metadata before initArrivalWasm() throws the clear init error.
-    expect(() => baseRosterMod.BASE_ROSTER.length).toThrow(/initArrivalWasm/);
-    expect(() => schemaMod.schemaCapability.spec).toThrow(/initArrivalWasm/);
+    // Capability metadata now lives in JS (`capability-metadata.generated.ts`), so inspecting
+    // `BASE_ROSTER` and capability specs works in browsers even before `initArrivalWasm()`.
+    expect(baseRosterMod.BASE_ROSTER.length).toBeGreaterThan(20);
+    expect(schemaMod.schemaCapability.spec.symbols).toBeDefined();
 
     // Now simulate `await initArrivalWasm()` having completed.
     allowWasm = true;

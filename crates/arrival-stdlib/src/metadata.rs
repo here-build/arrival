@@ -2,17 +2,67 @@
 //! (`BASE_ROSTER` C3 closure + `arrival/overridable` + `arrival/schema`).
 
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
+/// Canonical 34 `BASE_ROSTER` capability names in C3 linearization order.
+/// Kept as a tiny static slice on `wasm32` so `arrival_engine_wasm_bg.wasm` does
+/// not need to embed 239 KB of JSON Schema docstrings (which JS loads directly
+/// from `capability-metadata.generated.ts`).
+#[cfg(target_arch = "wasm32")]
+const WASM_BASE_CAPABILITY_NAMES: &[&str] = &[
+    "scheme/core",
+    "scheme/r7rs/syntax",
+    "scheme/r7rs/control",
+    "scheme/r7rs/host",
+    "scheme/r7rs/eval",
+    "scheme/srfi-2",
+    "scheme/srfi-8",
+    "scheme/srfi-13",
+    "scheme/srfi-26",
+    "scheme/srfi-28",
+    "scheme/srfi-43",
+    "scheme/srfi-95",
+    "scheme/srfi-128",
+    "scheme/srfi-151",
+    "scheme/srfi-189",
+    "scheme/srfi-235",
+    "scheme/srfi-stubs",
+    "scheme/polyglot-stubs",
+    "scheme/polyglot-racket",
+    "scheme/polyglot-clojure",
+    "scheme/polyglot",
+    "scheme/polyglot-lisp",
+    "scheme/srfi-1",
+    "scheme/sugarcoat",
+    "scheme/equality",
+    "scheme/numeric",
+    "scheme/chars",
+    "scheme/r7rs/exceptions",
+    "scheme/strings",
+    "scheme/vectors",
+    "scheme/lists",
+    "scheme/r7rs/binding",
+    "scheme/bytevectors",
+    "scheme/exceptions",
+];
+
+#[cfg(target_arch = "wasm32")]
+const WASM_EXTRA_CAPABILITY_NAMES: &[&str] = &["arrival/overridable", "arrival/schema"];
+
+#[cfg(not(target_arch = "wasm32"))]
 const CAPABILITY_METADATA_JSON: &str = include_str!("capability_metadata.json");
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CapabilityCatalog {
     base_names: Vec<&'static str>,
     all_names: Vec<&'static str>,
     by_name: BTreeMap<&'static str, &'static Value>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn catalog() -> &'static CapabilityCatalog {
     static CATALOG: OnceLock<CapabilityCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
@@ -48,17 +98,44 @@ fn catalog() -> &'static CapabilityCatalog {
 
 /// Return the names of all 34 `BASE_ROSTER` capabilities in C3 linearization order.
 pub fn list_base_capability_names() -> Vec<&'static str> {
-    catalog().base_names.clone()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        catalog().base_names.clone()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        WASM_BASE_CAPABILITY_NAMES.to_vec()
+    }
 }
 
 /// Return the canonical JSON Schema metadata entry for a core capability by name.
 pub fn get_capability_metadata(name: &str) -> Option<&'static Value> {
-    catalog().by_name.get(name).copied()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        catalog().by_name.get(name).copied()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = name;
+        None
+    }
 }
 
 /// Return the names of all 36 catalogued core capabilities (`BASE_ROSTER` + `arrival/overridable` + `arrival/schema`).
 pub fn list_all_capability_names() -> Vec<&'static str> {
-    catalog().all_names.clone()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        catalog().all_names.clone()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut out = Vec::with_capacity(
+            WASM_BASE_CAPABILITY_NAMES.len() + WASM_EXTRA_CAPABILITY_NAMES.len(),
+        );
+        out.extend_from_slice(WASM_BASE_CAPABILITY_NAMES);
+        out.extend_from_slice(WASM_EXTRA_CAPABILITY_NAMES);
+        out
+    }
 }
 
 #[cfg(test)]

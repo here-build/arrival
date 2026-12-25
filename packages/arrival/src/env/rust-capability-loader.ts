@@ -13,7 +13,7 @@ import { withContractFields, type TaglessGuardSymbolDef } from "../common/symbol
 import type { RefPolicy } from "../emit/emit-rule.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { DoorProcedure } from "../values/primitives/ACallable.js";
-import { getArrivalWasmSync } from "../wasm-host/engine-loader.js";
+import { CAPABILITY_METADATA_ENTRIES } from "./capability-metadata.generated.js";
 import { rustStdlibImpl } from "./pack-helpers.js";
 import { STDLIB_EMIT_RULES } from "./stdlib-emit-rules.js";
 
@@ -299,22 +299,20 @@ function hydrateContract(sym: SymbolMetadataJson): Record<string, unknown> {
 const capabilityCache = new Map<string, EnvCapability>();
 const hydratedCache = new Map<string, EnvCapability>();
 
-function requireWasmApi() {
-  const wasm = getArrivalWasmSync();
-  if (!wasm) {
-    throw new Error(
-      "Arrival Wasm module is not initialized; call initArrivalWasm() before loading Rust capability metadata.",
-    );
+const metadataByName = new Map<string, CapabilityMetadataJson>();
+const baseCapabilityNames: string[] = [];
+for (const rawEntry of CAPABILITY_METADATA_ENTRIES as readonly CapabilityMetadataJson[]) {
+  metadataByName.set(rawEntry.name, rawEntry);
+  if (rawEntry.inBaseRoster) {
+    baseCapabilityNames.push(rawEntry.name);
   }
-  return wasm;
 }
 
 function hydrateRustCapability(name: string): EnvCapability {
   const cached = hydratedCache.get(name);
   if (cached !== undefined) return cached;
 
-  const wasm = requireWasmApi();
-  const meta = wasm.getCapabilityMetadata(name) as CapabilityMetadataJson | undefined | null;
+  const meta = metadataByName.get(name);
   if (!meta) {
     throw new Error(`rust-capability-loader: unknown core capability "${name}"`);
   }
@@ -473,9 +471,7 @@ export function lazyRustCapability(name: string): EnvCapability {
   return proxy;
 }
 
-/** Load the full `BASE_ROSTER` in C3 linearization order from Rust/Wasm `listBaseCapabilityNames()`. */
+/** Load the full `BASE_ROSTER` in C3 linearization order from mirrored capability metadata. */
 export function loadBaseRoster(): readonly EnvCapability[] {
-  const wasm = requireWasmApi();
-  const names = wasm.listBaseCapabilityNames() as readonly string[];
-  return names.map(loadRustCapability);
+  return baseCapabilityNames.map(loadRustCapability);
 }

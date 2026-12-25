@@ -42,18 +42,3 @@ opt-level = 3
 
 [profile.release.package.arrival-sugarcoat]
 opt-level = 3
-
-[profile.release.package.arrival-stdlib]
-opt-level = 3
-
-[profile.release.package.arrival-engine-wasm]
-opt-level = 3
-
-[profile.release.package.arrival-provenance]
-opt-level = 3
-
-[profile.release.package.serde_json]
-opt-level = 3
-
-[profile.release.package.serde-wasm-bindgen]
-opt-level = 3
