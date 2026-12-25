@@ -25,14 +25,14 @@ export const DEFINITION_KEYWORDS = set(`
   define define-values define-syntax define-macro defmacro define-class define-record-type
   define/overridable
   lambda λ case-lambda opt-lambda
-  let let* letrec letrec-syntax let-syntax let-values let*-values let/ec let/cc
+  let let* letrec letrec* letrec-syntax let-syntax let-values let*-values let/ec let/cc
   syntax-rules syntax-case
 `);
 
 export const CONTROL_KEYWORDS = set(`
   if cond when unless case else
   and or not
-  begin do for-each map
+  begin do while guard try for-each map
   delay force dynamic-wind call/cc call-with-current-continuation
   quote quasiquote unquote unquote-splicing
   set! require import
@@ -778,22 +778,25 @@ export const parser: StreamParser<SchemeSugarcoatState> = {
 
     // ── round / square brackets ──
     if (ch === "(") {
-      // Peek the head word to detect `(define NAME …)`-style definitions so the
-      // bound name can read as a definition. We do NOT consume it — the head is
-      // tokenized on the next pass — we only set a flag if the head is a def form.
-      const rest = stream.string.slice(stream.pos);
-      const head = /^\s*([\w\-!$%&*+./<=>?@^~λ]+)/.exec(rest)?.[1];
-      state.afterDefineHead = head != null && DEFINITION_KEYWORDS.has(head) && head.startsWith("def");
+      // Preserve `state.afterDefineHead` across one `(` so `(define (fn x) ...)`
+      // still highlights `fn` as DEFNAME after `define` sets the flag.
       return "paren";
     }
     if (ch === "[") {
+      state.afterDefineHead = false;
       stream.backUp(1);
       const kind = classifyBracketOpen(stream);
       stream.next();
       return openDelim(state, kind);
     }
-    if (ch === ")") return "paren";
-    if (ch === "]") return closeBracket(state);
+    if (ch === ")") {
+      state.afterDefineHead = false;
+      return "paren";
+    }
+    if (ch === "]") {
+      state.afterDefineHead = false;
+      return closeBracket(state);
+    }
 
     // ── leading-colon accessor `:key` ──
     if (ch === ":") {
@@ -861,13 +864,17 @@ export const parser: StreamParser<SchemeSugarcoatState> = {
     const word = stream.current();
 
     if (state.afterDefineHead) {
-      // The token right after a definition head is the bound name.
+      // The token right after a definition head (or its opening `(` in `(define (fn ...))`)
+      // is the bound name.
       state.afterDefineHead = false;
       // unless it is itself a keyword (e.g. nested lambda), then keep keyword.
       if (!DEFINITION_KEYWORDS.has(word) && !CONTROL_KEYWORDS.has(word)) return DEFNAME;
     }
 
-    if (DEFINITION_KEYWORDS.has(word)) return "definitionKeyword";
+    if (DEFINITION_KEYWORDS.has(word)) {
+      if (word.startsWith("def")) state.afterDefineHead = true;
+      return "definitionKeyword";
+    }
     if (CONTROL_KEYWORDS.has(word)) return "controlKeyword";
     return "variableName";
   },

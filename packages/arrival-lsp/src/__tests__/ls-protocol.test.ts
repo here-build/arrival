@@ -94,4 +94,21 @@ describe("scheme-ls over a message port", () => {
     expect(await lsA.getSemanticDiagnostics(`(define x 1)`)).toHaveLength(0);
     expect(await lsB.getSemanticDiagnostics(`(define y 2)`)).toHaveLength(0);
   });
+
+  it("forFile scopes relative (require …) resolution per caller without clobbering shared openPath", async () => {
+    const { server, client } = pair();
+    serveSchemeLs(server);
+    const ls = await connectSchemeLs(client, { compilerOptions: { noImplicitAny: false } });
+    await ls.setProjectFiles({
+      "pkgA/config.scm": `(define val "hello")`,
+      "pkgB/config.scm": `(define val 42)`,
+    });
+    const viewA = ls.forFile("pkgA/main.scm");
+    const viewB = ls.forFile("pkgB/main.scm");
+    // In pkgA, `val` is string → `(string-upcase val)` is clean; in pkgB, `val` is number → TS2345.
+    const scheme = `(require "config.scm")\n(string-upcase val)`;
+    expect(await viewA.getSemanticDiagnostics(scheme)).toHaveLength(0);
+    const diagsB = await viewB.getSemanticDiagnostics(scheme);
+    expect(diagsB.some((d) => d.severity === "error")).toBe(true);
+  });
 });

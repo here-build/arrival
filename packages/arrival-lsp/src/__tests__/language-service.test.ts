@@ -323,24 +323,46 @@ describe("getTypeValidCandidates — Layer T, the type-narrowed mask", () => {
   const POOL = ["car", "cdr", "filter", "map", "list", "cons", "not", "length"];
 
   it("an argument slot keeps only candidates whose value/return type fits the parameter", () => {
-    // (car ⟨cur⟩) wants a List → list-PRODUCERS survive; element/number/bool ones are dropped.
+    // (car ⟨cur⟩) wants a List → list-PRODUCERS and polymorphic `car<T>` survive; concrete number/bool ones drop.
     const carArg = new Set(ls.getTypeValidCandidates("(car ", 5, POOL));
     expect(carArg.has("list")).toBe(true);
     expect(carArg.has("filter")).toBe(true); // filter returns a list
-    expect(carArg.has("car")).toBe(false); // car returns an element, not a list
+    expect(carArg.has("car")).toBe(true); // polymorphic T (unknown) — conservative keep
     expect(carArg.has("length")).toBe(false); // returns a number
     expect(carArg.has("not")).toBe(false); // returns a bool
 
-    // (+ 1 ⟨cur⟩) wants a number → only the number-producer.
+    // (+ 1 ⟨cur⟩) wants a number → number-producer and polymorphic `car<T>` stay; list-producer drops.
     const plusArg = new Set(ls.getTypeValidCandidates("(+ 1 ", 5, POOL));
     expect(plusArg.has("length")).toBe(true);
     expect(plusArg.has("list")).toBe(false);
-    expect(plusArg.has("car")).toBe(false);
+    expect(plusArg.has("car")).toBe(true); // polymorphic T (unknown) — conservative keep
 
-    // (filter ⟨cur⟩ …) arg0 wants a predicate (x)=>bool → only the predicate-shaped builtin.
+    // (filter ⟨cur⟩ …) arg0 wants a predicate (x)=>bool → predicates stay; list-producer drops.
     const predArg = new Set(ls.getTypeValidCandidates("(filter ", 8, POOL));
     expect(predArg.has("not")).toBe(true);
     expect(predArg.has("list")).toBe(false);
+
+    // (filter ⟨cur⟩ (list 1 2 3)) — contextual sentinel type instantiates T=number so
+    // monomorphic number predicates (`odd?`, `even?`, `zero?`) are kept alongside `not`/`string?`.
+    const numPredArg = new Set(
+      ls.getTypeValidCandidates("(filter  (list 1 2 3))", 8, ["odd?", "even?", "zero?", "string?", "not", "string-upcase"]),
+    );
+    expect(numPredArg.has("odd?")).toBe(true);
+    expect(numPredArg.has("even?")).toBe(true);
+    expect(numPredArg.has("zero?")).toBe(true);
+    expect(numPredArg.has("string?")).toBe(true);
+    expect(numPredArg.has("not")).toBe(true);
+    expect(numPredArg.has("string-upcase")).toBe(false);
+
+    // (string-upcase ⟨cur⟩) — polymorphic `car`/`first`/`reduce` stay alongside `string-append`; `+` drops.
+    const strArg = new Set(
+      ls.getTypeValidCandidates("(string-upcase ", 15, ["car", "first", "reduce", "string-append", "+"]),
+    );
+    expect(strArg.has("car")).toBe(true);
+    expect(strArg.has("first")).toBe(true);
+    expect(strArg.has("reduce")).toBe(true);
+    expect(strArg.has("string-append")).toBe(true);
+    expect(strArg.has("+")).toBe(false);
   });
 
   it("narrows a FULL-ROSTER pool without truncation loss (the typeToString cutoff bug)", () => {
@@ -448,12 +470,56 @@ describe("getDefinitionAtPosition — go-to-def lifts back to Scheme", () => {
     // `(define xs …)` form — coarse but correct: it covers the binding site.)
     const withSpan = defs.find((d) => d.span !== null);
     expect(withSpan).toBeDefined();
-    const defAt = scheme.indexOf("(define");
-    expect(withSpan!.span!.start).toBe(defAt);
-    // The span covers the `xs` binding occurrence.
+    // Tight binder span lands directly on the `xs` binding occurrence.
     const bindAt = scheme.indexOf("xs");
-    expect(withSpan!.span!.start).toBeLessThanOrEqual(bindAt);
-    expect(withSpan!.span!.start + withSpan!.span!.length).toBeGreaterThan(bindAt);
+    expect(withSpan!.span!.start).toBe(bindAt);
+    expect(withSpan!.span!.length).toBe("xs".length);
+  });
+});
+
+describe("Wave 2-2 regressions (compat types, declare const guards, TDZ let, special forms)", () => {
+  it("resolves SchemeValue and Nil in host preludes without TS2304", () => {
+    const hostLs = createSchemeLanguageService({
+      compilerOptions: { noImplicitAny: false },
+      host: {
+        prelude: `declare const my$dash$tool: (x: SchemeValue, empty?: Nil) => string;\n`,
+        members: ["my-tool"],
+      },
+    });
+    const diags = hostLs.getSemanticDiagnostics(`(define f (lambda (x) (my-tool x '())))`);
+    expect(diags.filter((d) => d.severity === "error")).toHaveLength(0);
+    hostLs.dispose();
+  });
+
+  it("harvests declare const type-guards for control-flow narrowing", () => {
+    const hostLs = createSchemeLanguageService({
+      host: {
+        prelude: `declare const is$dash$box$qmark$: (x: unknown) => x is { label: string };\n`,
+        members: ["is-box?"],
+      },
+    });
+    const diags = hostLs.getSemanticDiagnostics(
+      `(define (read-label x) (if (is-box? x) (string-upcase (:label x)) ""))`,
+    );
+    expect(diags.filter((d) => d.severity === "error")).toHaveLength(0);
+    hostLs.dispose();
+  });
+
+  it("typechecks TDZ-safe plain let, guard, try, do, while, and unquote-splicing cleanly", () => {
+    const prog = [
+      `(define x 1)`,
+      `(let ((x (+ x 1))) (+ x 2))`,
+      `(define s "hi")`,
+      `(let ((s 2) (y (string-append s "!"))) (string-upcase y))`,
+      `(guard (e (#t 0)) (+ 1 2))`,
+      `(try (+ 1 2) (catch (e) 0))`,
+      `(do ((i 0 (+ i 1))) ((= i 5) i))`,
+      `(define n 0)`,
+      `(while (< n 5) (set! n (+ n 1)))`,
+      `(map (lambda (v) (+ v 1)) \`(1 ,@(list 2 3)))`,
+    ].join("\n");
+    const diags = ls.getSemanticDiagnostics(prog);
+    expect(diags.filter((d) => d.severity === "error")).toHaveLength(0);
   });
 });
 

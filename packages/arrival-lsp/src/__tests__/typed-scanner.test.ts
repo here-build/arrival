@@ -35,7 +35,7 @@ describe("narrowByType — Σ∩T at the argument slot", () => {
     expect(valid.has("filter")).toBe(true); // returns a list
     expect(valid.has("list")).toBe(true);
     expect(valid.has("cdr")).toBe(true);
-    expect(valid.has("car")).toBe(false); // returns an element — type-masked out
+    expect(valid.has("car")).toBe(true); // polymorphic T (unknown) — conservatively kept
     expect(valid.has("length")).toBe(false); // returns a number
     expect(valid.has("not")).toBe(false); // returns a bool
     // The narrowed set is a SUBSET of Σ (T only drops, never adds).

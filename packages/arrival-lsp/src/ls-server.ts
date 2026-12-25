@@ -187,7 +187,7 @@ export function serveSchemeLs(port: LsPort): void {
       if (!isMethodName(msg.method)) throw new Error(`scheme-ls: unknown method ${msg.method}`);
       activeFiles = files;
       activeRequireTypes = requireTypes;
-      activeOpenPath = openPath;
+      activeOpenPath = msg.fromFile !== undefined ? msg.fromFile : openPath;
       let value: unknown;
       try {
         // The dynamic dispatch: `service[name]` is a union of the LS_METHODS

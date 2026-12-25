@@ -166,16 +166,13 @@ export async function probeCanvas(
   if (stdin.isTTY !== true || stdout.isTTY !== true) return {};
 
   const decoder = new TextDecoder();
+  const isRealStdin = opts.stdin === undefined;
   return new Promise((resolve) => {
     let buf = "";
     let settled = false;
     const wasRaw = stdin.isRaw === true;
     const canRaw = typeof stdin.setRawMode === "function";
-    const finish = (): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      stdin.off("data", onData);
+    const restoreRaw = (): void => {
       if (canRaw && !wasRaw) {
         try {
           stdin.setRawMode?.(false);
@@ -183,7 +180,22 @@ export async function probeCanvas(
           // ignore if stream already closed
         }
       }
+    };
+    const finish = (interrupted = false): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stdin.off("data", onData);
+      process.off("exit", restoreRaw);
+      restoreRaw();
       stdin.pause?.();
+      if (interrupted && isRealStdin) {
+        try {
+          process.kill(process.pid, "SIGINT");
+        } catch {
+          // ignore
+        }
+      }
       const bgPayload = extractOsc11FromBuffer(buf);
       const fgPayload = extractOsc10FromBuffer(buf);
       resolve({
@@ -193,12 +205,17 @@ export async function probeCanvas(
     };
     const onData = (chunk: string | Uint8Array): void => {
       buf += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      if (buf.includes("\u0003")) {
+        finish(true);
+        return;
+      }
       if (extractOsc11FromBuffer(buf) !== null && extractOsc10FromBuffer(buf) !== null) finish();
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = setTimeout(() => finish(false), timeoutMs);
     if (canRaw && !wasRaw) {
       try {
         stdin.setRawMode?.(true);
+        process.once("exit", restoreRaw);
       } catch {
         finish();
         return;

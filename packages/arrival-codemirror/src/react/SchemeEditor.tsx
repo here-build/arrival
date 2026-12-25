@@ -14,7 +14,7 @@ import {
   sugarcoatIdeBackend,
   type SchemeStructuralOptions,
 } from "../index.js";
-import { getSchemeIdeAudit, setSchemeIdeOpenPath, useSchemeIde } from "./use-scheme-ide.js";
+import { bindSchemeIdeFromFile, useSchemeIde } from "./use-scheme-ide.js";
 
 // Stable identity — @uiw/react-codemirror reconfigures ALL extensions whenever
 // `basicSetup` or `onChange` identity changes. A fresh object/callback per
@@ -101,18 +101,6 @@ export function SchemeEditor({
   onCreateEditor,
   structuralEditing = false,
 }: SchemeEditorProps): React.ReactElement {
-  // Relative require resolution joins against this buffer's directory.
-  useEffect(() => {
-    if (path === undefined) return;
-    setSchemeIdeOpenPath(path);
-    return () => {
-      // Only clear if we still own the slot (another editor may have taken over).
-      if (getSchemeIdeAudit().openPath === path) {
-        setSchemeIdeOpenPath(null);
-      }
-    };
-  }, [path]);
-
   // The Scheme buffer is canonical truth (mirrors File.body).
   const [text, setText] = useState(value);
   // The sugarcoat buffer: the truth WHILE the sugarcoat view is open. Seeded from the
@@ -245,10 +233,16 @@ export function SchemeEditor({
   }, []);
 
   // The IDE backend (type-checked diagnostics / hover / completion / goto-def)
-  // loads lazily and lands when ready; until then the editor is plain. The
-  // backend answers in Scheme coordinates; the sugarcoat lens mounts the
-  // SAME backend through `sugarcoatIdeBackend` (the sugarcoat↔Scheme span aligner).
-  const ide = useSchemeIde(true);
+  // loads lazily and lands when ready; until then the editor is plain. Scope
+  // relative `(require …)` resolution to this editor's `path` locally via
+  // `bindSchemeIdeFromFile` so multiple mounted editors never clobber a global
+  // `openPath`. The sugarcoat lens mounts the SAME scoped backend through
+  // `sugarcoatIdeBackend` (the sugarcoat↔Scheme span aligner).
+  const sharedIde = useSchemeIde(true);
+  const ide = useMemo(
+    () => (sharedIde === null ? null : bindSchemeIdeFromFile(sharedIde, path)),
+    [sharedIde, path],
+  );
 
   // Stable openFile for schemeIde so schemeExt/sugarcoatExt don't rebuild on
   // every parent identity of onNavigate.

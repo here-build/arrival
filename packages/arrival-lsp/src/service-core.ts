@@ -155,6 +155,8 @@ export interface SchemeLanguageServiceOptions {
     members: readonly string[];
     /** Heads with record-shaped Contract inputRest — see HostPrelude.kwargsMembers. */
     kwargsMembers?: readonly string[];
+    /** Optional explicit type-guard names (scheme spelling) that narrow in `if`/`cond`. */
+    narrows?: readonly string[];
   };
   /**
    * The scheme STDLIB preamble source (arrival's `BUILTIN_PREAMBLE`) — the
@@ -756,8 +758,24 @@ export function createSchemeLanguageServiceCore(
     return createSyntaxOnlySchemeLanguageService();
   }
   const options: CompilerOptions = { ...DEFAULT_OPTIONS, ...opts?.compilerOptions };
-  const preludeFiles = env.rootFiles;
+  // Clone caller's rootFiles so host / compat preludes never mutate caller state.
+  const preludeFiles = new Map(env.rootFiles);
   const supportFiles = env.supportFiles ?? new Map<string, string>();
+  // Ensure `SchemeValue` and `Nil` ambient aliases are always declared so
+  // harvested `schema-to-ts.ts` signatures (`z.schemeValue` / `z.nil`) never
+  // surface bogus TS2304 diagnostics in user lambdas or host preludes.
+  let hasSchemeValue = false;
+  let hasNil = false;
+  for (const text of preludeFiles.values()) {
+    if (/\btype\s+SchemeValue\b/.test(text)) hasSchemeValue = true;
+    if (/\btype\s+Nil\b/.test(text)) hasNil = true;
+  }
+  if (!hasSchemeValue || !hasNil) {
+    const compatLines: string[] = [];
+    if (!hasSchemeValue) compatLines.push("type SchemeValue = unknown;");
+    if (!hasNil) compatLines.push("type Nil = null | readonly never[];");
+    preludeFiles.set("__arrival_compat.d.ts", `${compatLines.join("\n")}\n`);
+  }
   // Host-injected ambient declare functions (host tool declarations).
   if (opts?.host !== undefined) preludeFiles.set("__host.d.ts", opts.host.prelude);
   // The emitter's member roster — a head in this set lowers to a bare encoded
@@ -772,16 +790,37 @@ export function createSchemeLanguageServiceCore(
   let narrowsRoster: ReadonlySet<string> | null = null;
   const emitterNarrowsMembers = (): ReadonlySet<string> => {
     if (narrowsRoster === null) {
-      const names = new Set<string>();
+      const names = new Set<string>(opts?.host?.narrows ?? []);
+      const addDecoded = (enc: string): void => {
+        try {
+          names.add(decodeSchemeIdent(enc));
+        } catch {
+          names.add(enc);
+        }
+      };
+      // Scan both `declare function <enc>...` and `declare const <enc>: ...`
+      // statements (handling multi-overload `{ ... }` blocks and nested parens)
+      // for type predicates (`: <param> is ...` or `=> <param> is ...`).
       const harvestNarrows = (text: string): void => {
-        for (const m of text.matchAll(
-          /\bdeclare\s+function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>\s*)?\([^)]*\)\s*:\s*[A-Za-z_$][\w$]*\s+is\b/g,
-        )) {
+        const declRe = /\bdeclare\s+(?:function|const)\s+([A-Za-z_$][\w$]*)/g;
+        let m: RegExpExecArray | null;
+        while ((m = declRe.exec(text)) !== null) {
           const enc = m[1]!;
-          try {
-            names.add(decodeSchemeIdent(enc));
-          } catch {
-            names.add(enc);
+          let i = m.index + m[0].length;
+          let braceDepth = 0;
+          let parenDepth = 0;
+          while (i < text.length) {
+            const ch = text[i]!;
+            if (ch === "{") braceDepth += 1;
+            else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+            else if (ch === "(") parenDepth += 1;
+            else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+            else if (ch === ";" && braceDepth === 0 && parenDepth === 0) break;
+            i += 1;
+          }
+          const declBody = text.slice(m.index + m[0].length, i);
+          if (/(?::|=>)\s*[A-Za-z_$][\w$]*\s+is\b/.test(declBody)) {
+            addDecoded(enc);
           }
         }
       };
@@ -1205,6 +1244,9 @@ export function createSchemeLanguageServiceCore(
 
     getCompletionContext(scheme, schemeOffset): SchemeCompletionContext {
       const entries = computeEntries(scheme, schemeOffset);
+      // Save the post-inference emitted program for `balancePrefix(scheme)` so
+      // probeLocalSignatures and probeTypes reuse it without re-running loadSource 2x.
+      const balancedEmitted = programText;
       // Locate the cursor's role with the same sentinel machinery the sampler's
       // T mask uses — this IS the loop closure. The sentinel REPLACES the atom
       // being typed (mid-atom, the partial text is a continuation of the same
@@ -1226,7 +1268,7 @@ export function createSchemeLanguageServiceCore(
       // Locals' signatures resolve against the program's own emitted consts.
       const localEntries = entries.filter((e) => !builtinSigs.has(e.name));
       const localEmittedNames = localEntries.map((e) => emittedNameOf(e.name));
-      const localSigsByEmitted = probeLocalSignatures(scheme, localEmittedNames);
+      const localSigsByEmitted = probeLocalSignatures(scheme, localEmittedNames, balancedEmitted);
       const localSigs = new Map(
         localEntries.map((e, i) => {
           const emitted = localEmittedNames[i];
@@ -1244,6 +1286,8 @@ export function createSchemeLanguageServiceCore(
           role.argIndex,
           entries.map((e) => e.name),
           role.kwargProp,
+          role.contextualType,
+          balancedEmitted,
         );
         verdicts = probed.verdicts;
         paramType = probed.paramType;
@@ -1336,7 +1380,7 @@ export function createSchemeLanguageServiceCore(
       const role = findCursorRole(sentinelScheme);
       if (role.kind !== "argument") return cands; // not a typed-call argument slot → no T narrowing
       // 2. Batched conditional-type probe → per-candidate verdict in one checker read.
-      const { verdicts } = probeTypes(scheme, role.calleeText, role.argIndex, cands, role.kwargProp);
+      const { verdicts } = probeTypes(scheme, role.calleeText, role.argIndex, cands, role.kwargProp, role.contextualType);
       // 3. Keep iff PROVEN valid (true) OR unresolved (null) — never drop on uncertainty.
       return cands.filter((_, i) => verdicts[i] !== false);
     },
@@ -1711,7 +1755,7 @@ export function createSchemeLanguageServiceCore(
       const seen = new Set<string>();
       const entries: SchemeCompletionEntry[] = [];
       const absorb = (text: string): void => {
-        for (const m of text.matchAll(/\bdeclare\s+function\s+([A-Za-z_$][\w$]*)/g)) {
+        for (const m of text.matchAll(/\bdeclare\s+(?:function|const)\s+([A-Za-z_$][\w$]*)/g)) {
           const enc = m[1]!;
           // Lens infrastructure, not scheme vocabulary.
           if (enc === "sexpr" || enc.startsWith("__")) continue;
@@ -1751,12 +1795,13 @@ export function createSchemeLanguageServiceCore(
   function findCursorRole(
     sentinelScheme: string,
   ):
-    | { kind: "argument"; calleeText: string; argIndex: number; kwargProp?: string }
+    | { kind: "argument"; calleeText: string; argIndex: number; kwargProp?: string; contextualType?: string }
     | { kind: "operator" }
     | { kind: "top" } {
     loadSource(sentinelScheme);
     const sf = ts7.getProgramSourceFile();
     if (!sf) return { kind: "top" };
+    const checker = ts7.getChecker();
     let found: ReturnType<typeof findCursorRole> | null = null;
     const visit = (node: Node): void => {
       if (found) return;
@@ -1783,11 +1828,34 @@ export function createSchemeLanguageServiceCore(
                   }
                 }
               }
+              // Read the live contextual type at the sentinel AST node so generic
+              // HOFs (`(filter _ (list 1 2 3))`) and multi-overload callees resolve
+              // their instantiated slot type instead of erasing T to `unknown`.
+              // Skip if the contextual type still contains uninstantiated TypeParameters
+              // (e.g. `List<T>` in `(car _)`), which would be unbound in `type __E = ...`;
+              // `slotTypeExpr` (`Parameters<typeof callee>[argIndex]`) substitutes `unknown`.
+              let contextualType: string | undefined;
+              const ctxType = checker.getContextualType(node as Expression);
+              if (ctxType !== undefined && !containsTypeParameter(ctxType, checker)) {
+                const printed = checker.typeToString(ctxType);
+                if (
+                  printed !== "any" &&
+                  printed !== "unknown" &&
+                  printed !== "never" &&
+                  !printed.includes("...") &&
+                  !printed.includes("import(") &&
+                  !printed.includes("typeof ") &&
+                  !printed.includes("unique symbol")
+                ) {
+                  contextualType = printed;
+                }
+              }
               found = {
                 kind: "argument",
                 calleeText: sf.text.slice(p.expression.getStart(sf), p.expression.getEnd()),
                 argIndex,
                 ...(kwargProp === undefined ? {} : { kwargProp }),
+                ...(contextualType === undefined ? {} : { contextualType }),
               };
               return;
             }
@@ -1857,38 +1925,55 @@ export function createSchemeLanguageServiceCore(
     argIndex: number,
     candidates: string[],
     kwargProp?: string,
+    contextualType?: string,
+    preEmitted?: string,
   ): { verdicts: (boolean | null)[]; paramType?: string } {
-    // `__ok<T>`: T fits the slot iff it IS the param type, OR it is a function whose RETURN type is
-    // (the next token at an arg slot is usually a sub-call's operator). `[x]`-tuple wrapping defeats
-    // union distribution. An unresolvable typeof is `any` ⇒ both branches `true` ⇒ kept.
+    // `__ok<T>`: Conservative drops-only Layer T check (Σ ∩ T law):
+    //   1. T is a function whose return type R fits `__E` (or R is uninstantiated `unknown`,
+    //      as in generic `car<T>`, `first<T>`, `reduce<A, B>`, which must NEVER be pruned).
+    //   2. T itself is assignable to `__E`.
+    //   3. When `__E` is a function type whose parameter type is uninstantiated `unknown`
+    //      (e.g. `(filter | )` before the list arg is written), check callback return
+    //      covariance so monomorphic predicates (`odd?`, `even?`, `zero?`) aren't falsely
+    //      rejected by contravariant `unknown`.
+    // `[x]`-tuple wrapping defeats union distribution. An unresolvable typeof is `any` ⇒ kept.
     const okT =
-      `type __ok<T> = (([T] extends [(...a: any[]) => infer R] ? ([R] extends [__E] ? true : false) : false) extends true ? true ` +
-      `: ([T] extends [__E] ? true : false));`;
+      `type __okFn<T> = [__E] extends [(...a: infer EP) => infer ER] ? ` +
+      `([T] extends [(...a: any[]) => infer TR] ? ` +
+      `([unknown] extends [EP[number]] ? ([TR] extends [never] ? false : [unknown] extends [TR] ? true : [TR] extends [ER] ? true : false) : false) ` +
+      `: false) : false;\n` +
+      `type __ok<T> = (` +
+      `([T] extends [(...a: any[]) => infer R] ? ([R] extends [never] ? false : [unknown] extends [R] ? true : [R] extends [__E] ? true : false) : false) extends true ? true ` +
+      `: ([T] extends [__E] ? true : __okFn<T>));`;
     const builtinNames = new Set(builtinSignatures().keys());
-    // Ride the FULL require closure (loadSource concatenates it), so required
-    // names resolve in the probe instead of degrading to `any`.
-    loadSource(balancePrefix(scheme));
-    const emitted = programText;
-    const probeProgram = [
-      emitted,
-      `type __E = ${slotTypeExpr(calleeText, argIndex, kwargProp)};`,
-      okT,
-      `declare const __probe: [${candidates.map((n) => `__ok<${typeofRef(n, builtinNames)}>`).join(", ")}];`,
-      `declare const __param: [__E];`,
-    ].join("\n");
-    const elements = readProbeTuple(probeProgram, "__probe");
-    const checker = checkerNow();
+    let emitted = preEmitted;
+    if (emitted === undefined) {
+      // Ride the FULL require closure (loadSource concatenates it), so required
+      // names resolve in the probe instead of degrading to `any`.
+      loadSource(balancePrefix(scheme));
+      emitted = programText;
+    }
+    const slotExpr = contextualType ?? slotTypeExpr(calleeText, argIndex, kwargProp);
+    const runProbe = (expr: string) => {
+      const probeProgram = [
+        emitted,
+        `type __E = ${expr};`,
+        okT,
+        `declare const __probe: [${candidates.map((n) => `__ok<${typeofRef(n, builtinNames)}>`).join(", ")}];`,
+        `declare const __param: [__E];`,
+      ].join("\n");
+      const elements = readProbeTuple(probeProgram, "__probe");
+      const checker = checkerNow();
+      return { elements, checker };
+    };
+    let { elements, checker } = runProbe(slotExpr);
     if (elements === null || checker === null) return { verdicts: candidates.map(() => null) };
-    const verdicts = candidates.map((_, i) => {
-      const el = elements[i];
-      if (el === undefined) return null;
-      const text = checker.typeToString(el); // a single literal: "true" / "false" / other
-      return text === "true" ? true : text === "false" ? false : null;
-    });
-    // The expected parameter type, rendered — the slot's "what goes here".
-    let paramType: string | undefined;
-    const sf = ts7.getProgramSourceFile();
-    if (sf !== undefined) {
+    // Check whether `__E` resolved cleanly; if a contextualType referenced an
+    // uninstantiated type parameter (e.g. `List<T>`), TS renders `__E` as `"__E"`
+    // — fall back to `Parameters<typeof callee>[argIndex]` which substitutes `unknown`.
+    const readParamType = (chk: Checker): string | undefined => {
+      const sf = ts7.getProgramSourceFile();
+      if (sf === undefined) return undefined;
       let paramNode: Node | null = null;
       const find = (n: Node): void => {
         if (paramNode) return;
@@ -1896,14 +1981,30 @@ export function createSchemeLanguageServiceCore(
         else n.forEachChild(find);
       };
       find(sf);
-      if (paramNode !== null) {
-        const t = checker.getTypeArguments(checker.getTypeAtLocation(paramNode) as TypeReference)[0];
-        if (t !== undefined) {
-          const text = checker.typeToString(t);
-          if (text !== "any" && text !== "unknown") paramType = text;
-        }
+      if (paramNode === null) return undefined;
+      const t = chk.getTypeArguments(chk.getTypeAtLocation(paramNode) as TypeReference)[0];
+      return t === undefined ? undefined : chk.typeToString(t);
+    };
+    let rawParamText = readParamType(checker);
+    if (contextualType !== undefined && (rawParamText === "__E" || rawParamText === "any")) {
+      const fallback = runProbe(slotTypeExpr(calleeText, argIndex, kwargProp));
+      if (fallback.elements !== null && fallback.checker !== null) {
+        elements = fallback.elements;
+        checker = fallback.checker;
+        rawParamText = readParamType(checker);
       }
     }
+    const verdicts = candidates.map((_, i) => {
+      const el = elements[i];
+      if (el === undefined) return null;
+      const text = checker.typeToString(el); // a single literal: "true" / "false" / other
+      return text === "true" ? true : text === "false" ? false : null;
+    });
+    // The expected parameter type, rendered — the slot's "what goes here".
+    const paramType =
+      rawParamText !== undefined && rawParamText !== "any" && rawParamText !== "unknown" && rawParamText !== "__E"
+        ? rawParamText
+        : undefined;
     return { verdicts, ...(paramType === undefined ? {} : { paramType }) };
   }
 
@@ -1941,14 +2042,18 @@ export function createSchemeLanguageServiceCore(
   function probeLocalSignatures(
     scheme: string,
     names: readonly string[],
+    preEmitted?: string,
   ): Map<string, { detail: string; callable: boolean }> {
     const out = new Map<string, { detail: string; callable: boolean }>();
     const idNames = names.filter((n) => /^[A-Z_$][\w$]*$/i.test(n));
     if (idNames.length === 0) return out;
-    // Ride the FULL require closure (loadSource concatenates it), so required
-    // names resolve in the probe instead of degrading to `any`.
-    loadSource(balancePrefix(scheme));
-    const emitted = programText;
+    let emitted = preEmitted;
+    if (emitted === undefined) {
+      // Ride the FULL require closure (loadSource concatenates it), so required
+      // names resolve in the probe instead of degrading to `any`.
+      loadSource(balancePrefix(scheme));
+      emitted = programText;
+    }
     const probeProgram = [emitted, `declare const __sigs: [${idNames.map((n) => `typeof ${n}`).join(", ")}];`].join(
       "\n",
     );
@@ -1969,6 +2074,46 @@ export function createSchemeLanguageServiceCore(
     }
     return out;
   }
+}
+
+function containsTypeParameter(t: Type, checker: Checker, seen = new Set<Type>()): boolean {
+  if (seen.has(t)) return false;
+  seen.add(t);
+  if ((t.flags & TypeFlags.TypeParameter) !== 0) return true;
+  if ((t.flags & TypeFlags.UnionOrIntersection) !== 0) {
+    const rawTypes = (t as { types?: unknown }).types;
+    const members = typeof rawTypes === "function" ? (rawTypes as () => readonly Type[]).call(t) : rawTypes;
+    if (Array.isArray(members)) {
+      for (const m of members) if (containsTypeParameter(m, checker, seen)) return true;
+    }
+  }
+  const aliasArgs = (t as { aliasTypeArguments?: unknown }).aliasTypeArguments;
+  if (Array.isArray(aliasArgs)) {
+    for (const a of aliasArgs) if (containsTypeParameter(a, checker, seen)) return true;
+  }
+  if ((t.flags & TypeFlags.Object) !== 0) {
+    try {
+      const args = checker.getTypeArguments(t as TypeReference);
+      if (Array.isArray(args)) {
+        for (const a of args) if (containsTypeParameter(a, checker, seen)) return true;
+      }
+    } catch {
+      // Non-reference ObjectType in TS7 — no type arguments.
+    }
+    try {
+      const sigs = checker.getSignaturesOfType(t, SignatureKind.Call);
+      for (const sig of sigs) {
+        if (containsTypeParameter(checker.getReturnTypeOfSignature(sig), checker, seen)) return true;
+        for (const param of sig.getParameters()) {
+          const pt = checker.getTypeOfSymbol(param);
+          if (pt !== undefined && containsTypeParameter(pt, checker, seen)) return true;
+        }
+      }
+    } catch {
+      // Ignore non-callable or remote signature inspection errors.
+    }
+  }
+  return false;
 }
 
 function safeDecodeSchemeIdent(name: string): string {

@@ -31,7 +31,7 @@ export interface SchemeLsWorkerOptions {
 }
 
 export type LsInit = { kind: "init"; options: SchemeLsWorkerOptions };
-export type LsCall = { kind: "call"; method: string; args: unknown[] };
+export type LsCall = { kind: "call"; method: string; args: unknown[]; fromFile?: string | null };
 export type LsDispose = { kind: "dispose" };
 /** A require-resolution table push: `(require …)` can't ship a callback over
  *  postMessage, so the connection sends a files snapshot the service resolves
@@ -82,6 +82,9 @@ export type AsyncSchemeLanguageService = {
   setRequireTypes(types: Record<string, string>): Promise<void>;
   /** Project-relative path of the open buffer (relative require resolution). */
   setOpenPath(path: string | null): Promise<void>;
+  /** Return a view of this service that scopes every RPC call to `fromFile`
+   *  instead of mutating the connection's shared `openPath`. */
+  forFile(fromFile: string | null): AsyncSchemeLanguageService;
 };
 
 export const LS_METHODS = [
@@ -113,6 +116,22 @@ export function connectSchemeLs(
   return new Promise((resolve, reject) => {
     let nextId = 0;
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    const rejectAllPending = (reason: Error): void => {
+      for (const [, entry] of pending) entry.reject(reason);
+      pending.clear();
+    };
+    const eventTarget = port as unknown as {
+      addEventListener?: (type: string, listener: (ev: unknown) => void) => void;
+    };
+    if (typeof eventTarget.addEventListener === "function") {
+      eventTarget.addEventListener("error", (ev) => {
+        const msg = (ev as { message?: string } | undefined)?.message ?? "worker error";
+        rejectAllPending(new Error(`scheme-ls: ${msg}`));
+      });
+      eventTarget.addEventListener("messageerror", () => {
+        rejectAllPending(new Error("scheme-ls: message deserialization error"));
+      });
+    }
     port.onmessage = (ev) => {
       const msg = ev.data as LsReply;
       const entry = pending.get(msg.id);
@@ -132,40 +151,51 @@ export function connectSchemeLs(
         port.postMessage({ ...message, id } satisfies LsRequest);
       }) as Promise<R>;
 
-    // One typed RPC binder. The single remaining cast is unavoidable: TS cannot
-    // verify a freshly-built arrow against an indexed-by-generic type
-    // (`AsyncSchemeLanguageService[M]` collapses to an intersection of every
-    // member), so the binding is asserted once, here. `method: M` keeps the name
-    // honest (a typo is a compile error), and the `client` annotation below forces
-    // every method present and correctly named — no blanket `as` over a spread.
-    const rpc = <M extends keyof SchemeLanguageService>(method: M): AsyncSchemeLanguageService[M] =>
-      ((...args: unknown[]) => call({ kind: "call", method, args })) as AsyncSchemeLanguageService[M];
+    const buildView = (scopedFromFile?: string | null): AsyncSchemeLanguageService => {
+      // One typed RPC binder. The single remaining cast is unavoidable: TS cannot
+      // verify a freshly-built arrow against an indexed-by-generic type
+      // (`AsyncSchemeLanguageService[M]` collapses to an intersection of every
+      // member), so the binding is asserted once, here. `method: M` keeps the name
+      // honest (a typo is a compile error), and the `client` annotation below forces
+      // every method present and correctly named — no blanket `as` over a spread.
+      const rpc = <M extends keyof SchemeLanguageService>(method: M): AsyncSchemeLanguageService[M] =>
+        ((...args: unknown[]) =>
+          call({
+            kind: "call",
+            method,
+            args,
+            ...(scopedFromFile === undefined ? {} : { fromFile: scopedFromFile }),
+          })) as AsyncSchemeLanguageService[M];
+
+      return {
+        getSemanticDiagnostics: rpc("getSemanticDiagnostics"),
+        getQuickInfoAtPosition: rpc("getQuickInfoAtPosition"),
+        getCompletionsAtPosition: rpc("getCompletionsAtPosition"),
+        getCompletionContext: rpc("getCompletionContext"),
+        getDefinitionAtPosition: rpc("getDefinitionAtPosition"),
+        getSemanticClassifications: rpc("getSemanticClassifications"),
+        getTypeValidCandidates: rpc("getTypeValidCandidates"),
+        getSlotIsArray: rpc("getSlotIsArray"),
+        getSlotAcceptsBareWord: rpc("getSlotAcceptsBareWord"),
+        getSlotElementType: rpc("getSlotElementType"),
+        getHeadReturnsArray: rpc("getHeadReturnsArray"),
+        getSlotIsStringTyped: rpc("getSlotIsStringTyped"),
+        getTypelevelProgram: rpc("getTypelevelProgram"),
+        getTypelevelModules: rpc("getTypelevelModules"),
+        dispose: () => call<void>({ kind: "dispose" }),
+        setProjectFiles: (files: Record<string, string>) => call<void>({ kind: "files", files }),
+        setRequireTypes: (types: Record<string, string>) => call<void>({ kind: "requireTypes", types }),
+        setOpenPath: (path: string | null) => call<void>({ kind: "openPath", path }),
+        forFile: (fromFile: string | null) => buildView(fromFile),
+      };
+    };
 
     const timer = setTimeout(() => reject(new Error("scheme-ls: worker init timed out")), timeoutMs);
     void (async () => {
       try {
         await call({ kind: "init", options });
         clearTimeout(timer);
-        resolve({
-          getSemanticDiagnostics: rpc("getSemanticDiagnostics"),
-          getQuickInfoAtPosition: rpc("getQuickInfoAtPosition"),
-          getCompletionsAtPosition: rpc("getCompletionsAtPosition"),
-          getCompletionContext: rpc("getCompletionContext"),
-          getDefinitionAtPosition: rpc("getDefinitionAtPosition"),
-          getSemanticClassifications: rpc("getSemanticClassifications"),
-          getTypeValidCandidates: rpc("getTypeValidCandidates"),
-          getSlotIsArray: rpc("getSlotIsArray"),
-          getSlotAcceptsBareWord: rpc("getSlotAcceptsBareWord"),
-          getSlotElementType: rpc("getSlotElementType"),
-          getHeadReturnsArray: rpc("getHeadReturnsArray"),
-          getSlotIsStringTyped: rpc("getSlotIsStringTyped"),
-          getTypelevelProgram: rpc("getTypelevelProgram"),
-          getTypelevelModules: rpc("getTypelevelModules"),
-          dispose: () => call<void>({ kind: "dispose" }),
-          setProjectFiles: (files: Record<string, string>) => call<void>({ kind: "files", files }),
-          setRequireTypes: (types: Record<string, string>) => call<void>({ kind: "requireTypes", types }),
-          setOpenPath: (path: string | null) => call<void>({ kind: "openPath", path }),
-        });
+        resolve(buildView(undefined));
       } catch (error) {
         clearTimeout(timer);
         reject(error instanceof Error ? error : new Error(String(error)));

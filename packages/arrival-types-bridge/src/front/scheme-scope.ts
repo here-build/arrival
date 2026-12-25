@@ -132,6 +132,42 @@ function collectBindingAtoms(n: Node, out: Atom[]): void {
     for (const c of n.list.slice(named ? 3 : 2)) collectBindingAtoms(c, out);
     return;
   }
+  if (hn === "guard") {
+    const spec = n.list[1];
+    if (isList(spec)) {
+      if (isAtom(spec.list[0])) out.push(spec.list[0]);
+      for (const cl of spec.list.slice(1)) collectBindingAtoms(cl, out);
+    }
+    for (const c of n.list.slice(2)) collectBindingAtoms(c, out);
+    return;
+  }
+  if (hn === "try") {
+    for (const part of n.list.slice(1)) {
+      if (isList(part) && head(part) === "catch") {
+        const param = part.list[1];
+        if (isAtom(param)) out.push(param);
+        else if (isList(param) && isAtom(param.list[0])) out.push(param.list[0]);
+        for (const h of part.list.slice(2)) collectBindingAtoms(h, out);
+      } else {
+        collectBindingAtoms(part, out);
+      }
+    }
+    return;
+  }
+  if (hn === "do") {
+    const bindings = n.list[1];
+    if (isList(bindings)) {
+      for (const b of bindings.list) {
+        if (isList(b)) {
+          if (isAtom(b.list[0])) out.push(b.list[0]);
+          if (b.list[1]) collectBindingAtoms(b.list[1], out);
+          if (b.list[2]) collectBindingAtoms(b.list[2], out);
+        }
+      }
+    }
+    for (const c of n.list.slice(2)) collectBindingAtoms(c, out);
+    return;
+  }
   for (const c of n.list) collectBindingAtoms(c, out);
 }
 
@@ -226,6 +262,51 @@ export function resolveNames(forest: readonly Node[], reserved: readonly string[
         return;
       }
       if (hn === "let" || hn === "let*" || hn === "letrec" || hn === "letrec*") return void children.push(letScope(n));
+      if (hn === "guard") {
+        const spec = n.list[1];
+        for (const b of n.list.slice(2)) scanInto(b, children);
+        if (isList(spec)) {
+          const varAtom = isAtom(spec.list[0]) ? [spec.list[0]] : [];
+          children.push(fnScope(varAtom, spec.list.slice(1)));
+        }
+        return;
+      }
+      if (hn === "try") {
+        for (const part of n.list.slice(1)) {
+          if (isList(part) && head(part) === "catch") {
+            const param = part.list[1];
+            const varAtom = isAtom(param)
+              ? [param]
+              : isList(param) && isAtom(param.list[0])
+                ? [param.list[0]]
+                : [];
+            children.push(fnScope(varAtom, part.list.slice(2)));
+          } else if (isList(part) && head(part) === "finally") {
+            for (const f of part.list.slice(1)) scanInto(f, children);
+          } else {
+            scanInto(part, children);
+          }
+        }
+        return;
+      }
+      if (hn === "do") {
+        const bindings = n.list[1];
+        const vars: Atom[] = [];
+        const steps: Node[] = [];
+        if (isList(bindings)) {
+          for (const b of bindings.list) {
+            if (isList(b)) {
+              if (isAtom(b.list[0])) vars.push(b.list[0]);
+              if (b.list[1]) scanInto(b.list[1], children);
+              if (b.list[2]) steps.push(b.list[2]);
+            }
+          }
+        }
+        const testClause = isList(n.list[2]) ? n.list[2].list : [];
+        const bodyForms = n.list.slice(3);
+        children.push(fnScope(vars, [...steps, ...testClause, ...bodyForms]));
+        return;
+      }
     }
     for (const c of n.list) scanInto(c, children); // call / special form — walk all parts
   }

@@ -30,13 +30,13 @@ function isNumber(atom: string): boolean {
 const DEFINITION_KEYWORDS = new Set(
   `define define-values define-syntax define-macro defmacro define-class define-record-type
    define/overridable lambda λ case-lambda opt-lambda
-   let let* letrec letrec-syntax let-syntax let-values let*-values let/ec let/cc
+   let let* letrec letrec* letrec-syntax let-syntax let-values let*-values let/ec let/cc
    syntax-rules syntax-case`
     .split(/\s+/)
     .filter(Boolean),
 );
 const CONTROL_KEYWORDS = new Set(
-  `if cond when unless case else and or not begin do for-each map
+  `if cond when unless case else and or not begin do while guard try for-each map
    delay force dynamic-wind call/cc call-with-current-continuation
    quote quasiquote unquote unquote-splicing set! require import`
     .split(/\s+/)
@@ -171,6 +171,28 @@ export function findMatchingDelimiter(tokens: readonly Token[], cursor: number):
   return null;
 }
 
+/** Step one Unicode code point forward from `offset` (never splits a UTF-16 surrogate pair). */
+export function nextCodePointOffset(str: string, offset: number): number {
+  if (offset >= str.length) return str.length;
+  const hi = str.charCodeAt(offset);
+  if (hi >= 0xd800 && hi <= 0xdbff && offset + 1 < str.length) {
+    const lo = str.charCodeAt(offset + 1);
+    if (lo >= 0xdc00 && lo <= 0xdfff) return offset + 2;
+  }
+  return offset + 1;
+}
+
+/** Step one Unicode code point backward from `offset` (never splits a UTF-16 surrogate pair). */
+export function prevCodePointOffset(str: string, offset: number): number {
+  if (offset <= 0) return 0;
+  const lo = str.charCodeAt(offset - 1);
+  if (lo >= 0xdc00 && lo <= 0xdfff && offset >= 2) {
+    const hi = str.charCodeAt(offset - 2);
+    if (hi >= 0xd800 && hi <= 0xdbff) return offset - 2;
+  }
+  return offset - 1;
+}
+
 /** Highlight one whole line with a block cursor at `cursor`, preserving strings/comments across
  *  the cursor split and accent-highlighting the matching delimiter partner when present. */
 export function highlightSchemeWithCursor(
@@ -178,15 +200,15 @@ export function highlightSchemeWithCursor(
   cursor: number,
   mode: ColorMode = colorMode(),
 ): { before: string; atChar: string; after: string } {
-  const atChar = line.slice(cursor, cursor + 1) || " ";
+  const afterStart = nextCodePointOffset(line, cursor);
+  const atChar = line.slice(cursor, afterStart) || " ";
   if (mode === "none") {
-    return { before: line.slice(0, cursor), atChar, after: line.slice(cursor + 1) };
+    return { before: line.slice(0, cursor), atChar, after: line.slice(afterStart) };
   }
   const { tokens } = lexScheme(line, { flatStream: true, tolerant: true });
   const matchSpan = findMatchingDelimiter(tokens, cursor);
   let before = "";
   let after = "";
-  const afterStart = cursor + 1;
   for (const tok of tokens) {
     const [start, end] = tok.span;
     const isMatchedPartner = matchSpan !== null && start === matchSpan[0] && end === matchSpan[1];

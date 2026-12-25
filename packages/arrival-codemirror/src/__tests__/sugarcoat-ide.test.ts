@@ -103,10 +103,10 @@ describe("sugarcoatIdeBackend — goto-definition in sugarcoat coordinates", () 
     expect(defs.length).toBeGreaterThan(0);
     const d = defs[0]!;
     expect(d.span).not.toBeNull();
-    // The backend's definition span covers the whole define FORM (Scheme-lens
-    // parity); lifted to sugarcoat it's the form's sugarcoat extent — the jump target.
+    // The backend's definition span lands directly on the `helper` binder atom,
+    // lifted to sugarcoat coordinates.
     const target = sugarcoat.slice(d.span!.start, d.span!.start + d.span!.length);
-    expect(target).toContain("define (helper x)");
+    expect(target).toBe("helper");
     expect(d.span!.start).toBeLessThan(sugarcoat.indexOf("result"));
   });
 });

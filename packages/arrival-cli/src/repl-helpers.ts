@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { deepProvenance, toJS, type EnvCapability, type SchemeValue, type SessionScope } from "@here.build/arrival";
+import { BASE_ROSTER, contractOf } from "@here.build/arrival/lsp-internals";
 import { lexScheme, TokenKind } from "@here.build/arrival-syntax";
 
 export type CompletionKind = "cmd" | "form" | "fn" | "def" | "cap";
@@ -88,7 +89,7 @@ const CORE_COMPLETION_ITEMS: readonly CompletionItem[] = [
   // Higher-order & collections
   { name: "map", kind: "fn", detail: "(map fn list)", params: [p("fn", "fn"), p("list", "list")], returnType: "list" },
   { name: "filter", kind: "fn", detail: "(filter pred list)", params: [p("pred", "fn"), p("list", "list")], returnType: "list" },
-  { name: "fold", kind: "fn", detail: "(fold fn init list)", params: [p("fn", "fn"), p("init", "any"), p("list", "list")], returnType: "any" },
+  { name: "reduce", kind: "fn", detail: "(reduce fn init list)", params: [p("fn", "fn"), p("init", "any"), p("list", "list")], returnType: "any" },
   { name: "for-each", kind: "fn", detail: "(for-each fn list)", params: [p("fn", "fn"), p("list", "list")] },
   { name: "apply", kind: "fn", detail: "(apply fn arg... list)", params: [p("fn", "fn"), p("args", "list", { rest: true })], returnType: "any" },
   { name: "list", kind: "fn", detail: "(list item...)", params: [p("item", "any", { rest: true })], returnType: "list" },
@@ -105,7 +106,7 @@ const CORE_COMPLETION_ITEMS: readonly CompletionItem[] = [
   { name: "dict", kind: "fn", detail: "(dict k v ...)", params: [p("k", "key"), p("v", "any", { rest: true })], returnType: "dict" },
   { name: "keys", kind: "fn", detail: "(keys dict)", params: [p("dict", "dict")], returnType: "list" },
   { name: "vals", kind: "fn", detail: "(vals dict)", params: [p("dict", "dict")], returnType: "list" },
-  { name: "get", kind: "fn", detail: "(get dict key [default])", params: [p("dict", "dict"), p("key", "key"), p("default", "any", { optional: true })], returnType: "any" },
+  { name: "@", kind: "fn", detail: "(@ obj key [default])", params: [p("obj", "dict"), p("key", "key"), p("default", "any", { optional: true })], returnType: "any" },
   { name: "get-in", kind: "fn", detail: "(get-in dict path [default])", params: [p("dict", "dict"), p("path", "coll"), p("default", "any", { optional: true })], returnType: "any" },
   { name: "assoc", kind: "fn", detail: "(assoc dict k v ...)", params: [p("dict", "dict"), p("k", "key"), p("v", "any", { rest: true })], returnType: "dict" },
   { name: "assoc-in", kind: "fn", detail: "(assoc-in dict path v)", params: [p("dict", "dict"), p("path", "coll"), p("v", "any")], returnType: "dict" },
@@ -154,13 +155,37 @@ export function inferTypeFromSource(src: string): ValueTypeTag {
   if (trimmed === "#t" || trimmed === "#f" || trimmed === "#true" || trimmed === "#false") return "bool";
   if (/^[+-]?\d+$/.test(trimmed)) return "int";
   if (/^[+-]?\d+\.\d+$/.test(trimmed)) return "num";
+  if (/^\(\s*(?:[+\-*/]|add1|sub1|inc|dec|abs|min|max|expt|sqrt)\b/.test(trimmed)) return "num";
   if (trimmed.startsWith(":")) return "key";
   return "any";
 }
 
-/** Infer a runtime type tag from a boxed `SchemeValue`. */
-export function inferTypeFromValue(val: SchemeValue): ValueTypeTag {
-  const js = toJS(val);
+/** Infer a runtime type tag from a boxed `SchemeValue` (or raw `AmbientValue`). */
+export function inferTypeFromValue(val: unknown): ValueTypeTag {
+  if (val !== null && typeof val === "object") {
+    const ctorName = (val as { constructor?: { name?: string } }).constructor?.name;
+    if (ctorName === "APair" || ctorName === "ANil") return "list";
+    if (ctorName === "AVector") return "vec";
+    if (ctorName === "ADict" || ctorName === "AHashTable") return "dict";
+    if (ctorName === "AKeyword") return "key";
+    if (
+      ctorName === "ALambda" ||
+      ctorName === "AProcedure" ||
+      ctorName === "ANativeProcedure" ||
+      ctorName === "ARosettaProcedure" ||
+      ctorName === "AClosure" ||
+      ctorName === "ACallable" ||
+      typeof (val as { run?: unknown }).run === "function"
+    ) {
+      return "fn";
+    }
+  }
+  let js: unknown;
+  try {
+    js = toJS(val as SchemeValue);
+  } catch {
+    js = val;
+  }
   if (typeof js === "function") return "fn";
   if (typeof js === "string") return "str";
   if (typeof js === "boolean") return "bool";
@@ -170,24 +195,299 @@ export function inferTypeFromValue(val: SchemeValue): ValueTypeTag {
   return "any";
 }
 
-/** Extract `(define name rhs)` / `(define (name ...) ...)` with inferred type tags. */
+/** Extract `(define name rhs)` / `(define (name ...) ...)` / `(define/overridable name schema rhs)`
+ *  using the real Scheme lexer so nested parens, trailing comments, and multi-form lines work. */
 export function extractDefinedTypes(src: string): Array<{ readonly name: string; readonly type: ValueTypeTag }> {
   const out: Array<{ readonly name: string; readonly type: ValueTypeTag }> = [];
-  const fnRe = /\(\s*define\s+\(\s*([^\s()[\]{}]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = fnRe.exec(src)) !== null) {
-    if (m[1]) out.push({ name: m[1], type: "fn" });
-  }
-  const valRe = /\(\s*define\s+([^\s()[\]{}]+)\s+([\s\S]+?)\)\s*$/gm;
-  while ((m = valRe.exec(src)) !== null) {
-    if (m[1] && !out.some((d) => d.name === m![1])) {
-      out.push({ name: m[1], type: inferTypeFromSource(m[2] ?? "") });
+  const { tokens } = lexScheme(src, { flatStream: true, tolerant: true });
+  const sigTokens = tokens.filter((t) => !TRIVIA_KINDS.has(t.kind));
+  let depth = 0;
+  for (let i = 0; i < sigTokens.length; i++) {
+    const tok = sigTokens[i]!;
+    if (OPEN_KINDS.has(tok.kind)) {
+      if (depth === 0 && tok.kind === TokenKind.LParen) {
+        const headTok = sigTokens[i + 1];
+        if (
+          headTok !== undefined &&
+          headTok.kind === TokenKind.Symbol &&
+          (headTok.raw === "define" || headTok.raw === "define/overridable")
+        ) {
+          const targetTok = sigTokens[i + 2];
+          if (targetTok !== undefined) {
+            if (targetTok.kind === TokenKind.LParen) {
+              const fnName = sigTokens[i + 3];
+              if (fnName !== undefined && fnName.kind === TokenKind.Symbol && !out.some((d) => d.name === fnName.raw)) {
+                out.push({ name: fnName.raw, type: "fn" });
+              }
+            } else if (targetTok.kind === TokenKind.Symbol) {
+              // Skip schema arg for `define/overridable` (3rd subform is default value).
+              let valIdx = i + 3;
+              if (headTok.raw === "define/overridable" && valIdx < sigTokens.length) {
+                if (OPEN_KINDS.has(sigTokens[valIdx]!.kind)) {
+                  let d = 1;
+                  valIdx += 1;
+                  while (valIdx < sigTokens.length && d > 0) {
+                    if (OPEN_KINDS.has(sigTokens[valIdx]!.kind)) d += 1;
+                    else if (CLOSE_KINDS.has(sigTokens[valIdx]!.kind)) d -= 1;
+                    valIdx += 1;
+                  }
+                } else {
+                  valIdx += 1;
+                }
+              }
+              const valStartTok = sigTokens[valIdx];
+              if (valStartTok !== undefined && !CLOSE_KINDS.has(valStartTok.kind)) {
+                // Find the end of the value expression.
+                let endIdx = valIdx;
+                if (OPEN_KINDS.has(valStartTok.kind)) {
+                  let d = 1;
+                  endIdx += 1;
+                  while (endIdx < sigTokens.length && d > 0) {
+                    if (OPEN_KINDS.has(sigTokens[endIdx]!.kind)) d += 1;
+                    else if (CLOSE_KINDS.has(sigTokens[endIdx]!.kind)) d -= 1;
+                    if (d > 0) endIdx += 1;
+                  }
+                } else if (
+                  valStartTok.kind === TokenKind.Quote ||
+                  valStartTok.kind === TokenKind.Quasiquote
+                ) {
+                  endIdx = Math.min(sigTokens.length - 1, valIdx + 1);
+                  if (OPEN_KINDS.has(sigTokens[endIdx]!.kind)) {
+                    let d = 1;
+                    endIdx += 1;
+                    while (endIdx < sigTokens.length && d > 0) {
+                      if (OPEN_KINDS.has(sigTokens[endIdx]!.kind)) d += 1;
+                      else if (CLOSE_KINDS.has(sigTokens[endIdx]!.kind)) d -= 1;
+                      if (d > 0) endIdx += 1;
+                    }
+                  }
+                }
+                const endTok = sigTokens[Math.min(endIdx, sigTokens.length - 1)]!;
+                const rhsSrc = src.slice(valStartTok.span[0], endTok.span[1]);
+                if (!out.some((d) => d.name === targetTok.raw)) {
+                  out.push({ name: targetTok.raw, type: inferTypeFromSource(rhsSrc) });
+                }
+              }
+            }
+          }
+        }
+      }
+      depth += 1;
+    } else if (CLOSE_KINDS.has(tok.kind)) {
+      depth = Math.max(0, depth - 1);
     }
   }
   return out;
 }
 
-/** Collect rich completion items from commands, core forms, capabilities, and session scope. */
+/** Map a Zod / Arrival contract schema node to a compact REPL `ValueTypeTag`. */
+function schemaToValueTypeTag(schema: unknown): ValueTypeTag {
+  if (schema === null || typeof schema !== "object") return "any";
+  const s = schema as {
+    _zod?: { def?: { type?: string; innerType?: unknown; options?: unknown[] } };
+    def?: { type?: string; innerType?: unknown; options?: unknown[] };
+    type?: string;
+    _arrivalKind?: string;
+  };
+  const arrivalKind = s._arrivalKind;
+  if (arrivalKind === "list" || arrivalKind === "pair" || arrivalKind === "nil") return "list";
+  if (arrivalKind === "vector") return "vec";
+  if (arrivalKind === "dict" || arrivalKind === "record") return "dict";
+  if (arrivalKind === "keyword") return "key";
+  if (arrivalKind === "callable" || arrivalKind === "procedure") return "fn";
+
+  const def = s._zod?.def ?? s.def;
+  const kind = def?.type ?? s.type;
+  switch (kind) {
+    case "string":
+      return "str";
+    case "number":
+    case "bigint":
+      return "num";
+    case "int":
+      return "int";
+    case "boolean":
+      return "bool";
+    case "array":
+    case "tuple":
+      return "list";
+    case "object":
+    case "record":
+      return "dict";
+    case "function":
+      return "fn";
+    case "optional":
+    case "nullable":
+    case "default":
+    case "readonly":
+      return schemaToValueTypeTag(def?.innerType);
+    default:
+      return "any";
+  }
+}
+
+function completionItemFromContract(
+  name: string,
+  def: unknown,
+  kind: CompletionKind,
+  fallbackDetail: string,
+): CompletionItem | null {
+  const contract = contractOf(def as Parameters<typeof contractOf>[0]) as
+    | {
+        kind?: string;
+        doc?: string;
+        inputs?: readonly { name?: string; schema?: unknown; optional?: boolean }[];
+        inputRest?: { name?: string; schema?: unknown };
+        output?: unknown;
+      }
+    | undefined;
+  if (contract?.kind === "door") return null;
+
+  const params: ParamSpec[] = [];
+  if (Array.isArray(contract?.inputs)) {
+    for (let i = 0; i < contract.inputs.length; i++) {
+      const inp = contract.inputs[i];
+      const tag = schemaToValueTypeTag(inp?.schema);
+      params.push(
+        p(inp?.name ?? `arg${i}`, tag, inp?.optional ? { optional: true } : {}),
+      );
+    }
+  }
+  if (contract?.inputRest !== undefined) {
+    params.push(
+      p(contract.inputRest.name ?? "rest", schemaToValueTypeTag(contract.inputRest.schema), { rest: true }),
+    );
+  }
+  const returnType = contract?.output !== undefined ? schemaToValueTypeTag(contract.output) : "any";
+  const detail =
+    typeof contract?.doc === "string" && contract.doc.trim() !== ""
+      ? contract.doc.trim().split("\n")[0]!.slice(0, 72)
+      : params.length > 0
+        ? `(${name} ${params.map(formatParamPlaceholder).join(" ")})`
+        : fallbackDetail;
+
+  return {
+    name,
+    kind,
+    detail,
+    ...(params.length > 0 ? { params } : {}),
+    returnType,
+  };
+}
+
+/** Walk real `EnvCapability` instances (plus recursive `spec.deps`) via `contractOf`,
+ *  skipping `DoorProcedure`s. Also supports lightweight mock capability objects in tests. */
+function harvestCapabilityItems(
+  caps: readonly EnvCapability[],
+  kind: CompletionKind,
+  byName: Map<string, CompletionItem>,
+  visited: Set<unknown>,
+): void {
+  const walk = (cap: EnvCapability): void => {
+    if (cap === null || typeof cap !== "object" || visited.has(cap)) return;
+    visited.add(cap);
+    const capAny = cap as unknown as {
+      name?: string;
+      spec?: {
+        deps?: readonly EnvCapability[];
+        symbols?: Record<string, unknown>;
+      };
+      symbolNames?: readonly string[] | (() => Iterable<string>);
+      exports?: readonly string[] | (() => Iterable<string>);
+    };
+    const capLabel = capAny.name ?? "capability";
+    if (Array.isArray(capAny.spec?.deps)) {
+      for (const dep of capAny.spec.deps) walk(dep);
+    }
+    const symbols = capAny.spec?.symbols;
+    if (symbols !== null && typeof symbols === "object") {
+      for (const [symName, rawDecl] of Object.entries(symbols)) {
+        if (byName.has(symName)) continue;
+        let decl = rawDecl;
+        if (
+          decl !== null &&
+          typeof decl === "object" &&
+          (decl as { kind?: unknown }).kind === "alias" &&
+          typeof (decl as { target?: unknown }).target === "string"
+        ) {
+          decl = symbols[(decl as { target: string }).target] ?? decl;
+        }
+        const item = completionItemFromContract(symName, decl, kind, capLabel);
+        if (item !== null) byName.set(symName, item);
+      }
+      return;
+    }
+    // Backwards-compatible fallback for mock capability objects in unit tests.
+    const raw = capAny.symbolNames ?? capAny.exports;
+    const syms = typeof raw === "function" ? raw.call(cap) : raw;
+    if (syms != null && typeof (syms as Iterable<unknown>)[Symbol.iterator] === "function") {
+      for (const sym of syms) {
+        if (typeof sym === "string" && !byName.has(sym)) {
+          byName.set(sym, { name: sym, kind, detail: capLabel, returnType: "any" });
+        }
+      }
+    }
+  };
+  for (const cap of caps) walk(cap);
+}
+
+/** Read own session bindings from a real `LexicalScope` (`scope.env.__env__`) or
+ *  a mock scope (`names()` / `bindings`), inferring live value type tags. */
+function readScopeBindings(
+  scope: SessionScope,
+  userDefines: ReadonlyMap<string, ValueTypeTag>,
+): Map<string, ValueTypeTag> {
+  const out = new Map<string, ValueTypeTag>(userDefines);
+  const scopeAny = scope as unknown as {
+    env?: { __env__?: Record<string, unknown> };
+    bindings?: Map<string, unknown> | Record<string, unknown>;
+    names?: () => Iterable<string>;
+    lookup?: (name: string) => unknown;
+  };
+  const rawEnv = scopeAny?.env?.__env__;
+  if (rawEnv !== null && typeof rawEnv === "object") {
+    for (const [n, val] of Object.entries(rawEnv)) {
+      const liveTag = inferTypeFromValue(val);
+      const existing = out.get(n);
+      if (existing === undefined || existing === "any") {
+        out.set(n, liveTag);
+      }
+    }
+  }
+  // Refine any `"any"` userDefines via `scope.lookup(name)` (covers Wasm-backed
+  // session scopes where bindings live behind `scopeLookupFallbacks`).
+  if (typeof scopeAny?.lookup === "function") {
+    for (const [n, tag] of out) {
+      if (tag === "any") {
+        const val = scopeAny.lookup(n);
+        if (val !== undefined) out.set(n, inferTypeFromValue(val));
+      }
+    }
+  }
+  if (typeof scopeAny?.names === "function") {
+    for (const n of scopeAny.names()) {
+      if (!out.has(n)) out.set(n, "any");
+    }
+  } else if (scopeAny?.bindings instanceof Map) {
+    for (const [n, val] of scopeAny.bindings.entries()) {
+      if (!out.has(n)) out.set(n, val === undefined ? "any" : inferTypeFromValue(val));
+    }
+  }
+  return out;
+}
+
+let cachedBaseRosterItems: CompletionItem[] | null = null;
+function baseRosterCompletionItems(): readonly CompletionItem[] {
+  if (cachedBaseRosterItems === null) {
+    const byName = new Map<string, CompletionItem>();
+    for (const item of CORE_COMPLETION_ITEMS) byName.set(item.name, item);
+    harvestCapabilityItems(BASE_ROSTER, "fn", byName, new Set());
+    cachedBaseRosterItems = [...byName.values()];
+  }
+  return cachedBaseRosterItems;
+}
+
+/** Collect rich completion items from commands, core forms, BASE_ROSTER, capabilities, and session scope. */
 export function collectCompletionItems(
   capabilities: readonly EnvCapability[],
   scope: SessionScope,
@@ -195,40 +495,11 @@ export function collectCompletionItems(
 ): CompletionItem[] {
   const byName = new Map<string, CompletionItem>();
   for (const item of REPL_COMMAND_ITEMS) byName.set(item.name, item);
-  for (const item of CORE_COMPLETION_ITEMS) byName.set(item.name, item);
+  for (const item of baseRosterCompletionItems()) byName.set(item.name, item);
 
-  for (const cap of capabilities) {
-    const capAny = cap as unknown as {
-      name?: string;
-      symbolNames?: readonly string[] | (() => Iterable<string>);
-      exports?: readonly string[] | (() => Iterable<string>);
-    };
-    const capLabel = capAny.name ?? "capability";
-    const raw = capAny.symbolNames ?? capAny.exports;
-    const syms = typeof raw === "function" ? raw.call(cap) : raw;
-    if (syms != null && typeof (syms as Iterable<unknown>)[Symbol.iterator] === "function") {
-      for (const sym of syms) {
-        if (typeof sym === "string" && !byName.has(sym)) {
-          byName.set(sym, { name: sym, kind: "cap", detail: capLabel, returnType: "any" });
-        }
-      }
-    }
-  }
+  harvestCapabilityItems(capabilities, "cap", byName, new Set());
 
-  const scopeNames = new Map<string, ValueTypeTag>(userDefines);
-  const scopeAny = scope as unknown as {
-    bindings?: Map<string, unknown> | Record<string, unknown>;
-    names?: () => Iterable<string>;
-  };
-  if (typeof scopeAny.names === "function") {
-    for (const n of scopeAny.names()) {
-      if (!scopeNames.has(n)) scopeNames.set(n, "any");
-    }
-  } else if (scopeAny.bindings instanceof Map) {
-    for (const n of scopeAny.bindings.keys()) {
-      if (!scopeNames.has(n)) scopeNames.set(n, "any");
-    }
-  }
+  const scopeNames = readScopeBindings(scope, userDefines);
   for (const [n, tag] of scopeNames) {
     byName.set(n, {
       name: n,
@@ -295,10 +566,34 @@ const TRIVIA_KINDS = new Set<TokenKind>([
   TokenKind.DatumComment,
 ]);
 
+/** True when `cursor` lies inside an unterminated string literal or comment. */
+export function isCursorInStringOrComment(line: string, cursor: number): boolean {
+  const before = line.slice(0, cursor);
+  if (before.length === 0) return false;
+  const { tokens } = lexScheme(before, { flatStream: true, tolerant: true });
+  const last = tokens.at(-1);
+  if (last === undefined) return false;
+  if (last.kind === TokenKind.LineComment) {
+    return !last.raw.includes("\n");
+  }
+  if (last.kind === TokenKind.BlockComment) {
+    return !last.raw.endsWith("|#");
+  }
+  if (last.kind === TokenKind.String) {
+    // An unclosed string has length 1 (just `"`) or doesn't end with an unescaped `"`.
+    if (last.raw.length < 2 || !last.raw.endsWith('"')) return true;
+    let bs = 0;
+    for (let i = last.raw.length - 2; i >= 0 && last.raw[i] === "\\"; i--) bs += 1;
+    return bs % 2 === 1;
+  }
+  return false;
+}
+
 /** Determine the innermost call `(callee arg0 arg1 ...)` enclosing `cursor`. */
 export function callContextAtCursor(line: string, cursor: number): CallContext | null {
   const before = line.slice(0, cursor);
   if (!before.includes("(")) return null;
+  if (isCursorInStringOrComment(line, cursor)) return null;
   const { tokens } = lexScheme(before, { flatStream: true, tolerant: true });
 
   interface Frame {
@@ -346,8 +641,15 @@ export function callContextAtCursor(line: string, cursor: number): CallContext |
 
   const span = tokenPrefixAtCursor(line, cursor);
   const atEmptySlot = span.prefix === "";
-  // If we're still typing the callee itself (`(ma|`), we're NOT in an argument slot yet.
+  // If we're still typing the callee itself (`(ma|` or `(deep-merge (as|`), we're NOT
+  // in an argument slot of `active` yet. If there is an enclosing call frame (`(deep-merge ...)`),
+  // surface that outer slot so type-driven completion prefers functions returning the
+  // outer slot's expected type (e.g. `assoc` over `asin` inside `(deep-merge (as|`).
   if (!atEmptySlot && active.argCount === 0 && span.prefix === active.callee) {
+    const parent = stack.length >= 2 ? stack[stack.length - 2] : undefined;
+    if (parent !== undefined && parent.isCall && parent.callee !== null && parent.callee !== "") {
+      return { callee: parent.callee, argIndex: parent.argCount, atEmptySlot: false };
+    }
     return null;
   }
   // If we're mid-typing an argument, it was already counted in `active.argCount` — subtract 1.
@@ -423,12 +725,13 @@ export interface RankedCompletion {
 function classifyForExpectedType(
   item: CompletionItem,
   expectedType: ValueTypeTag,
-): "value" | "call" | null {
+): "value" | "call" | "unknown" | null {
   if (item.kind === "cmd") return null;
   if (expectedType === "fn") {
     // First-class procedures and `def`s of type `fn` pass directly as values;
     // forms/fns whose returnType is `fn` (e.g. `lambda`) must be called to produce a fn.
     if (item.kind === "def") {
+      if (item.returnType === "any" || item.returnType === undefined) return "unknown";
       return typeSatisfies(item.returnType, "fn") ? "value" : null;
     }
     if (item.kind === "fn" || item.kind === "cap") return "value";
@@ -436,6 +739,7 @@ function classifyForExpectedType(
     return null;
   }
   if (item.kind === "def") {
+    if (item.returnType === "any" || item.returnType === undefined) return "unknown";
     return typeSatisfies(item.returnType, expectedType) ? "value" : null;
   }
   if ((item.kind === "fn" || item.kind === "cap" || item.kind === "form") && typeSatisfies(item.returnType, expectedType)) {
@@ -448,6 +752,8 @@ function classifyForExpectedType(
  * Rank matching completion items with optional expected-type awareness.
  * Separates direct values (`insertMode: "value"`) from functions returning the expected
  * type (`insertMode: "call"`), always placing direct values first.
+ * Conservative on unknown (`"any"`) session bindings: never drops or penalizes them
+ * behind proven mismatches.
  */
 export function rankCompletions(
   prefix: string,
@@ -465,6 +771,10 @@ export function rankCompletions(
       if (mode === "value") {
         const tier = item.kind === "def" ? 0 : item.kind === "cap" ? 1 : 2;
         values.push({ item, score: tier * 100 + item.name.length });
+      } else if (mode === "unknown") {
+        // Conservative middle tier: unknown-typed session bindings stay visible
+        // after proven-fit values, never hidden.
+        values.push({ item, score: 300 + item.name.length });
       } else if (mode === "call") {
         const tier = item.kind === "cap" ? 0 : 1;
         calls.push({ item, score: tier * 100 + item.name.length });
@@ -503,6 +813,9 @@ export function rankCompletions(
       const mode = classifyForExpectedType(item, expectedType);
       if (mode === "value") {
         // Direct value match: highest priority.
+      } else if (mode === "unknown") {
+        // Neutral middle tier: never penalized behind proven mismatches.
+        matchScore += 1500;
       } else if (mode === "call") {
         insertMode = "call";
         matchScore += 3000;
@@ -569,20 +882,7 @@ export function formatEnvReport(
   scope: SessionScope,
   userDefines: ReadonlyMap<string, ValueTypeTag>,
 ): string {
-  const entries = new Map<string, ValueTypeTag>(userDefines);
-  const scopeAny = scope as unknown as {
-    bindings?: Map<string, unknown> | Record<string, unknown>;
-    names?: () => Iterable<string>;
-  };
-  if (typeof scopeAny.names === "function") {
-    for (const n of scopeAny.names()) {
-      if (!entries.has(n)) entries.set(n, "any");
-    }
-  } else if (scopeAny.bindings instanceof Map) {
-    for (const n of scopeAny.bindings.keys()) {
-      if (!entries.has(n)) entries.set(n, "any");
-    }
-  }
+  const entries = readScopeBindings(scope, userDefines);
   const sorted = [...entries.entries()].sort(([a], [b]) => a.localeCompare(b));
   if (sorted.length === 0) return "env: no session bindings yet (use `(define name value)`)";
   const formatted = sorted.map(([n, t]) => (t === "any" ? n : `${n}:${t}`));

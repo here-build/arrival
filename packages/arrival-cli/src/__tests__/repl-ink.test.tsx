@@ -447,4 +447,20 @@ describe("replInk power commands and Tab completion", () => {
     expect(stripAnsi(frame)).toContain("key");
     unmount();
   });
+
+  it("handles emoji / surrogate-pair backspace and arrow movement without splitting code units", async () => {
+    const { stdin, lastFrame, unmount } = mount();
+    stdin.write('"🚀a"');
+    await waitUntil(lastFrame, (f) => promptLine(f).includes('"🚀a"'));
+    // Move left past `"` and `a`, then Backspace deletes the full 🚀 surrogate pair cleanly.
+    stdin.write("\x1b[D");
+    stdin.write("\x1b[D");
+    stdin.write("\x7f");
+    const afterDel = await waitUntil(lastFrame, (f) => promptLine(f).includes('"a"') && !promptLine(f).includes("🚀"));
+    const line = promptLine(afterDel);
+    expect(line).toContain('"a"');
+    // No unpaired high surrogate (\uD800-\uDFFF) left in the rendered buffer.
+    expect(/[\uD800-\uDFFF]/.test(line)).toBe(false);
+    unmount();
+  });
 });

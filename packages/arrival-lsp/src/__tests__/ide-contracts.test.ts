@@ -87,13 +87,15 @@ describe("C4 — Layer T: list-arg slot keeps list producers, drops element prod
     };
   }
 
-  it("at (car ⟨atom⟩ the arg wants List — car/length/not drop; list/cdr/filter stay", () => {
+  it("at (car ⟨atom⟩ the arg wants List — length/not drop; list/cdr/filter and polymorphic car stay", () => {
     const scanner = narrowByType(mockArgumentScanner(), ls);
     const valid = scanner.analyze("(car l").validSymbols()!;
     expect(valid.has("list")).toBe(true);
     expect(valid.has("cdr")).toBe(true);
     expect(valid.has("filter")).toBe(true);
-    expect(valid.has("car")).toBe(false);
+    // Conservative drops-only law: polymorphic `car<T>` returns `T` (uninstantiated `unknown`),
+    // which can be a List (e.g. `(car (car '((1 2))))`), so Layer T must keep it.
+    expect(valid.has("car")).toBe(true);
     expect(valid.has("length")).toBe(false);
     expect(valid.has("not")).toBe(false);
   });

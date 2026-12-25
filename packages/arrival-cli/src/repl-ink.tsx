@@ -27,7 +27,12 @@ import { Box, render, Static, Text, useApp, useInput, useStdout } from "ink";
 
 import { CLEAR_SCREEN, CURSOR_HOME, DISABLE_AUTOWRAP, ENABLE_AUTOWRAP } from "./ansi.js";
 import { emitForms } from "./form-emitter.js";
-import { highlightScheme, highlightSchemeWithCursor } from "./highlight.js";
+import {
+  highlightScheme,
+  highlightSchemeWithCursor,
+  nextCodePointOffset,
+  prevCodePointOffset,
+} from "./highlight.js";
 import { pushHistory, recallNext, recallPrev, type NavState } from "./history-nav.js";
 import { toLens, type Lens } from "./lens.js";
 import { looksLikeMarkdown, renderMarkdown, topLevelString } from "./markdown.js";
@@ -45,6 +50,7 @@ import {
   formatParamPlaceholder,
   formatProvReport,
   ghostSuffix,
+  isCursorInStringOrComment,
   loadHistoryFile,
   longestCommonPrefix,
   rankCompletions,
@@ -369,6 +375,7 @@ function ReplApp({
   const lastValueText = useRef<string | null>(null);
   const lastBoxedValues = useRef<readonly SchemeValue[] | null>(null);
   const activeAbort = useRef<AbortController | null>(null);
+  const abortCountRef = useRef(0);
   const turnQueue = useRef<Promise<void>>(Promise.resolve());
   const [, redraw] = useReducer((x: number) => x + 1, 0);
 
@@ -399,12 +406,22 @@ function ReplApp({
     menuRef.current = null;
   }, []);
 
+  const bufferCallContext = (buf: InputBuffer) => {
+    const full = buf.pending === "" ? buf.line : `${buf.pending}\n${buf.line}`;
+    const fullCursor = buf.pending === "" ? buf.cursor : buf.pending.length + 1 + buf.cursor;
+    return { full, fullCursor, callCtx: callContextAtCursor(full, fullCursor) };
+  };
+
   const refreshMenu = useCallback((): void => {
     if (menuRef.current === null) return;
     const st = input.current;
+    const { full, fullCursor, callCtx } = bufferCallContext(st);
+    if (isCursorInStringOrComment(full, fullCursor)) {
+      menuRef.current = null;
+      return;
+    }
     const span = tokenPrefixAtCursor(st.line, st.cursor);
     const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
-    const callCtx = callContextAtCursor(st.line, st.cursor);
     const hints = activeParamHints(callCtx, allItems);
     const expectedType = hints?.expected?.type;
     if (span.prefix === "" && (expectedType === undefined || expectedType === "any" || expectedType === "expr")) {
@@ -429,6 +446,7 @@ function ReplApp({
       let model = EMPTY_REPL_MODEL;
       const controller = new AbortController();
       activeAbort.current = controller;
+      abortCountRef.current = 0;
       const started = now();
       setRunning(model);
       setRunningStartedAt(started);
@@ -450,6 +468,7 @@ function ReplApp({
         });
       } finally {
         activeAbort.current = null;
+        abortCountRef.current = 0;
       }
       if (!model.blocks.some((b) => b.state === "error")) {
         for (const { name, type } of extractDefinedTypes(src)) {
@@ -572,7 +591,14 @@ function ReplApp({
     (ch, key) => {
       if (running !== null) {
         if (key.ctrl && ch === "c") {
+          abortCountRef.current += 1;
+          if (abortCountRef.current >= 2) {
+            exit();
+            return;
+          }
           activeAbort.current?.abort();
+          setNotice("cancelling… (press Ctrl-C again to force exit)");
+          redraw();
         }
         return;
       }
@@ -607,9 +633,12 @@ function ReplApp({
           redraw();
           return;
         }
+        const { full, fullCursor, callCtx } = bufferCallContext(st);
+        if (isCursorInStringOrComment(full, fullCursor)) {
+          return;
+        }
         const span = tokenPrefixAtCursor(st.line, st.cursor);
         const allItems = collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current);
-        const callCtx = callContextAtCursor(st.line, st.cursor);
         const hints = activeParamHints(callCtx, allItems);
         const expectedType = hints?.expected?.type;
         const matches = rankCompletions(span.prefix, allItems, expectedType);
@@ -700,13 +729,15 @@ function ReplApp({
         return;
       }
       if (key.leftArrow) {
-        // A word jump when Alt/Ctrl-modified (Option/Ctrl+←), else one char.
-        st.cursor = key.meta || key.ctrl ? wordLeft(st.line, st.cursor) : Math.max(0, st.cursor - 1);
+        // A word jump when Alt/Ctrl-modified (Option/Ctrl+←), else one Unicode code point.
+        st.cursor =
+          key.meta || key.ctrl ? wordLeft(st.line, st.cursor) : prevCodePointOffset(st.line, st.cursor);
         redraw();
         return;
       }
       if (key.rightArrow) {
-        st.cursor = key.meta || key.ctrl ? wordRight(st.line, st.cursor) : Math.min(st.line.length, st.cursor + 1);
+        st.cursor =
+          key.meta || key.ctrl ? wordRight(st.line, st.cursor) : nextCodePointOffset(st.line, st.cursor);
         redraw();
         return;
       }
@@ -745,7 +776,7 @@ function ReplApp({
       }
       if (key.backspace || key.delete) {
         if (st.cursor > 0) {
-          const from = key.meta ? wordLeft(st.line, st.cursor) : st.cursor - 1;
+          const from = key.meta ? wordLeft(st.line, st.cursor) : prevCodePointOffset(st.line, st.cursor);
           st.line = st.line.slice(0, from) + st.line.slice(st.cursor);
           st.cursor = from;
           nav.current = null;
@@ -823,19 +854,21 @@ function ReplApp({
   const pendingLines = st.pending === "" ? [] : st.pending.split("\n");
   const menu = menuRef.current;
   const allItems =
-    running === null && mode !== "none" && st.line.length > 0
+    running === null && (st.line.length > 0 || st.pending.length > 0)
       ? collectCompletionItems(session.capabilities, scopeRef.current, userDefines.current)
       : [];
-  const callCtx = running === null && mode !== "none" ? callContextAtCursor(st.line, st.cursor) : null;
+  const { full: fullBuf, fullCursor: fullBufCursor, callCtx } =
+    running === null ? bufferCallContext(st) : { full: "", fullCursor: 0, callCtx: null };
+  const inStrOrComment = running === null && isCursorInStringOrComment(fullBuf, fullBufCursor);
   const paramHints = activeParamHints(callCtx, allItems);
   const ghost =
-    menu === null && allItems.length > 0 && st.cursor === st.line.length
+    !inStrOrComment && menu === null && allItems.length > 0 && st.cursor === st.line.length
       ? ghostSuffix(st.line, st.cursor, allItems, paramHints?.expected?.type)
       : "";
   // Empty-argument type placeholders: when cursor is at end of line inside a call
   // `(join-by rows `, render the active missing argument in `variant` tint and remaining ones in `gutter`.
   const showParamPlaceholders =
-    mode !== "none" &&
+    !inStrOrComment &&
     ghost === "" &&
     st.cursor === st.line.length &&
     callCtx !== null &&

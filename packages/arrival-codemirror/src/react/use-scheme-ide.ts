@@ -198,6 +198,9 @@ export function configureSchemeIdeHost(config: {
       schemePreludeChars: prelude.length,
       schemePreludeHasStr: /\(define str\b/.test(prelude),
     });
+    // Terminate / close any previous worker/port before invalidating so re-config
+    // never leaks background Worker threads or open SharedWorker ports.
+    disposeActiveWorker();
     idePromise = null;
     ideLoadedGeneration = -1;
   }
@@ -224,6 +227,19 @@ export function configureSchemeIdeHost(config: {
 }
 
 let idePromise: Promise<SchemeIdeBackend | null> | null = null;
+let activeWorkerCleanup: (() => void) | null = null;
+
+function disposeActiveWorker(): void {
+  const cleanup = activeWorkerCleanup;
+  activeWorkerCleanup = null;
+  if (cleanup !== null) {
+    try {
+      cleanup();
+    } catch {
+      // ignore teardown errors on already-closed ports/workers
+    }
+  }
+}
 
 async function workerBackend(shared: boolean): Promise<SchemeIdeBackend> {
   const { connectSchemeLs } = await import("@here.build/arrival-lsp/ls-client");
@@ -240,14 +256,29 @@ async function workerBackend(shared: boolean): Promise<SchemeIdeBackend> {
         name: "arrival-scheme-ls",
       });
   const port = (shared ? (target as SharedWorker).port : target) as unknown as LsPort;
-  return await new Promise<SchemeIdeBackend>((resolve, reject) => {
-    // Worker load failure never answers; error event is the early exit
-    // (connect timeout is the backstop).
-    (target as Worker).addEventListener("error", (e) => {
-      reject(new Error(`scheme-ls worker error: ${(e as ErrorEvent).message ?? "load failed"}`));
+  const cleanup = shared
+    ? () => (target as SharedWorker).port.close()
+    : () => (target as Worker).terminate();
+  try {
+    const backend = await new Promise<SchemeIdeBackend>((resolve, reject) => {
+      // Worker load failure never answers; error event is the early exit
+      // (connect timeout is the backstop).
+      (target as Worker).addEventListener("error", (e) => {
+        reject(new Error(`scheme-ls worker error: ${(e as ErrorEvent).message ?? "load failed"}`));
+      });
+      connectSchemeLs(port, connectOptions).then(resolve, reject);
     });
-    connectSchemeLs(port, connectOptions).then(resolve, reject);
-  });
+    disposeActiveWorker();
+    activeWorkerCleanup = cleanup;
+    return backend;
+  } catch (error) {
+    try {
+      cleanup();
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
 }
 
 // ── `(require …)` plumbing ───────────────────────────────────────────────────
@@ -266,6 +297,50 @@ let pushRequireTypes: ((types: Record<string, string>) => void) | null = null;
 /** Open buffer path (project-relative) — relative `(require "config.scm")`. */
 let openPath: string | null = null;
 let pushOpenPath: ((path: string | null) => void) | null = null;
+/** Per-call local `fromFile` override for the main-thread rung (avoids global `openPath` races). */
+let localFromFileOverride: string | null | undefined = undefined;
+
+/**
+ * Scope a `SchemeIdeBackend` to a specific project-relative `fromFile` path
+ * without mutating the module-global `openPath` slot. In worker mode, threads
+ * `fromFile` per RPC via `AsyncSchemeLanguageService.forFile`; in main-thread
+ * mode, binds `localFromFileOverride` synchronously around each call.
+ */
+export function bindSchemeIdeFromFile(
+  backend: SchemeIdeBackend,
+  fromFile: string | undefined,
+): SchemeIdeBackend {
+  if (fromFile === undefined) return backend;
+  const withForFile = backend as SchemeIdeBackend & {
+    forFile?: (path: string | null) => SchemeIdeBackend;
+  };
+  if (typeof withForFile.forFile === "function") {
+    return withForFile.forFile(fromFile);
+  }
+  const runScoped = <R>(fn: () => R): R => {
+    const prev = localFromFileOverride;
+    localFromFileOverride = fromFile;
+    try {
+      return fn();
+    } finally {
+      localFromFileOverride = prev;
+    }
+  };
+  const getCompletionContext = backend.getCompletionContext;
+  const getSemanticClassifications = backend.getSemanticClassifications;
+  return {
+    getSemanticDiagnostics: (s) => runScoped(() => backend.getSemanticDiagnostics(s)),
+    getQuickInfoAtPosition: (s, o) => runScoped(() => backend.getQuickInfoAtPosition(s, o)),
+    getCompletionsAtPosition: (s, o) => runScoped(() => backend.getCompletionsAtPosition(s, o)),
+    ...(getCompletionContext === undefined
+      ? {}
+      : { getCompletionContext: (s, o) => runScoped(() => getCompletionContext.call(backend, s, o)) }),
+    getDefinitionAtPosition: (s, o) => runScoped(() => backend.getDefinitionAtPosition(s, o)),
+    ...(getSemanticClassifications === undefined
+      ? {}
+      : { getSemanticClassifications: (s) => runScoped(() => getSemanticClassifications.call(backend, s)) }),
+  };
+}
 
 /** Publish the project's files for `(require "path")` resolution — call on
  *  project open and whenever files change (replace-wholesale; keys are the
@@ -431,13 +506,13 @@ function loadIde(): Promise<SchemeIdeBackend | null> {
         ...connectWith,
         resolveModule: (path) =>
           lookupProjectFile(projectFiles, path, {
-            fromFile: openPath,
+            fromFile: localFromFileOverride !== undefined ? localFromFileOverride : openPath,
             log: true,
             logLabel: "scheme-ide-require",
           }),
         resolveRequireType: (path) =>
           lookupProjectRequireType(requireTypes, path, {
-            fromFile: openPath,
+            fromFile: localFromFileOverride !== undefined ? localFromFileOverride : openPath,
             log: false,
             logLabel: "scheme-ide-require-type",
           }),

@@ -188,6 +188,8 @@ interface Ctx {
   requireBindings: ReadonlyMap<string, string>;
   /** Demand harvest context (compose domains + lazy multi-arg formal shapes). */
   demandCtx: DemandHarvestCtx;
+  /** Monotonic counter for synthetic temporary bindings (TDZ-safe `let` / `do`). */
+  tmpId: number;
 }
 
 /** Shared state for binder demand harvest over one desugared forest. */
@@ -381,6 +383,14 @@ function emitList(n: ListNode, ctx: Ctx): void {
         return emitCondExpr(n, ctx);
       case "case":
         return emitCaseExpr(n, ctx);
+      case "guard":
+        return emitGuardExpr(n, ctx);
+      case "try":
+        return emitTryExpr(n, ctx);
+      case "do":
+        return emitDoExpr(n, ctx);
+      case "while":
+        return emitWhileExpr(n, ctx);
       case "let":
       case "let*":
       case "letrec":
@@ -453,7 +463,8 @@ function emitBuiltinCall(name: string, n: ListNode, ctx: Ctx): void {
       }
     }
   }
-  ctx.buf.raw(encodeSchemeIdent(name)).raw("(");
+  if (n.list[0]) ctx.buf.spanned(encodeSchemeIdent(name), n.list[0]).raw("(");
+  else ctx.buf.raw(encodeSchemeIdent(name)).raw("(");
   if (name === "@?") {
     const args = n.list.slice(1);
     for (const [idx, a] of args.entries()) {
@@ -794,6 +805,10 @@ function emitIf(n: ListNode, ctx: Ctx): void {
  * its spans; a diagnostic on `!== false` falls back to the enclosing `if`.
  */
 function emitCondition(c: Node, ctx: Ctx): void {
+  if (isAtom(c) && isBool(c)) {
+    ctx.buf.spanned(c.atom === "#t" || c.atom === "#true" ? "true" : "false", c);
+    return;
+  }
   if (isNarrowingForm(c, ctx)) {
     emitNarrowingForm(c, ctx);
     return;
@@ -1430,7 +1445,7 @@ function emitAnnotatedParams(params: { atom: Atom; rest: boolean }[], demands: M
     if (p.rest) ctx.buf.raw("...");
     const name = emitName(p.atom, ctx);
     if (!p.atom.str) ctx.declaredNames.set(name, p.atom.atom);
-    ctx.buf.raw(name);
+    ctx.buf.spanned(name, p.atom);
     // Rest formals: leave bare (polymorphic domain; see rest inference law).
     if (!p.rest) {
       const ann = demands.get(p.atom.atom);
@@ -1463,10 +1478,14 @@ function emitLambda(n: ListNode, ctx: Ctx): void {
       if (!params[0]!.atom.str) ctx.declaredNames.set(pname, params[0]!.atom.atom);
       const hasElem = steps.some((s) => s.kind === "elem");
       if (hasElem) {
-        ctx.buf.raw(`<A extends ${constraint}>(${pname}: A): ${result} => `);
+        ctx.buf.raw(`<A extends ${constraint}>(`);
+        ctx.buf.spanned(pname, params[0]!.atom);
+        ctx.buf.raw(`: A): ${result} => `);
         emitArrowBody(bodyForms, ctx);
       } else {
-        ctx.buf.raw(`<A,>(${pname}: A): A extends ${constraint} ? ${result} : unknown => ((${pname}: any) => `);
+        ctx.buf.raw(`<A,>(`);
+        ctx.buf.spanned(pname, params[0]!.atom);
+        ctx.buf.raw(`: A): A extends ${constraint} ? ${result} : unknown => ((${pname}: any) => `);
         emitArrowBody(bodyForms, ctx);
         ctx.buf.raw(`)(${pname})`);
       }
@@ -1586,6 +1605,20 @@ function emitBeginExpr(n: ListNode, ctx: Ctx): void {
   recordSpan(ctx, start, n);
 }
 
+/** True when `node` contains a free/bound symbol reference to any name in `names`. */
+function nodeRefsAny(node: Node, names: ReadonlySet<string>): boolean {
+  if (isAtom(node)) return !node.str && names.has(node.atom);
+  if (!isList(node) || node.list.length === 0) return false;
+  const h = head(node);
+  if (h === "quote" || h === "define-syntax" || h === "define-syntax-rule" || h === "syntax-rules") {
+    return false;
+  }
+  for (const child of node.list) {
+    if (nodeRefsAny(child, names)) return true;
+  }
+  return false;
+}
+
 /** A let / let-star / letrec as a TS BLOCK STATEMENT: `{ const x = v; body }`. The
  *  `lastPrefix` ("" at statement position, "return " inside an arrow body) is
  *  applied to the final body form. */
@@ -1598,19 +1631,62 @@ function emitLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
   }
   const bindings = n.list[1];
   const bodyForms = n.list.slice(2);
-  ctx.buf.raw("{ ");
+  const pairs: { atom: Atom; init: Node | undefined }[] = [];
   if (isList(bindings)) {
     for (const b of bindings.list) {
       if (isList(b) && isAtom(b.list[0])) {
-        const name = emitName(b.list[0], ctx);
-        if (!b.list[0].str) ctx.declaredNames.set(name, b.list[0].atom);
-        const kw = ctx.setVars.has(name) ? "let" : "const";
-        ctx.buf.raw(`${kw} ${name} = `);
-        if (b.list[1]) emitExpr(b.list[1], ctx);
-        else ctx.buf.raw("undefined as unknown");
-        ctx.buf.raw("; ");
+        pairs.push({ atom: b.list[0], init: b.list[1] });
       }
     }
+  }
+  // Plain `let` evaluates all initializers in the enclosing scope (parallel semantics).
+  // If any initializer references a name bound by this `let` (self-shadowing like
+  // `(let ((x (+ x 1))) ...)` or sibling shadowing `(let ((x 2) (y (+ x 1))) ...)`),
+  // a flat `{ const x = ...; }` would trigger TS2448/TS2454 TDZ or read the wrong `x`.
+  // Evaluate initializers into temps in an outer block, then bind the real names in an
+  // inner block so TS resolves every initializer against the outer scope.
+  const boundRawNames = new Set(pairs.map((p) => p.atom.atom));
+  const needsParallelTmp =
+    head(n) === "let" &&
+    pairs.some((p) => p.init !== undefined && nodeRefsAny(p.init, boundRawNames));
+
+  if (needsParallelTmp) {
+    const tmps: string[] = [];
+    ctx.buf.raw("{ ");
+    for (const p of pairs) {
+      const tmp = `__let_${ctx.tmpId++}`;
+      tmps.push(tmp);
+      ctx.buf.raw(`const ${tmp} = `);
+      if (p.init) emitExpr(p.init, ctx);
+      else ctx.buf.raw("undefined as unknown");
+      ctx.buf.raw("; ");
+    }
+    ctx.buf.raw("{ ");
+    for (let i = 0; i < pairs.length; i++) {
+      const p = pairs[i]!;
+      const name = emitName(p.atom, ctx);
+      if (!p.atom.str) ctx.declaredNames.set(name, p.atom.atom);
+      const kw = ctx.setVars.has(name) ? "let" : "const";
+      ctx.buf.raw(`${kw} `);
+      ctx.buf.spanned(name, p.atom);
+      ctx.buf.raw(` = ${tmps[i]!}; `);
+    }
+    emitBodyForms(bodyForms, ctx, lastPrefix);
+    ctx.buf.raw("} }");
+    return;
+  }
+
+  ctx.buf.raw("{ ");
+  for (const p of pairs) {
+    const name = emitName(p.atom, ctx);
+    if (!p.atom.str) ctx.declaredNames.set(name, p.atom.atom);
+    const kw = ctx.setVars.has(name) ? "let" : "const";
+    ctx.buf.raw(`${kw} `);
+    ctx.buf.spanned(name, p.atom);
+    ctx.buf.raw(" = ");
+    if (p.init) emitExpr(p.init, ctx);
+    else ctx.buf.raw("undefined as unknown");
+    ctx.buf.raw("; ");
   }
   emitBodyForms(bodyForms, ctx, lastPrefix);
   ctx.buf.raw("}");
@@ -1641,13 +1717,14 @@ function emitNamedLetBlock(n: ListNode, ctx: Ctx, lastPrefix: string): void {
     varAtoms.map((a) => a.atom),
     inits,
   );
-  ctx.buf.raw("{ ");
-  ctx.buf.raw(`const ${name} = (`);
+  ctx.buf.raw("{ const ");
+  ctx.buf.spanned(name, nameAtom);
+  ctx.buf.raw(" = (");
   for (const [idx, v] of varAtoms.entries()) {
     if (idx > 0) ctx.buf.raw(", ");
     const pn = emitName(v, ctx);
     if (!v.str) ctx.declaredNames.set(pn, v.atom);
-    ctx.buf.raw(pn);
+    ctx.buf.spanned(pn, v);
     const ann = demands.get(v.atom);
     if (ann !== undefined) ctx.buf.raw(`: ${ann}`);
   }
@@ -1691,6 +1768,152 @@ function emitLetExpr(n: ListNode, ctx: Ctx): void {
   recordSpan(ctx, start, n);
 }
 
+function emitGuardExpr(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const spec = n.list[1];
+  const bodyForms = n.list.slice(2);
+  const varAtom = isList(spec) && isAtom(spec.list[0]) ? spec.list[0] : undefined;
+  const clauses = isList(spec) ? spec.list.slice(1) : [];
+  const varName = varAtom ? emitName(varAtom, ctx) : `__err_${ctx.tmpId++}`;
+  if (varAtom && !varAtom.str) ctx.declaredNames.set(varName, varAtom.atom);
+  ctx.buf.raw("(() => { try { ");
+  if (bodyForms.length > 0) emitBodyForms(bodyForms, ctx, "return ");
+  else ctx.buf.raw("return undefined; ");
+  ctx.buf.raw("} catch (");
+  if (varAtom) ctx.buf.spanned(varName, varAtom);
+  else ctx.buf.raw(varName);
+  ctx.buf.raw(": unknown) { return ");
+  if (clauses.length > 0) {
+    emitCondExpr({ list: [{ atom: "cond" }, ...clauses] }, ctx);
+  } else {
+    ctx.buf.raw("(undefined as unknown)");
+  }
+  ctx.buf.raw("; } })()");
+  recordSpan(ctx, start, n);
+}
+
+function emitTryExpr(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const bodyForms: Node[] = [];
+  let catchClause: ListNode | undefined;
+  let finallyClause: ListNode | undefined;
+  for (const part of n.list.slice(1)) {
+    if (isList(part) && head(part) === "catch" && catchClause === undefined) {
+      catchClause = part;
+    } else if (isList(part) && head(part) === "finally" && finallyClause === undefined) {
+      finallyClause = part;
+    } else {
+      bodyForms.push(part);
+    }
+  }
+  ctx.buf.raw("(() => { try { ");
+  if (bodyForms.length > 0) emitBodyForms(bodyForms, ctx, "return ");
+  else ctx.buf.raw("return undefined; ");
+  ctx.buf.raw("} ");
+  if (catchClause !== undefined) {
+    const param = catchClause.list[1];
+    const varAtom = isAtom(param)
+      ? param
+      : isList(param) && isAtom(param.list[0])
+        ? param.list[0]
+        : undefined;
+    const varName = varAtom ? emitName(varAtom, ctx) : `__err_${ctx.tmpId++}`;
+    if (varAtom && !varAtom.str) ctx.declaredNames.set(varName, varAtom.atom);
+    const handlerForms = catchClause.list.slice(2);
+    ctx.buf.raw("catch (");
+    if (varAtom) ctx.buf.spanned(varName, varAtom);
+    else ctx.buf.raw(varName);
+    ctx.buf.raw(": unknown) { ");
+    if (handlerForms.length > 0) emitBodyForms(handlerForms, ctx, "return ");
+    else ctx.buf.raw("return undefined; ");
+    ctx.buf.raw("} ");
+  }
+  if (finallyClause !== undefined) {
+    ctx.buf.raw("finally { ");
+    const cleanups = finallyClause.list.slice(1);
+    if (cleanups.length > 0) emitBodyForms(cleanups, ctx, "");
+    ctx.buf.raw("} ");
+  } else if (catchClause === undefined) {
+    ctx.buf.raw("finally {} ");
+  }
+  ctx.buf.raw("})()");
+  recordSpan(ctx, start, n);
+}
+
+function emitDoExpr(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const bindings = n.list[1];
+  const testClause = isList(n.list[2]) ? n.list[2].list : [];
+  const testExpr = testClause[0];
+  const resultForms = testClause.slice(1);
+  const bodyForms = n.list.slice(3);
+
+  const vars: { atom: Atom; name: string; init: Node | undefined; step: Node | undefined }[] = [];
+  if (isList(bindings)) {
+    for (const b of bindings.list) {
+      if (isList(b) && isAtom(b.list[0])) {
+        const name = emitName(b.list[0], ctx);
+        if (!b.list[0].str) ctx.declaredNames.set(name, b.list[0].atom);
+        vars.push({ atom: b.list[0], name, init: b.list[1], step: b.list[2] });
+      }
+    }
+  }
+  ctx.buf.raw("(() => { ");
+  const tmps: string[] = [];
+  for (const v of vars) {
+    const tmp = `__do_${ctx.tmpId++}`;
+    tmps.push(tmp);
+    ctx.buf.raw(`const ${tmp} = `);
+    if (v.init) emitExpr(v.init, ctx);
+    else ctx.buf.raw("undefined as unknown");
+    ctx.buf.raw("; ");
+  }
+  ctx.buf.raw("{ ");
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i]!;
+    ctx.buf.raw("let ");
+    ctx.buf.spanned(v.name, v.atom);
+    ctx.buf.raw(` = ${tmps[i]!}; `);
+  }
+  ctx.buf.raw("while (!(");
+  if (testExpr) emitCondition(testExpr, ctx);
+  else ctx.buf.raw("true");
+  ctx.buf.raw(")) { ");
+  if (bodyForms.length > 0) emitBodyForms(bodyForms, ctx, "");
+  const stepped = vars.filter((v) => v.step !== undefined);
+  if (stepped.length > 0) {
+    const stepTmps: string[] = [];
+    for (const v of stepped) {
+      const tmp = `__step_${ctx.tmpId++}`;
+      stepTmps.push(tmp);
+      ctx.buf.raw(`const ${tmp} = `);
+      emitExpr(v.step!, ctx);
+      ctx.buf.raw("; ");
+    }
+    for (let i = 0; i < stepped.length; i++) {
+      ctx.buf.raw(`${stepped[i]!.name} = ${stepTmps[i]!}; `);
+    }
+  }
+  ctx.buf.raw("} ");
+  if (resultForms.length > 0) emitBodyForms(resultForms, ctx, "return ");
+  else ctx.buf.raw("return undefined; ");
+  ctx.buf.raw("} })()");
+  recordSpan(ctx, start, n);
+}
+
+function emitWhileExpr(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const testExpr = n.list[1];
+  const bodyForms = n.list.slice(2);
+  ctx.buf.raw("(() => { while (");
+  if (testExpr) emitCondition(testExpr, ctx);
+  else ctx.buf.raw("false");
+  ctx.buf.raw(") { ");
+  if (bodyForms.length > 0) emitBodyForms(bodyForms, ctx, "");
+  ctx.buf.raw("} return undefined; })()");
+  recordSpan(ctx, start, n);
+}
+
 function emitSetExpr(n: ListNode, ctx: Ctx): void {
   const start = ctx.buf.offset;
   const target = n.list[1];
@@ -1725,12 +1948,34 @@ function emitStaticDatumAtom(datum: Atom, ctx: Ctx): void {
   else ctx.buf.raw(JSON.stringify(datum.atom)); // quoted symbol → string
 }
 
-function emitDatumCollection(datum: ListNode, ctx: Ctx, emitElem: (d: Node | undefined, c: Ctx) => void): void {
+function emitDatumCollection(
+  datum: ListNode,
+  ctx: Ctx,
+  emitElem: (d: Node | undefined, c: Ctx) => void,
+  allowSplice = false,
+): void {
+  const emitItem = (d: Node | undefined): void => {
+    if (
+      allowSplice &&
+      d !== undefined &&
+      isList(d) &&
+      isAtom(d.list[0]) &&
+      !d.list[0].str &&
+      d.list[0].atom === "unquote-splicing"
+    ) {
+      ctx.buf.raw("...(");
+      if (d.list[1] !== undefined) emitExpr(d.list[1], ctx);
+      else ctx.buf.raw("[] as never[]");
+      ctx.buf.raw(")");
+      return;
+    }
+    emitElem(d, ctx);
+  };
   if (datum.open === "#(" || datum.open === "#u8(" || datum.open === "[") {
     ctx.buf.raw("[");
     for (const [idx, d] of datum.list.entries()) {
       if (idx > 0) ctx.buf.raw(", ");
-      emitElem(d, ctx);
+      emitItem(d);
     }
     ctx.buf.raw("]");
     return;
@@ -1754,11 +1999,33 @@ function emitDatumCollection(datum: ListNode, ctx: Ctx, emitElem: (d: Node | und
     ctx.buf.raw("[]");
     return;
   }
+  // Dotted pair `'(a . b)` → `[a, b]` (Tuple<A, B>); improper list `'(a b . c)` → `cons(a, cons(b, c))`.
+  const dotIdx = datum.list.findIndex((d) => isAtom(d) && !d.str && d.atom === ".");
+  if (dotIdx > 0 && dotIdx === datum.list.length - 2) {
+    const heads = datum.list.slice(0, dotIdx);
+    const tail = datum.list[dotIdx + 1];
+    if (heads.length === 1) {
+      ctx.buf.raw("[");
+      emitElem(heads[0], ctx);
+      ctx.buf.raw(", ");
+      emitElem(tail, ctx);
+      ctx.buf.raw("]");
+      return;
+    }
+    for (const h of heads) {
+      ctx.buf.raw("cons(");
+      emitElem(h, ctx);
+      ctx.buf.raw(", ");
+    }
+    emitElem(tail, ctx);
+    for (let i = 0; i < heads.length; i++) ctx.buf.raw(")");
+    return;
+  }
   // Non-empty quoted list → list(...) so element type is inferred.
   ctx.buf.raw("list(");
   for (const [idx, d] of datum.list.entries()) {
     if (idx > 0) ctx.buf.raw(", ");
-    emitElem(d, ctx);
+    emitItem(d);
   }
   ctx.buf.raw(")");
 }
@@ -1772,7 +2039,7 @@ function emitQuoteDatum(datum: Node | undefined, ctx: Ctx): void {
     emitStaticDatumAtom(datum, ctx);
     return;
   }
-  emitDatumCollection(datum, ctx, emitQuoteDatum);
+  emitDatumCollection(datum, ctx, emitQuoteDatum, false);
 }
 
 function emitQuasiDatum(datum: Node | undefined, ctx: Ctx): void {
@@ -1794,7 +2061,7 @@ function emitQuasiDatum(datum: Node | undefined, ctx: Ctx): void {
     }
     return;
   }
-  emitDatumCollection(datum, ctx, emitQuasiDatum);
+  emitDatumCollection(datum, ctx, emitQuasiDatum, true);
 }
 
 // ── statement-position emit (top-level + body) ───────────────────────────────
@@ -1857,7 +2124,10 @@ function emitDefine(n: ListNode, ctx: Ctx): void {
       ctx.demandCtx,
     );
     const kw = ctx.setVars.has(name) ? "let" : "const";
-    ctx.buf.raw(`${kw} ${name} = (`);
+    ctx.buf.raw(`${kw} `);
+    if (nameAtom) ctx.buf.spanned(name, nameAtom);
+    else ctx.buf.raw(name);
+    ctx.buf.raw(" = (");
     emitAnnotatedParams(params, demands, ctx);
     ctx.buf.raw(") => ");
     emitArrowBody(bodyForms, ctx);
@@ -1880,7 +2150,10 @@ function emitDefine(n: ListNode, ctx: Ctx): void {
       emitExpr(n.list[2], ctx);
       ctx.buf.raw(";\n");
     }
-    ctx.buf.raw(`${kw} ${name} = `);
+    ctx.buf.raw(`${kw} `);
+    if (isAtom(sig)) ctx.buf.spanned(name, sig);
+    else ctx.buf.raw(name);
+    ctx.buf.raw(" = ");
     const valueIdx = head(n) === "define/overridable" ? 3 : 2;
     if (n.list[valueIdx]) emitExpr(n.list[valueIdx], ctx);
     else ctx.buf.raw("undefined as unknown");
@@ -2006,6 +2279,7 @@ export function emitTypes(source: string | readonly Node[], opts?: EmitTypesOpti
     declaredNames: new Map(),
     requireBindings: opts?.requireBindings ?? new Map(),
     demandCtx,
+    tmpId: 0,
   };
 
   for (const [idx, form] of forest.entries()) {
