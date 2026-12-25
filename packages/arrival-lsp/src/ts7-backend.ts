@@ -25,20 +25,171 @@ import {
   type Snapshot,
   type Symbol as TsSymbol,
 } from "typescript/sync";
+import { instantiateWasm, WasmTransport, type WebAssembly as TsWebAssembly } from "typescript/wasm";
+
+const WASM_PKG = "@typescript/typescript-wasip1-wasm";
+
+type WasmBytes = ArrayBuffer | ArrayBufferView;
+
+interface GlobalWebAssembly {
+  Module: new (bytes: WasmBytes) => TsWebAssembly.Module;
+  compile(bytes: WasmBytes): Promise<TsWebAssembly.Module>;
+  compileStreaming?: (source: Response | PromiseLike<Response>) => Promise<TsWebAssembly.Module>;
+}
+
+function getWebAssemblyGlobal(): GlobalWebAssembly {
+  const wasm = (globalThis as { WebAssembly?: GlobalWebAssembly }).WebAssembly;
+  if (wasm === undefined) {
+    throw new Error("[arrival-lsp] WebAssembly is not available in this runtime.");
+  }
+  return wasm;
+}
+
+export class Ts7WasmUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "Ts7WasmUnavailableError";
+  }
+}
+
+export interface InitTs7WasmOptions {
+  /** Pre-compiled `WebAssembly.Module`, raw Wasm bytes, or custom URL to `tsc.wasm`. */
+  wasmSource?: TsWebAssembly.Module | WasmBytes | URL | string;
+  /** Optional stdout/stderr hooks for the WASI reactor. */
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+}
+
+function isNodeRuntime(): boolean {
+  return typeof process !== "undefined" && Boolean(process.versions?.node);
+}
+
+async function resolveDefaultTsWasmUrl(): Promise<URL> {
+  try {
+    // Dynamic import keeps `@typescript/typescript-wasip1-wasm` optional at install & bundle time.
+    const mod = (await import(/* @vite-ignore */ WASM_PKG)) as { wasmURL?: URL };
+    if (mod.wasmURL instanceof URL) return mod.wasmURL;
+    throw new Error(`Module "${WASM_PKG}" did not export a valid wasmURL.`);
+  } catch (cause) {
+    throw new Ts7WasmUnavailableError(
+      `[arrival-lsp] Browser/Wasm TypeScript 7 backend requires the optional peer dependency "${WASM_PKG}", ` +
+        `which is not installed or could not be loaded.\n` +
+        `Install it with:\n` +
+        `  pnpm add ${WASM_PKG}\n` +
+        `Or pass a custom \`wasmSource\` to \`initTs7Wasm()\`, or configure \`syntaxOnly: true\` for Layer S mode.`,
+      { cause },
+    );
+  }
+}
+
+async function compileTsWasmModule(
+  source: TsWebAssembly.Module | WasmBytes | URL | string,
+): Promise<TsWebAssembly.Module> {
+  const wasm = getWebAssemblyGlobal();
+  if (source instanceof wasm.Module) {
+    return source;
+  }
+  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+    return wasm.compile(source);
+  }
+  const url = typeof source === "string" ? new URL(source, import.meta.url) : source;
+  // In Node (e.g. vitest exercising WasmTransport directly), global fetch does not support file:// URLs.
+  // Use process.getBuiltinModule("node:fs") so browser/Worker bundles stay free of static node:fs imports.
+  if (url.protocol === "file:" && isNodeRuntime()) {
+    const fsMod =
+      typeof process.getBuiltinModule === "function"
+        ? (process.getBuiltinModule("node:fs") as { readFileSync: (u: URL) => Uint8Array } | undefined)
+        : undefined;
+    if (fsMod !== undefined) {
+      const bytes = new Uint8Array(fsMod.readFileSync(url));
+      return wasm.compile(bytes);
+    }
+  }
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(
+      `[arrival-lsp] Failed to fetch TypeScript Wasm from ${url.href}: ${response.status} ${response.statusText}`,
+    );
+  }
+  if (typeof wasm.compileStreaming === "function") {
+    try {
+      return await wasm.compileStreaming(response.clone());
+    } catch {
+      // Fall back when the server does not send application/wasm Content-Type.
+    }
+  }
+  return wasm.compile(await response.arrayBuffer());
+}
+
+/** Create a standalone TS 7 `API` backed by an async-instantiated `WasmTransport` (`tsc.wasm`).
+ *  Safe inside WebWorkers, SharedWorkers, and browser main threads (no Node-only APIs). */
+export async function createWasmTs7Api(options?: InitTs7WasmOptions): Promise<API> {
+  const source = options?.wasmSource ?? (await resolveDefaultTsWasmUrl());
+  const module = await compileTsWasmModule(source);
+  const instance = await instantiateWasm(module, {
+    stdout: options?.stdout,
+    stderr: options?.stderr,
+  });
+  const transport = new WasmTransport({ instance, cwd: "/" });
+  return new API({ transport });
+}
 
 let sharedApi: API | undefined;
+let sharedWasmInitPromise: Promise<API> | null = null;
+
+/** Asynchronously initialize the shared TS 7 `API` using `WasmTransport` (`tsc.wasm`).
+ *  Deduplicates concurrent calls and clears the cached promise on failure so retries succeed. */
+export async function initTs7Wasm(options?: InitTs7WasmOptions): Promise<API> {
+  if (sharedApi !== undefined) return sharedApi;
+  if (sharedWasmInitPromise !== null) return sharedWasmInitPromise;
+  sharedWasmInitPromise = (async () => {
+    const api = await createWasmTs7Api(options);
+    sharedApi = api;
+    return api;
+  })().catch((error: unknown) => {
+    sharedWasmInitPromise = null;
+    throw error;
+  });
+  return sharedWasmInitPromise;
+}
+
+/** Ensure the shared TS 7 backend is ready for the current runtime:
+ *  - Node (without an explicit `wasmSource`): native `API` child process.
+ *  - Browser / WebWorker / SharedWorker (or explicit `wasmSource`): async `WasmTransport`. */
+export async function ensureTs7BackendReady(options?: InitTs7WasmOptions): Promise<API> {
+  if (sharedApi !== undefined) return sharedApi;
+  if (isNodeRuntime() && options?.wasmSource === undefined) {
+    return getSharedTs7Api();
+  }
+  return initTs7Wasm(options);
+}
+
+/** Close and release the shared TS 7 `API` (and its underlying `WasmTransport` or child process). */
+export function disposeSharedTs7Api(): void {
+  const api = sharedApi;
+  sharedApi = undefined;
+  sharedWasmInitPromise = null;
+  if (api !== undefined) {
+    try {
+      api.close();
+    } catch {
+      // Transport or child process may already be closed during teardown.
+    }
+  }
+}
 
 export function getSharedTs7Api(): API {
   if (sharedApi === undefined) {
+    if (!isNodeRuntime()) {
+      throw new Error(
+        `[arrival-lsp] TypeScript 7 Wasm backend is not initialized. ` +
+          `Call \`await initTs7Wasm()\` (or \`await ensureTs7BackendReady()\`) before creating a browser SchemeLanguageService.`,
+      );
+    }
     sharedApi = new API();
     if (typeof process !== "undefined" && typeof process.once === "function") {
       process.once("exit", () => {
-        try {
-          sharedApi?.close();
-        } catch {
-          // Child process may already have exited during worker teardown.
-        }
-        sharedApi = undefined;
+        disposeSharedTs7Api();
       });
     }
   }
@@ -228,6 +379,7 @@ export class Ts7Session {
   private programText = "export {};\n";
   private dataModules = new Map<string, string>();
   private dirty = true;
+  private disposed = false;
   private currentSnapshot: Snapshot | null = null;
   private currentProject: Project | null = null;
 
@@ -236,8 +388,9 @@ export class Ts7Session {
     supportFiles: ReadonlyMap<string, string>,
     programFile: string,
     compilerOptions: CompilerOptions,
+    api?: API,
   ) {
-    this.api = getSharedTs7Api();
+    this.api = api ?? getSharedTs7Api();
     this.programPath = toRootedPath(programFile);
     this.compilerOptions = {
       ...compilerOptions,
@@ -474,6 +627,8 @@ export class Ts7Session {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.currentSnapshot?.dispose();
     this.currentSnapshot = null;
     this.currentProject = null;

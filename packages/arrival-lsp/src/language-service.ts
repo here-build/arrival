@@ -13,6 +13,7 @@ import {
   type SchemeLanguageServiceOptions,
 } from "./service-core.js";
 import { stripLibFiles } from "./ts-lib-strip.js";
+import { TS_LIB_RAW } from "./ts-libs-raw.generated.js";
 import { TS_DEFAULT_LIB, TS_LIB_FILE_NAMES } from "./ts-libs.generated.js";
 
 export type {
@@ -29,11 +30,22 @@ export type {
 } from "./service-core.js";
 export { createSchemeLanguageServiceCore, schemeifyTsText } from "./service-core.js";
 
-// Direct from installed `@typescript/typescript-wasip1-wasm/lib` (fs + strip) to match browser exactly.
+// Prefer installed `@typescript/typescript-wasip1-wasm/lib` (fs + strip) when present,
+// and fall back cleanly to the bundled `TS_LIB_RAW` when the optional peer dep is absent.
 function loadNodeTsLibFiles(): readonly (readonly [string, string])[] {
-  const require = createRequire(import.meta.url);
-  const tsLibDir = path.dirname(require.resolve("@typescript/typescript-wasip1-wasm/lib/libFiles.json"));
-  return stripLibFiles(TS_LIB_FILE_NAMES, (name) => readFileSync(path.join(tsLibDir, name), "utf8"));
+  try {
+    const require = createRequire(import.meta.url);
+    const tsLibDir = path.dirname(require.resolve("@typescript/typescript-wasip1-wasm/lib/libFiles.json"));
+    return stripLibFiles(TS_LIB_FILE_NAMES, (name) => readFileSync(path.join(tsLibDir, name), "utf8"));
+  } catch {
+    return stripLibFiles(TS_LIB_FILE_NAMES, (name) => {
+      const raw = TS_LIB_RAW[name];
+      if (raw === undefined) {
+        throw new Error(`[arrival-lsp] missing bundled ?raw for ${name} (fix: pnpm generate:bundles)`);
+      }
+      return raw;
+    });
+  }
 }
 
 const TS_LIB_FILES = loadNodeTsLibFiles();

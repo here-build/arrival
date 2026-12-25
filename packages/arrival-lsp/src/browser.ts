@@ -12,12 +12,21 @@
 // skipLibCheck is on by default — re-checking the stock libs on every keystroke
 // buys nothing.
 
+import { getBundledPreludeFiles } from "@here.build/arrival-internals-types-prelude/browser";
+import { initSyntaxWasm } from "@here.build/arrival-syntax";
+
 import {
   createSchemeLanguageServiceCore,
   type SchemeLanguageService,
   type SchemeLanguageServiceOptions,
 } from "./service-core.js";
-import { getBundledPreludeFiles } from "@here.build/arrival-internals-types-prelude/browser";
+import {
+  disposeSharedTs7Api,
+  ensureTs7BackendReady,
+  initTs7Wasm,
+  Ts7WasmUnavailableError,
+  type InitTs7WasmOptions,
+} from "./ts7-backend.js";
 
 import { stripLibFiles } from "./ts-lib-strip.js";
 import { TS_LIB_RAW } from "./ts-libs-raw.generated.js";
@@ -65,6 +74,26 @@ export const createBrowserSchemeLanguageService = (opts?: SchemeLanguageServiceO
       compilerOptions: { skipLibCheck: true, ...opts?.compilerOptions },
     },
   );
+
+/** Asynchronously initialize both `@here.build/arrival-syntax` Wasm and the TS 7
+ *  `WasmTransport` backend, then create a browser `SchemeLanguageService`. */
+export async function initBrowserSchemeLanguageService(
+  opts?: SchemeLanguageServiceOptions & { ts7Wasm?: InitTs7WasmOptions },
+): Promise<SchemeLanguageService> {
+  await initSyntaxWasm();
+  if (!opts?.syntaxOnly) {
+    await ensureTs7BackendReady(opts?.ts7Wasm);
+  }
+  return createBrowserSchemeLanguageService(opts);
+}
+
+export {
+  disposeSharedTs7Api,
+  ensureTs7BackendReady,
+  initTs7Wasm,
+  Ts7WasmUnavailableError,
+  type InitTs7WasmOptions,
+};
 
 export { scanRequires, type RequireRef } from "./service-core.js";
 

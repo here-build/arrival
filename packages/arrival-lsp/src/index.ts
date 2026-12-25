@@ -26,6 +26,14 @@ export {
 } from "./host-prelude.js";
 export { scanRequires, schemeifyTsText, type RequireRef } from "./service-core.js";
 export {
+  createWasmTs7Api,
+  disposeSharedTs7Api,
+  ensureTs7BackendReady,
+  initTs7Wasm,
+  Ts7WasmUnavailableError,
+  type InitTs7WasmOptions,
+} from "./ts7-backend.js";
+export {
   lookupProjectFile,
   lookupProjectRequireType,
   resolveRequireProjectKey,

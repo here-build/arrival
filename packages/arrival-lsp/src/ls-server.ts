@@ -15,10 +15,13 @@
 
 /* eslint-disable unicorn/prefer-add-event-listener */
 
+import { initSyntaxWasm } from "@here.build/arrival-syntax";
+
 import { createBrowserSchemeLanguageService } from "./browser.js";
 import { LS_METHODS, type LsPort, type LsReply, type LsRequest, type SchemeLsWorkerOptions } from "./ls-client.js";
 import { lookupProjectFile, lookupProjectRequireType } from "./require-path.js";
 import type { SchemeLanguageService, SchemeLanguageServiceOptions } from "./service-core.js";
+import { ensureTs7BackendReady, Ts7WasmUnavailableError } from "./ts7-backend.js";
 
 type MethodName = (typeof LS_METHODS)[number];
 /** Wire method name → a real service method, proven for the type-checker. `.some`
@@ -53,17 +56,28 @@ const resolveThroughActiveRequireTypes = (path: string): string | null =>
     logLabel: "scheme-ls-require-type",
   });
 
-/** Service per options-profile — THE sharing point. */
-const sharedServices = new Map<string, SchemeLanguageService>();
+/** Service per options-profile — THE sharing point, refcounted so shutdown/dispose
+ *  releases TS 7 snapshots once the last connected port closes. */
+const sharedServices = new Map<string, { service: SchemeLanguageService; refs: number }>();
+
 /** Test seam: identity of the memo slot, not wall-clock. */
 export function peekSharedService(options: SchemeLsWorkerOptions): SchemeLanguageService | undefined {
-  return sharedServices.get(JSON.stringify(options));
+  return sharedServices.get(JSON.stringify(options))?.service;
 }
-function serviceFor(options: SchemeLsWorkerOptions): SchemeLanguageService {
+
+/** Dispose every memoized language service and clear the shared table (worker shutdown / tests). */
+export function disposeAllSharedServices(): void {
+  for (const entry of sharedServices.values()) {
+    entry.service.dispose();
+  }
+  sharedServices.clear();
+}
+
+function acquireServiceFor(options: SchemeLsWorkerOptions): { key: string; service: SchemeLanguageService } {
   const key = JSON.stringify(options);
-  let svc = sharedServices.get(key);
-  if (svc === undefined) {
-    svc = createBrowserSchemeLanguageService({
+  let entry = sharedServices.get(key);
+  if (entry === undefined) {
+    const svc = createBrowserSchemeLanguageService({
       ...options,
       // Only `compilerOptions` genuinely diverges: the wire weakens it to a
       // cloneable `Record<string, unknown>`, the service wants `ts.CompilerOptions`.
@@ -74,10 +88,12 @@ function serviceFor(options: SchemeLsWorkerOptions): SchemeLanguageService {
       resolveModule: resolveThroughActiveFiles,
       resolveRequireType: resolveThroughActiveRequireTypes,
     });
-    sharedServices.set(key, svc);
+    entry = { service: svc, refs: 0 };
+    sharedServices.set(key, entry);
     // Warm the first compilation off ANY caller's request path.
     const warm = svc;
     setTimeout(() => {
+      if (sharedServices.get(key)?.service !== warm) return;
       try {
         warm.getSemanticDiagnostics(";");
       } catch {
@@ -85,20 +101,66 @@ function serviceFor(options: SchemeLsWorkerOptions): SchemeLanguageService {
       }
     }, 0);
   }
-  return svc;
+  entry.refs += 1;
+  return { key, service: entry.service };
+}
+
+function releaseServiceKey(key: string): void {
+  const entry = sharedServices.get(key);
+  if (entry === undefined) return;
+  entry.refs -= 1;
+  if (entry.refs <= 0) {
+    sharedServices.delete(key);
+    entry.service.dispose();
+  }
 }
 
 /** Host the language service on a port. One call per connection. */
 export function serveSchemeLs(port: LsPort): void {
   let service: SchemeLanguageService | null = null;
+  let serviceKey: string | null = null;
   let files: Readonly<Record<string, string>> | null = null;
   let requireTypes: Readonly<Record<string, string>> | null = null;
   let openPath: string | null = null;
-  port.onmessage = (ev) => {
+  port.onmessage = async (ev) => {
     const msg = ev.data as LsRequest;
     try {
       if (msg.kind === "init") {
-        service = serviceFor(msg.options);
+        // Ensure syntax Wasm (and TS 7 WasmTransport in browsers) is initialized
+        // asynchronously before any synchronous service call runs.
+        await initSyntaxWasm();
+        let effectiveOptions = msg.options;
+        if (!effectiveOptions.syntaxOnly) {
+          try {
+            await ensureTs7BackendReady();
+          } catch (error) {
+            if (effectiveOptions.fallbackToSyntaxOnly && error instanceof Ts7WasmUnavailableError) {
+              effectiveOptions = { ...effectiveOptions, syntaxOnly: true };
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (serviceKey !== null) {
+          releaseServiceKey(serviceKey);
+          serviceKey = null;
+          service = null;
+        }
+        const acquired = acquireServiceFor(effectiveOptions);
+        serviceKey = acquired.key;
+        service = acquired.service;
+        port.postMessage({ kind: "reply", id: msg.id, ok: true, value: null } satisfies LsReply);
+        return;
+      }
+      if (msg.kind === "dispose") {
+        if (serviceKey !== null) {
+          releaseServiceKey(serviceKey);
+          serviceKey = null;
+          service = null;
+        }
+        files = null;
+        requireTypes = null;
+        openPath = null;
         port.postMessage({ kind: "reply", id: msg.id, ok: true, value: null } satisfies LsReply);
         return;
       }

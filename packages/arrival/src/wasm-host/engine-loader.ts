@@ -44,6 +44,7 @@ export function initArrivalWasmSync(moduleOrBytes: wasmBindings.SyncInitInput): 
   if (!loaderState.initialized) {
     wasmBindings.initSync({ module: moduleOrBytes });
     loaderState.initialized = true;
+    loaderState.initPromise = null;
   }
   return wasmBindings;
 }
@@ -53,19 +54,16 @@ export async function initArrivalWasm(input?: wasmBindings.InitInput): Promise<E
   if (loaderState.initialized) return wasmBindings;
   if (tryNodeSyncInit()) return wasmBindings;
   if (loaderState.initPromise !== null) return loaderState.initPromise;
-  const promise = (async () => {
-    try {
-      const source = input ?? new URL("../../wasm/arrival_engine_wasm_bg.wasm", import.meta.url);
-      await wasmBindings.default({ module_or_path: source });
-      loaderState.initialized = true;
-      return wasmBindings;
-    } catch (error) {
-      loaderState.initPromise = null;
-      throw error;
-    }
-  })();
-  loaderState.initPromise = promise;
-  return promise;
+  loaderState.initPromise = (async () => {
+    const source = input ?? new URL("../../wasm/arrival_engine_wasm_bg.wasm", import.meta.url);
+    await wasmBindings.default({ module_or_path: source });
+    loaderState.initialized = true;
+    return wasmBindings;
+  })().catch((error: unknown) => {
+    loaderState.initPromise = null;
+    throw error;
+  });
+  return loaderState.initPromise;
 }
 
 /** Return the active Wasm bindings if ready (auto-initializes synchronously on Node >=22), or `null` if not yet initialized. */

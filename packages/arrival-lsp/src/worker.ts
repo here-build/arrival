@@ -17,8 +17,14 @@
 
 /* eslint-disable unicorn/prefer-add-event-listener */
 
+import { initSyntaxWasm } from "@here.build/arrival-syntax";
+
 import { type LsPort } from "./ls-client.js";
 import { serveSchemeLs } from "./ls-server.js";
+
+// Pre-warm syntax Wasm on worker startup; `serveSchemeLs` also awaits `initSyntaxWasm()`
+// on the `"init"` handshake so calls never race initialization.
+void initSyntaxWasm().catch(() => {});
 
 interface SharedScopeLike {
   onconnect: ((ev: { ports: readonly LsPort[] }) => void) | null;

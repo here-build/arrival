@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { schemeToSugarcoat, sugarcoatToScheme } from "@here.build/arrival-sugarcoat";
+import { initSyntaxWasm, isSyntaxWasmReady } from "@here.build/arrival-syntax";
 import { editorFill, ideaSearch, theme } from "@here.build/editor-theme";
 import CodeMirror from "@uiw/react-codemirror";
 
@@ -118,6 +119,24 @@ export function SchemeEditor({
   // Scheme on entering sugarcoat and thereafter one-directional (sugarcoat → Scheme).
   const [sugarcoat, setSugarcoat] = useState("");
   const [sugarcoatErr, setSugarcoatErr] = useState<string | null>(null);
+  // In browsers, @here.build/arrival-syntax requires async Wasm init before
+  // schemeToSugarcoat / sugarcoatToScheme / CodeMirror syntax extensions run.
+  const [syntaxReady, setSyntaxReady] = useState<boolean>(() => isSyntaxWasmReady());
+
+  useEffect(() => {
+    if (syntaxReady) return;
+    let cancelled = false;
+    void initSyntaxWasm()
+      .then(() => {
+        if (!cancelled) setSyntaxReady(true);
+      })
+      .catch((error) => {
+        if (!cancelled) setSugarcoatErr(errMsg(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [syntaxReady]);
 
   // Live prop refs so stable callbacks never reconfigure CM on parent re-render.
   const onChangeRef = useRef(onChange);
@@ -133,10 +152,11 @@ export function SchemeEditor({
   const viewRef = useRef(view);
   viewRef.current = view;
 
-  // Seed sugarcoat only on entering sugarcoat (view dep). A text change while sugarcoat
-  // is active came from sugarcoat itself — reseeding would destroy formatting.
+  // Seed sugarcoat only on entering sugarcoat (view dep) once syntax Wasm is ready.
+  // A text change while sugarcoat is active came from sugarcoat itself — reseeding
+  // would destroy formatting.
   useEffect(() => {
-    if (view !== "sugarcoat") return;
+    if (view !== "sugarcoat" || !syntaxReady) return;
     try {
       setSugarcoat(schemeToSugarcoat(textRef.current));
       setSugarcoatErr(null);
@@ -144,7 +164,7 @@ export function SchemeEditor({
       setSugarcoat(textRef.current); // un-renderable scheme: fall back to raw, still editable
       setSugarcoatErr(errMsg(error));
     }
-  }, [view]);
+  }, [view, syntaxReady]);
 
   // External file change (not our optimistic echo) re-seeds text.
   // value === text for our own edits (studio is optimistic).
@@ -154,7 +174,7 @@ export function SchemeEditor({
     if (value !== textRef.current) {
       textRef.current = value;
       setText(value);
-      if (viewRef.current === "sugarcoat") {
+      if (viewRef.current === "sugarcoat" && isSyntaxWasmReady()) {
         try {
           setSugarcoat(schemeToSugarcoat(value));
           setSugarcoatErr(null);
@@ -188,6 +208,24 @@ export function SchemeEditor({
 
   const onSugarcoatChange = useCallback((v: string): void => {
     setSugarcoat(v); // never reflow user's sugarcoat formatting
+    if (!isSyntaxWasmReady()) {
+      void initSyntaxWasm()
+        .then(() => {
+          setSyntaxReady(true);
+          try {
+            const scheme = sugarcoatToScheme(v, textRef.current);
+            setText(scheme);
+            onChangeRef.current?.(scheme);
+            setSugarcoatErr(null);
+          } catch (error) {
+            setSugarcoatErr(errMsg(error));
+          }
+        })
+        .catch((error) => {
+          setSugarcoatErr(errMsg(error));
+        });
+      return;
+    }
     try {
       // Forward: unchanged top forms keep exact bytes; edited ones reprint.
       const scheme = sugarcoatToScheme(v, textRef.current);

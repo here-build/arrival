@@ -194,6 +194,13 @@ export interface SchemeLanguageServiceOptions {
    * require path as kwargs.
    */
   kwargsRequireSuffixes?: readonly string[];
+  /**
+   * Layer S syntax-only mode: skips instantiating the TypeScript 7 backend
+   * (`Ts7Session` / `tsc.wasm`) and returns syntax-only diagnostics +
+   * conservative defaults for type queries. Useful when optional
+   * `@typescript/typescript-wasip1-wasm` is not installed.
+   */
+  syntaxOnly?: boolean;
 }
 
 /**
@@ -681,6 +688,56 @@ export interface SchemeLanguageService {
    * Plain record (not Map) so it survives postMessage / offline materialize.
    */
   getTypelevelModules(): Readonly<Record<string, string>>;
+  /**
+   * Release the underlying TypeScript 7 session snapshots (`ts7.dispose()`) so
+   * Wasm/native compiler memory is not leaked across service restarts or
+   * project teardowns. Idempotent.
+   */
+  dispose(): void;
+}
+
+function createSyntaxOnlySchemeLanguageService(): SchemeLanguageService {
+  return {
+    getSemanticDiagnostics(scheme): SchemeDiagnostic[] {
+      try {
+        parseSexprs(scheme);
+        return [];
+      } catch (error) {
+        const messageText = error instanceof Error ? error.message : String(error);
+        const span =
+          typeof error === "object" && error !== null && "span" in error
+            ? (error as { span?: { start?: number; end?: number } }).span
+            : undefined;
+        const start = span?.start ?? 0;
+        const end = span?.end ?? Math.min(scheme.length, start + 1);
+        return [
+          {
+            start,
+            length: Math.max(0, end - start),
+            line: 0,
+            character: start,
+            severity: "error",
+            code: 0,
+            messageText,
+          },
+        ];
+      }
+    },
+    getQuickInfoAtPosition: () => null,
+    getCompletionsAtPosition: () => [],
+    getCompletionContext: () => ({ position: "top", entries: [] }),
+    getDefinitionAtPosition: () => [],
+    getSemanticClassifications: () => [],
+    getTypeValidCandidates: (_scheme, _offset, candidates) => [...candidates],
+    getSlotIsArray: () => null,
+    getSlotAcceptsBareWord: () => null,
+    getSlotElementType: () => ({ isStringy: null, enum: null }),
+    getHeadReturnsArray: () => null,
+    getSlotIsStringTyped: () => null,
+    getTypelevelProgram: () => "",
+    getTypelevelModules: () => ({}),
+    dispose: () => {},
+  };
 }
 
 /**
@@ -695,6 +752,9 @@ export function createSchemeLanguageServiceCore(
   env: ServiceEnvironment,
   opts?: SchemeLanguageServiceOptions,
 ): SchemeLanguageService {
+  if (opts?.syntaxOnly === true) {
+    return createSyntaxOnlySchemeLanguageService();
+  }
   const options: CompilerOptions = { ...DEFAULT_OPTIONS, ...opts?.compilerOptions };
   const preludeFiles = env.rootFiles;
   const supportFiles = env.supportFiles ?? new Map<string, string>();
@@ -1335,6 +1395,10 @@ export function createSchemeLanguageServiceCore(
 
     getTypelevelModules(): Readonly<Record<string, string>> {
       return Object.fromEntries(dataModules);
+    },
+
+    dispose(): void {
+      ts7.dispose();
     },
   };
 

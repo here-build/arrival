@@ -23,10 +23,16 @@ export interface SchemeLsWorkerOptions {
   schemePrelude?: string;
   /** Require-path suffixes whose `(require "…")` result is a kwargs callable. */
   kwargsRequireSuffixes?: readonly string[];
+  /** Run in Layer S syntax-only mode without instantiating TypeScript 7. */
+  syntaxOnly?: boolean;
+  /** If `@typescript/typescript-wasip1-wasm` is unavailable in browser/Worker,
+   *  fall back cleanly to `syntaxOnly: true` instead of failing init. */
+  fallbackToSyntaxOnly?: boolean;
 }
 
 export type LsInit = { kind: "init"; options: SchemeLsWorkerOptions };
 export type LsCall = { kind: "call"; method: string; args: unknown[] };
+export type LsDispose = { kind: "dispose" };
 /** A require-resolution table push: `(require …)` can't ship a callback over
  *  postMessage, so the connection sends a files snapshot the service resolves
  *  through (replace-wholesale). */
@@ -42,7 +48,7 @@ export type LsOpenPath = { kind: "openPath"; path: string | null };
  *  caller passes a payload, `call` stamps the id. Modelled id-less so the union
  *  can be widened/narrowed by `kind` without `Omit` collapsing it to the shared
  *  keys (a union `Omit` keeps only common members — it would drop the payloads). */
-export type LsMessage = LsInit | LsCall | LsFiles | LsRequireTypes | LsOpenPath;
+export type LsMessage = LsInit | LsCall | LsFiles | LsRequireTypes | LsOpenPath | LsDispose;
 /** A request as it crosses postMessage: a payload plus its correlation id.
  *  Intersection distributes over the union, so every member keeps its own keys. */
 export type LsRequest = LsMessage & { id: number };
@@ -155,6 +161,7 @@ export function connectSchemeLs(
           getSlotIsStringTyped: rpc("getSlotIsStringTyped"),
           getTypelevelProgram: rpc("getTypelevelProgram"),
           getTypelevelModules: rpc("getTypelevelModules"),
+          dispose: () => call<void>({ kind: "dispose" }),
           setProjectFiles: (files: Record<string, string>) => call<void>({ kind: "files", files }),
           setRequireTypes: (types: Record<string, string>) => call<void>({ kind: "requireTypes", types }),
           setOpenPath: (path: string | null) => call<void>({ kind: "openPath", path }),
