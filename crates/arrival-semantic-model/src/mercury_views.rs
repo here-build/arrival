@@ -278,8 +278,9 @@ pub fn compute_asyncness(forms: &[CoreForm], manifest: &CapabilityManifest) -> A
 
     let mut by_node = BTreeMap::new();
     let mut program = Asyncness::Sync;
+    let empty_bound = BTreeSet::new();
     for form in forms {
-        let a = annotate_async_nodes(form, manifest, &define_async, &mut by_node);
+        let a = annotate_async_nodes(form, &empty_bound, manifest, &define_async, &mut by_node);
         if a == Asyncness::Async && form.define_name().is_none() {
             program = Asyncness::Async;
         }
@@ -297,26 +298,108 @@ fn expr_reaches_async(
     manifest: &CapabilityManifest,
     define_async: &BTreeMap<String, Asyncness>,
 ) -> bool {
-    let mut async_hit = false;
-    form.visit(&mut |node| {
-        if async_hit {
-            return;
+    let mut bound = BTreeSet::new();
+    expr_reaches_async_scoped(form, &mut bound, manifest, define_async)
+}
+
+fn expr_reaches_async_scoped(
+    form: &CoreForm,
+    bound: &mut BTreeSet<String>,
+    manifest: &CapabilityManifest,
+    define_async: &BTreeMap<String, Asyncness>,
+) -> bool {
+    match &form.kind {
+        CoreFormKind::Define { value, .. } => {
+            expr_reaches_async_scoped(value, bound, manifest, define_async)
         }
-        if let CoreFormKind::App { callee, .. } = &node.kind
-            && let CoreFormKind::Ref { name } = &callee.kind
-        {
-            if manifest.lookup(name).is_some_and(|s| s.is_async)
-                || define_async.get(name) == Some(&Asyncness::Async)
-            {
-                async_hit = true;
+        CoreFormKind::DefineFn { params, body, .. } | CoreFormKind::Lambda { params, body } => {
+            let mut inner = bound.clone();
+            for p in &params.params {
+                inner.insert(p.clone());
             }
+            if let Some(r) = &params.rest {
+                inner.insert(r.clone());
+            }
+            for expr in body {
+                if let Some(name) = expr.define_name() {
+                    inner.insert(name.to_string());
+                }
+            }
+            body.iter()
+                .any(|e| expr_reaches_async_scoped(e, &mut inner, manifest, define_async))
         }
-    });
-    async_hit
+        CoreFormKind::Let { bindings, body, .. } => {
+            let mut inner = bound.clone();
+            for b in bindings {
+                if expr_reaches_async_scoped(&b.value, &mut inner, manifest, define_async) {
+                    return true;
+                }
+                inner.insert(b.name.clone());
+            }
+            body.iter()
+                .any(|e| expr_reaches_async_scoped(e, &mut inner, manifest, define_async))
+        }
+        CoreFormKind::NamedLet {
+            name,
+            bindings,
+            body,
+        } => {
+            let mut inner = bound.clone();
+            inner.insert(name.clone());
+            for b in bindings {
+                if expr_reaches_async_scoped(&b.value, bound, manifest, define_async) {
+                    return true;
+                }
+                inner.insert(b.name.clone());
+            }
+            body.iter()
+                .any(|e| expr_reaches_async_scoped(e, &mut inner, manifest, define_async))
+        }
+        CoreFormKind::Begin { body } => body
+            .iter()
+            .any(|e| expr_reaches_async_scoped(e, bound, manifest, define_async)),
+        CoreFormKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_reaches_async_scoped(cond, bound, manifest, define_async)
+                || expr_reaches_async_scoped(then_branch, bound, manifest, define_async)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|el| expr_reaches_async_scoped(el, bound, manifest, define_async))
+        }
+        CoreFormKind::And { args } | CoreFormKind::Or { args } => args
+            .iter()
+            .any(|a| expr_reaches_async_scoped(a, bound, manifest, define_async)),
+        CoreFormKind::App { callee, args } => {
+            expr_reaches_async_scoped(callee, bound, manifest, define_async)
+                || args
+                    .iter()
+                    .any(|a| expr_reaches_async_scoped(a, bound, manifest, define_async))
+        }
+        CoreFormKind::Ref { name } => {
+            !bound.contains(name)
+                && (manifest.lookup(name).is_some_and(|s| s.is_async)
+                    || define_async.get(name) == Some(&Asyncness::Async))
+        }
+        CoreFormKind::Dict { entries } => entries.iter().any(|e| {
+            expr_reaches_async_scoped(&e.key, bound, manifest, define_async)
+                || expr_reaches_async_scoped(&e.value, bound, manifest, define_async)
+        }),
+        CoreFormKind::Vector { items } => items
+            .iter()
+            .any(|i| expr_reaches_async_scoped(i, bound, manifest, define_async)),
+        CoreFormKind::Quote { .. }
+        | CoreFormKind::Lit { .. }
+        | CoreFormKind::Require { .. }
+        | CoreFormKind::Door { .. } => false,
+    }
 }
 
 fn annotate_async_nodes(
     form: &CoreForm,
+    bound: &BTreeSet<String>,
     manifest: &CapabilityManifest,
     define_async: &BTreeMap<String, Asyncness>,
     out: &mut BTreeMap<NodeId, Asyncness>,
@@ -324,14 +407,31 @@ fn annotate_async_nodes(
     let mut is_async = false;
     match &form.kind {
         CoreFormKind::Define { value, .. } => {
-            is_async |= annotate_async_nodes(value, manifest, define_async, out) == Asyncness::Async;
+            is_async |=
+                annotate_async_nodes(value, bound, manifest, define_async, out) == Asyncness::Async;
         }
-        CoreFormKind::DefineFn { body, .. }
-        | CoreFormKind::Lambda { body, .. }
-        | CoreFormKind::Begin { body } => {
+        CoreFormKind::DefineFn { params, body, .. } | CoreFormKind::Lambda { params, body } => {
+            let mut inner = bound.clone();
+            for p in &params.params {
+                inner.insert(p.clone());
+            }
+            if let Some(r) = &params.rest {
+                inner.insert(r.clone());
+            }
             for expr in body {
-                is_async |=
-                    annotate_async_nodes(expr, manifest, define_async, out) == Asyncness::Async;
+                if let Some(name) = expr.define_name() {
+                    inner.insert(name.to_string());
+                }
+            }
+            for expr in body {
+                is_async |= annotate_async_nodes(expr, &inner, manifest, define_async, out)
+                    == Asyncness::Async;
+            }
+        }
+        CoreFormKind::Begin { body } => {
+            for expr in body {
+                is_async |= annotate_async_nodes(expr, bound, manifest, define_async, out)
+                    == Asyncness::Async;
             }
         }
         CoreFormKind::If {
@@ -339,61 +439,88 @@ fn annotate_async_nodes(
             then_branch,
             else_branch,
         } => {
-            is_async |= annotate_async_nodes(cond, manifest, define_async, out) == Asyncness::Async;
             is_async |=
-                annotate_async_nodes(then_branch, manifest, define_async, out) == Asyncness::Async;
+                annotate_async_nodes(cond, bound, manifest, define_async, out) == Asyncness::Async;
+            is_async |= annotate_async_nodes(then_branch, bound, manifest, define_async, out)
+                == Asyncness::Async;
             if let Some(el) = else_branch {
-                is_async |=
-                    annotate_async_nodes(el, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(el, bound, manifest, define_async, out)
+                    == Asyncness::Async;
             }
         }
         CoreFormKind::And { args } | CoreFormKind::Or { args } => {
             for arg in args {
-                is_async |=
-                    annotate_async_nodes(arg, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(arg, bound, manifest, define_async, out)
+                    == Asyncness::Async;
             }
         }
-        CoreFormKind::Let { bindings, body, .. }
-        | CoreFormKind::NamedLet { bindings, body, .. } => {
+        CoreFormKind::Let { bindings, body, .. } => {
+            let mut inner = bound.clone();
             for b in bindings {
-                is_async |=
-                    annotate_async_nodes(&b.value, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(&b.value, &inner, manifest, define_async, out)
+                    == Asyncness::Async;
+                inner.insert(b.name.clone());
             }
             for expr in body {
-                is_async |=
-                    annotate_async_nodes(expr, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(expr, &inner, manifest, define_async, out)
+                    == Asyncness::Async;
+            }
+        }
+        CoreFormKind::NamedLet {
+            name,
+            bindings,
+            body,
+        } => {
+            let mut inner = bound.clone();
+            inner.insert(name.clone());
+            for b in bindings {
+                is_async |= annotate_async_nodes(&b.value, bound, manifest, define_async, out)
+                    == Asyncness::Async;
+                inner.insert(b.name.clone());
+            }
+            for expr in body {
+                is_async |= annotate_async_nodes(expr, &inner, manifest, define_async, out)
+                    == Asyncness::Async;
             }
         }
         CoreFormKind::App { callee, args } => {
             if let CoreFormKind::Ref { name } = &callee.kind
+                && !bound.contains(name)
                 && (manifest.lookup(name).is_some_and(|s| s.is_async)
                     || define_async.get(name) == Some(&Asyncness::Async))
             {
                 is_async = true;
             }
-            is_async |=
-                annotate_async_nodes(callee, manifest, define_async, out) == Asyncness::Async;
+            is_async |= annotate_async_nodes(callee, bound, manifest, define_async, out)
+                == Asyncness::Async;
             for arg in args {
-                is_async |=
-                    annotate_async_nodes(arg, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(arg, bound, manifest, define_async, out)
+                    == Asyncness::Async;
+            }
+        }
+        CoreFormKind::Ref { name } => {
+            if !bound.contains(name)
+                && (manifest.lookup(name).is_some_and(|s| s.is_async)
+                    || define_async.get(name) == Some(&Asyncness::Async))
+            {
+                is_async = true;
             }
         }
         CoreFormKind::Dict { entries } => {
             for e in entries {
-                is_async |=
-                    annotate_async_nodes(&e.key, manifest, define_async, out) == Asyncness::Async;
-                is_async |=
-                    annotate_async_nodes(&e.value, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(&e.key, bound, manifest, define_async, out)
+                    == Asyncness::Async;
+                is_async |= annotate_async_nodes(&e.value, bound, manifest, define_async, out)
+                    == Asyncness::Async;
             }
         }
         CoreFormKind::Vector { items } => {
             for item in items {
-                is_async |=
-                    annotate_async_nodes(item, manifest, define_async, out) == Asyncness::Async;
+                is_async |= annotate_async_nodes(item, bound, manifest, define_async, out)
+                    == Asyncness::Async;
             }
         }
         CoreFormKind::Quote { .. }
-        | CoreFormKind::Ref { .. }
         | CoreFormKind::Lit { .. }
         | CoreFormKind::Require { .. }
         | CoreFormKind::Door { .. } => {}
@@ -406,6 +533,67 @@ fn annotate_async_nodes(
     };
     out.insert(form.id, state);
     state
+}
+
+/// Closed set of symbols lowered inline by Mercury without a `./runtime.js` shim.
+fn has_mercury_inline_rule(name: &str) -> bool {
+    if matches!(
+        name,
+        "+" | "-"
+            | "*"
+            | "/"
+            | "quotient"
+            | "modulo"
+            | "remainder"
+            | "="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "eq?"
+            | "eqv?"
+            | "equal?"
+            | "not"
+            | "car"
+            | "cdr"
+            | "cons"
+            | "append"
+            | "list"
+            | "vector"
+            | "dict"
+            | "map"
+            | "filter"
+            | "for-each"
+            | "string-append"
+            | "length"
+            | "vector-length"
+            | "string-length"
+            | "list-ref"
+            | "vector-ref"
+            | "dict-ref"
+            | "null?"
+            | "empty?"
+            | "pair?"
+            | "list?"
+            | "number?"
+            | "string?"
+            | "boolean?"
+            | "vector?"
+            | "dict?"
+            | "symbol?"
+            | "zero?"
+    ) || (name.len() > 1 && name.starts_with(':'))
+    {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    bytes.len() >= 4
+        && bytes.len() <= 6
+        && bytes[0] == b'c'
+        && bytes[bytes.len() - 1] == b'r'
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&b| b == b'a' || b == b'd')
 }
 
 /// Truthiness guard decision for a node driven strictly by `TypeFacts` (Law F).
@@ -439,7 +627,7 @@ pub fn lowering_decision_for(
                     reason: door.reason.clone(),
                 });
             }
-            if sym.has_emit_rule {
+            if sym.has_emit_rule && has_mercury_inline_rule(name) {
                 Some(LoweringDecision::EmitRule {
                     symbol: name.clone(),
                 })

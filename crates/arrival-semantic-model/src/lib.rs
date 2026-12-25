@@ -744,4 +744,91 @@ mod tests {
         let special_diags = sm_special.validate_program();
         assert!(special_diags.is_empty(), "unexpected diagnostics: {special_diags:?}");
     }
+
+    #[test]
+    fn comp02_literals_cond_quasiquote_guard_and_query_db_hygiene_reset() {
+        // Scientific notation, radix prefixes, IEEE specials, and constant `#(a b)` vectors.
+        let lit_src = "(+ 1e5 #xff +inf.0) #(alpha beta) #u8(1 2)";
+        let sm_lit = SchemeSemanticModel::new(lit_src, test_manifest());
+        let lit_diags = sm_lit.validate_program();
+        assert!(
+            lit_diags.is_empty(),
+            "valid R7RS literals and constant vectors must not fail validation: {lit_diags:?}"
+        );
+
+        // `cond` with `=>` and 1-arm `(cond (expr))` single evaluation.
+        let cond_src = r#"
+            (define (f x)
+              (cond ((fetch-user x) => (lambda (u) u))
+                    ((read-flag))
+                    (else 0)))
+            (f 1)
+        "#;
+        let sm_cond = SchemeSemanticModel::new(cond_src, test_manifest());
+        let cond_diags = sm_cond.validate_program();
+        assert!(
+            cond_diags.is_empty(),
+            "cond => and 1-arm cond must validate cleanly: {cond_diags:?}"
+        );
+        // `read-flag` in 1-arm `(cond ((read-flag)))` must appear only ONCE (no double eval).
+        let rendered_f = render_core_form(&sm_cond.program().forms[0]);
+        assert_eq!(
+            rendered_f.matches("read-flag").count(),
+            1,
+            "1-arm cond must not double-evaluate test: {rendered_f}"
+        );
+
+        // `quasiquote` keeps `unquote` and `unquote-splicing` visible to free_vars, shake, and asyncness.
+        let qq_src = r#"
+            (define (helper x) (+ x 1))
+            (define (build id)
+              `(tag ,(helper id) ,@(fetch-user id)))
+            (build 1)
+        "#;
+        let sm_qq = SchemeSemanticModel::new(qq_src, test_manifest());
+        let shake = sm_qq.shake_of();
+        assert!(
+            !shake.pruned_names.iter().any(|n| n == "helper"),
+            "helper referenced inside unquote must stay live: {:?}",
+            shake.pruned_names
+        );
+        let asyncness = sm_qq.asyncness_of();
+        assert_eq!(
+            asyncness.by_define.get("build"),
+            Some(&Asyncness::Async),
+            "async call inside unquote-splicing must mark build Async"
+        );
+
+        // `guard` binds its exception variable cleanly.
+        let guard_src = r#"(guard (exn ((string? exn) exn) (else #f)) (+ 1 2))"#;
+        let sm_guard = SchemeSemanticModel::new(guard_src, test_manifest());
+        let guard_diags = sm_guard.validate_program();
+        assert!(guard_diags.is_empty(), "guard validation failed: {guard_diags:?}");
+
+        // Resetting synthetic hygiene counter per top-level form preserves QueryDb cache hits
+        // on form `b` when form `a` adds/removes `cond =>` clauses.
+        let src_v1 = r#"
+            (define (a x) (cond (x => (lambda (v) v)) (else 0)))
+            (define (b y) (cond (y => (lambda (w) w)) (else 1)))
+        "#;
+        let mut sm = SchemeSemanticModel::new(src_v1, test_manifest());
+        let _ = sm.form_refs(0);
+        let _ = sm.form_refs(1);
+        let hits_before = sm.view_stats().hits;
+
+        let src_v2 = r#"
+            (define (a x)
+              (cond (x => (lambda (v) v))
+                    ((+ x 1) => (lambda (u) u))
+                    (else 0)))
+            (define (b y) (cond (y => (lambda (w) w)) (else 1)))
+        "#;
+        sm.set_source(src_v2);
+        let _ = sm.form_refs(1);
+        let hits_after = sm.view_stats().hits;
+        assert!(
+            hits_after > hits_before,
+            "editing `a` with extra `cond =>` must preserve QueryDb cache hit on `b` (before={hits_before}, after={hits_after})"
+        );
+    }
 }

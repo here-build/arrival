@@ -304,4 +304,90 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn comp03_codegen_internal_define_let_shadowing_precedence_equal_variadic_async_map() {
+        // 1. Internal `define` and `define-fn` must lower to local `const`, never `undefined;`.
+        let src_idef = r#"
+            (define (compute x)
+              (define y (* x 2))
+              (define (add1 z) (+ z 1))
+              (add1 y))
+            (compute 5)
+        "#;
+        let out_idef = compile_source(src_idef, test_manifest(), CompileRegister::Run);
+        assert!(!out_idef.code.contains("undefined;"), "{}", out_idef.code);
+        assert!(out_idef.code.contains("const y = x * 2;"), "{}", out_idef.code);
+        assert!(out_idef.code.contains("const add1 = (z) =>"), "{}", out_idef.code);
+
+        // 2. Parallel `let` shadowing outer param disambiguates JS name (no redeclaration/TDZ).
+        let src_let = r#"
+            (define (f x)
+              (let ((x (+ x 1))
+                    (y (* x 2)))
+                (+ x y)))
+            (f 10)
+        "#;
+        let out_let = compile_source(src_let, test_manifest(), CompileRegister::Run);
+        assert!(out_let.code.contains("const x$1 = x + 1;"), "{}", out_let.code);
+        assert!(out_let.code.contains("const y = x * 2;"), "{}", out_let.code);
+        assert!(out_let.code.contains("return x$1 + y;"), "{}", out_let.code);
+
+        // 3. Double-minus, rational literal precedence, `??` mixed with `||`, variadic `<`, quoted list, `equal?`.
+        let src_ops = r#"
+            (- -5)
+            (/ 1 1/3)
+            (or (:a d 0) (:b d))
+            (< 1 x 10)
+            '(1 2 3)
+            (equal? xs ys)
+        "#;
+        let out_ops = compile_source(src_ops, test_manifest(), CompileRegister::Read);
+        assert!(out_ops.code.contains("-(-5)"), "{}", out_ops.code);
+        assert!(out_ops.code.contains("1 / (1 / 3)"), "{}", out_ops.code);
+        assert!(out_ops.code.contains("(d[\"a\"] ?? 0) || d[\"b\"]"), "{}", out_ops.code);
+        assert!(out_ops.code.contains("1 < x && x < 10"), "{}", out_ops.code);
+        assert!(out_ops.code.contains("[1, 2, 3]"), "{}", out_ops.code);
+
+        let out_eq_run = compile_source("(equal? xs ys)", test_manifest(), CompileRegister::Run);
+        assert!(out_eq_run.code.contains("isEqual(xs, ys)"), "{}", out_eq_run.code);
+        assert!(
+            out_eq_run.code.contains("import { isEqual } from \"./runtime.js\";"),
+            "{}",
+            out_eq_run.code
+        );
+
+        // 4. Value-position async ref `(map fetch-user ids)` marks enclosing function `async`.
+        let src_map_async = r#"
+            (define (load-all ids)
+              (map fetch-user ids))
+            (load-all xs)
+        "#;
+        let out_map_async = compile_source(src_map_async, test_manifest(), CompileRegister::Run);
+        assert!(
+            out_map_async.code.contains("async function loadAll(ids)"),
+            "{}",
+            out_map_async.code
+        );
+        assert!(
+            out_map_async.code.contains("await Promise.all(ids.map(fetchUser))"),
+            "{}",
+            out_map_async.code
+        );
+        assert!(
+            out_map_async.code.contains("await loadAll(xs)"),
+            "{}",
+            out_map_async.code
+        );
+
+        // 5. Stdlib symbols with `has_emit_rule: true` in manifest but no inline rule still import from `./runtime.js`.
+        let mut m_all_true = test_manifest();
+        m_all_true.insert(SymbolContractManifest::pure_fn("string-upcase", true));
+        let out_shim = compile_source("(string-upcase s)", m_all_true, CompileRegister::Run);
+        assert!(
+            out_shim.code.contains("import { stringUpcase } from \"./runtime.js\";"),
+            "{}",
+            out_shim.code
+        );
+    }
 }

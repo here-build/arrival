@@ -1,3 +1,5 @@
+import { getArrivalWasmSync, initArrivalWasm } from "@here.build/arrival/wasm-host";
+
 /** Instance interface for the Wasm-backed `WasmSemanticModel`. */
 export interface WasmSemanticModelHandle {
   set_source(source: string): void;
@@ -27,11 +29,6 @@ export interface MercuryWasmApi {
   decodeSchemeIdent(ident: string): string;
   initSync?: (arg: { module: MercuryWasmSyncInitInput }) => unknown;
   default?: (arg: { module_or_path?: MercuryWasmInitInput }) => Promise<unknown>;
-}
-
-interface ArrivalWasmHostModule {
-  readonly initArrivalWasm?: (input?: MercuryWasmInitInput) => Promise<MercuryWasmApi>;
-  readonly getArrivalWasmSync?: () => MercuryWasmApi | null;
 }
 
 let activeApi: MercuryWasmApi | null = null;
@@ -68,16 +65,10 @@ function readNodeWasmBytes(wasmUrl: URL): Uint8Array | null {
 
 async function tryInitViaArrivalWasmHost(input?: MercuryWasmInitInput): Promise<MercuryWasmApi | null> {
   try {
-    const specifier = "@here.build/arrival/wasm-host";
-    const host = (await import(/* @vite-ignore */ specifier)) as ArrivalWasmHostModule;
-    if (typeof host.getArrivalWasmSync === "function") {
-      const existing = host.getArrivalWasmSync();
-      if (isMercuryWasmApi(existing)) return existing;
-    }
-    if (typeof host.initArrivalWasm === "function") {
-      const loaded = await host.initArrivalWasm(input);
-      if (isMercuryWasmApi(loaded)) return loaded;
-    }
+    const existing: unknown = getArrivalWasmSync();
+    if (isMercuryWasmApi(existing)) return existing;
+    const loaded: unknown = await initArrivalWasm(input as Parameters<typeof initArrivalWasm>[0]);
+    if (isMercuryWasmApi(loaded)) return loaded;
     return null;
   } catch {
     return null;

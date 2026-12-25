@@ -702,19 +702,60 @@ impl Printer {
             }
             Residual::Bin { op, left, right } => {
                 let prec = bin_prec(op);
-                self.write_expr(left, prec);
+                // ECMAScript forbids mixing `??` with `||`/`&&` without parentheses.
+                let wrap_left_coalesce = matches!(
+                    (op.as_str(), &left.kind),
+                    ("??", Residual::Bin { op: c, .. }) if c == "||" || c == "&&"
+                ) || matches!(
+                    (op.as_str(), &left.kind),
+                    ("||" | "&&", Residual::Bin { op: c, .. }) if c == "??"
+                );
+                let wrap_right_coalesce = matches!(
+                    (op.as_str(), &right.kind),
+                    ("??", Residual::Bin { op: c, .. }) if c == "||" || c == "&&"
+                ) || matches!(
+                    (op.as_str(), &right.kind),
+                    ("||" | "&&", Residual::Bin { op: c, .. }) if c == "??"
+                );
+                if wrap_left_coalesce {
+                    self.push_char('(');
+                    self.write_expr(left, PREC_LOWEST);
+                    self.push_char(')');
+                } else {
+                    self.write_expr(left, prec);
+                }
                 self.push_char(' ');
                 self.push_str(op);
                 self.push_char(' ');
-                // Right-child bumps precedence by 1 so `(a - (b - c))` stays parenthesized.
-                self.write_expr(right, prec.saturating_add(1));
+                if wrap_right_coalesce {
+                    self.push_char('(');
+                    self.write_expr(right, PREC_LOWEST);
+                    self.push_char(')');
+                } else {
+                    // Right-child bumps precedence by 1 so `(a - (b - c))` stays parenthesized.
+                    self.write_expr(right, prec.saturating_add(1));
+                }
             }
             Residual::Un { op, operand } => {
                 self.push_str(op);
                 if op.chars().all(|c| c.is_ascii_alphabetic()) {
                     self.push_char(' ');
                 }
-                self.write_expr(operand, PREC_UNARY);
+                // Prevent `--5` / `--x` / `++x` prefix operator ambiguity or JS SyntaxError.
+                let needs_sign_wrap = match (op.as_str(), &operand.kind) {
+                    ("-", Residual::Un { op: inner, .. }) if inner == "-" => true,
+                    ("+", Residual::Un { op: inner, .. }) if inner == "+" => true,
+                    ("-", Residual::Lit(ResidualLit::Number(n))) if n.starts_with('-') => true,
+                    ("+", Residual::Lit(ResidualLit::Number(n))) if n.starts_with('+') => true,
+                    _ => false,
+                };
+                if needs_sign_wrap {
+                    self.push_char('(');
+                    self.write_expr(operand, PREC_LOWEST);
+                    self.push_char(')');
+                } else {
+                    self.write_expr(operand, PREC_UNARY);
+                }
             }
             Residual::Cond {
                 test,
@@ -914,7 +955,9 @@ impl Printer {
 
 fn expr_prec(r: &Residual) -> u8 {
     match r {
-        Residual::Assign { .. } | Residual::Arrow { .. } => PREC_ASSIGN,
+        Residual::Assign { .. }
+        | Residual::Arrow { .. }
+        | Residual::Annotated { .. } => PREC_ASSIGN,
         Residual::Cond { .. } => PREC_COND,
         Residual::Bin { op, .. } => bin_prec(op),
         Residual::Un { .. } | Residual::Await(_) => PREC_UNARY,
@@ -931,7 +974,6 @@ fn expr_prec(r: &Residual) -> u8 {
         | Residual::ObjectLit(_)
         | Residual::Block(_)
         | Residual::Throw(_)
-        | Residual::Annotated { .. }
         | Residual::Comment { .. }
         | Residual::Spread(_)
         | Residual::Const { .. }

@@ -251,11 +251,22 @@ fn scan_needed_shims(
                     && !car_is_proven_safe(register, form.id, &args[0], type_facts)
                 {
                     out.insert("car".to_string());
-                } else if !has_inline_call_rule(name)
-                    && let Some(LoweringDecision::RuntimeShim { symbol }) =
-                        model.lowering_decision_at(form.id)
+                } else if name == "equal?"
+                    && args.len() == 2
+                    && register == CompileRegister::Run
+                    && !equal_is_proven_primitive(&args[0], &args[1], type_facts)
                 {
-                    out.insert(symbol);
+                    out.insert("equal?".to_string());
+                } else if !has_inline_call_rule(name)
+                    && matches!(
+                        model.lowering_decision_at(form.id),
+                        Some(
+                            LoweringDecision::RuntimeShim { .. }
+                                | LoweringDecision::EmitRule { .. }
+                        )
+                    )
+                {
+                    out.insert(name.clone());
                 }
             } else {
                 scan_needed_shims(callee, locals, model, register, type_facts, out);
@@ -301,6 +312,31 @@ fn car_is_proven_safe(
     }
     type_facts.get(&arg.id).is_some_and(|f| f.non_empty_list)
         || type_facts.get(&app_id).is_some_and(|f| f.non_empty_list)
+}
+
+fn equal_is_proven_primitive(
+    lhs: &CoreForm,
+    rhs: &CoreForm,
+    type_facts: &BTreeMap<arrival_semantic_model::NodeId, TypeFacts>,
+) -> bool {
+    let is_prim = |node: &CoreForm| -> bool {
+        if matches!(
+            &node.kind,
+            CoreFormKind::Lit {
+                value: Literal::Bool(_)
+                    | Literal::Number(_)
+                    | Literal::String(_)
+                    | Literal::Char(_)
+                    | Literal::Keyword(_)
+            }
+        ) {
+            return true;
+        }
+        type_facts
+            .get(&node.id)
+            .is_some_and(|f| f.boolean || f.numeric || f.stringy)
+    };
+    is_prim(lhs) && is_prim(rhs)
 }
 
 fn has_inline_call_rule(name: &str) -> bool {
@@ -359,7 +395,7 @@ const JS_RESERVED: &[&str] = &[
     "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null",
     "package", "private", "protected", "public", "return", "static", "super", "switch", "this",
     "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield", "NaN",
-    "Infinity",
+    "Infinity", "Promise", "Array", "Math", "Error",
 ];
 
 struct Emitter<'a> {
@@ -370,6 +406,7 @@ struct Emitter<'a> {
     type_facts: &'a BTreeMap<arrival_semantic_model::NodeId, TypeFacts>,
     top_level: BTreeMap<String, String>,
     scopes: Vec<BTreeMap<String, String>>,
+    async_locals: BTreeSet<String>,
     reserved: BTreeSet<String>,
     doors: Vec<String>,
     temp_counter: usize,
@@ -396,6 +433,7 @@ impl<'a> Emitter<'a> {
             type_facts,
             top_level: BTreeMap::new(),
             scopes: Vec::new(),
+            async_locals: BTreeSet::new(),
             reserved,
             doors: Vec::new(),
             temp_counter: 0,
@@ -425,10 +463,42 @@ impl<'a> Emitter<'a> {
 
     fn is_callee_name_async(&self, name: &str) -> bool {
         if self.is_local(name) {
-            return false;
+            return self.async_locals.contains(name);
         }
         self.model.manifest().lookup(name).is_some_and(|s| s.is_async)
             || self.is_define_async(name)
+    }
+
+    fn active_js_names(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for js in self.top_level.values() {
+            out.insert(js.clone());
+        }
+        for scope in &self.scopes {
+            for js in scope.values() {
+                out.insert(js.clone());
+            }
+        }
+        out
+    }
+
+    /// Collects JS identifiers currently bound to a *different* Scheme name in outer scopes,
+    /// preventing cross-scope aliasing such as `foo-bar` vs `foo_bar`.
+    fn foreign_active_js_names(&self, raw: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (scheme_name, js) in &self.top_level {
+            if scheme_name != raw {
+                out.insert(js.clone());
+            }
+        }
+        for scope in &self.scopes {
+            for (scheme_name, js) in scope {
+                if scheme_name != raw {
+                    out.insert(js.clone());
+                }
+            }
+        }
+        out
     }
 
     fn is_cond_boolean(&self, cond: &CoreForm) -> bool {
@@ -550,16 +620,105 @@ impl<'a> Emitter<'a> {
         let mut used = BTreeSet::new();
         let mut pats = Vec::with_capacity(params.params.len() + usize::from(params.rest.is_some()));
         for p in &params.params {
-            let js = self.alloc_local(p, &mut used);
+            let foreign = self.foreign_active_js_names(p);
+            let mut blocked = used.clone();
+            blocked.extend(foreign);
+            let js = self.alloc_local(p, &mut blocked);
+            used.insert(js.clone());
             scope.insert(p.clone(), js.clone());
             pats.push(Pattern::Binding(js));
         }
         if let Some(rest) = &params.rest {
-            let js = self.alloc_local(rest, &mut used);
+            let foreign = self.foreign_active_js_names(rest);
+            let mut blocked = used.clone();
+            blocked.extend(foreign);
+            let js = self.alloc_local(rest, &mut blocked);
+            used.insert(js.clone());
             scope.insert(rest.clone(), js.clone());
             pats.push(Pattern::RestBinding(js));
         }
         (pats, scope)
+    }
+
+    fn emit_body_prefix_stmts(
+        &mut self,
+        prefix: &[CoreForm],
+        out: &mut Vec<ResidualExpr>,
+    ) -> (bool, Vec<String>) {
+        let has_internal_define = prefix.iter().any(|e| {
+            matches!(
+                e.kind,
+                CoreFormKind::Define { .. } | CoreFormKind::DefineFn { .. }
+            )
+        });
+        if !has_internal_define {
+            for expr in prefix {
+                out.push(self.emit_expr(expr));
+            }
+            return (false, Vec::new());
+        }
+        let mut used = self.active_js_names();
+        let mut scope = BTreeMap::new();
+        let mut added_async = Vec::new();
+        // Pre-register internal `DefineFn` names so sibling functions can mutually recurse.
+        for expr in prefix {
+            if let CoreFormKind::DefineFn { name, .. } = &expr.kind {
+                let js = self.alloc_local(name, &mut used);
+                scope.insert(name.clone(), js);
+                if self.is_node_async(expr) && self.async_locals.insert(name.clone()) {
+                    added_async.push(name.clone());
+                }
+            }
+        }
+        self.scopes.push(scope);
+        for expr in prefix {
+            match &expr.kind {
+                CoreFormKind::Define { name, value } => {
+                    let val = self.emit_expr(value);
+                    let js = self.alloc_local(name, &mut used);
+                    if let Some(top) = self.scopes.last_mut() {
+                        top.insert(name.clone(), js.clone());
+                    }
+                    out.push(ResidualExpr::with_origin(
+                        Residual::Const {
+                            pattern: Pattern::Binding(js),
+                            init: Box::new(val),
+                        },
+                        expr.id,
+                        expr.span,
+                    ));
+                }
+                CoreFormKind::DefineFn { name, params, body } => {
+                    let js = self
+                        .scopes
+                        .last()
+                        .and_then(|s| s.get(name))
+                        .cloned()
+                        .unwrap_or_else(|| sanitize_js_ident(name));
+                    let is_async = self.is_node_async(expr);
+                    let (param_pats, param_scope) = self.bind_params(params);
+                    self.scopes.push(param_scope);
+                    let fn_body = self.emit_tail_stmts(body, None);
+                    self.scopes.pop();
+                    out.push(ResidualExpr::with_origin(
+                        Residual::Const {
+                            pattern: Pattern::Binding(js),
+                            init: Box::new(ResidualExpr::plain(Residual::Arrow {
+                                params: param_pats,
+                                body: Box::new(ResidualExpr::plain(Residual::Block(fn_body))),
+                                is_async,
+                            })),
+                        },
+                        expr.id,
+                        expr.span,
+                    ));
+                }
+                _ => {
+                    out.push(self.emit_expr(expr));
+                }
+            }
+        }
+        (true, added_async)
     }
 
     fn emit_tail_stmts(
@@ -574,10 +733,14 @@ impl<'a> Emitter<'a> {
             ))));
             return stmts;
         };
-        for expr in prefix {
-            stmts.push(self.emit_expr(expr));
-        }
+        let (pushed_scope, added_async) = self.emit_body_prefix_stmts(prefix, &mut stmts);
         self.emit_tail_into(last, tco_loop, &mut stmts);
+        if pushed_scope {
+            self.scopes.pop();
+        }
+        for name in added_async {
+            self.async_locals.remove(&name);
+        }
         stmts
     }
 
@@ -632,7 +795,9 @@ impl<'a> Emitter<'a> {
                 body,
             } => {
                 let mut scope = BTreeMap::new();
-                let mut used = BTreeSet::new();
+                // Seed `used` with active JS identifiers in enclosing scopes so flattened `const`
+                // declarations never redeclare an outer variable or trigger TDZ/sequential capture.
+                let mut used = self.active_js_names();
                 match let_kind {
                     arrival_semantic_model::LetKind::Let => {
                         let mut emitted = Vec::with_capacity(bindings.len());
@@ -654,10 +819,14 @@ impl<'a> Emitter<'a> {
                         }
                         self.scopes.push(scope);
                         if let Some((last, prefix)) = body.split_last() {
-                            for p in prefix {
-                                out.push(self.emit_expr(p));
-                            }
+                            let (pushed, added_async) = self.emit_body_prefix_stmts(prefix, out);
                             self.emit_tail_into(last, tco_loop, out);
+                            if pushed {
+                                self.scopes.pop();
+                            }
+                            for name in added_async {
+                                self.async_locals.remove(&name);
+                            }
                         }
                         self.scopes.pop();
                     }
@@ -679,10 +848,14 @@ impl<'a> Emitter<'a> {
                             ));
                         }
                         if let Some((last, prefix)) = body.split_last() {
-                            for p in prefix {
-                                out.push(self.emit_expr(p));
-                            }
+                            let (pushed, added_async) = self.emit_body_prefix_stmts(prefix, out);
                             self.emit_tail_into(last, tco_loop, out);
+                            if pushed {
+                                self.scopes.pop();
+                            }
+                            for name in added_async {
+                                self.async_locals.remove(&name);
+                            }
                         }
                         self.scopes.pop();
                     }
@@ -941,23 +1114,31 @@ impl<'a> Emitter<'a> {
                         param_names.push(Pattern::Binding(pjs));
                     }
                     self.scopes.push(scope);
+                    let added_async = is_async && self.async_locals.insert(name.clone());
                     let fn_body = self.emit_tail_stmts(body, None);
+                    if added_async {
+                        self.async_locals.remove(name);
+                    }
                     self.scopes.pop();
+                    let call_expr = ResidualExpr::plain(Residual::Call {
+                        callee: Box::new(ResidualExpr::ref_name(fn_js.clone())),
+                        args: init_args,
+                    });
+                    let ret_expr = if is_async {
+                        ResidualExpr::plain(Residual::Await(Box::new(call_expr)))
+                    } else {
+                        call_expr
+                    };
                     let stmts = vec![
                         ResidualExpr::plain(Residual::Const {
-                            pattern: Pattern::Binding(fn_js.clone()),
+                            pattern: Pattern::Binding(fn_js),
                             init: Box::new(ResidualExpr::plain(Residual::Arrow {
                                 params: param_names,
                                 body: Box::new(ResidualExpr::plain(Residual::Block(fn_body))),
                                 is_async,
                             })),
                         }),
-                        ResidualExpr::plain(Residual::Return(Box::new(ResidualExpr::plain(
-                            Residual::Call {
-                                callee: Box::new(ResidualExpr::ref_name(fn_js)),
-                                args: init_args,
-                            },
-                        )))),
+                        ResidualExpr::plain(Residual::Return(Box::new(ret_expr))),
                     ];
                     self.wrap_iife(form, stmts, is_async)
                 }
@@ -1014,7 +1195,18 @@ impl<'a> Emitter<'a> {
     fn emit_lit(&self, form: &CoreForm, value: &Literal) -> ResidualExpr {
         let kind = match value {
             Literal::Bool(b) => Residual::Lit(ResidualLit::Bool(*b)),
-            Literal::Number(n) => Residual::Lit(ResidualLit::Number(normalize_number_lit(n))),
+            Literal::Number(n) => {
+                let norm = normalize_number_lit(n);
+                if let Some((num, den)) = norm.split_once('/') {
+                    Residual::Bin {
+                        op: "/".to_string(),
+                        left: Box::new(ResidualExpr::lit_num(num)),
+                        right: Box::new(ResidualExpr::lit_num(den)),
+                    }
+                } else {
+                    Residual::Lit(ResidualLit::Number(norm))
+                }
+            }
             Literal::String(s) | Literal::Char(s) => Residual::Lit(ResidualLit::String(s.clone())),
             Literal::Keyword(k) => {
                 let bare = k.strip_prefix(':').unwrap_or(k);
@@ -1107,9 +1299,19 @@ impl<'a> Emitter<'a> {
 
     fn emit_quote(&self, form: &CoreForm, datum: &str) -> ResidualExpr {
         let trimmed = datum.trim();
-        let kind = if trimmed == "()" || trimmed.is_empty() {
-            Residual::ArrayLit(Vec::new())
-        } else if trimmed == "#t" || trimmed == "#true" {
+        if trimmed == "()" || trimmed.is_empty() {
+            return ResidualExpr::with_origin(Residual::ArrayLit(Vec::new()), form.id, form.span);
+        }
+        if let Ok(nodes) = arrival_syntax::parse_sexprs(trimmed)
+            && nodes.len() == 1
+        {
+            return ResidualExpr::with_origin(
+                lower_quoted_node(&nodes[0]).kind,
+                form.id,
+                form.span,
+            );
+        }
+        let kind = if trimmed == "#t" || trimmed == "#true" {
             Residual::Lit(ResidualLit::Bool(true))
         } else if trimmed == "#f" || trimmed == "#false" {
             Residual::Lit(ResidualLit::Bool(false))
@@ -1379,6 +1581,25 @@ impl<'a> Emitter<'a> {
                 } else {
                     let first = self.emit_expr(&args[1]);
                     let rest: Vec<ResidualExpr> = args[2..].iter().map(|a| self.emit_expr(a)).collect();
+                    let min_len_args: Vec<ResidualExpr> = std::iter::once(&first)
+                        .chain(rest.iter())
+                        .map(|list| {
+                            ResidualExpr::plain(Residual::Member {
+                                target: Box::new(list.clone()),
+                                name: "length".to_string(),
+                            })
+                        })
+                        .collect();
+                    let min_len = ResidualExpr::plain(Residual::Method {
+                        receiver: Box::new(ResidualExpr::ref_name("Math")),
+                        name: "min".to_string(),
+                        args: min_len_args,
+                    });
+                    let sliced_first = ResidualExpr::plain(Residual::Method {
+                        receiver: Box::new(first),
+                        name: "slice".to_string(),
+                        args: vec![ResidualExpr::lit_num("0"), min_len],
+                    });
                     let item = self.alloc_temp("item");
                     let idx = self.alloc_temp("i");
                     let mut call_args = vec![ResidualExpr::ref_name(item.clone())];
@@ -1398,7 +1619,7 @@ impl<'a> Emitter<'a> {
                     });
                     ResidualExpr::with_origin(
                         Residual::Method {
-                            receiver: Box::new(first),
+                            receiver: Box::new(sliced_first),
                             name: "map".to_string(),
                             args: vec![cb],
                         },
@@ -1419,6 +1640,33 @@ impl<'a> Emitter<'a> {
                 } else {
                     mapped
                 };
+            }
+
+            // Structural `equal?` in Run register routes to `equalP` unless operands are proven primitive.
+            if name == "equal?" && args.len() == 2 {
+                let lhs = self.emit_expr(&args[0]);
+                let rhs = self.emit_expr(&args[1]);
+                if self.register == CompileRegister::Run
+                    && !equal_is_proven_primitive(&args[0], &args[1], self.type_facts)
+                {
+                    return ResidualExpr::with_origin(
+                        Residual::Call {
+                            callee: Box::new(ResidualExpr::runtime_ref(sanitize_js_ident("equal?"))),
+                            args: vec![lhs, rhs],
+                        },
+                        form.id,
+                        form.span,
+                    );
+                }
+                return ResidualExpr::with_origin(
+                    Residual::Bin {
+                        op: "===".to_string(),
+                        left: Box::new(lhs),
+                        right: Box::new(rhs),
+                    },
+                    form.id,
+                    form.span,
+                );
             }
 
             let emitted_args: Vec<ResidualExpr> = args.iter().map(|a| self.emit_expr(a)).collect();
@@ -1518,6 +1766,26 @@ impl<'a> Emitter<'a> {
                 left: Box::new(args[0].clone()),
                 right: Box::new(args[1].clone()),
             },
+            "=" | "<" | ">" | "<=" | ">=" if args.len() >= 3 => {
+                let op = if name == "=" { "===" } else { name };
+                let mut pairs = args.windows(2).map(|w| {
+                    ResidualExpr::plain(Residual::Bin {
+                        op: op.to_string(),
+                        left: Box::new(w[0].clone()),
+                        right: Box::new(w[1].clone()),
+                    })
+                });
+                let first = pairs.next().unwrap();
+                pairs
+                    .fold(first, |acc, next| {
+                        ResidualExpr::plain(Residual::Bin {
+                            op: "&&".to_string(),
+                            left: Box::new(acc),
+                            right: Box::new(next),
+                        })
+                    })
+                    .kind
+            }
             "string-append" => fold_bin("+", args, || ResidualExpr::lit_str("")).kind,
             "cdr" if args.len() == 1 => Residual::Method {
                 receiver: Box::new(args[0].clone()),
@@ -1646,7 +1914,11 @@ impl<'a> Emitter<'a> {
                 let is_shim = matches!(
                     self.model.lowering_decision_at(form.id),
                     Some(LoweringDecision::RuntimeShim { .. })
-                );
+                ) || (!has_inline_call_rule(other)
+                    && matches!(
+                        self.model.lowering_decision_at(form.id),
+                        Some(LoweringDecision::EmitRule { .. })
+                    ));
                 let callee = if is_shim {
                     ResidualExpr::runtime_ref(sanitize_js_ident(other))
                 } else {
@@ -1664,6 +1936,48 @@ impl<'a> Emitter<'a> {
             orig(Residual::Await(Box::new(expr)))
         } else {
             expr
+        }
+    }
+}
+
+fn lower_quoted_node(node: &arrival_syntax::Node) -> ResidualExpr {
+    match node {
+        arrival_syntax::Node::Atom(a) => {
+            if a.is_str.unwrap_or(false) {
+                let s = a.decoded.clone().unwrap_or_else(|| a.atom.clone());
+                return ResidualExpr::lit_str(s);
+            }
+            let text = a.atom.as_str();
+            match text {
+                "#t" | "#true" => ResidualExpr::lit_bool(true),
+                "#f" | "#false" => ResidualExpr::lit_bool(false),
+                _ if text.len() > 1 && text.starts_with(':') => ResidualExpr::lit_str(&text[1..]),
+                _ => {
+                    let norm = normalize_number_lit(text);
+                    if let Some((num, den)) = norm.split_once('/')
+                        && num.parse::<f64>().is_ok()
+                        && den.parse::<f64>().is_ok()
+                    {
+                        ResidualExpr::plain(Residual::Bin {
+                            op: "/".to_string(),
+                            left: Box::new(ResidualExpr::lit_num(num)),
+                            right: Box::new(ResidualExpr::lit_num(den)),
+                        })
+                    } else if norm.parse::<f64>().is_ok()
+                        || norm.starts_with("0x")
+                        || norm.starts_with("0b")
+                        || norm.starts_with("0o")
+                    {
+                        ResidualExpr::lit_num(norm)
+                    } else {
+                        ResidualExpr::lit_str(text)
+                    }
+                }
+            }
+        }
+        arrival_syntax::Node::List(l) => {
+            let items = l.list.iter().map(lower_quoted_node).collect();
+            ResidualExpr::plain(Residual::ArrayLit(items))
         }
     }
 }

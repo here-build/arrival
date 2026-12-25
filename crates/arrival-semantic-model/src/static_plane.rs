@@ -779,6 +779,7 @@ fn is_special_keyword(name: &str) -> bool {
             | "let-syntax"
             | "letrec-syntax"
             | "try"
+            | "guard"
             | "case"
             | "do"
             | "and-let*"
@@ -1577,6 +1578,86 @@ fn walk_references(
                                 expr,
                                 &inner_scope,
                                 &inner_macros,
+                                aliases,
+                                manifest,
+                                unbound,
+                                doors,
+                                missing_config,
+                                prohibited,
+                            );
+                        }
+                        return;
+                    }
+                    "guard" if unshadowed && args.len() >= 2 => {
+                        let mut inner = scope.clone();
+                        let mut owned_aliases: Option<BTreeMap<String, String>> = None;
+                        if let CoreFormKind::App {
+                            callee: var_form,
+                            args: clauses,
+                        } = &args[0].kind
+                        {
+                            if let CoreFormKind::Ref { name: var_name } = &var_form.kind {
+                                inner.insert(var_name.clone());
+                                if aliases.contains_key(var_name.as_str()) {
+                                    owned_aliases
+                                        .get_or_insert_with(|| aliases.clone())
+                                        .remove(var_name.as_str());
+                                }
+                            }
+                            let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
+                            for clause in clauses {
+                                if let CoreFormKind::App {
+                                    callee: test_form,
+                                    args: c_body,
+                                } = &clause.kind
+                                {
+                                    let is_else = matches!(
+                                        &test_form.kind,
+                                        CoreFormKind::Ref { name }
+                                            if name == "else" && !inner.contains("else")
+                                    );
+                                    if !is_else {
+                                        walk_references(
+                                            test_form,
+                                            &inner,
+                                            opaque_macros,
+                                            active_aliases,
+                                            manifest,
+                                            unbound,
+                                            doors,
+                                            missing_config,
+                                            prohibited,
+                                        );
+                                    }
+                                    for (idx, expr) in c_body.iter().enumerate() {
+                                        let is_arrow = idx == 0
+                                            && matches!(
+                                                &expr.kind,
+                                                CoreFormKind::Ref { name }
+                                                    if name == "=>" && !inner.contains("=>")
+                                            );
+                                        if !is_arrow {
+                                            walk_references(
+                                                expr,
+                                                &inner,
+                                                opaque_macros,
+                                                active_aliases,
+                                                manifest,
+                                                unbound,
+                                                doors,
+                                                missing_config,
+                                                prohibited,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for body_expr in args.iter().skip(1) {
+                            walk_references(
+                                body_expr,
+                                scope,
+                                opaque_macros,
                                 aliases,
                                 manifest,
                                 unbound,

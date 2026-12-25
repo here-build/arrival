@@ -62,11 +62,19 @@ pub enum LetKind {
 }
 
 /// Single `(name value)` binding entry inside `let` or `named-let`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub name: String,
     pub value: CoreForm,
     pub span: Span,
+}
+
+impl Hash for Binding {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Span-insensitive so editing earlier top-level forms preserves QueryDb cache hits.
+        self.name.hash(state);
+        self.value.hash(state);
+    }
 }
 
 /// Single key/value pair inside a `dict` literal expression.
@@ -303,11 +311,21 @@ impl CoreProgram {
 
 struct Classifier {
     next_id: u32,
+    synth_counter: u32,
 }
 
 impl Classifier {
     fn new() -> Self {
-        Self { next_id: 0 }
+        Self {
+            next_id: 0,
+            synth_counter: 0,
+        }
+    }
+
+    fn fresh_synth(&mut self, prefix: &str) -> String {
+        let n = self.synth_counter;
+        self.synth_counter = self.synth_counter.wrapping_add(1);
+        format!("__{prefix}${n}")
     }
 
     fn alloc(&mut self, span: Span, kind: CoreFormKind) -> CoreForm {
@@ -342,8 +360,14 @@ impl Classifier {
 
     fn classify_list(&mut self, list: &ListNode, span: Span) -> CoreForm {
         if list.open == Some(ListOpen::Vector) || list.open == Some(ListOpen::Bytevector) {
-            let items = list.list.iter().map(|n| self.classify_node(n)).collect();
-            return self.alloc(span, CoreFormKind::Vector { items });
+            let datum = render_node(&Node::List(list.clone()));
+            return self.alloc(
+                span,
+                CoreFormKind::Quote {
+                    datum,
+                    is_quasiquote: false,
+                },
+            );
         }
 
         if list.list.is_empty() {
@@ -399,14 +423,16 @@ impl Classifier {
                     );
                 }
                 "quasiquote" => {
-                    let datum = rest.first().map(render_node).unwrap_or_default();
-                    return self.alloc(
-                        span,
-                        CoreFormKind::Quote {
-                            datum,
-                            is_quasiquote: true,
-                        },
-                    );
+                    return match rest.first() {
+                        Some(template) => self.classify_quasiquote(template, 1, span),
+                        None => self.alloc(
+                            span,
+                            CoreFormKind::Quote {
+                                datum: String::new(),
+                                is_quasiquote: true,
+                            },
+                        ),
+                    };
                 }
                 "dict" => return self.classify_dict(rest, span),
                 "vector" => {
@@ -579,6 +605,188 @@ impl Classifier {
         }
     }
 
+    fn classify_quasiquote(&mut self, node: &Node, depth: usize, span: Span) -> CoreForm {
+        if !has_active_unquote(node, depth) {
+            return self.alloc(
+                span,
+                CoreFormKind::Quote {
+                    datum: render_node(node),
+                    is_quasiquote: false,
+                },
+            );
+        }
+        let nspan = node.span().unwrap_or(span);
+        let Node::List(list) = node else {
+            return self.alloc(
+                nspan,
+                CoreFormKind::Quote {
+                    datum: render_node(node),
+                    is_quasiquote: false,
+                },
+            );
+        };
+        let is_plain_list = list.open.is_none() || list.open == Some(ListOpen::Paren);
+        if is_plain_list && let Some(head) = list.list.first().and_then(non_str_atom) {
+            if head == "unquote" && depth == 1 && list.list.len() == 2 {
+                return self.classify_node(&list.list[1]);
+            }
+            if head == "quasiquote" && list.list.len() == 2 {
+                let tag = self.alloc(
+                    nspan,
+                    CoreFormKind::Quote {
+                        datum: "quasiquote".to_string(),
+                        is_quasiquote: false,
+                    },
+                );
+                let inner = self.classify_quasiquote(&list.list[1], depth + 1, nspan);
+                let callee = self.alloc(
+                    nspan,
+                    CoreFormKind::Ref {
+                        name: "list".to_string(),
+                    },
+                );
+                return self.alloc(
+                    nspan,
+                    CoreFormKind::App {
+                        callee: Box::new(callee),
+                        args: vec![tag, inner],
+                    },
+                );
+            }
+            if (head == "unquote" || head == "unquote-splicing")
+                && depth > 1
+                && list.list.len() == 2
+            {
+                let tag = self.alloc(
+                    nspan,
+                    CoreFormKind::Quote {
+                        datum: head.to_string(),
+                        is_quasiquote: false,
+                    },
+                );
+                let inner = self.classify_quasiquote(&list.list[1], depth - 1, nspan);
+                let callee = self.alloc(
+                    nspan,
+                    CoreFormKind::Ref {
+                        name: "list".to_string(),
+                    },
+                );
+                return self.alloc(
+                    nspan,
+                    CoreFormKind::App {
+                        callee: Box::new(callee),
+                        args: vec![tag, inner],
+                    },
+                );
+            }
+        }
+
+        let is_vector =
+            list.open == Some(ListOpen::Vector) || list.open == Some(ListOpen::Bracket);
+        let has_splice = depth == 1 && list.list.iter().any(is_unquote_splicing_node);
+
+        if !has_splice {
+            let items: Vec<CoreForm> = list
+                .list
+                .iter()
+                .map(|el| self.classify_quasiquote(el, depth, el.span().unwrap_or(nspan)))
+                .collect();
+            if is_vector {
+                return self.alloc(nspan, CoreFormKind::Vector { items });
+            }
+            let callee = self.alloc(
+                nspan,
+                CoreFormKind::Ref {
+                    name: "list".to_string(),
+                },
+            );
+            return self.alloc(
+                nspan,
+                CoreFormKind::App {
+                    callee: Box::new(callee),
+                    args: items,
+                },
+            );
+        }
+
+        // Build `(append ...)` segments grouping consecutive non-spliced items into `(list ...)`.
+        let mut segments: Vec<CoreForm> = Vec::new();
+        let mut pending: Vec<CoreForm> = Vec::new();
+        for el in &list.list {
+            let el_span = el.span().unwrap_or(nspan);
+            if let Some(splice_arg) = unwrap_unquote_splicing_node(el) {
+                if !pending.is_empty() {
+                    let list_callee = self.alloc(
+                        nspan,
+                        CoreFormKind::Ref {
+                            name: "list".to_string(),
+                        },
+                    );
+                    segments.push(self.alloc(
+                        nspan,
+                        CoreFormKind::App {
+                            callee: Box::new(list_callee),
+                            args: std::mem::take(&mut pending),
+                        },
+                    ));
+                }
+                segments.push(self.classify_node(splice_arg));
+            } else {
+                pending.push(self.classify_quasiquote(el, depth, el_span));
+            }
+        }
+        if !pending.is_empty() {
+            let list_callee = self.alloc(
+                nspan,
+                CoreFormKind::Ref {
+                    name: "list".to_string(),
+                },
+            );
+            segments.push(self.alloc(
+                nspan,
+                CoreFormKind::App {
+                    callee: Box::new(list_callee),
+                    args: pending,
+                },
+            ));
+        }
+
+        let list_expr = if segments.len() == 1 {
+            segments.pop().unwrap()
+        } else {
+            let append_callee = self.alloc(
+                nspan,
+                CoreFormKind::Ref {
+                    name: "append".to_string(),
+                },
+            );
+            self.alloc(
+                nspan,
+                CoreFormKind::App {
+                    callee: Box::new(append_callee),
+                    args: segments,
+                },
+            )
+        };
+        if is_vector {
+            let l2v = self.alloc(
+                nspan,
+                CoreFormKind::Ref {
+                    name: "list->vector".to_string(),
+                },
+            );
+            self.alloc(
+                nspan,
+                CoreFormKind::App {
+                    callee: Box::new(l2v),
+                    args: vec![list_expr],
+                },
+            )
+        } else {
+            list_expr
+        }
+    }
+
     fn classify_cond(&mut self, clauses: &[Node], span: Span) -> CoreForm {
         let mut acc: Option<CoreForm> = None;
         for clause in clauses.iter().rev() {
@@ -599,28 +807,81 @@ impl Classifier {
             if cl.list.is_empty() {
                 continue;
             }
+            if non_str_atom(&cl.list[0]) == Some("else") {
+                let body_forms: Vec<CoreForm> =
+                    cl.list[1..].iter().map(|n| self.classify_node(n)).collect();
+                let branch = if body_forms.is_empty() {
+                    self.alloc(cspan, CoreFormKind::Lit { value: Literal::Nil })
+                } else if body_forms.len() == 1 {
+                    body_forms[0].clone()
+                } else {
+                    self.alloc(cspan, CoreFormKind::Begin { body: body_forms })
+                };
+                acc = Some(branch);
+                continue;
+            }
+            // 1-arm `(cond (test) ...)` evaluates `test` ONCE via `or`.
+            if cl.list.len() == 1 {
+                let test = self.classify_node(&cl.list[0]);
+                let args = match acc.take() {
+                    Some(else_form) => vec![test, else_form],
+                    None => vec![test],
+                };
+                acc = Some(self.alloc(cspan, CoreFormKind::Or { args }));
+                continue;
+            }
+            // Arrow clause `(cond (test => proc) ...)`: bind `test` once and call `(proc tmp)`.
+            if cl.list.len() == 3 && non_str_atom(&cl.list[1]) == Some("=>") {
+                let tmp = self.fresh_synth("cond");
+                let test_form = self.classify_node(&cl.list[0]);
+                let proc_form = self.classify_node(&cl.list[2]);
+                let ref_cond = self.alloc(cspan, CoreFormKind::Ref { name: tmp.clone() });
+                let ref_arg = self.alloc(cspan, CoreFormKind::Ref { name: tmp.clone() });
+                let call = self.alloc(
+                    cspan,
+                    CoreFormKind::App {
+                        callee: Box::new(proc_form),
+                        args: vec![ref_arg],
+                    },
+                );
+                let if_form = self.alloc(
+                    cspan,
+                    CoreFormKind::If {
+                        cond: Box::new(ref_cond),
+                        then_branch: Box::new(call),
+                        else_branch: acc.map(Box::new),
+                    },
+                );
+                acc = Some(self.alloc(
+                    cspan,
+                    CoreFormKind::Let {
+                        let_kind: LetKind::Let,
+                        bindings: vec![Binding {
+                            name: tmp,
+                            value: test_form,
+                            span: cspan,
+                        }],
+                        body: vec![if_form],
+                    },
+                ));
+                continue;
+            }
+            let cond = self.classify_node(&cl.list[0]);
             let body_forms: Vec<CoreForm> =
                 cl.list[1..].iter().map(|n| self.classify_node(n)).collect();
-            let branch = if body_forms.is_empty() {
-                self.classify_node(&cl.list[0])
-            } else if body_forms.len() == 1 {
+            let branch = if body_forms.len() == 1 {
                 body_forms[0].clone()
             } else {
                 self.alloc(cspan, CoreFormKind::Begin { body: body_forms })
             };
-            if non_str_atom(&cl.list[0]) == Some("else") {
-                acc = Some(branch);
-            } else {
-                let cond = self.classify_node(&cl.list[0]);
-                acc = Some(self.alloc(
-                    cspan,
-                    CoreFormKind::If {
-                        cond: Box::new(cond),
-                        then_branch: Box::new(branch),
-                        else_branch: acc.map(Box::new),
-                    },
-                ));
-            }
+            acc = Some(self.alloc(
+                cspan,
+                CoreFormKind::If {
+                    cond: Box::new(cond),
+                    then_branch: Box::new(branch),
+                    else_branch: acc.map(Box::new),
+                },
+            ));
         }
         acc.unwrap_or_else(|| self.alloc(span, CoreFormKind::Lit { value: Literal::Nil }))
     }
@@ -802,31 +1063,49 @@ fn classify_atom_literal(text: &str) -> Option<Literal> {
 }
 
 fn is_number_literal(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
+    arrival_core::looks_like_number(text) && arrival_core::parse_scheme_number(text).is_ok()
+}
+
+fn is_unquote_splicing_node(node: &Node) -> bool {
+    unwrap_unquote_splicing_node(node).is_some()
+}
+
+fn unwrap_unquote_splicing_node(node: &Node) -> Option<&Node> {
+    let Node::List(list) = node else {
+        return None;
+    };
+    let is_plain_list = list.open.is_none() || list.open == Some(ListOpen::Paren);
+    if is_plain_list
+        && list.list.len() == 2
+        && non_str_atom(&list.list[0]) == Some("unquote-splicing")
+    {
+        Some(&list.list[1])
+    } else {
+        None
     }
-    let s = text
-        .strip_prefix('-')
-        .or_else(|| text.strip_prefix('+'))
-        .unwrap_or(text);
-    if s.is_empty() {
+}
+
+fn has_active_unquote(node: &Node, depth: usize) -> bool {
+    let Node::List(list) = node else {
         return false;
-    }
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut saw_slash = false;
-    for b in s.bytes() {
-        match b {
-            b'0'..=b'9' => saw_digit = true,
-            b'.' if !saw_dot && !saw_slash => saw_dot = true,
-            b'/' if saw_digit && !saw_slash && !saw_dot => {
-                saw_slash = true;
-                saw_digit = false;
+    };
+    let is_plain_list = list.open.is_none() || list.open == Some(ListOpen::Paren);
+    if is_plain_list && let Some(head) = list.list.first().and_then(non_str_atom) {
+        if head == "unquote" || head == "unquote-splicing" {
+            if depth == 1 {
+                return true;
             }
-            _ => return false,
+            return list.list[1..]
+                .iter()
+                .any(|el| has_active_unquote(el, depth - 1));
+        }
+        if head == "quasiquote" {
+            return list.list[1..]
+                .iter()
+                .any(|el| has_active_unquote(el, depth + 1));
         }
     }
-    saw_digit
+    list.list.iter().any(|el| has_active_unquote(el, depth))
 }
 
 fn render_node(node: &Node) -> String {
@@ -858,7 +1137,13 @@ pub fn classify_forms(nodes: &[Node]) -> CoreProgram {
     let mut classifier = Classifier::new();
     let forms: Vec<CoreForm> = normalized
         .iter()
-        .map(|node| classifier.classify_node(node))
+        .map(|node| {
+            // Reset per-top-level-form synthetic hygiene counter so editing one
+            // top-level form does not shift synthetic names in sibling forms and
+            // invalidate `QueryDb` content-hash cache hits.
+            classifier.synth_counter = 0;
+            classifier.classify_node(node)
+        })
         .collect();
     CoreProgram {
         forms,
@@ -1134,7 +1419,7 @@ pub fn render_core_form(form: &CoreForm) -> String {
             Literal::Bool(true) => "#t".to_string(),
             Literal::Bool(false) => "#f".to_string(),
             Literal::Number(n) => n.clone(),
-            Literal::String(s) => format!("{s:?}"),
+            Literal::String(s) => arrival_syntax::encode_scheme_string(s),
             Literal::Char(c) => format!("#\\{c}"),
             Literal::Keyword(k) => k.clone(),
             Literal::Nil => "'()".to_string(),

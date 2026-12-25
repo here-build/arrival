@@ -13,6 +13,7 @@ use crate::arena::{FastIntBuildHasher, FastIntMap, ValueArena};
 use crate::error::ArrivalError;
 use crate::value::{SymbolId, ValueFlags, ValueId, ValuePayload};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 const MAX_EXPANSION_DEPTH: usize = 1000;
 
@@ -45,6 +46,21 @@ struct SyntaxRulesTransformer {
     free_vars: HashSet<SymbolId>,
     /// Active alpha-renames captured from the transformer's definition site.
     def_renames: HashMap<SymbolId, SymbolId>,
+    /// Lexical macro environment snapshotted at the transformer's definition site.
+    def_env: Arc<MacroEnv>,
+    /// Own name for self-recursive `define-syntax` / `define-syntax-rule` definitions.
+    self_name: Option<SymbolId>,
+    /// Shared group ID for mutually recursive `letrec-syntax` bindings.
+    letrec_group: Option<u64>,
+}
+
+/// Definition-site lexical provenance attached to each `MACRO_MINTED` symbol node.
+#[derive(Clone)]
+struct MintedOrigin {
+    def_env: Arc<MacroEnv>,
+    self_binding: Option<(SymbolId, Arc<SyntaxRulesTransformer>)>,
+    letrec_group: Option<u64>,
+    mint_gen: u64,
 }
 
 /// Matched binding value for a pattern variable.
@@ -59,9 +75,10 @@ type Bindings = HashMap<SymbolId, MatchVal>;
 /// Persistent macro definition environment threaded across incremental expansion calls.
 #[derive(Debug, Clone, Default)]
 pub struct MacroEnv {
-    macros: HashMap<SymbolId, SyntaxRulesTransformer>,
+    macros: HashMap<SymbolId, (Arc<SyntaxRulesTransformer>, u64)>,
     shadows: HashSet<SymbolId>,
     renames: HashMap<SymbolId, SymbolId>,
+    lexical_depth: u32,
 }
 
 impl MacroEnv {
@@ -70,10 +87,18 @@ impl MacroEnv {
             macros: HashMap::new(),
             shadows: HashSet::new(),
             renames: HashMap::new(),
+            lexical_depth: 0,
         }
     }
 
-    fn lookup_macro(&self, sym: SymbolId) -> Option<&SyntaxRulesTransformer> {
+    fn lookup_macro(&self, sym: SymbolId) -> Option<&Arc<SyntaxRulesTransformer>> {
+        if self.shadows.contains(&sym) || self.renames.contains_key(&sym) {
+            return None;
+        }
+        self.macros.get(&sym).map(|(tr, _)| tr)
+    }
+
+    fn lookup_macro_entry(&self, sym: SymbolId) -> Option<&(Arc<SyntaxRulesTransformer>, u64)> {
         if self.shadows.contains(&sym) || self.renames.contains_key(&sym) {
             return None;
         }
@@ -132,6 +157,11 @@ struct Expander<'a> {
     macro_count: usize,
     site_counter: u32,
     site_ids: HashMap<ValueId, u32>,
+    minted_envs: FastIntMap<ValueId, MintedOrigin>,
+    letrec_groups: HashMap<u64, HashMap<SymbolId, Arc<SyntaxRulesTransformer>>>,
+    next_letrec_group: u64,
+    gen_counter: u64,
+    top_level_macros: HashMap<SymbolId, Arc<SyntaxRulesTransformer>>,
 
     // Cached well-known symbols.
     s_define_syntax: SymbolId,
@@ -210,6 +240,15 @@ pub fn expand_program_with_env(
         macro_count: 0,
         site_counter: 1,
         site_ids: HashMap::new(),
+        minted_envs: HashMap::with_hasher(FastIntBuildHasher),
+        letrec_groups: HashMap::new(),
+        next_letrec_group: 1,
+        gen_counter: 1,
+        top_level_macros: env
+            .macros
+            .iter()
+            .map(|(&k, (tr, _))| (k, Arc::clone(tr)))
+            .collect(),
     };
 
     let mut out = Vec::with_capacity(forms.len());
@@ -261,8 +300,65 @@ impl<'a> Expander<'a> {
     }
 
     fn is_core_form(&self, head: ValueId, hsym: SymbolId, env: &MacroEnv) -> bool {
-        (self.arena.flags(head) & ValueFlags::MACRO_MINTED) != 0
-            || (!env.shadows.contains(&hsym) && !env.renames.contains_key(&hsym))
+        if (self.arena.flags(head) & ValueFlags::MACRO_MINTED) != 0 {
+            if let Some(origin) = self.minted_envs.get(&head) {
+                return !origin.def_env.shadows.contains(&hsym)
+                    && !origin.def_env.renames.contains_key(&hsym);
+            }
+            return true;
+        }
+        !env.shadows.contains(&hsym) && !env.renames.contains_key(&hsym)
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        let g = self.gen_counter;
+        self.gen_counter += 1;
+        g
+    }
+
+    fn lookup_head_macro(
+        &self,
+        head: ValueId,
+        hsym: SymbolId,
+        env: &MacroEnv,
+    ) -> Option<Arc<SyntaxRulesTransformer>> {
+        if (self.arena.flags(head) & ValueFlags::MACRO_MINTED) != 0 {
+            if let Some(origin) = self.minted_envs.get(&head) {
+                // If an inner `let-syntax` / `letrec-syntax` / `define-syntax` was entered
+                // *after* this node was minted (i.e. inside the macro's own expansion),
+                // that inner macro binding takes precedence over the outer `def_env`.
+                if let Some((tr, bind_gen)) = env.lookup_macro_entry(hsym)
+                    && *bind_gen > origin.mint_gen
+                {
+                    return Some(Arc::clone(tr));
+                }
+                if let Some(gid) = origin.letrec_group
+                    && let Some(group) = self.letrec_groups.get(&gid)
+                    && let Some(tr) = group.get(&hsym)
+                {
+                    return Some(Arc::clone(tr));
+                }
+                if let Some((self_sym, tr)) = &origin.self_binding
+                    && *self_sym == hsym
+                {
+                    return Some(Arc::clone(tr));
+                }
+                if origin.def_env.shadows.contains(&hsym)
+                    || origin.def_env.renames.contains_key(&hsym)
+                {
+                    return None;
+                }
+                if let Some((tr, _)) = origin.def_env.macros.get(&hsym) {
+                    return Some(Arc::clone(tr));
+                }
+                if origin.def_env.lexical_depth == 0 {
+                    return self.top_level_macros.get(&hsym).cloned();
+                }
+                return None;
+            }
+            return env.macros.get(&hsym).map(|(tr, _)| Arc::clone(tr));
+        }
+        env.lookup_macro(hsym).cloned()
     }
 
     fn is_literal_node(&self, node: ValueId, sym: SymbolId, tr: &SyntaxRulesTransformer) -> bool {
@@ -276,7 +372,7 @@ impl<'a> Expander<'a> {
     }
 
     fn needs_alpha_rename(&self, sym: SymbolId, env: &MacroEnv) -> bool {
-        env.macros.values().any(|tr| tr.free_vars.contains(&sym))
+        env.macros.values().any(|(tr, _)| tr.free_vars.contains(&sym))
     }
 
     fn rename_user_symbols(&mut self, node: ValueId, renames: &HashMap<SymbolId, SymbolId>) -> ValueId {
@@ -369,7 +465,7 @@ impl<'a> Expander<'a> {
                 && let Some(hsym) = self.arena.as_symbol(head)
             {
                 // Expand macro invocations first so macros generating define-syntax / begin work.
-                if let Some(transformer) = env.lookup_macro(hsym).cloned() {
+                if let Some(transformer) = self.lookup_head_macro(head, hsym, env) {
                     let renamed_input = self.rename_macro_args(form, &env.renames);
                     form = self.apply_transformer(&transformer, renamed_input, env)?;
                     depth += 1;
@@ -420,10 +516,16 @@ impl<'a> Expander<'a> {
                 if items.len() >= 2 {
                     if let Some(name) = self.arena.as_symbol(items[1]) {
                         env.shadows.insert(name);
+                        if env.lexical_depth == 0 {
+                            self.top_level_macros.remove(&name);
+                        }
                     } else if let Some((fn_name, _)) = self.arena.as_pair(items[1])
                         && let Some(name) = self.arena.as_symbol(fn_name)
                     {
                         env.shadows.insert(name);
+                        if env.lexical_depth == 0 {
+                            self.top_level_macros.remove(&name);
+                        }
                     }
                 }
             }
@@ -476,8 +578,18 @@ impl<'a> Expander<'a> {
         let Some(name) = self.arena.as_symbol(items[1]) else {
             return Err(ArrivalError::syntax("define-syntax name must be a symbol"));
         };
-        let transformer = self.compile_syntax_rules(items[2], &env.renames)?;
-        env.macros.insert(name, transformer);
+        let def_env = Arc::new(env.clone());
+        let transformer = Arc::new(self.compile_syntax_rules(
+            items[2],
+            def_env,
+            Some(name),
+            None,
+        )?);
+        let bind_gen = self.next_gen();
+        env.macros.insert(name, (Arc::clone(&transformer), bind_gen));
+        if env.lexical_depth == 0 {
+            self.top_level_macros.insert(name, transformer);
+        }
         env.shadows.remove(&name);
         env.renames.remove(&name);
         self.macro_count += 1;
@@ -528,6 +640,7 @@ impl<'a> Expander<'a> {
                 "define-syntax-rule: pattern must start with a macro name symbol `(name arg ...)` or `[name arg ...]`",
             ));
         };
+        let def_env = Arc::new(env.clone());
         let mut transformer = SyntaxRulesTransformer {
             ellipsis: Some(self.s_ellipsis),
             underscore: self.s_underscore,
@@ -537,13 +650,21 @@ impl<'a> Expander<'a> {
                 template: items[2],
             }],
             free_vars: HashSet::new(),
-            def_renames: env.renames.clone(),
+            def_renames: def_env.renames.clone(),
+            def_env,
+            self_name: Some(name),
+            letrec_group: None,
         };
         if let Some((_, pat_cdr)) = self.arena.as_pair(pattern) {
             self.check_linear_pattern(pat_cdr, &transformer)?;
         }
         transformer.free_vars = self.collect_transformer_free_vars(&transformer);
-        env.macros.insert(name, transformer);
+        let transformer = Arc::new(transformer);
+        let bind_gen = self.next_gen();
+        env.macros.insert(name, (Arc::clone(&transformer), bind_gen));
+        if env.lexical_depth == 0 {
+            self.top_level_macros.insert(name, transformer);
+        }
         env.shadows.remove(&name);
         env.renames.remove(&name);
         self.macro_count += 1;
@@ -553,7 +674,9 @@ impl<'a> Expander<'a> {
     fn compile_syntax_rules(
         &self,
         spec: ValueId,
-        def_renames: &HashMap<SymbolId, SymbolId>,
+        def_env: Arc<MacroEnv>,
+        self_name: Option<SymbolId>,
+        letrec_group: Option<u64>,
     ) -> Result<SyntaxRulesTransformer, ArrivalError> {
         let (items, tail) = self.arena.split_list(spec);
         if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) || items.len() < 2 {
@@ -642,7 +765,10 @@ impl<'a> Expander<'a> {
             literals,
             rules,
             free_vars: HashSet::new(),
-            def_renames: def_renames.clone(),
+            def_renames: def_env.renames.clone(),
+            def_env,
+            self_name,
+            letrec_group,
         };
         for rule in &tr.rules {
             if let Some((_, pat_cdr)) = self.arena.as_pair(rule.pattern) {
@@ -839,16 +965,9 @@ impl<'a> Expander<'a> {
                             && env.renames.contains_key(&hsym);
 
                         if !is_renamed_call {
-                            // Check macro invocation first (respecting local shadows for user code;
-                            // macro-minted heads stay hygienically bound to their macro definition).
-                            let macro_opt = if (self.arena.flags(head) & ValueFlags::MACRO_MINTED)
-                                != 0
-                            {
-                                env.macros.get(&hsym)
-                            } else {
-                                env.lookup_macro(hsym)
-                            };
-                            if let Some(transformer) = macro_opt.cloned() {
+                            // Check macro invocation first (respecting lexical macro scoping
+                            // for macro-minted heads and local shadows for user code).
+                            if let Some(transformer) = self.lookup_head_macro(head, hsym, env) {
                                 let renamed_input = self.rename_macro_args(cur_expr, &env.renames);
                                 let rewritten =
                                     self.apply_transformer(&transformer, renamed_input, env)?;
@@ -1181,10 +1300,52 @@ impl<'a> Expander<'a> {
         depth: usize,
     ) -> Result<(Vec<ValueId>, bool, bool), ArrivalError> {
         let mut cur_env = env.clone();
+        cur_env.lexical_depth = env.lexical_depth.saturating_add(1);
         let mut queue: VecDeque<ValueId> = body.iter().copied().collect();
         let mut out = Vec::with_capacity(body.len());
         let mut changed = false;
         let mut has_define = false;
+        let mut pre_bound_defines: HashSet<SymbolId> = HashSet::new();
+
+        // Pre-scan direct internal `define` targets so forward references and
+        // hygiene alpha-renaming apply across the body block (R7RS §5.3.2).
+        for &form in body {
+            if let Some((head, _)) = self.arena.as_pair(form)
+                && let Some(hsym) = self.arena.as_symbol(head)
+                && hsym == self.s_define
+                && self.lookup_head_macro(head, hsym, &cur_env).is_none()
+                && self.is_core_form(head, hsym, &cur_env)
+            {
+                let (d_items, _) = self.arena.split_list(form);
+                if let Some(&target) = d_items.get(1) {
+                    let target_sym_node = if self.arena.as_symbol(target).is_some() {
+                        Some(target)
+                    } else if let Some((fname, _)) = self.arena.as_pair(target)
+                        && self.arena.as_symbol(fname).is_some()
+                    {
+                        Some(fname)
+                    } else {
+                        None
+                    };
+                    if let Some(tnode) = target_sym_node
+                        && let Some(sym) = self.arena.as_symbol(tnode)
+                        && !pre_bound_defines.contains(&sym)
+                    {
+                        pre_bound_defines.insert(sym);
+                        let is_minted = (self.arena.flags(tnode) & ValueFlags::MACRO_MINTED) != 0;
+                        if !is_minted && self.needs_alpha_rename(sym, env) {
+                            let hyg = self.fresh_hyg_sym(sym);
+                            cur_env.renames.insert(sym, hyg);
+                            cur_env.shadows.insert(hyg);
+                            changed = true;
+                        } else {
+                            cur_env.shadows.insert(sym);
+                            cur_env.renames.remove(&sym);
+                        }
+                    }
+                }
+            }
+        }
 
         while let Some(form) = queue.pop_front() {
             if let Some((head, _)) = self.arena.as_pair(form)
@@ -1193,12 +1354,7 @@ impl<'a> Expander<'a> {
                 let is_renamed_call = (self.arena.flags(head) & ValueFlags::MACRO_MINTED) == 0
                     && cur_env.renames.contains_key(&hsym);
                 if !is_renamed_call {
-                    let macro_opt = if (self.arena.flags(head) & ValueFlags::MACRO_MINTED) != 0 {
-                        cur_env.macros.get(&hsym)
-                    } else {
-                        cur_env.lookup_macro(hsym)
-                    };
-                    if let Some(transformer) = macro_opt.cloned() {
+                    if let Some(transformer) = self.lookup_head_macro(head, hsym, &cur_env) {
                         let renamed_input = self.rename_macro_args(form, &cur_env.renames);
                         let rewritten =
                             self.apply_transformer(&transformer, renamed_input, &cur_env)?;
@@ -1224,7 +1380,8 @@ impl<'a> Expander<'a> {
                                 if let Some((sh, _)) = self.arena.as_pair(sub)
                                     && let Some(ss) = self.arena.as_symbol(sh)
                                     && (ss == self.s_define_syntax
-                                        || ss == self.s_define_syntax_rule)
+                                        || ss == self.s_define_syntax_rule
+                                        || ss == self.s_define)
                                 {
                                     has_inner_syntax = true;
                                     break;
@@ -1241,23 +1398,75 @@ impl<'a> Expander<'a> {
                     }
                     if hsym == self.s_define && self.is_core_form(head, hsym, &cur_env) {
                         has_define = true;
-                        let e = self.expand_define(form, &cur_env, depth)?;
+                        let (d_items, _) = self.arena.split_list(form);
+                        let mut def_form = form;
+                        if let Some(&target) = d_items.get(1) {
+                            if let Some(sym) = self.arena.as_symbol(target) {
+                                let is_minted =
+                                    (self.arena.flags(target) & ValueFlags::MACRO_MINTED) != 0;
+                                if !pre_bound_defines.contains(&sym) {
+                                    pre_bound_defines.insert(sym);
+                                    if !is_minted && self.needs_alpha_rename(sym, &cur_env) {
+                                        let hyg = self.fresh_hyg_sym(sym);
+                                        cur_env.renames.insert(sym, hyg);
+                                        cur_env.shadows.insert(hyg);
+                                        changed = true;
+                                    } else {
+                                        cur_env.shadows.insert(sym);
+                                        cur_env.renames.remove(&sym);
+                                    }
+                                }
+                                if !is_minted
+                                    && let Some(&hyg) = cur_env.renames.get(&sym)
+                                {
+                                    let new_target =
+                                        self.alloc_hyg_sym_node(hyg, self.arena.span(target));
+                                    let mut rebuilt = d_items.clone();
+                                    rebuilt[1] = new_target;
+                                    def_form = self.arena.alloc_list(&rebuilt);
+                                    if let Some(sp) = self.arena.span(form) {
+                                        self.arena.set_span(def_form, sp);
+                                    }
+                                    changed = true;
+                                }
+                            } else if let Some((fname, fparams)) = self.arena.as_pair(target)
+                                && let Some(sym) = self.arena.as_symbol(fname)
+                            {
+                                let is_minted =
+                                    (self.arena.flags(fname) & ValueFlags::MACRO_MINTED) != 0;
+                                if !pre_bound_defines.contains(&sym) {
+                                    pre_bound_defines.insert(sym);
+                                    if !is_minted && self.needs_alpha_rename(sym, &cur_env) {
+                                        let hyg = self.fresh_hyg_sym(sym);
+                                        cur_env.renames.insert(sym, hyg);
+                                        cur_env.shadows.insert(hyg);
+                                        changed = true;
+                                    } else {
+                                        cur_env.shadows.insert(sym);
+                                        cur_env.renames.remove(&sym);
+                                    }
+                                }
+                                if !is_minted
+                                    && let Some(&hyg) = cur_env.renames.get(&sym)
+                                {
+                                    let new_fname =
+                                        self.alloc_hyg_sym_node(hyg, self.arena.span(fname));
+                                    let new_sig = self.arena.cons(new_fname, fparams);
+                                    let mut rebuilt = d_items.clone();
+                                    rebuilt[1] = new_sig;
+                                    def_form = self.arena.alloc_list(&rebuilt);
+                                    if let Some(sp) = self.arena.span(form) {
+                                        self.arena.set_span(def_form, sp);
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                        let e = self.expand_define(def_form, &cur_env, depth)?;
                         if e != form {
                             changed = true;
                         }
                         out.push(e);
-                        let (d_items, _) = self.arena.split_list(form);
-                        if let Some(&target) = d_items.get(1) {
-                            if let Some(sym) = self.arena.as_symbol(target) {
-                                cur_env.shadows.insert(sym);
-                                cur_env.renames.remove(&sym);
-                            } else if let Some((fname, _)) = self.arena.as_pair(target)
-                                && let Some(sym) = self.arena.as_symbol(fname)
-                            {
-                                cur_env.shadows.insert(sym);
-                                cur_env.renames.remove(&sym);
-                            }
-                        }
                         continue;
                     }
                 }
@@ -1276,7 +1485,7 @@ impl<'a> Expander<'a> {
         &mut self,
         expr: ValueId,
         env: &MacroEnv,
-        _recursive: bool,
+        recursive: bool,
         depth: usize,
     ) -> Result<ValueId, ArrivalError> {
         let (items, _) = self.arena.split_list(expr);
@@ -1287,7 +1496,17 @@ impl<'a> Expander<'a> {
         if !matches!(self.arena.slot(b_tail).payload, ValuePayload::Nil) {
             return Err(ArrivalError::syntax("let-syntax bindings must be a proper list"));
         }
+        let outer_env = Arc::new(env.clone());
         let mut local_env = env.clone();
+        local_env.lexical_depth = env.lexical_depth.saturating_add(1);
+        let letrec_group = if recursive {
+            let gid = self.next_letrec_group;
+            self.next_letrec_group += 1;
+            Some(gid)
+        } else {
+            None
+        };
+        let mut group_map: HashMap<SymbolId, Arc<SyntaxRulesTransformer>> = HashMap::new();
         for &b in &bindings {
             let (pair, p_tail) = self.arena.split_list(b);
             if !matches!(self.arena.slot(p_tail).payload, ValuePayload::Nil) || pair.len() != 2 {
@@ -1296,10 +1515,22 @@ impl<'a> Expander<'a> {
             let Some(name) = self.arena.as_symbol(pair[0]) else {
                 return Err(ArrivalError::syntax("let-syntax binding name must be a symbol"));
             };
-            let tr = self.compile_syntax_rules(pair[1], &env.renames)?;
-            local_env.macros.insert(name, tr);
+            let tr = Arc::new(self.compile_syntax_rules(
+                pair[1],
+                Arc::clone(&outer_env),
+                None,
+                letrec_group,
+            )?);
+            if recursive {
+                group_map.insert(name, Arc::clone(&tr));
+            }
+            let bind_gen = self.next_gen();
+            local_env.macros.insert(name, (tr, bind_gen));
             local_env.shadows.remove(&name);
             local_env.renames.remove(&name);
+        }
+        if let Some(gid) = letrec_group {
+            self.letrec_groups.insert(gid, group_map);
         }
         let (body_out, _, has_define) = self.expand_body(&items[2..], &local_env, depth)?;
         if has_define {
@@ -2347,15 +2578,24 @@ impl<'a> Expander<'a> {
         }
         let (spec, _) = self.arena.split_list(items[1]);
         let mut clause_env = env.clone();
-        if let Some(&var_node) = spec.first()
-            && let Some(sym) = self.arena.as_symbol(var_node)
-        {
-            clause_env.shadows.insert(sym);
-        }
-        let mut next_spec = Vec::with_capacity(spec.len());
         let mut changed = false;
+        let mut next_spec = Vec::with_capacity(spec.len());
         if let Some(&var_node) = spec.first() {
-            next_spec.push(var_node);
+            let mut next_var_node = var_node;
+            if let Some(sym) = self.arena.as_symbol(var_node) {
+                let is_minted = (self.arena.flags(var_node) & ValueFlags::MACRO_MINTED) != 0;
+                if !is_minted && self.needs_alpha_rename(sym, env) {
+                    let hyg = self.fresh_hyg_sym(sym);
+                    next_var_node = self.alloc_hyg_sym_node(hyg, self.arena.span(var_node));
+                    clause_env.renames.insert(sym, hyg);
+                    clause_env.shadows.insert(hyg);
+                    changed = true;
+                } else {
+                    clause_env.shadows.insert(sym);
+                    clause_env.renames.remove(&sym);
+                }
+            }
+            next_spec.push(next_var_node);
             for &clause in &spec[1..] {
                 let (c_items, _) = self.arena.split_list(clause);
                 let mut next_c = Vec::with_capacity(c_items.len());
@@ -2535,7 +2775,7 @@ impl<'a> Expander<'a> {
 
     fn apply_transformer(
         &mut self,
-        tr: &SyntaxRulesTransformer,
+        tr: &Arc<SyntaxRulesTransformer>,
         input: ValueId,
         _env: &MacroEnv,
     ) -> Result<ValueId, ArrivalError> {
@@ -2563,6 +2803,13 @@ impl<'a> Expander<'a> {
                     }
                 }
 
+                let mint_gen = self.next_gen();
+                let origin = MintedOrigin {
+                    def_env: Arc::clone(&tr.def_env),
+                    self_binding: tr.self_name.map(|s| (s, Arc::clone(tr))),
+                    letrec_group: tr.letrec_group,
+                    mint_gen,
+                };
                 let use_span = self.arena.span(input);
                 let mut indices = Vec::new();
                 let transcribed = self
@@ -2572,6 +2819,7 @@ impl<'a> Expander<'a> {
                         &mut indices,
                         tr,
                         &rename_map,
+                        &origin,
                         use_span,
                         true,
                     )
@@ -2652,6 +2900,21 @@ impl<'a> Expander<'a> {
         }
     }
 
+    fn extract_seq_elems(&self, node: ValueId) -> Option<Vec<ValueId>> {
+        if matches!(self.arena.slot(node).payload, ValuePayload::Vector { .. })
+            && (self.arena.flags(node) & ValueFlags::EVAL_ELEMENTS) != 0
+        {
+            return Some(self.arena.as_vector(node).unwrap_or(&[]).to_vec());
+        }
+        if self.arena.as_pair(node).is_some()
+            || matches!(self.arena.slot(node).payload, ValuePayload::Nil)
+        {
+            let (items, _) = self.arena.split_list(node);
+            return Some(items);
+        }
+        None
+    }
+
     fn collect_template_binders(
         &self,
         tmpl: ValueId,
@@ -2659,6 +2922,14 @@ impl<'a> Expander<'a> {
         pat_vars: &HashSet<SymbolId>,
         out: &mut HashSet<SymbolId>,
     ) {
+        if matches!(self.arena.slot(tmpl).payload, ValuePayload::Vector { .. }) {
+            if let Some(elems) = self.arena.as_vector(tmpl) {
+                for &el in elems {
+                    self.collect_template_binders(el, tr, pat_vars, out);
+                }
+            }
+            return;
+        }
         let Some((head, _)) = self.arena.as_pair(tmpl) else {
             return;
         };
@@ -2680,9 +2951,9 @@ impl<'a> Expander<'a> {
                 } else {
                     (self.s_ellipsis, 1, 2)
                 };
-            let (lit_items, _) = self.arena.split_list(items[lit_idx]);
+            let lit_items = self.extract_seq_elems(items[lit_idx]).unwrap_or_default();
             let mut inner_lits = HashSet::new();
-            for &lit in &lit_items {
+            for lit in lit_items {
                 if let Some(s) = self.arena.as_symbol(lit) {
                     inner_lits.insert(s);
                 }
@@ -2693,7 +2964,7 @@ impl<'a> Expander<'a> {
                 Some(inner_ell)
             };
             for &rule_node in &items[rules_start..] {
-                let (r_items, _) = self.arena.split_list(rule_node);
+                let r_items = self.extract_seq_elems(rule_node).unwrap_or_default();
                 if r_items.len() == 2
                     && let Some((_, pat_cdr)) = self.arena.as_pair(r_items[0])
                 {
@@ -2715,6 +2986,19 @@ impl<'a> Expander<'a> {
             }
             return;
         }
+        if hsym == Some(self.s_case_lambda) && items.len() >= 2 {
+            for &clause in &items[1..] {
+                if let Some(c_items) = self.extract_seq_elems(clause)
+                    && let Some(&formals) = c_items.first()
+                {
+                    self.collect_binder_syms(formals, pat_vars, out);
+                    for &b in &c_items[1..] {
+                        self.collect_template_binders(b, tr, pat_vars, out);
+                    }
+                }
+            }
+            return;
+        }
         if (hsym == Some(self.s_let)
             || hsym == Some(self.s_let_star)
             || hsym == Some(self.s_letrec)
@@ -2732,21 +3016,99 @@ impl<'a> Expander<'a> {
                 (1, 2)
             };
             if let Some(&bind_list) = items.get(bind_idx) {
-                let (binds, _) = self.arena.split_list(bind_list);
-                for &b in &binds {
-                    let (pair, _) = self.arena.split_list(b);
-                    if let Some(&name_node) = pair.first()
-                        && let Some(sym) = self.arena.as_symbol(name_node)
-                        && !pat_vars.contains(&sym)
+                if matches!(self.arena.slot(bind_list).payload, ValuePayload::Vector { .. })
+                    && (self.arena.flags(bind_list) & ValueFlags::EVAL_ELEMENTS) != 0
+                {
+                    let elems = self.arena.as_vector(bind_list).unwrap_or(&[]);
+                    // Flat Clojure-style `[x 1 y 2]` vs vector of pairs `[[x 1] [y 2]]`.
+                    if elems
+                        .first()
+                        .and_then(|&e| self.arena.as_symbol(e))
+                        .is_some()
                     {
-                        out.insert(sym);
+                        let mut i = 0;
+                        while i < elems.len() {
+                            if let Some(sym) = self.arena.as_symbol(elems[i])
+                                && !pat_vars.contains(&sym)
+                            {
+                                out.insert(sym);
+                            }
+                            if i + 1 < elems.len() {
+                                self.collect_template_binders(elems[i + 1], tr, pat_vars, out);
+                            }
+                            i += 2;
+                        }
+                    } else {
+                        for &b in elems {
+                            if let Some(pair) = self.extract_seq_elems(b) {
+                                if let Some(&name_node) = pair.first()
+                                    && let Some(sym) = self.arena.as_symbol(name_node)
+                                    && !pat_vars.contains(&sym)
+                                {
+                                    out.insert(sym);
+                                }
+                                if let Some(&init_node) = pair.get(1) {
+                                    self.collect_template_binders(init_node, tr, pat_vars, out);
+                                }
+                            }
+                        }
                     }
-                    if let Some(&init_node) = pair.get(1) {
-                        self.collect_template_binders(init_node, tr, pat_vars, out);
+                } else {
+                    let (binds, _) = self.arena.split_list(bind_list);
+                    for &b in &binds {
+                        if let Some(pair) = self.extract_seq_elems(b) {
+                            if let Some(&name_node) = pair.first()
+                                && let Some(sym) = self.arena.as_symbol(name_node)
+                                && !pat_vars.contains(&sym)
+                            {
+                                out.insert(sym);
+                            }
+                            if let Some(&init_node) = pair.get(1) {
+                                self.collect_template_binders(init_node, tr, pat_vars, out);
+                            }
+                        }
                     }
                 }
             }
             for &sub in &items[body_idx..] {
+                self.collect_template_binders(sub, tr, pat_vars, out);
+            }
+            return;
+        }
+        if hsym == Some(self.s_do) && items.len() >= 3 {
+            if let Some(binds) = self.extract_seq_elems(items[1]) {
+                for b in binds {
+                    if let Some(spec) = self.extract_seq_elems(b) {
+                        if let Some(&var_node) = spec.first()
+                            && let Some(sym) = self.arena.as_symbol(var_node)
+                            && !pat_vars.contains(&sym)
+                        {
+                            out.insert(sym);
+                        }
+                        for &sub in spec.iter().skip(1) {
+                            self.collect_template_binders(sub, tr, pat_vars, out);
+                        }
+                    }
+                }
+            }
+            for &sub in &items[2..] {
+                self.collect_template_binders(sub, tr, pat_vars, out);
+            }
+            return;
+        }
+        if hsym == Some(self.s_guard) && items.len() >= 3 {
+            if let Some(spec) = self.extract_seq_elems(items[1]) {
+                if let Some(&var_node) = spec.first()
+                    && let Some(sym) = self.arena.as_symbol(var_node)
+                    && !pat_vars.contains(&sym)
+                {
+                    out.insert(sym);
+                }
+                for &clause in spec.iter().skip(1) {
+                    self.collect_template_binders(clause, tr, pat_vars, out);
+                }
+            }
+            for &sub in &items[2..] {
                 self.collect_template_binders(sub, tr, pat_vars, out);
             }
             return;
@@ -2840,6 +3202,14 @@ impl<'a> Expander<'a> {
                     ValuePayload::Pair { car, cdr } => {
                         stack.push(car);
                         cur = cdr;
+                    }
+                    ValuePayload::Vector { .. }
+                        if (self.arena.flags(cur) & ValueFlags::EVAL_ELEMENTS) != 0 =>
+                    {
+                        if let Some(elems) = self.arena.as_vector(cur) {
+                            stack.extend_from_slice(elems);
+                        }
+                        break;
                     }
                     _ => break,
                 }
@@ -3186,6 +3556,7 @@ impl<'a> Expander<'a> {
         indices: &mut Vec<usize>,
         tr: &SyntaxRulesTransformer,
         rename_map: &HashMap<SymbolId, SymbolId>,
+        origin: &MintedOrigin,
         use_span: Option<[u32; 2]>,
         ellipsis_active: bool,
         out: &mut Vec<ValueId>,
@@ -3201,6 +3572,7 @@ impl<'a> Expander<'a> {
                     indices,
                     tr,
                     rename_map,
+                    origin,
                     use_span,
                     ellipsis_active,
                     out,
@@ -3212,6 +3584,7 @@ impl<'a> Expander<'a> {
                     indices,
                     tr,
                     rename_map,
+                    origin,
                     use_span,
                     ellipsis_active,
                 )
@@ -3231,6 +3604,7 @@ impl<'a> Expander<'a> {
         indices: &mut Vec<usize>,
         tr: &SyntaxRulesTransformer,
         rename_map: &HashMap<SymbolId, SymbolId>,
+        origin: &MintedOrigin,
         use_span: Option<[u32; 2]>,
         ellipsis_active: bool,
     ) -> Result<ValueId, ArrivalError> {
@@ -3270,6 +3644,7 @@ impl<'a> Expander<'a> {
                 if let Some(sp) = use_span {
                     self.arena.set_span(id, sp);
                 }
+                self.minted_envs.insert(id, origin.clone());
                 Ok(id)
             }
             ValuePayload::Pair { .. } => {
@@ -3287,6 +3662,7 @@ impl<'a> Expander<'a> {
                         indices,
                         tr,
                         rename_map,
+                        origin,
                         use_span,
                         false,
                     );
@@ -3313,6 +3689,7 @@ impl<'a> Expander<'a> {
                             indices,
                             tr,
                             rename_map,
+                            origin,
                             use_span,
                             ellipsis_active,
                             &mut out_items,
@@ -3325,6 +3702,7 @@ impl<'a> Expander<'a> {
                             indices,
                             tr,
                             rename_map,
+                            origin,
                             use_span,
                             ellipsis_active,
                         )?);
@@ -3337,6 +3715,7 @@ impl<'a> Expander<'a> {
                     indices,
                     tr,
                     rename_map,
+                    origin,
                     use_span,
                     ellipsis_active,
                 )?;
@@ -3371,6 +3750,7 @@ impl<'a> Expander<'a> {
                             indices,
                             tr,
                             rename_map,
+                            origin,
                             use_span,
                             ellipsis_active,
                             &mut out_elems,
@@ -3383,6 +3763,7 @@ impl<'a> Expander<'a> {
                             indices,
                             tr,
                             rename_map,
+                            origin,
                             use_span,
                             ellipsis_active,
                         )?);
@@ -3407,6 +3788,7 @@ impl<'a> Expander<'a> {
                         indices,
                         tr,
                         rename_map,
+                        origin,
                         use_span,
                         ellipsis_active,
                     )?;
@@ -3416,6 +3798,7 @@ impl<'a> Expander<'a> {
                         indices,
                         tr,
                         rename_map,
+                        origin,
                         use_span,
                         ellipsis_active,
                     )?;
@@ -4054,5 +4437,191 @@ mod tests {
         let f_q = read_program(q_src, &mut arena).unwrap();
         let e_q = expand_program(&f_q, &mut arena).unwrap();
         assert!(arena.format_datum(e_q.forms[0]).contains("(quote x)"), "got: {}", arena.format_datum(e_q.forms[0]));
+    }
+
+    #[test]
+    fn let_syntax_vs_letrec_syntax_lexical_scoping() {
+        let mut arena = ValueArena::new();
+
+        // R7RS §4.3.1: `let-syntax` evaluates transformers in the outer MacroEnv.
+        let src_let = r#"
+            (let-syntax ((a (syntax-rules () ((a) 1))))
+              (let-syntax ((a (syntax-rules () ((a) 2)))
+                           (b (syntax-rules () ((b) (a)))))
+                (b)))
+        "#;
+        let f_let = read_program(src_let, &mut arena).unwrap();
+        let e_let = expand_program(&f_let, &mut arena).unwrap();
+        assert_eq!(arena.format_datum(e_let.forms[0]), "1");
+
+        // R7RS §4.3.1: `letrec-syntax` transformers are mutually visible.
+        let src_letrec = r#"
+            (let-syntax ((a (syntax-rules () ((a) 1))))
+              (letrec-syntax ((a (syntax-rules () ((a) 2)))
+                              (b (syntax-rules () ((b) (a)))))
+                (b)))
+        "#;
+        let f_letrec = read_program(src_letrec, &mut arena).unwrap();
+        let e_letrec = expand_program(&f_letrec, &mut arena).unwrap();
+        assert_eq!(arena.format_datum(e_letrec.forms[0]), "2");
+
+        // Mutual recursion inside `letrec-syntax`.
+        let src_mutual = r#"
+            (letrec-syntax ((even-mac (syntax-rules ()
+                                        ((even-mac) #t)
+                                        ((even-mac _ x ...) (odd-mac x ...))))
+                            (odd-mac  (syntax-rules ()
+                                        ((odd-mac) #f)
+                                        ((odd-mac _ x ...) (even-mac x ...)))))
+              (list (even-mac 1 2) (odd-mac 1 2)))
+        "#;
+        let f_mut = read_program(src_mutual, &mut arena).unwrap();
+        let e_mut = expand_program(&f_mut, &mut arena).unwrap();
+        assert_eq!(arena.format_datum(e_mut.forms[0]), "(list #t #f)");
+    }
+
+    #[test]
+    fn macro_lexical_env_capture_prevents_call_site_macro_and_respects_def_shadows() {
+        let mut arena = ValueArena::new();
+
+        // Call-site `let-syntax` must not capture free template identifier `helper`.
+        let src1 = r#"
+            (define (helper x) (+ x 1))
+            (define-syntax m (syntax-rules () ((m x) (helper x))))
+            (let-syntax ((helper (syntax-rules () ((helper x) (* x 100)))))
+              (m 5))
+        "#;
+        let f1 = read_program(src1, &mut arena).unwrap();
+        let e1 = expand_program(&f1, &mut arena).unwrap();
+        assert_eq!(arena.format_datum(e1.forms[1]), "(helper 5)");
+
+        // Definition-site `let` shadow must prevent macro-minted `f` from invoking outer macro `f`.
+        let src2 = r#"
+            (define-syntax f (syntax-rules () ((f x) 999)))
+            (let ((f (lambda (x) (+ x 1))))
+              (let-syntax ((m (syntax-rules () ((m x) (f x)))))
+                (m 10)))
+        "#;
+        let f2 = read_program(src2, &mut arena).unwrap();
+        let e2 = expand_program(&f2, &mut arena).unwrap();
+        let rendered2 = arena.format_datum(e2.forms[0]);
+        assert!(
+            !rendered2.contains("999"),
+            "definition-site shadow bypassed: {rendered2}"
+        );
+        assert!(rendered2.contains("(f 10)") || rendered2.contains("10)"), "got: {rendered2}");
+    }
+
+    #[test]
+    fn hygiene_covers_bracket_bindings_do_guard_case_lambda_and_internal_define() {
+        let mut arena = ValueArena::new();
+
+        // Bracket binding `[tmp 1]` inside macro template must be hygienically renamed.
+        let src_bracket = r#"
+            (define-syntax-rule (with-temp expr)
+              (let ([tmp 1]) (+ tmp expr)))
+            (let ((tmp 41))
+              (with-temp tmp))
+        "#;
+        let f_br = read_program(src_bracket, &mut arena).unwrap();
+        let e_br = expand_program(&f_br, &mut arena).unwrap();
+        let s_br = arena.format_datum(e_br.forms[0]);
+        assert!(
+            s_br.contains("__hyg$tmp$"),
+            "expected hygienic rename of [tmp 1], got: {s_br}"
+        );
+        assert!(
+            s_br.contains("tmp)"),
+            "caller `tmp` must remain distinct from macro `tmp`, got: {s_br}"
+        );
+
+        // Flat bracket binding `[tmp 1]` inside macro template.
+        let src_flat_bracket = r#"
+            (define-syntax-rule (with-flat expr)
+              (let [tmp 1] (+ tmp expr)))
+            (let ((tmp 41))
+              (with-flat tmp))
+        "#;
+        let f_fbr = read_program(src_flat_bracket, &mut arena).unwrap();
+        let e_fbr = expand_program(&f_fbr, &mut arena).unwrap();
+        let s_fbr = arena.format_datum(e_fbr.forms[0]);
+        assert!(
+            s_fbr.contains("__hyg$tmp$"),
+            "expected hygienic rename of flat [tmp 1], got: {s_fbr}"
+        );
+
+        // `do` loop variable introduced by macro template.
+        let src_do = r#"
+            (define-syntax-rule (repeat-sum expr)
+              (do ((i 0 (+ i 1))) ((= i 1) (+ i expr))))
+            (let ((i 10))
+              (repeat-sum i))
+        "#;
+        let f_do = read_program(src_do, &mut arena).unwrap();
+        let e_do = expand_program(&f_do, &mut arena).unwrap();
+        let s_do = arena.format_datum(e_do.forms[0]);
+        assert!(
+            s_do.contains("__hyg$i$"),
+            "expected hygienic rename of `do` binder `i`, got: {s_do}"
+        );
+
+        // `guard` exception variable introduced by macro template AND user `guard` alpha-rename.
+        let src_guard = r#"
+            (define-syntax-rule (catch-with expr)
+              (guard (exn (else (+ exn expr))) expr))
+            (let ((exn 7))
+              (catch-with exn))
+        "#;
+        let f_g = read_program(src_guard, &mut arena).unwrap();
+        let e_g = expand_program(&f_g, &mut arena).unwrap();
+        let s_g = arena.format_datum(e_g.forms[0]);
+        assert!(
+            s_g.contains("__hyg$exn$"),
+            "expected hygienic rename of `guard` binder `exn`, got: {s_g}"
+        );
+
+        let src_guard_user = r#"
+            (define exn 100)
+            (define-syntax-rule (get-exn) exn)
+            (guard (exn (else (get-exn))) (raise 1))
+        "#;
+        let f_gu = read_program(src_guard_user, &mut arena).unwrap();
+        let e_gu = expand_program(&f_gu, &mut arena).unwrap();
+        let s_gu = arena.format_datum(e_gu.forms[1]);
+        assert!(
+            s_gu.contains("__hyg$exn$") && s_gu.contains("(else exn)"),
+            "expected user `guard` binder alpha-renamed while macro ref stays `exn`, got: {s_gu}"
+        );
+
+        // `case-lambda` binder introduced by macro template.
+        let src_cl = r#"
+            (define-syntax-rule (make-adder expr)
+              (case-lambda ((x) (+ x expr)) ((x y) (+ x y expr))))
+            (let ((x 5))
+              (make-adder x))
+        "#;
+        let f_cl = read_program(src_cl, &mut arena).unwrap();
+        let e_cl = expand_program(&f_cl, &mut arena).unwrap();
+        let s_cl = arena.format_datum(e_cl.forms[0]);
+        assert!(
+            s_cl.contains("__hyg$x$"),
+            "expected hygienic rename of `case-lambda` binder `x`, got: {s_cl}"
+        );
+
+        // Internal `define` alpha-renaming against macro free var.
+        let src_idef = r#"
+            (define x 100)
+            (define-syntax-rule (get-x) x)
+            (let ()
+              (define x 1)
+              (get-x))
+        "#;
+        let f_id = read_program(src_idef, &mut arena).unwrap();
+        let e_id = expand_program(&f_id, &mut arena).unwrap();
+        let s_id = arena.format_datum(e_id.forms[1]);
+        assert!(
+            s_id.contains("(define __hyg$x$") && s_id.ends_with(" x)"),
+            "expected internal `define x` alpha-renamed while `(get-x)` stays `x`, got: {s_id}"
+        );
     }
 }

@@ -123,6 +123,10 @@ fn top_level_splice_body(
 ) -> Option<(TopLevelSpliceKind, Vec<ValueId>)> {
     match arena.slot(form).payload {
         ValuePayload::Vector { .. } => {
+            if (arena.flags(form) & ValueFlags::EVAL_ELEMENTS) == 0 {
+                // Constant `#(...)` data vector is self-evaluating, not an executable splice.
+                return None;
+            }
             let elems = arena.as_vector(form)?.to_vec();
             Some((TopLevelSpliceKind::Vector, elems))
         }
@@ -149,9 +153,13 @@ fn top_level_splice_body(
 pub fn unwrap_top_level_forms(forms: &[ValueId], arena: &ValueArena) -> TopLevelUnwrap {
     let mut out = Vec::with_capacity(forms.len());
     let mut kinds = Vec::new();
+    let mut visited: HashSet<ValueId> = HashSet::new();
     let mut stack: Vec<ValueId> = forms.iter().rev().copied().collect();
     while let Some(form) = stack.pop() {
-        if let Some((kind, body)) = top_level_splice_body(form, arena) {
+        if !visited.contains(&form)
+            && let Some((kind, body)) = top_level_splice_body(form, arena)
+        {
+            visited.insert(form);
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
@@ -554,12 +562,67 @@ impl<'a> Reader<'a> {
                         return Ok(forms);
                     }
                 }
-                Some(
-                    ReadFrame::DatumComment
-                    | ReadFrame::ListDotTail { .. }
-                    | ReadFrame::Shorthand { .. }
-                    | ReadFrame::DatumLabel { .. },
-                ) => {}
+                Some(ReadFrame::DatumComment) => {
+                    if self.is_eof() {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "expected datum after '#;'",
+                        ));
+                    }
+                    if let Some(tok) = self.peek()
+                        && matches!(
+                            tok.kind,
+                            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                        )
+                    {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-EXPECTING-DATUM",
+                            "expected datum after '#;'",
+                        )
+                        .with_span(tok.span));
+                    }
+                }
+                Some(ReadFrame::Shorthand { head_name, op_span }) => {
+                    if self.is_eof() {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            format!("Expecting expression, eof found after '{head_name}' shorthand"),
+                        )
+                        .with_span(*op_span));
+                    }
+                    if let Some(tok) = self.peek()
+                        && matches!(
+                            tok.kind,
+                            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                        )
+                    {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-EXPECTING-DATUM",
+                            format!("expected datum after '{head_name}' shorthand"),
+                        )
+                        .with_span(*op_span));
+                    }
+                }
+                Some(ReadFrame::ListDotTail { .. } | ReadFrame::DatumLabel { .. }) => {
+                    if self.is_eof() {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-UNTERMINATED",
+                            "expected datum before end of input",
+                        ));
+                    }
+                    if let Some(tok) = self.peek()
+                        && matches!(
+                            tok.kind,
+                            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                        )
+                    {
+                        return Err(ArrivalError::syntax_with_code(
+                            "E-EXPECTING-DATUM",
+                            "expected datum before closing delimiter",
+                        )
+                        .with_span(tok.span));
+                    }
+                }
             }
 
             if need_continue {
@@ -1566,5 +1629,34 @@ mod tests {
         assert_eq!(arena.as_exact(unwrapped.forms[0]), Some(AExact::from_int(1).unwrap()));
         assert_eq!(arena.as_exact(unwrapped.forms[3]), Some(AExact::from_int(4).unwrap()));
         assert_eq!(arena.format_datum(unwrapped.forms[4]), "(begin . 5)");
+
+        // Constant `#(...)` data vectors must NOT be spliced as executable code.
+        let const_vec = read_program("#((side-effect!) 42)", &mut arena).unwrap();
+        let unwrapped_const = unwrap_top_level_forms(&const_vec, &arena);
+        assert_eq!(unwrapped_const.forms.len(), 1);
+        assert!(unwrapped_const.kinds.is_empty());
+
+        // Cyclic `#0=(begin #0#)` and `#0=[#0#]` must terminate safely without infinite loop.
+        let cyclic_begin = read_program("#0=(begin #0#)", &mut arena).unwrap();
+        let unwrapped_cb = unwrap_top_level_forms(&cyclic_begin, &arena);
+        assert_eq!(unwrapped_cb.forms.len(), 1);
+
+        let cyclic_vec = read_program("#0=[#0#]", &mut arena).unwrap();
+        let unwrapped_cv = unwrap_top_level_forms(&cyclic_vec, &arena);
+        assert_eq!(unwrapped_cv.forms.len(), 1);
+
+        // Trailing `#;` datum comments before closer or EOF emit E-EXPECTING-DATUM / E-UNTERMINATED.
+        assert_eq!(
+            read_program("(' #; a)", &mut arena).unwrap_err().code(),
+            "E-EXPECTING-DATUM"
+        );
+        assert_eq!(
+            read_program("(#; #; a)", &mut arena).unwrap_err().code(),
+            "E-EXPECTING-DATUM"
+        );
+        assert_eq!(
+            read_program("' #; a", &mut arena).unwrap_err().code(),
+            "E-UNTERMINATED"
+        );
     }
 }
