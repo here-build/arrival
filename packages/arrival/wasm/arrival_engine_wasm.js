@@ -448,7 +448,7 @@ export class WasmEngineSession {
 if (Symbol.dispose) WasmEngineSession.prototype[Symbol.dispose] = WasmEngineSession.prototype.free;
 
 /**
- * Incremental red-green semantic model wrapping `SchemeSemanticModel` and Mercury.
+ * Incremental red-green semantic model wrapping `SchemeSemanticModel`.
  */
 export class WasmSemanticModel {
     __destroy_into_raw() {
@@ -460,33 +460,6 @@ export class WasmSemanticModel {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_wasmsemanticmodel_free(ptr, 0);
-    }
-    /**
-     * Compile the semantic model to TypeScript/JS using Mercury (`register`: `"run"` | `"read"`),
-     * with optional external `TypeFacts` map keyed by numeric `NodeId` (string or number keys).
-     * @param {string} register
-     * @param {any} type_facts_json
-     * @returns {any}
-     */
-    compile_ts(register, type_facts_json) {
-        const ptr0 = passStringToWasm0(register, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmsemanticmodel_compile_ts(this.__wbg_ptr, ptr0, len0, type_facts_json);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * Emit virtual TypeScript for LSP/tsc type checking (Law V, no async/await).
-     * @returns {any}
-     */
-    emit_virtual_ts() {
-        const ret = wasm.wasmsemanticmodel_emit_virtual_ts(this.__wbg_ptr);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * Construct a new semantic model. When `manifest_json` is null/undefined, defaults
@@ -628,52 +601,6 @@ export function collapseMdl(forest_json, lambda) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return takeFromExternrefTable0(ret[0]);
-}
-
-/**
- * Losslessly decode an encoded JS/TS identifier back into its Scheme identifier.
- * @param {string} ident
- * @returns {string}
- */
-export function decodeSchemeIdent(ident) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(ident, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.decodeSchemeIdent(ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
- * Losslessly encode any Scheme identifier into a valid JS/TS identifier.
- * @param {string} name
- * @returns {string}
- */
-export function encodeSchemeIdent(name) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.encodeSchemeIdent(ptr0, len0);
-        deferred2_0 = ret[0];
-        deferred2_1 = ret[1];
-        return getStringFromWasm0(ret[0], ret[1]);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
 }
 
 /**

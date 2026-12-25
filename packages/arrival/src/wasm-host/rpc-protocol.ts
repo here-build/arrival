@@ -99,8 +99,6 @@ export type EngineRpcMethod =
   | "modelValidate"
   | "modelScanOracle"
   | "modelWireframe"
-  | "modelCompileTs"
-  | "modelEmitVirtualTs"
   | "modelDispose"
   | "disconnect";
 
@@ -120,8 +118,6 @@ export interface EngineRpcRequestMap {
   readonly modelValidate: readonly [modelId: string];
   readonly modelScanOracle: readonly [modelId: string, prefix: string];
   readonly modelWireframe: readonly [modelId: string];
-  readonly modelCompileTs: readonly [modelId: string, register: "run" | "read", typeFacts?: unknown];
-  readonly modelEmitVirtualTs: readonly [modelId: string];
   readonly modelDispose: readonly [modelId: string];
   readonly disconnect: readonly [];
 }
@@ -142,8 +138,6 @@ export interface EngineRpcResponseMap {
   readonly modelValidate: unknown;
   readonly modelScanOracle: unknown;
   readonly modelWireframe: unknown;
-  readonly modelCompileTs: unknown;
-  readonly modelEmitVirtualTs: unknown;
   readonly modelDispose: true;
   readonly disconnect: true;
 }

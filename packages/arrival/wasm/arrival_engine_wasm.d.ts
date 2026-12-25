@@ -130,20 +130,11 @@ export class WasmEngineSession {
 }
 
 /**
- * Incremental red-green semantic model wrapping `SchemeSemanticModel` and Mercury.
+ * Incremental red-green semantic model wrapping `SchemeSemanticModel`.
  */
 export class WasmSemanticModel {
     free(): void;
     [Symbol.dispose](): void;
-    /**
-     * Compile the semantic model to TypeScript/JS using Mercury (`register`: `"run"` | `"read"`),
-     * with optional external `TypeFacts` map keyed by numeric `NodeId` (string or number keys).
-     */
-    compile_ts(register: string, type_facts_json: any): any;
-    /**
-     * Emit virtual TypeScript for LSP/tsc type checking (Law V, no async/await).
-     */
-    emit_virtual_ts(): any;
     /**
      * Construct a new semantic model. When `manifest_json` is null/undefined, defaults
      * to `base_roster_manifest()`.
@@ -194,16 +185,6 @@ export function buildSlice(source: string, output_expr?: string | null): any;
 export function collapseMdl(forest_json: any, lambda: number): any;
 
 /**
- * Losslessly decode an encoded JS/TS identifier back into its Scheme identifier.
- */
-export function decodeSchemeIdent(ident: string): string;
-
-/**
- * Losslessly encode any Scheme identifier into a valid JS/TS identifier.
- */
-export function encodeSchemeIdent(name: string): string;
-
-/**
  * Return the JSON Schema metadata for a named core capability, or `undefined` if unknown.
  */
 export function getCapabilityMetadata(name: string): any;
@@ -248,8 +229,6 @@ export interface InitOutput {
     readonly baseRosterManifest: () => [number, number, number];
     readonly buildSlice: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly collapseMdl: (a: any, b: number) => [number, number, number];
-    readonly decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
-    readonly encodeSchemeIdent: (a: number, b: number) => [number, number];
     readonly getCapabilityMetadata: (a: number, b: number) => [number, number, number];
     readonly groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
     readonly listBaseCapabilityNames: () => [number, number, number];
@@ -281,8 +260,6 @@ export interface InitOutput {
     readonly wasmenginesession_startExecPrelude: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_startResumeExec: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
-    readonly wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
-    readonly wasmsemanticmodel_emit_virtual_ts: (a: number) => [number, number, number];
     readonly wasmsemanticmodel_new: (a: number, b: number, c: any) => [number, number, number];
     readonly wasmsemanticmodel_scan_oracle_prefix: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmsemanticmodel_set_source: (a: number, b: number, c: number) => void;

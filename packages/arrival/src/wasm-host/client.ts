@@ -63,8 +63,6 @@ export interface ArrivalWorkerModelClient {
   validate(): Promise<unknown>;
   scanOracle(prefix: string): Promise<unknown>;
   wireframe(): Promise<unknown>;
-  compileTs(register: "run" | "read", typeFacts?: unknown): Promise<unknown>;
-  emitVirtualTs(): Promise<unknown>;
   dispose(): Promise<void>;
 }
 
@@ -578,8 +576,6 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
         validate: () => call("modelValidate", modelId),
         scanOracle: (prefix) => call("modelScanOracle", modelId, prefix),
         wireframe: () => call("modelWireframe", modelId),
-        compileTs: (register, typeFacts) => call("modelCompileTs", modelId, register, typeFacts),
-        emitVirtualTs: () => call("modelEmitVirtualTs", modelId),
         dispose: async () => {
           await call("modelDispose", modelId);
         },

@@ -261,18 +261,6 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
         if (!model) throw new Error(`Unknown WasmSemanticModel '${modelId}'`);
         return model.wireframe_program();
       }
-      case "modelCompileTs": {
-        const [modelId, register, typeFacts] = req.args as readonly [string, "run" | "read", unknown];
-        const model = models.get(modelId);
-        if (!model) throw new Error(`Unknown WasmSemanticModel '${modelId}'`);
-        return model.compile_ts(register, typeFacts ?? null);
-      }
-      case "modelEmitVirtualTs": {
-        const [modelId] = req.args as readonly [string];
-        const model = models.get(modelId);
-        if (!model) throw new Error(`Unknown WasmSemanticModel '${modelId}'`);
-        return model.emit_virtual_ts();
-      }
       case "modelDispose": {
         const [modelId] = req.args as readonly [string];
         const model = models.get(modelId);

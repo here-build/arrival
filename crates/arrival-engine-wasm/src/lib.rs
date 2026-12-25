@@ -6,10 +6,9 @@
 //!   stackless trampoline suspension/resumption (`yieldHostCall` / `yieldHostProcCall` / `yieldReadField`),
 //!   `SigmaStore` hibernation JSON round-trips, and strict `γ` replay.
 //! - [`WasmSemanticModel`]: incremental red-green `SchemeSemanticModel` wrapper with
-//!   static validation, S/Σ oracle prefix scan, wireframe construction, Mercury TS
-//!   compilation (`run` / `read`), and virtual TypeScript emission.
+//!   static validation, S/Σ oracle prefix scan, and wireframe construction.
 //! - Standalone static exports: `baseRosterManifest`, `listBaseCapabilityNames`,
-//!   `getCapabilityMetadata`, `encodeSchemeIdent`, `decodeSchemeIdent`.
+//!   `getCapabilityMetadata`.
 
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
@@ -25,10 +24,6 @@ use arrival_eval::{
     CapabilityNode, CompiledResolutionChain, EnvStore, Evaluator, HostCapabilitySpec, HostFnSpec,
     HostScheduleTriple, RustCapability, SessionScope, StepOutcome, Vocabulary,
 };
-use arrival_mercury::{
-    CompileRegister, compile_model, compile_model_with_facts, decode_scheme_ident, emit_virtual_ts,
-    encode_scheme_ident,
-};
 use arrival_provenance::{
     CandidateBox, EvidenceTier, MintRecord, OrdinalPath, PendingLiveCall, PlaybackSession,
     ProvenanceRecord, RecordId, RegionEpoch, RegionId, ResumeOutcome, SigmaStore, TemplateHash,
@@ -38,8 +33,7 @@ use arrival_provenance::{
 };
 use arrival_semantic_model::{
     AnalyzeCapabilityDefinesInput, CapabilityManifest, DoorCategory, DoorMeta, EmittedWire,
-    NodeId, SchemeSemanticModel, SymbolContractManifest, TypeFacts, analyze_capability_defines,
-    scan_oracle_prefix,
+    SchemeSemanticModel, SymbolContractManifest, analyze_capability_defines, scan_oracle_prefix,
 };
 use arrival_stdlib::{
     OVERRIDABLE_MACRO_PRELUDE, assemble_base_vocabulary, base_macro_prelude, base_roster_manifest,
@@ -4859,7 +4853,7 @@ impl WasmEngineSession {
     }
 }
 
-/// Incremental red-green semantic model wrapping `SchemeSemanticModel` and Mercury.
+/// Incremental red-green semantic model wrapping `SchemeSemanticModel`.
 #[wasm_bindgen]
 pub struct WasmSemanticModel {
     inner: SchemeSemanticModel,
@@ -4903,50 +4897,6 @@ impl WasmSemanticModel {
     /// Build the prospective whole-program wireframe graph.
     pub fn wireframe_program(&self) -> Result<JsValue, JsValue> {
         to_js(&self.inner.wireframe_program())
-    }
-
-    /// Compile the semantic model to TypeScript/JS using Mercury (`register`: `"run"` | `"read"`),
-    /// with optional external `TypeFacts` map keyed by numeric `NodeId` (string or number keys).
-    pub fn compile_ts(
-        &self,
-        register: &str,
-        type_facts_json: JsValue,
-    ) -> Result<JsValue, JsValue> {
-        let reg = parse_compile_register(register)?;
-        let facts_opt: Option<BTreeMap<String, TypeFacts>> = from_js_opt(type_facts_json)?;
-        let output = match facts_opt {
-            None => compile_model(&self.inner, reg),
-            Some(raw_map) => {
-                let mut facts = BTreeMap::new();
-                for (k, v) in raw_map {
-                    let node_id = k.parse::<u32>().map_err(|_| {
-                        err_js(
-                            "E-INVALID-NODE-ID",
-                            format!("type_facts key '{k}' must be an unsigned integer NodeId"),
-                        )
-                    })?;
-                    facts.insert(NodeId(node_id), v);
-                }
-                compile_model_with_facts(&self.inner, reg, &facts)
-            }
-        };
-        to_js(&output)
-    }
-
-    /// Emit virtual TypeScript for LSP/tsc type checking (Law V, no async/await).
-    pub fn emit_virtual_ts(&self) -> Result<JsValue, JsValue> {
-        to_js(&emit_virtual_ts(&self.inner))
-    }
-}
-
-fn parse_compile_register(register: &str) -> Result<CompileRegister, JsValue> {
-    match register {
-        "run" => Ok(CompileRegister::Run),
-        "read" => Ok(CompileRegister::Read),
-        other => Err(err_js(
-            "E-INVALID-REGISTER",
-            format!("invalid compile register '{other}'; expected 'run' or 'read'"),
-        )),
     }
 }
 
@@ -5001,18 +4951,6 @@ pub fn wasm_get_capability_metadata(name: &str) -> Result<JsValue, JsValue> {
 pub fn wasm_scan_oracle_prefix(prefix: &str, manifest_json: JsValue) -> Result<JsValue, JsValue> {
     let manifest: Option<CapabilityManifest> = from_js_opt(manifest_json)?;
     to_js(&scan_oracle_prefix(prefix, manifest.as_ref()))
-}
-
-/// Losslessly encode any Scheme identifier into a valid JS/TS identifier.
-#[wasm_bindgen(js_name = "encodeSchemeIdent")]
-pub fn wasm_encode_scheme_ident(name: &str) -> String {
-    encode_scheme_ident(name)
-}
-
-/// Losslessly decode an encoded JS/TS identifier back into its Scheme identifier.
-#[wasm_bindgen(js_name = "decodeSchemeIdent")]
-pub fn wasm_decode_scheme_ident(ident: &str) -> Result<String, JsValue> {
-    decode_scheme_ident(ident).map_err(|e| err_js("E-IDENT-DECODE", e.to_string()))
 }
 
 /// Build a minimal closed runnable Scheme slice for `output_expr` (or the last non-define form).
@@ -5391,21 +5329,10 @@ mod tests {
         let _ = sm.validate_program();
         assert!(sm.view_stats().hits >= 1);
 
-        let run_out = compile_model(&sm, CompileRegister::Run);
-        let read_out = compile_model(&sm, CompileRegister::Read);
-        assert!(run_out.code.contains("car(xs)"));
-        assert!(read_out.code.contains("xs[0]"));
-
-        let vt = emit_virtual_ts(&sm);
-        assert!(!vt.code.contains("async"));
-
         let sched = arrival_provenance::revolve_plan(16, 3);
         assert_eq!(sched.steps, 16);
         assert_eq!(sched.checkpoints, 3);
         assert!(sched.max_recompute_steps < sched.naive_recompute_steps);
-
-        let enc = encode_scheme_ident("string->number");
-        assert_eq!(decode_scheme_ident(&enc).unwrap(), "string->number");
     }
 
     #[test]

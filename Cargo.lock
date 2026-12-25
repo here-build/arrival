@@ -17,7 +17,6 @@ version = "0.14.0"
 dependencies = [
  "arrival-core",
  "arrival-eval",
- "arrival-mercury",
  "arrival-provenance",
  "arrival-semantic-model",
  "arrival-stdlib",
@@ -46,6 +45,20 @@ dependencies = [
  "arrival-semantic-model",
  "arrival-syntax",
  "serde",
+]
+
+[[package]]
+name = "arrival-mercury-wasm"
+version = "0.14.0"
+dependencies = [
+ "arrival-core",
+ "arrival-mercury",
+ "arrival-semantic-model",
+ "arrival-stdlib",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

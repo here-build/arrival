@@ -11,7 +11,7 @@ import type {
 import { requireMercuryWasm, type WasmSemanticModelHandle } from "./wasm.js";
 
 /**
- * Incremental red-green semantic model wrapping `arrival_engine_wasm`'s `WasmSemanticModel`.
+ * Incremental red-green semantic model wrapping `arrival_mercury_wasm`'s `WasmSemanticModel`.
  *
  * Call `dispose()` (or use `using model = new SchemeSemanticModel(...)`) when finished to
  * release Wasm linear memory.

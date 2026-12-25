@@ -7,8 +7,6 @@ export const analyzeCapabilityDefines: (a: any) => [number, number, number];
 export const baseRosterManifest: () => [number, number, number];
 export const buildSlice: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const collapseMdl: (a: any, b: number) => [number, number, number];
-export const decodeSchemeIdent: (a: number, b: number) => [number, number, number, number];
-export const encodeSchemeIdent: (a: number, b: number) => [number, number];
 export const getCapabilityMetadata: (a: number, b: number) => [number, number, number];
 export const groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
 export const listBaseCapabilityNames: () => [number, number, number];
@@ -40,8 +38,6 @@ export const wasmenginesession_startExecInFrame: (a: number, b: number, c: numbe
 export const wasmenginesession_startExecPrelude: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number];
 export const wasmenginesession_startResumeExec: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
 export const wasmenginesession_start_exec: (a: number, b: number, c: number, d: any) => [number, number, number];
-export const wasmsemanticmodel_compile_ts: (a: number, b: number, c: number, d: any) => [number, number, number];
-export const wasmsemanticmodel_emit_virtual_ts: (a: number) => [number, number, number];
 export const wasmsemanticmodel_new: (a: number, b: number, c: any) => [number, number, number];
 export const wasmsemanticmodel_scan_oracle_prefix: (a: number, b: number, c: number) => [number, number, number];
 export const wasmsemanticmodel_set_source: (a: number, b: number, c: number) => void;

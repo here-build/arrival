@@ -1,7 +1,7 @@
 {
   "name": "@here.build/arrival-mercury",
   "version": "0.14.1",
-  "description": "Lookahead-only Arrival Scheme -> TypeScript compiler, wireframe builder, and virtual TS emitter backed by arrival_engine_wasm",
+  "description": "Lookahead-only Arrival Scheme -> TypeScript compiler, wireframe builder, and virtual TS emitter backed by arrival_mercury_wasm",
   "keywords": [
     "arrival",
     "mercury",
@@ -42,13 +42,15 @@
     "./type-emit": {
       "types": "./dist/type-emit.d.ts",
       "import": "./dist/type-emit.js"
-    }
+    },
+    "./wasm/*": "./wasm/*"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
     "src",
+    "wasm",
     "!src/**/__tests__",
     "!src/**/*.test.*",
     "!src/**/__visual__",
@@ -63,6 +65,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:wasm": "cargo build --manifest-path ../../Cargo.toml -p arrival-mercury-wasm --target wasm32-unknown-unknown --release && wasm-bindgen ../../target/wasm32-unknown-unknown/release/arrival_mercury_wasm.wasm --target web --out-dir ./wasm && wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --strip-debug ./wasm/arrival_mercury_wasm_bg.wasm -o ./wasm/arrival_mercury_wasm_bg.wasm",
     "dev": "tsc -p tsconfig.build.json --watch",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
