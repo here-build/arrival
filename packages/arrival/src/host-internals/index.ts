@@ -104,11 +104,16 @@ export { getCapabilityResources } from "../run/CallCtx.js";
 export { rustExecInFrameOf, type RustExecInFrameFn } from "../wasm-host/session.js";
 export { datumToSchemeSource } from "../eval/generator-exec.js";
 
-// Mid-run assembly kernel: `createRuntimeAssembler` applies host-registered `EnvPack`s
-// onto an already-live env (backing a host-armed `configuration.extensionRegistry` —
-// a genuinely different, mid-run operation from bootstrap assembly).
-export {
-  createRuntimeAssembler,
-  type EnvPack,
-  type RuntimeAssembler,
-} from "../common/kernel.js";
+/** @deprecated Mid-run `EnvPack` assembly was retired with `(require/extension …)`; pass `EnvCapability` packs at startup instead. */
+export interface EnvPack<E = unknown> {
+  readonly name: string;
+  readonly deps?: readonly EnvPack<E>[];
+  readonly config?: unknown;
+  apply(env: E, ctx: unknown): void | Promise<void>;
+}
+
+/** @deprecated Mid-run `RuntimeAssembler` was retired with `(require/extension …)`. */
+export interface RuntimeAssembler<E = unknown> {
+  require(pack: EnvPack<E>, opts?: Record<string, unknown>): Promise<void>;
+  dispose(): Promise<void>;
+}

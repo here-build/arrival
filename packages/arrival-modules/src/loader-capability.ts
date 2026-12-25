@@ -19,17 +19,8 @@
 // (real structural zod checks; ignores the rest of the bag).
 import { EnvCapability, type EvalTap, type RunContext, z } from "@here.build/arrival";
 import {
-  AmbientRuntime,
-  type AmbientValue,
-  createRuntimeAssembler,
   datumToSchemeSource,
-  ensurePreludeDefineFrame,
-  type EnvPack,
-  type EnvWithInternals,
   getCapabilityResources,
-  isAmbientRuntime,
-  type ResolvingAmbient,
-  type RuntimeAssembler,
   rustExecInFrameOf,
 } from "@here.build/arrival/host-internals";
 import { theVoid } from "@here.build/arrival/reflect-internals";
@@ -39,7 +30,6 @@ import { RequireCycleError, RequireResolverError } from "./errors.js";
 import {
   lookupExtensionResolverIn,
   registerExtensionIn,
-  registerExtensionTransformer,
   type ExtensionResolverRegistry,
 } from "./loader-extensions.js";
 import {
@@ -51,8 +41,6 @@ import {
   type Loader,
   makeFsLoader,
   pickHandler,
-  type RunEnv,
-  runEnvOf,
   type SchemeVal,
 } from "./loader.js";
 
@@ -131,15 +119,6 @@ function annotateRequireChain(error: unknown, chain: readonly string[]): void {
   }
 }
 
-/** Resolve a `(require/extension :name)` argument to the bare extension name. A keyword
- *  (`:sql`) is a self-evaluating symbol (arrival's keyword-tagless-apply.md) that stringifies
- *  to its own name including the leading `:` — strip it; a bare string passes through
- *  unchanged (so `(require/extension "sql")` also works, though `:sql` is the intended,
- *  path-distinct surface). */
-function extensionName(arg: unknown): string {
-  return String(arg).replace(/^:/, "");
-}
-
 const isFsReadLike = (v: unknown): v is FsReadLike =>
   v !== null && typeof v === "object" && typeof (v as FsReadLike).readFile === "function";
 
@@ -183,8 +162,7 @@ interface RequireSession {
   readonly branchStore: BranchStore | undefined;
 }
 
-/** Per-RunContext resources bag for every loader verb. Built once per run;
- *  `[Symbol.asyncDispose]` (assembler dispose) runs at RunContext teardown. */
+/** Per-RunContext resources bag for every loader verb. Built once per run. */
 interface LoaderRunResources {
   readonly session: RequireSession;
   /** Derived once per run (`loader` wins over `fs`-derived). `undefined` only when neither
@@ -193,9 +171,6 @@ interface LoaderRunResources {
   /** File-suffix → resolver-verb-name. Fresh empty per run; populated ONLY from a prelude
    *  via `require/register-extension` (preludeOnly — post-prelude registration impossible). */
   readonly extensionResolvers: ExtensionResolverRegistry;
-  /** Per-live-env RuntimeAssembler for `(require/extension …)`. Lazy on first touch;
-   *  idempotent per env identity. */
-  getOrCreateAssembler(env: RunEnv): RuntimeAssembler<RunEnv>;
   [Symbol.asyncDispose](): Promise<void>;
 }
 
@@ -234,11 +209,10 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
      *  per-run session's initial `dirStack`. (`z.custom` + typeof, not `z.string()`: the
      *  scheme-zod `z.string` export is a scheme AString CODEC, not the plain JS-string schema.) */
     dirname: z.custom<string>((v) => typeof v === "string", "dirname must be a string").optional(),
-    /** Host-armed registry of named extension packs for `(require/extension :name)`.
-     *  Absent ⇒ the verb DOORS (its `requiresConfig` names this key — same static-gate posture
-     *  as `require`'s own fs/loader door). */
+    /** @deprecated Dynamic mid-run `(require/extension …)` is no longer supported; pass extension
+     *  capabilities in the host `capabilities` list instead. Retained on config for TS compatibility. */
     extensionRegistry: z
-      .custom<ReadonlyMap<string, EnvPack<RunEnv>>>((v) => v instanceof Map, "extensionRegistry must be a Map")
+      .custom<ReadonlyMap<string, unknown>>((v) => v instanceof Map, "extensionRegistry must be a Map")
       .optional(),
     /** Optional callback (`(source) => session.execInFrame(source)`) to execute `.scm` / eval
      *  modules natively inside `RustExecSession` without TS `AmbientRuntime`/`expandProgram`/`execExpr`. */
@@ -255,12 +229,10 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
       .optional(),
   },
   /** One bag per RunContext (docs/execution.md §HERMETIC): session, config-derived loader,
-   *  lazy per-env assembler — dispose tears runtime-applied extensions out. */
+   *  and per-run extension-resolver map. */
   resources: (config): LoaderRunResources => {
     const slice = (config ?? {}) as LoaderConfigSlice;
     const { fs, loader } = slice;
-    let assembler: RuntimeAssembler<RunEnv> | undefined;
-    let boundEnv: RunEnv | undefined;
     return {
       session: {
         inflight: new Map(),
@@ -270,27 +242,12 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
       },
       loader: loader ?? (fs ? makeFsLoader(fs) : undefined),
       extensionResolvers: new Map(),
-      getOrCreateAssembler(env: RunEnv): RuntimeAssembler<RunEnv> {
-        if (assembler === undefined || boundEnv !== env) {
-          assembler = createRuntimeAssembler(env);
-          boundEnv = env;
-        }
-        return assembler;
-      },
-      async [Symbol.asyncDispose](): Promise<void> {
-        await assembler?.dispose();
-      },
+      async [Symbol.asyncDispose](): Promise<void> {},
     };
   },
   // Flipped form: symbol record STATIC — every verb always enumerated; config-gating via
   // requiresConfig; impls read this.configuration/this.resources at dispatch.
   symbols: (symbol) => {
-    // Mid-run `require/extension` seed (TS live-frame path only — never emitted into the
-    // capability symbol record so Rust/Wasm stays pure syntax-rules).
-    const registerExtensionMidRun = symbol.macro`require/register-extension`(
-      registerExtensionTransformer(loaderRegistryOf),
-      { preludeOnly: true },
-    );
     return {
       "%require/register-extension!": symbol.rosetta`%require/register-extension!: registers a file suffix resolver name in this run's loader registry`(
         {
@@ -441,63 +398,7 @@ export const arrivalLoaderCapability: EnvCapability = EnvCapability.define("arri
           },
         ),
 
-      "require/extension":
-        symbol.native`require/extension: applies a host-registered extension pack (by :name) to the current env`(
-          {
-            input: [z.schemeValue],
-            output: [],
-            effectful: false,
-            // Absent registry ⇒ door naming extensionRegistry (same posture as require's fs/loader).
-            requiresConfig: ["extensionRegistry"],
-          },
-          // RAW-BOUND (§LOADER). Applies pack via per-env RuntimeAssembler; returns void.
-          // Mid-run scope shape (ruling 2026-08-13, audit B4): SEED child C' of the live
-          // env carries register-extension + any preludeOnly binds (discarded — never
-          // main-phase-resolvable); the pack's prelude TEXT evaluates against a child D'
-          // of C', and D's OWN defines are copied into the run's persistent
-          // prelude-define frame after apply — an extension's prelude defines ARE
-          // main-phase bindings ("invocation survives, reference does not"; §PRELUDE).
-          async function (...args: unknown[]): Promise<typeof theVoid> {
-            const resources = this.resources as LoaderRunResources | undefined;
-            invariant(
-              resources !== undefined,
-              "require/extension: no run resources — dispatched outside a resource-armed RunContext.",
-            );
-            const { extensionRegistry } = this.configuration as {
-              extensionRegistry?: ReadonlyMap<string, EnvPack<RunEnv>>;
-            };
-            invariant(
-              extensionRegistry !== undefined,
-              "require/extension: no extensionRegistry — the config door should have bound instead.",
-            );
-            const env = runEnvOf(this, "require/extension");
-            const name = extensionName(args[0]);
-            const pack = extensionRegistry.get(name);
-            RequireResolverError.invariant(pack !== undefined, "no-extension", name, [...extensionRegistry.keys()]);
-            const assembler = resources.getOrCreateAssembler(env);
-            // Discarded child, hand-bound (SchemeEnv has no write member) — env.child + env.bind.
-            invariant(
-              isAmbientRuntime(env),
-              "require/extension: the run env is not an arrival AmbientRuntime — a mid-run prelude scope must be minted off a real frame to receive bindings.",
-            );
-            const preludeScope = env.child(`prelude/${name}`) as EnvWithInternals;
-            preludeScope.bind("require/register-extension", registerExtensionMidRun.macro);
-            // The eval child: pack prelude defines land HERE, apart from the seed binds.
-            const preludeEvalScope = preludeScope.child(`prelude/${name}/defines`);
-            await assembler.require(pack, {
-              preludeScope: { set: (n, v) => preludeScope.bind(n, v as AmbientValue) },
-              // through-unknown widen: assembler typed over structural RunEnv; frame is concrete.
-              preludeEvalScope: preludeEvalScope as RunEnv & AmbientRuntime,
-            });
-            // Persist the pack's prelude defines into this run's define frame (own-record
-            // read, sanctioned: list() is own names; values entered through `.bind`).
-            const defines = ensurePreludeDefineFrame(this.runCtx) as EnvWithInternals<ResolvingAmbient>;
-            for (const defineName of preludeEvalScope.list()) {
-              defines.bind(defineName, preludeEvalScope.__env__[defineName]!);
-            }
-            return theVoid;
-          },
-        ),
+      "require/extension": symbol.notImplemented`require/extension: mid-run dynamic extension loading is not supported in the Rust/Wasm runtime — declare extension capabilities (e.g. arrivalYamlCapability, arrivalTomlCapability, arrivalHandlebarsCapability) in the host capabilities list before execution instead`,
     };
   },
 });

@@ -39,6 +39,8 @@ expectTypeOf(vector$dash$empty$qmark$([1, 2, 3])).toEqualTypeOf<boolean>();
 expectTypeOf(
   vector$dash$binary$dash$search([1, 2, 3], 2, (elt: number, value: number): number => elt - value),
 ).toEqualTypeOf<number | boolean>();
+// vector-chunk → List<List<T>>
+expectTypeOf(vector$dash$chunk([1, 2, 3, 4, 5], 2)).toEqualTypeOf<List<List<number>>>();
 
 // @ts-expect-error vector elements are homogeneous T: a mixed call can't be List<number>
 const w: List<number> = vector(1, "two", 3);
@@ -50,3 +52,5 @@ const wr: number = vector$dash$fold((acc: number, elt: number): string => `${acc
 vector$dash$count((elt: string) => true, [1, 2, 3]);
 // @ts-expect-error binary-search value must match the vector element type
 vector$dash$binary$dash$search([1, 2, 3], "two", (elt: number, value: number): number => 0);
+// @ts-expect-error vector-chunk size must be a number
+vector$dash$chunk([1, 2, 3], "2");

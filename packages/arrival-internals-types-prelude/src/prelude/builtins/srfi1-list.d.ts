@@ -16,11 +16,11 @@
 //
 // The lens models a Scheme list as PRE's `List<T>` = `T[]`. Semantics that
 // change the signatures:
-//   • take / drop  — COUNT-first, list-LAST: prefix / suffix of length n.
+//   • take / drop  — LIST-first, count-LAST (SRFI-1 `(take xs n)` / `(drop xs n)`).
 
-// Prefix / suffix by count. Count-first, list-last; element type preserved.
-declare function take<T>(n: number, xs: List<T>): List<T>;
-declare function drop<T>(n: number, xs: List<T>): List<T>;
+// Prefix / suffix by count. List-first, count-last (SRFI-1); element type preserved.
+declare function take<T>(xs: List<T>, n: number): List<T>;
+declare function drop<T>(xs: List<T>, n: number): List<T>;
 
 // Left fold (fn, init, list) with callback (element, acc) — Scheme order.
 // NoInfer on init so empty `[]` seed does not pin B to never[] before the body.
@@ -37,3 +37,7 @@ declare function count<A>(pred: (a: A) => unknown, xs: List<A>): number;
 
 // Inverse filter — drop the elements matching pred.
 declare function remove<T>(pred: (x: T) => boolean, xs: List<T>): List<T>;
+
+// Split a list of 2-element lists into a 2-element list of parallel lists (SRFI-1).
+declare function unzip2<A, B>(pairs: List<readonly [A, B]>): [List<A>, List<B>];
+declare function unzip2<T>(pairs: List<List<T>>): [List<T>, List<T>];

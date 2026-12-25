@@ -611,8 +611,54 @@ function isPlainObject(value: object): boolean {
   return proto === Object.prototype || proto === null;
 }
 
+/** Exact set of built-in Scheme/Arrival base-roster capability IDs already provided natively by Rust. */
+const BASE_ROSTER_CAPABILITY_NAMES: ReadonlySet<string> = new Set([
+  "arrival/core",
+  "scheme/bytevectors",
+  "scheme/chars",
+  "scheme/core",
+  "scheme/equality",
+  "scheme/exceptions",
+  "scheme/lists",
+  "scheme/numeric",
+  "scheme/polyglot",
+  "scheme/polyglot-clojure",
+  "scheme/polyglot-lisp",
+  "scheme/polyglot-racket",
+  "scheme/polyglot-stubs",
+  "scheme/r7rs/binding",
+  "scheme/r7rs/booleans",
+  "scheme/r7rs/bytevectors",
+  "scheme/r7rs/characters",
+  "scheme/r7rs/control",
+  "scheme/r7rs/equality",
+  "scheme/r7rs/eval",
+  "scheme/r7rs/exceptions",
+  "scheme/r7rs/host",
+  "scheme/r7rs/numeric",
+  "scheme/r7rs/strings",
+  "scheme/r7rs/syntax",
+  "scheme/r7rs/vectors",
+  "scheme/srfi-1",
+  "scheme/srfi-2",
+  "scheme/srfi-8",
+  "scheme/srfi-13",
+  "scheme/srfi-26",
+  "scheme/srfi-28",
+  "scheme/srfi-43",
+  "scheme/srfi-95",
+  "scheme/srfi-128",
+  "scheme/srfi-151",
+  "scheme/srfi-189",
+  "scheme/srfi-235",
+  "scheme/srfi-stubs",
+  "scheme/strings",
+  "scheme/sugarcoat",
+  "scheme/vectors",
+]);
+
 function isBaseRosterCapabilityName(name: string): boolean {
-  return name.startsWith("scheme/") || name.startsWith("srfi/") || name === "arrival/core";
+  return BASE_ROSTER_CAPABILITY_NAMES.has(name);
 }
 
 const branchWindowsByRunCtx = new WeakMap<RunContext, Map<string, ClosureCallWindow>>();

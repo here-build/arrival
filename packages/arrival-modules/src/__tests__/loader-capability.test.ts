@@ -37,11 +37,11 @@ describe("arrivalLoaderCapability — the declarative module system", () => {
     );
   });
 
-  it("door by absence: no extensionRegistry ⇒ `require/extension` binds a door naming it", async () => {
+  it("door: `require/extension` binds an honest notImplemented door routing to host capabilities", async () => {
     await expect(
       exec(`(require/extension :sql)`, { capabilities: [arrivalLoaderCapability], config: { loader: files({}) } }),
     ).rejects.toThrow(
-      /require\/extension @ arrival\/loader is not available.*requires configuration `extensionRegistry`/s,
+      /require\/extension @ arrival\/loader is not available.*host capabilities list/s,
     );
   });
 

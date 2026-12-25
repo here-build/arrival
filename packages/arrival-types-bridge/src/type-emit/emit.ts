@@ -373,6 +373,8 @@ function emitList(n: ListNode, ctx: Ctx): void {
         return emitQuasiquote(n.list[1], ctx, n);
       case "lambda":
         return emitLambda(n, ctx);
+      case "case-lambda":
+        return emitCaseLambda(n, ctx);
       case "if":
         return emitIf(n, ctx);
       case "cond":
@@ -1481,6 +1483,43 @@ function emitLambda(n: ListNode, ctx: Ctx): void {
   emitAnnotatedParams(params, demands, ctx);
   ctx.buf.raw(") => ");
   emitArrowBody(bodyForms, ctx);
+  recordSpan(ctx, start, n);
+}
+
+function emitCaseLambda(n: ListNode, ctx: Ctx): void {
+  const start = ctx.buf.offset;
+  const clauses = n.list.slice(1).filter((c): c is ListNode => isList(c) && c.list.length >= 2);
+  if (clauses.length === 0) {
+    ctx.buf.raw("((..._args: never[]): never => { throw new Error(); })");
+    recordSpan(ctx, start, n);
+    return;
+  }
+  if (clauses.length === 1) {
+    const c = clauses[0]!;
+    emitLambda({ ...c, list: [{ atom: "lambda" }, c.list[0]!, ...c.list.slice(1)] }, ctx);
+    recordSpan(ctx, start, n);
+    return;
+  }
+  ctx.buf.raw("(() => { ");
+  const names: string[] = [];
+  for (let i = 0; i < clauses.length; i++) {
+    const c = clauses[i]!;
+    const cname = `_cl${i}`;
+    names.push(`typeof ${cname}`);
+    const params = paramAtoms(c.list[0]);
+    const bodyForms = c.list.slice(1);
+    const demands = demandsForFormals(
+      bodyForms,
+      params.filter((p) => !p.rest).map((p) => p.atom.atom),
+      ctx.demandCtx,
+    );
+    ctx.buf.raw(`const ${cname} = (`);
+    emitAnnotatedParams(params, demands, ctx);
+    ctx.buf.raw(") => ");
+    emitArrowBody(bodyForms, ctx);
+    ctx.buf.raw("; ");
+  }
+  ctx.buf.raw(`return undefined as unknown as (${names.join(" & ")}); })()`);
   recordSpan(ctx, start, n);
 }
 

@@ -719,7 +719,6 @@ fn r7rs_control_doors_metadata_and_boundary() {
         "make-promise",
         "delay-force",
         "promise?",
-        "case-lambda",
     ];
     let mut actual: Vec<&str> = cap_symbols("scheme/r7rs/control")
         .iter()
@@ -727,8 +726,12 @@ fn r7rs_control_doors_metadata_and_boundary() {
         .collect();
     actual.sort();
     let mut expected = door_names.to_vec();
+    expected.push("case-lambda");
     expected.sort();
     assert_eq!(actual, expected);
+
+    let case_lambda = find_sym("scheme/r7rs/control", "case-lambda");
+    assert_eq!(sym_arm(case_lambda), "keyword", "case-lambda is a live core keyword");
 
     for name in door_names {
         let sym = find_sym("scheme/r7rs/control", name);
@@ -745,7 +748,7 @@ fn r7rs_control_doors_metadata_and_boundary() {
     }
 
     // Syntax doors carry isSyntax: true
-    for syntax_door in ["parameterize", "delay", "delay-force", "case-lambda"] {
+    for syntax_door in ["parameterize", "delay", "delay-force"] {
         assert_eq!(
             find_sym("scheme/r7rs/control", syntax_door)
                 .get("door")

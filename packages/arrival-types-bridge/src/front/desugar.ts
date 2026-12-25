@@ -99,6 +99,24 @@ function expand(n: Node, bound: ReadonlySet<string>): Node {
     };
   }
 
+  if (h === "case-lambda") {
+    return {
+      ...n,
+      list: [
+        n.list[0]!,
+        ...n.list.slice(1).map((clause) => {
+          if (!isList(clause) || clause.list.length === 0) return expand(clause, bound);
+          const params = collectParamNames(clause.list[0]);
+          const inner = params.length === 0 ? bound : new Set([...bound, ...params]);
+          return {
+            ...clause,
+            list: [clause.list[0]!, ...clause.list.slice(1).map((c) => expand(c, inner))],
+          };
+        }),
+      ],
+    };
+  }
+
   if (h === "define" || h === "define/overridable") {
     const sig = n.list[1];
     if (sig && isList(sig)) {
@@ -165,9 +183,11 @@ function expand(n: Node, bound: ReadonlySet<string>): Node {
       return { ...n, list: cutLambda(list) }; // keep the form's span on the synthetic node
     case "->":
     case "~>":
+    case "some->":
       return withSpan(n, thread(list[1], list.slice(2), "first"));
     case "->>":
     case "~>>":
+    case "some->>":
       return withSpan(n, thread(list[1], list.slice(2), "last"));
     case "compose":
     case "comp":

@@ -26,6 +26,8 @@ expectTypeOf(string$dash$ci$eq$$qmark$("A", "a")).toEqualTypeOf<boolean>();
 // string-join: list-first, optional delimiter, folds to one string (SRFI-13)
 expectTypeOf(string$dash$join(["a", "b", "c"])).toEqualTypeOf<string>();
 expectTypeOf(string$dash$join(["a", "b"], ", ")).toEqualTypeOf<string>();
+// string-replace: 3-arg string replacement (s, old, replacement) -> string
+expectTypeOf(string$dash$replace("hello world", "world", "arrival")).toEqualTypeOf<string>();
 
 // @ts-expect-error string-append requires string args, not number
 string$dash$append(42, "world");
@@ -39,3 +41,5 @@ string$dash$ci$eq$$qmark$(42, "a");
 string$dash$join("a,b");
 // @ts-expect-error string-join delimiter is a string, not a number
 string$dash$join(["a", "b"], 1);
+// @ts-expect-error string-replace requires 3 string arguments
+string$dash$replace("hello", "l", 1);

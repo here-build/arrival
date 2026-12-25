@@ -50,19 +50,11 @@ export type SchemeVal = SchemeValue;
  *  concrete `Resolver` class is not part of this package's surface. */
 export type RunResolver = NonNullable<CallCtx["resolver"]>;
 
+/** @deprecated Legacy TS-evaluator resolver accessor; retained for backwards compatibility. */
 export function runResolverOf(ctx: CallCtx, verb: string): RunResolver {
   const resolver = ctx.resolver;
   RunResolverUnreachableError.invariant(resolver !== undefined, verb);
   return resolver;
-}
-
-/** The run env these verbs spill module `define`s into — the composed resolver's lexical
- *  frame. The env-shaped face of {@link runResolverOf} for callers that need only the frame
- *  (`require/extension`'s assembler binding, the prelude-scope mint). The through-`unknown`
- *  widen is safe: the frame is a concrete `AmbientRuntime` satisfying `SchemeEnv`, and every
- *  use here is on the shared surface. */
-export function runEnvOf(ctx: CallCtx, verb: string): RunEnv {
-  return runResolverOf(ctx, verb).env as unknown as RunEnv;
 }
 
 /** A parsed scheme form — exactly what `parse` yields and `execExpr` consumes.

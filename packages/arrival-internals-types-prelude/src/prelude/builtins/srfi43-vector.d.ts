@@ -69,3 +69,6 @@ declare function vector$dash$binary$dash$search<T>(
   value: T,
   cmp: (elt: T, value: T) => number,
 ): number | boolean;
+
+// Split a vector/list into consecutive chunks of length `size` (>= 1).
+declare function vector$dash$chunk<T>(xs: List<T>, size: number): List<List<T>>;

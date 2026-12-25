@@ -114,6 +114,14 @@ function collectBindingAtoms(n: Node, out: Atom[]): void {
     for (const c of n.list.slice(2)) collectBindingAtoms(c, out);
     return;
   }
+  if (hn === "case-lambda") {
+    for (const clause of n.list.slice(1)) {
+      if (!isList(clause)) continue;
+      out.push(...bindingAtoms(clause.list[0]));
+      for (const c of clause.list.slice(1)) collectBindingAtoms(c, out);
+    }
+    return;
+  }
   if (hn === "let" || hn === "let*" || hn === "letrec" || hn === "letrec*") {
     const named = hn === "let" && isAtom(n.list[1]);
     if (named) out.push(n.list[1] as Atom);
@@ -211,6 +219,12 @@ export function resolveNames(forest: readonly Node[], reserved: readonly string[
         return;
       }
       if (hn === "lambda") return void children.push(lambdaScope(n));
+      if (hn === "case-lambda") {
+        for (const clause of n.list.slice(1)) {
+          if (isList(clause)) children.push(fnScope(bindingAtoms(clause.list[0]), clause.list.slice(1)));
+        }
+        return;
+      }
       if (hn === "let" || hn === "let*" || hn === "letrec" || hn === "letrec*") return void children.push(letScope(n));
     }
     for (const c of n.list) scanInto(c, children); // call / special form — walk all parts

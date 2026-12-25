@@ -3,7 +3,7 @@
 
 import { ArrivalError, type ErrorClass } from "@here.build/arrival";
 
-/** A require verb ran outside evaluator dispatch, so `this.resolver` is missing. */
+/** @deprecated Legacy TS-evaluator error thrown when `runResolverOf` runs without a CallCtx resolver. */
 export class RunResolverUnreachableError extends ArrivalError {
   public override readonly name = "RunResolverUnreachableError";
   readonly "arrival/error-category": ErrorClass = "other";

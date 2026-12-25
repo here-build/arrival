@@ -10,9 +10,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { expectTypeOf } from "vitest";
 
-// take / drop — count-first, element type preserved
-expectTypeOf(take(2, [1, 2, 3, 4])).toEqualTypeOf<List<number>>();
-expectTypeOf(drop(1, ["a", "b", "c"])).toEqualTypeOf<List<string>>();
+// take / drop — list-first, count-last (SRFI-1), element type preserved
+expectTypeOf(take([1, 2, 3, 4], 2)).toEqualTypeOf<List<number>>();
+expectTypeOf(drop(["a", "b", "c"], 1)).toEqualTypeOf<List<string>>();
 
 // fold — Scheme callback (element, acc); B threads from seed through body
 expectTypeOf(fold((x: number, acc: number): number => acc + x, 0, [1, 2, 3])).toEqualTypeOf<number>();
@@ -30,10 +30,20 @@ expectTypeOf(count((x: number): boolean => x > 1, [1, 2, 3])).toEqualTypeOf<numb
 // remove — inverse filter, element type preserved
 expectTypeOf(remove((x: number): boolean => x > 1, [1, 2, 3])).toEqualTypeOf<List<number>>();
 
-// @ts-expect-error take — args swapped (list where the count goes)
-take([1, 2, 3], 2);
+// unzip2 — splits list of 2-tuples into [List<A>, List<B>]
+expectTypeOf(
+  unzip2([
+    [1, "a"],
+    [2, "b"],
+  ] as List<readonly [number, string]>),
+).toEqualTypeOf<[List<number>, List<string>]>();
+
+// @ts-expect-error take — args swapped (count where the list goes)
+take(2, [1, 2, 3]);
 // @ts-expect-error drop — wrong-typing the threaded result (string list cannot be number list)
-const x: List<number> = drop(1, ["a", "b"]);
+const x: List<number> = drop(["a", "b"], 1);
+// @ts-expect-error unzip2 — scalar list is not a list of 2-element lists
+unzip2([1, 2, 3]);
 // @ts-expect-error fold — callback acc type disagrees with the seed type (string acc vs number seed)
 fold((x: number, acc: string): string => acc, 0, [1, 2, 3]);
 // @ts-expect-error fold — element type mismatches the callback's x param (string x over number list)

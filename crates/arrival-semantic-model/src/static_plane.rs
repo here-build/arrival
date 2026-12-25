@@ -772,6 +772,7 @@ fn is_special_keyword(name: &str) -> bool {
     matches!(
         name,
         "lambda"
+            | "case-lambda"
             | "define-syntax"
             | "define-syntax-rule"
             | "define-macro"
@@ -1300,6 +1301,45 @@ fn walk_references(
                                 missing_config,
                                 prohibited,
                             );
+                        }
+                        return;
+                    }
+                    "case-lambda" if unshadowed => {
+                        for clause in args {
+                            if let CoreFormKind::App {
+                                callee: formals,
+                                args: body,
+                            } = &clause.kind
+                            {
+                                let mut inner = scope.clone();
+                                let mut inner_macros = opaque_macros.clone();
+                                let mut owned_aliases: Option<BTreeMap<String, String>> = None;
+                                let mut params = Vec::new();
+                                extract_lambda_params(formals, &mut params);
+                                for p in params {
+                                    inner.insert(p.to_string());
+                                    if aliases.contains_key(p) {
+                                        owned_aliases
+                                            .get_or_insert_with(|| aliases.clone())
+                                            .remove(p);
+                                    }
+                                }
+                                collect_top_level_defines(body, &mut inner, &mut inner_macros);
+                                let active_aliases = owned_aliases.as_ref().unwrap_or(aliases);
+                                for expr in body {
+                                    walk_references(
+                                        expr,
+                                        &inner,
+                                        &inner_macros,
+                                        active_aliases,
+                                        manifest,
+                                        unbound,
+                                        doors,
+                                        missing_config,
+                                        prohibited,
+                                    );
+                                }
+                            }
                         }
                         return;
                     }

@@ -1756,11 +1756,13 @@ impl<'a> Expander<'a> {
                 out.push(clause);
                 continue;
             }
+            let (norm_formals, norm_changed) =
+                self.normalize_lambda_params(c_items[0], "case-lambda", None)?;
             let mut body_env = env.clone();
             let (new_formals, f_changed) =
-                self.bind_formal_renames(c_items[0], env, &mut body_env);
+                self.bind_formal_renames(norm_formals, env, &mut body_env);
             let (next_body, b_changed, _) = self.expand_body(&c_items[1..], &body_env, depth)?;
-            if f_changed || b_changed {
+            if norm_changed || f_changed || b_changed {
                 changed = true;
                 let mut next_c = Vec::with_capacity(1 + next_body.len());
                 next_c.push(new_formals);
@@ -3953,6 +3955,10 @@ mod tests {
             ("(cond [(> 2 1) \"a\"] [else \"b\"])", "(cond ((> 2 1) \"a\") (else \"b\"))"),
             ("(case 1 [(1 2) \"low\"] [else \"hi\"])", "(case 1 ((1 2) \"low\") (else \"hi\"))"),
             ("((lambda [x y] (+ x y)) 10 20)", "((lambda (x y) (+ x y)) 10 20)"),
+            (
+                "(case-lambda ([] 0) ([x] x) ([x y] (+ x y)))",
+                "(case-lambda (() 0) ((x) x) ((x y) (+ x y)))",
+            ),
         ];
         for (src, expected) in cases {
             let forms = read_program(src, &mut arena).unwrap();

@@ -33,3 +33,4 @@ declare function string$dash$contains(s: string, sub: string): boolean;
 declare function string$eq$$qmark$(...s: string[]): boolean;
 declare function string$dash$ci$eq$$qmark$(...s: string[]): boolean;
 declare function string$dash$join(list: List<string>, delimiter?: string): string;
+declare function string$dash$replace(s: string, old: string, replacement: string): string;

@@ -13,7 +13,10 @@ import { ANativeProcedure } from "../../values/primitives/ANativeProcedure.js";
 import { Macro } from "../../eval/Macro.js";
 import type { SchemeValue } from "../../values/types.js";
 import type { EvalSchemeInto, SchemeEnv } from "../scheme-env.js";
-import type { PreludeBindTarget } from "../kernel.js";
+/** Narrow bind target surface for `preludeOnly` symbol bindings during vocabulary bake. */
+export interface PreludeBindTarget {
+  set(name: string, value: unknown): unknown;
+}
 import {
   assertCacheClassShape,
   type AEntity,

@@ -428,6 +428,7 @@ impl CapabilityManifest {
             "define-syntax-rule",
             "define-macro",
             "lambda",
+            "case-lambda",
             "named-lambda",
             "if",
             "cond",

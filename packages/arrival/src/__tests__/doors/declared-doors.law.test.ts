@@ -67,9 +67,7 @@ function declaredDoors(): { name: string; reason: string; pack: string }[] {
   return doors;
 }
 
-// Rust implements these natively rather than firing the TS `symbol.notImplemented` doors.
-const RUST_NATIVE_PROCEDURES = new Set(["case-lambda", "fold", "unzip2", "string-replace"]);
-const DOORS = declaredDoors().filter((d) => !RUST_NATIVE_PROCEDURES.has(d.name));
+const DOORS = declaredDoors();
 
 // ============================================================================
 // 1. Every declared door FIRES AT APPLY with teaching
@@ -168,13 +166,13 @@ describe("F6 doors — every DECLARED notImplemented door fires at apply with te
 // ============================================================================
 describe("F6 doors — a door RESOLVES at lookup and fires only at apply", () => {
   it("a bare reference to a door name resolves to a value — no unbound throw, no door fire", async () => {
-    // Three doors from three different packs (cross-dialect / R7RS host / the srfi-1
-    // fold gap) — the semantic is capability.ts's ONE door binding, not per-pack.
+    // Two doors from two different packs (cross-dialect / R7RS host) — the semantic is
+    // capability.ts's ONE door binding, not per-pack.
     // Probe shape: `(begin <name> #t)` — evaluates the bare reference (resolution
     // would throw here if the door fired at lookup) WITHOUT returning the door
     // closure through exec's toJS exit membrane (a door binds as a raw JS closure,
     // which the Scheme→JS exit rightly refuses to export as a program result).
-    for (const name of ["println", "open-input-file", "fold"]) {
+    for (const name of ["println", "open-input-file"]) {
       // exec returns the program's values-list — `#t` seals to `[true]`.
       await expect(exec(`(begin ${name} #t)`), `expected bare \`${name}\` to resolve`).resolves.toEqual([true]);
     }
