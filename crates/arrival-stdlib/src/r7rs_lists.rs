@@ -173,13 +173,27 @@ pub fn lists_capability() -> RustCapability {
             .with_narrows(true)
             .with_ref_policy(RefPolicy::Eta),
         Arc::new(|ctx, args| {
-            if is_circular_list(ctx.arena, args[0]) {
-                return Ok(NativeOutcome::Value(
-                    ctx.merge_prov(args, ctx.arena.bool_val(false)),
-                ));
-            }
-            let (_, tail) = ctx.arena.split_list(args[0]);
-            let ok = matches!(ctx.arena.slot(tail).payload, ValuePayload::Nil);
+            // Single-pass Floyd tortoise-and-hare proper-list check with zero Vec allocation.
+            let mut slow = args[0];
+            let mut fast = args[0];
+            let ok = loop {
+                match ctx.arena.as_pair(fast) {
+                    Some((_, f1)) => match ctx.arena.as_pair(f1) {
+                        Some((_, f2)) => {
+                            let Some((_, s1)) = ctx.arena.as_pair(slow) else {
+                                break false;
+                            };
+                            slow = s1;
+                            fast = f2;
+                            if slow == fast {
+                                break false;
+                            }
+                        }
+                        None => break matches!(ctx.arena.slot(f1).payload, ValuePayload::Nil),
+                    },
+                    None => break matches!(ctx.arena.slot(fast).payload, ValuePayload::Nil),
+                }
+            };
             Ok(NativeOutcome::Value(ctx.merge_prov(args, ctx.arena.bool_val(ok))))
         }),
     );
@@ -196,8 +210,10 @@ pub fn lists_capability() -> RustCapability {
             } else {
                 ctx.arena.void()
             };
-            let items = vec![fill; k];
-            let list = ctx.arena.alloc_list(&items);
+            let mut list = ctx.arena.nil();
+            for _ in 0..k {
+                list = ctx.arena.cons(fill, list);
+            }
             Ok(NativeOutcome::Value(ctx.merge_prov(args, list)))
         }),
     );
@@ -225,16 +241,69 @@ pub fn lists_capability() -> RustCapability {
                 let key = ctx.arena.intern_symbol("\0__length__");
                 return Ok(NativeOutcome::YieldReadField { handle, key });
             }
-            let items = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "length")?;
-            let len = require_len_i64(items.len(), "length")?;
-            let res = ctx.alloc_exact_i64(len)?;
-            let out = if ctx.prov_armed {
-                let spine_prov = list_spine_prov(ctx.arena, args[0]);
-                if spine_prov != arrival_core::EMPTY_PROVENANCE {
-                    ctx.arena.merge_provenance(res, spine_prov)
+            if let ValuePayload::Vector { .. } = slot.payload
+                && (!ctx.strict || (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
+            {
+                let count = ctx.arena.as_vector(args[0]).map_or(0, <[arrival_core::ValueId]>::len);
+                let len = require_len_i64(count, "length")?;
+                let res = ctx.alloc_exact_i64(len)?;
+                let out = if ctx.prov_armed {
+                    let spine_prov = ctx.arena.prov(args[0]);
+                    if spine_prov != arrival_core::EMPTY_PROVENANCE {
+                        ctx.arena.merge_provenance(res, spine_prov)
+                    } else {
+                        res
+                    }
                 } else {
                     res
+                };
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(out)));
+            }
+            // Single-pass length with Floyd's cycle guard and fused provenance union (zero Vec alloc).
+            let mut cur = args[0];
+            let mut fast = args[0];
+            let mut count = 0usize;
+            let mut spine_prov = arrival_core::EMPTY_PROVENANCE;
+            while let Some((_, cdr)) = ctx.arena.as_pair(cur) {
+                if ctx.prov_armed {
+                    let p = ctx.arena.prov(cur);
+                    if p != arrival_core::EMPTY_PROVENANCE {
+                        spine_prov = ctx.arena.prov.union(spine_prov, p);
+                    }
                 }
+                count += 1;
+                cur = cdr;
+                if let Some((_, f1)) = ctx.arena.as_pair(fast) {
+                    if let Some((_, f2)) = ctx.arena.as_pair(f1) {
+                        fast = f2;
+                        if fast == cur {
+                            return Err(circular_list_error("length"));
+                        }
+                    } else {
+                        fast = f1;
+                    }
+                }
+            }
+            if !matches!(ctx.arena.slot(cur).payload, ValuePayload::Nil) {
+                return Err(ArrivalError::type_error(
+                    "proper list",
+                    ctx.arena.kind(cur).as_str(),
+                    format!(
+                        "length: expected proper list, got improper list (tail {})",
+                        ctx.arena.kind(cur).as_str()
+                    ),
+                ));
+            }
+            if ctx.prov_armed {
+                let tail_p = ctx.arena.prov(cur);
+                if tail_p != arrival_core::EMPTY_PROVENANCE {
+                    spine_prov = ctx.arena.prov.union(spine_prov, tail_p);
+                }
+            }
+            let len = require_len_i64(count, "length")?;
+            let res = ctx.alloc_exact_i64(len)?;
+            let out = if ctx.prov_armed && spine_prov != arrival_core::EMPTY_PROVENANCE {
+                ctx.arena.merge_provenance(res, spine_prov)
             } else {
                 res
             };
@@ -255,10 +324,58 @@ pub fn lists_capability() -> RustCapability {
             let mut prefix = Vec::new();
             let mut prefix_spine_prov = arrival_core::EMPTY_PROVENANCE;
             for &list_id in &args[..args.len() - 1] {
-                prefix.extend(as_loose_list_elems(ctx.arena, list_id, ctx.strict, "append")?);
+                let slot = ctx.arena.slot(list_id);
+                if matches!(slot.payload, ValuePayload::Vector { .. })
+                    && (!ctx.strict || (slot.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
+                {
+                    if let Some(elems) = ctx.arena.as_vector(list_id) {
+                        prefix.extend_from_slice(elems);
+                    }
+                    if ctx.prov_armed {
+                        let sp = ctx.arena.prov(list_id);
+                        if sp != arrival_core::EMPTY_PROVENANCE {
+                            prefix_spine_prov = ctx.arena.prov.union(prefix_spine_prov, sp);
+                        }
+                    }
+                    continue;
+                }
+                let mut cur = list_id;
+                let mut fast = list_id;
+                while let Some((car, cdr)) = ctx.arena.as_pair(cur) {
+                    if ctx.prov_armed {
+                        let p = ctx.arena.prov(cur);
+                        if p != arrival_core::EMPTY_PROVENANCE {
+                            prefix_spine_prov = ctx.arena.prov.union(prefix_spine_prov, p);
+                        }
+                    }
+                    prefix.push(car);
+                    cur = cdr;
+                    if let Some((_, f1)) = ctx.arena.as_pair(fast) {
+                        if let Some((_, f2)) = ctx.arena.as_pair(f1) {
+                            fast = f2;
+                            if fast == cur {
+                                return Err(circular_list_error("append"));
+                            }
+                        } else {
+                            fast = f1;
+                        }
+                    }
+                }
+                if !matches!(ctx.arena.slot(cur).payload, ValuePayload::Nil) {
+                    return Err(ArrivalError::type_error(
+                        "proper list",
+                        ctx.arena.kind(cur).as_str(),
+                        format!(
+                            "append: expected proper list, got improper list (tail {})",
+                            ctx.arena.kind(cur).as_str()
+                        ),
+                    ));
+                }
                 if ctx.prov_armed {
-                    let sp = list_spine_prov(ctx.arena, list_id);
-                    prefix_spine_prov = ctx.arena.prov.union(prefix_spine_prov, sp);
+                    let tail_p = ctx.arena.prov(cur);
+                    if tail_p != arrival_core::EMPTY_PROVENANCE {
+                        prefix_spine_prov = ctx.arena.prov.union(prefix_spine_prov, tail_p);
+                    }
                 }
             }
             let last = args[args.len() - 1];
@@ -287,6 +404,40 @@ pub fn lists_capability() -> RustCapability {
         1,
         Some(1),
         Arc::new(|ctx, args| {
+            let slot = ctx.arena.slot(args[0]);
+            if !ctx.prov_armed
+                && matches!(slot.payload, ValuePayload::Pair { .. } | ValuePayload::Nil)
+            {
+                // Single-pass zero-Vec-allocation reverse with Floyd's cycle guard.
+                let mut cur = args[0];
+                let mut fast = args[0];
+                let mut acc = ctx.arena.nil();
+                while let Some((car, cdr)) = ctx.arena.as_pair(cur) {
+                    acc = ctx.arena.cons(car, acc);
+                    cur = cdr;
+                    if let Some((_, f1)) = ctx.arena.as_pair(fast) {
+                        if let Some((_, f2)) = ctx.arena.as_pair(f1) {
+                            fast = f2;
+                            if fast == cur {
+                                return Err(circular_list_error("reverse"));
+                            }
+                        } else {
+                            fast = f1;
+                        }
+                    }
+                }
+                if !matches!(ctx.arena.slot(cur).payload, ValuePayload::Nil) {
+                    return Err(ArrivalError::type_error(
+                        "proper list",
+                        ctx.arena.kind(cur).as_str(),
+                        format!(
+                            "reverse: expected proper list, got improper list (tail {})",
+                            ctx.arena.kind(cur).as_str()
+                        ),
+                    ));
+                }
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(acc)));
+            }
             let mut items = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "reverse")?;
             let spine_prov = if ctx.prov_armed {
                 list_spine_prov(ctx.arena, args[0])
@@ -309,9 +460,10 @@ pub fn lists_capability() -> RustCapability {
             if matches!(slot0.payload, ValuePayload::Vector { .. })
                 && (!ctx.strict || (slot0.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
             {
-                let elems = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "list-tail")?;
+                let elems = ctx.arena.as_vector(args[0]).unwrap_or(&[]);
                 if k <= elems.len() {
-                    let tail = ctx.arena.alloc_list(&elems[k..]);
+                    let tail_slice = elems[k..].to_vec();
+                    let tail = ctx.arena.alloc_list(&tail_slice);
                     return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
                 }
                 return Err(ArrivalError::type_error(
@@ -345,7 +497,7 @@ pub fn lists_capability() -> RustCapability {
             if matches!(slot0.payload, ValuePayload::Vector { .. })
                 && (!ctx.strict || (slot0.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
             {
-                let elems = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "list-ref")?;
+                let elems = ctx.arena.as_vector(args[0]).unwrap_or(&[]);
                 if let Some(&val) = elems.get(idx) {
                     return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], args[1], val], val)));
                 }
@@ -402,17 +554,16 @@ pub fn lists_capability() -> RustCapability {
             Some(2),
             Arc::new(move |ctx, args| {
                 let needle = args[0];
-                if let Some(elems) = ctx.arena.as_vector(args[1]).map(|v| v.to_vec()) {
-                    for (i, &el) in elems.iter().enumerate() {
-                        let matched = match mode {
-                            0 => ctx.arena.eq(el, needle),
-                            1 => ctx.arena.eqv(el, needle),
-                            _ => ctx.arena.equal(el, needle),
-                        };
-                        if matched {
-                            let tail = ctx.arena.alloc_list(&elems[i..]);
-                            return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
-                        }
+                if let Some(elems) = ctx.arena.as_vector(args[1]) {
+                    let found_idx = elems.iter().position(|&el| match mode {
+                        0 => ctx.arena.eq(el, needle),
+                        1 => ctx.arena.eqv(el, needle),
+                        _ => ctx.arena.equal(el, needle),
+                    });
+                    if let Some(i) = found_idx {
+                        let tail_slice = elems[i..].to_vec();
+                        let tail = ctx.arena.alloc_list(&tail_slice);
+                        return Ok(NativeOutcome::Value(ctx.merge_prov(args, tail)));
                     }
                     return Ok(NativeOutcome::Value(
                         ctx.merge_prov(args, ctx.arena.bool_val(false)),

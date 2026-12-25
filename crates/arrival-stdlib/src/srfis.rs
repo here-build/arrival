@@ -2,7 +2,7 @@
 //! SRFI-189, and SRFI-235.
 
 use crate::helpers::{
-    alloc_list_with_spine_prov, alloc_number, as_exact_index, as_loose_list_elems, as_number,
+    alloc_list_with_spine_prov, alloc_number, as_exact_index, as_number,
     assert_allocatable, format_datum_display, format_datum_write, list_spine_prov,
     optional_slice_bounds, owned_door, require_char, require_string,
 };
@@ -299,7 +299,10 @@ const SRFI_1_PRELUDE: &str = r#"
     (remove (lambda (e) (eq-fn x e)) xs)))
 
 (define (append-reverse rev-head tail)
-  (append (reverse rev-head) tail))
+  (let loop ((xs rev-head) (acc tail))
+    (if (null? xs)
+        acc
+        (loop (cdr xs) (cons (car xs) acc)))))
 
 (define (length+ xs)
   (cond ((null? xs) 0)
@@ -437,10 +440,16 @@ const SRFI_95_PRELUDE: &str = r#"
         ((and (symbol? a) (symbol? b)) (string<? (symbol->string a) (symbol->string b)))
         (else (error "sort: default comparator supports numbers, strings, chars, symbols, and nil"))))
 
+(define (%srfi95-rev-append rev-head tail)
+  (let loop ((xs rev-head) (acc tail))
+    (if (null? xs)
+        acc
+        (loop (cdr xs) (cons (car xs) acc)))))
+
 (define (%srfi95-merge left right less? key-fn)
   (let loop ((a left) (b right) (acc '()))
-    (cond ((null? a) (append (reverse acc) b))
-          ((null? b) (append (reverse acc) a))
+    (cond ((null? a) (%srfi95-rev-append acc b))
+          ((null? b) (%srfi95-rev-append acc a))
           ((%srfi95-record-verdict (less? (key-fn (car b)) (key-fn (car a))))
            (loop a (cdr b) (cons (car b) acc)))
           (else
@@ -961,7 +970,6 @@ fn apply_nth(
         ));
     }
     let mut cur = args[0];
-    let mut sources = vec![args[0]];
     for _ in 0..index {
         let Some((_, cdr)) = ctx.arena.as_pair(cur) else {
             return Err(ArrivalError::type_error(
@@ -979,8 +987,7 @@ fn apply_nth(
             format!("{name}: list too short"),
         ));
     };
-    sources.push(car);
-    Ok(NativeOutcome::Value(ctx.merge_prov(&sources, car)))
+    Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], car], car)))
 }
 
 /// `scheme/srfi-1` — SRFI-1 list library.
@@ -1091,7 +1098,7 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
                 ));
             }
             let mut cur = args[0];
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
                 let Some((car, cdr)) = ctx.arena.as_pair(cur) else {
                     break;
@@ -1147,8 +1154,7 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
             if matches!(slot0.payload, ValuePayload::Vector { .. })
                 && (!ctx.strict || (slot0.flags & ValueFlags::BORROWED_JS_ARRAY) != 0)
             {
-                let elems = as_loose_list_elems(ctx.arena, args[0], ctx.strict, "last")?;
-                if let Some(&val) = elems.last() {
+                if let Some(&val) = ctx.arena.as_vector(args[0]).and_then(|v| v.last()) {
                     return Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)));
                 }
                 return Err(ArrivalError::type_error(
@@ -1213,6 +1219,29 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
             } else {
                 SchemeNumber::Exact(AExact::ONE)
             };
+            if count == 0 {
+                let res = ctx.arena.nil();
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, res)));
+            }
+            if let (SchemeNumber::Exact(s), SchemeNumber::Exact(st)) = (start, step)
+                && s.is_integer()
+                && st.is_integer()
+                && let Ok(span) = i64::try_from(count - 1)
+                && let Some(last) = st.num().checked_mul(span).and_then(|d| s.num().checked_add(d))
+                && AExact::from_int(last).is_ok()
+            {
+                let mut list = ctx.arena.nil();
+                let mut val = last;
+                let step_i = st.num();
+                for i in 0..count {
+                    let elem = ctx.arena.alloc_exact(AExact::from_int(val)?);
+                    list = ctx.arena.cons(elem, list);
+                    if i + 1 < count {
+                        val -= step_i;
+                    }
+                }
+                return Ok(NativeOutcome::Value(ctx.merge_prov(args, list)));
+            }
             let mut out = Vec::with_capacity(count);
             let mut cur = start;
             for _ in 0..count {
@@ -1906,13 +1935,23 @@ pub fn srfi_151_capability() -> RustCapability {
 }
 
 fn tagged_match(arena: &arrival_core::ValueArena, val: ValueId, tag: &str, arity: usize) -> bool {
-    let (items, tail) = arena.split_list(val);
-    if !matches!(arena.slot(tail).payload, ValuePayload::Nil) || items.len() != arity {
+    let Some((head, rest)) = arena.as_pair(val) else {
+        return false;
+    };
+    if !arena
+        .as_symbol(head)
+        .is_some_and(|s| arena.symbol_name(s) == tag)
+    {
         return false;
     }
-    arena
-        .as_symbol(items[0])
-        .is_some_and(|s| arena.symbol_name(s) == tag)
+    let mut cur = rest;
+    for _ in 1..arity {
+        let Some((_, next)) = arena.as_pair(cur) else {
+            return false;
+        };
+        cur = next;
+    }
+    matches!(arena.slot(cur).payload, ValuePayload::Nil)
 }
 
 /// `scheme/srfi-189` — SRFI-189 Maybe & Either tagged-list values.

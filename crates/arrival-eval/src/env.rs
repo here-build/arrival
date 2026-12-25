@@ -7,8 +7,11 @@ use arrival_semantic_model::{CapabilityManifest, DoorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Maximum bindings stored in a linear-scan `Vec` before promoting to a `HashMap`.
+/// Maximum bindings stored linearly before promoting to an `O(1)` `HashMap` index.
 const SMALL_FRAME_THRESHOLD: usize = 16;
+
+/// Minimum bindings in a sealed frame to promote linear overflow to an `O(1)` `HashMap` index.
+const SEALED_MAP_THRESHOLD: usize = 8;
 
 /// Fixed inline binding slots stored inside an [`EnvFrame`] without any heap allocation.
 const INLINE_BINDINGS: usize = 4;
@@ -101,35 +104,69 @@ pub enum LookupResult {
 }
 
 #[derive(Debug, Clone)]
-enum FrameStorage {
-    Empty,
-    Inline {
-        len: u8,
-        items: [(SymbolId, PackedCell); INLINE_BINDINGS],
-    },
-    Small(Vec<(SymbolId, BindingCell)>),
+enum OverflowStorage {
+    /// Linear overflow for 5..15 bindings (entries beyond the 4 inline slots, or any
+    /// `ValueId(u32::MAX)` sentinel edge case).
+    Vec(Vec<(SymbolId, BindingCell)>),
+    /// `O(1)` hash index for `>= 16` bindings or sealed medium/large frames.
+    /// Invariant: when `Map` is active, `EnvFrame::inline_len == 0` so all entries live
+    /// in the map and `get_cell` performs a single `O(1)` lookup with no inline scan.
     Map(HashMap<SymbolId, BindingCell, FastIntBuildHasher>),
+}
+
+impl OverflowStorage {
+    #[inline]
+    fn get_cell(&self, name: SymbolId) -> LookupResult {
+        match self {
+            OverflowStorage::Vec(vec) => {
+                for &(k, v) in vec.iter() {
+                    if k == name {
+                        return match v {
+                            BindingCell::Bound(id) => LookupResult::Bound(id),
+                            BindingCell::Uninitialized => LookupResult::Uninitialized,
+                        };
+                    }
+                }
+                LookupResult::Missing
+            }
+            OverflowStorage::Map(map) => match map.get(&name) {
+                Some(BindingCell::Bound(v)) => LookupResult::Bound(*v),
+                Some(BindingCell::Uninitialized) => LookupResult::Uninitialized,
+                None => LookupResult::Missing,
+            },
+        }
+    }
 }
 
 const ZERO_INLINE: (SymbolId, PackedCell) = (SymbolId(0), PackedCell::UNINIT);
 
 /// Single lexical environment frame obeying Ruling 1a (single-assignment, sealable).
+///
+/// Sized to fit within a single 64-byte cache line: up to 4 bindings live inline with
+/// zero heap allocation, and `reset_frame_in_place` / `recycle_unescaped_chain` reset
+/// `inline_len = 0` without re-zeroing the inline array.
 #[derive(Debug, Clone)]
 pub struct EnvFrame {
+    overflow: Option<Box<OverflowStorage>>,
+    inline: [(SymbolId, PackedCell); INLINE_BINDINGS],
     parent: Option<FrameId>,
     lookup_parent: Option<FrameId>,
-    storage: FrameStorage,
+    inline_len: u8,
     sealed: bool,
     escaped: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<EnvFrame>() <= 64);
 
 impl EnvFrame {
     #[inline]
     pub fn new(parent: Option<FrameId>) -> Self {
         Self {
+            overflow: None,
+            inline: [ZERO_INLINE; INLINE_BINDINGS],
             parent,
             lookup_parent: parent,
-            storage: FrameStorage::Empty,
+            inline_len: 0,
             sealed: false,
             escaped: false,
         }
@@ -138,9 +175,11 @@ impl EnvFrame {
     #[inline]
     fn with_lookup_parent(parent: Option<FrameId>, lookup_parent: Option<FrameId>) -> Self {
         Self {
+            overflow: None,
+            inline: [ZERO_INLINE; INLINE_BINDINGS],
             parent,
             lookup_parent,
-            storage: FrameStorage::Empty,
+            inline_len: 0,
             sealed: false,
             escaped: false,
         }
@@ -163,75 +202,84 @@ impl EnvFrame {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        match &self.storage {
-            FrameStorage::Empty => true,
-            FrameStorage::Inline { len, .. } => *len == 0,
-            FrameStorage::Small(v) => v.is_empty(),
-            FrameStorage::Map(m) => m.is_empty(),
+        self.inline_len == 0
+            && match self.overflow.as_deref() {
+                None => true,
+                Some(OverflowStorage::Vec(v)) => v.is_empty(),
+                Some(OverflowStorage::Map(m)) => m.is_empty(),
+            }
+    }
+
+    #[inline]
+    fn promote_to_map(&mut self) {
+        let inline_n = self.inline_len as usize;
+        let overflow_len = match self.overflow.as_deref() {
+            Some(OverflowStorage::Vec(v)) => v.len(),
+            Some(OverflowStorage::Map(_)) => return,
+            None => 0,
+        };
+        let total = inline_n + overflow_len;
+        let mut map = HashMap::with_capacity_and_hasher(
+            total.saturating_mul(2).max(16),
+            FastIntBuildHasher,
+        );
+        for &(k, v) in &self.inline[..inline_n] {
+            map.insert(k, v.unpack());
         }
+        if let Some(ov) = self.overflow.as_deref_mut()
+            && let OverflowStorage::Vec(vec) = ov
+        {
+            for (k, v) in vec.drain(..) {
+                map.insert(k, v);
+            }
+        }
+        self.inline_len = 0;
+        self.overflow = Some(Box::new(OverflowStorage::Map(map)));
     }
 
     #[inline]
     pub fn seal(&mut self) {
         self.sealed = true;
+        if let Some(OverflowStorage::Vec(vec)) = self.overflow.as_deref()
+            && (self.inline_len as usize) + vec.len() >= SEALED_MAP_THRESHOLD
+        {
+            self.promote_to_map();
+        }
     }
 
     #[inline]
     fn insert_unchecked_cell(&mut self, name: SymbolId, cell: BindingCell) {
-        match &mut self.storage {
-            FrameStorage::Empty => {
-                if let BindingCell::Bound(v) = cell
-                    && v.0 != UNINIT_VALUE_ID
-                {
-                    let mut items = [ZERO_INLINE; INLINE_BINDINGS];
-                    items[0] = (name, PackedCell::bound(v));
-                    self.storage = FrameStorage::Inline { len: 1, items };
-                } else if matches!(cell, BindingCell::Uninitialized) {
-                    let mut items = [ZERO_INLINE; INLINE_BINDINGS];
-                    items[0] = (name, PackedCell::UNINIT);
-                    self.storage = FrameStorage::Inline { len: 1, items };
-                } else {
-                    self.storage = FrameStorage::Small(vec![(name, cell)]);
-                }
-            }
-            FrameStorage::Inline { len, items } => {
-                let n = *len as usize;
-                let packed = match cell {
-                    BindingCell::Bound(v) if v.0 != UNINIT_VALUE_ID => Some(PackedCell::bound(v)),
-                    BindingCell::Uninitialized => Some(PackedCell::UNINIT),
-                    _ => None,
-                };
-                if let Some(p) = packed
-                    && n < INLINE_BINDINGS
-                {
-                    items[n] = (name, p);
-                    *len += 1;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            match ov {
+                OverflowStorage::Map(map) => {
+                    map.insert(name, cell);
                     return;
                 }
-                let mut vec = Vec::with_capacity(n + 1);
-                for &(k, v) in &items[..n] {
-                    vec.push((k, v.unpack()));
-                }
-                vec.push((name, cell));
-                self.storage = FrameStorage::Small(vec);
-            }
-            FrameStorage::Small(vec) => {
-                vec.push((name, cell));
-                if vec.len() > SMALL_FRAME_THRESHOLD {
-                    let mut map = HashMap::with_capacity_and_hasher(
-                        vec.len() * 2,
-                        FastIntBuildHasher,
-                    );
-                    for (k, v) in vec.drain(..) {
-                        map.insert(k, v);
+                OverflowStorage::Vec(vec) => {
+                    vec.push((name, cell));
+                    if (self.inline_len as usize) + vec.len() >= SMALL_FRAME_THRESHOLD {
+                        self.promote_to_map();
                     }
-                    self.storage = FrameStorage::Map(map);
+                    return;
                 }
-            }
-            FrameStorage::Map(map) => {
-                map.insert(name, cell);
             }
         }
+        let n = self.inline_len as usize;
+        let packed = match cell {
+            BindingCell::Bound(v) if v.0 != UNINIT_VALUE_ID => Some(PackedCell::bound(v)),
+            BindingCell::Uninitialized => Some(PackedCell::UNINIT),
+            _ => None,
+        };
+        if let Some(p) = packed
+            && n < INLINE_BINDINGS
+        {
+            self.inline[n] = (name, p);
+            self.inline_len = (n + 1) as u8;
+            return;
+        }
+        let mut vec = Vec::with_capacity(4);
+        vec.push((name, cell));
+        self.overflow = Some(Box::new(OverflowStorage::Vec(vec)));
     }
 
     /// Allocation-free Ruling 1a single-assignment binding.
@@ -300,32 +348,39 @@ impl EnvFrame {
         if self.sealed {
             return Err(BindError::Sealed);
         }
-        match &mut self.storage {
-            FrameStorage::Empty => Err(BindError::Duplicate),
-            FrameStorage::Inline { len, items } => {
-                let n = *len as usize;
-                for item in &mut items[..n] {
-                    if item.0 == name && item.1 == PackedCell::UNINIT {
-                        if value.0 != UNINIT_VALUE_ID {
-                            item.1 = PackedCell::bound(value);
-                            return Ok(());
-                        }
-                        let mut vec = Vec::with_capacity(n);
-                        for &(k, v) in &items[..n] {
-                            let c = if k == name {
-                                BindingCell::Bound(value)
-                            } else {
-                                v.unpack()
-                            };
-                            vec.push((k, c));
-                        }
-                        self.storage = FrameStorage::Small(vec);
-                        return Ok(());
+        let n = self.inline_len as usize;
+        for i in 0..n {
+            if self.inline[i].0 == name {
+                if self.inline[i].1 != PackedCell::UNINIT {
+                    return Err(BindError::Duplicate);
+                }
+                if value.0 != UNINIT_VALUE_ID {
+                    self.inline[i].1 = PackedCell::bound(value);
+                    return Ok(());
+                }
+                // Edge case: ValueId(u32::MAX) cannot be packed inline; move slot to overflow.
+                self.inline[i] = self.inline[n - 1];
+                self.inline_len = (n - 1) as u8;
+                match self.overflow.as_deref_mut() {
+                    Some(OverflowStorage::Vec(vec)) => {
+                        vec.push((name, BindingCell::Bound(value)));
+                    }
+                    Some(OverflowStorage::Map(map)) => {
+                        map.insert(name, BindingCell::Bound(value));
+                    }
+                    None => {
+                        self.overflow = Some(Box::new(OverflowStorage::Vec(vec![(
+                            name,
+                            BindingCell::Bound(value),
+                        )])));
                     }
                 }
-                Err(BindError::Duplicate)
+                return Ok(());
             }
-            FrameStorage::Small(vec) => {
+        }
+        match self.overflow.as_deref_mut() {
+            None => Err(BindError::Duplicate),
+            Some(OverflowStorage::Vec(vec)) => {
                 for (k, cell) in vec.iter_mut() {
                     if *k == name && matches!(cell, BindingCell::Uninitialized) {
                         *cell = BindingCell::Bound(value);
@@ -334,7 +389,7 @@ impl EnvFrame {
                 }
                 Err(BindError::Duplicate)
             }
-            FrameStorage::Map(map) => match map.get_mut(&name) {
+            Some(OverflowStorage::Map(map)) => match map.get_mut(&name) {
                 Some(cell @ BindingCell::Uninitialized) => {
                     *cell = BindingCell::Bound(value);
                     Ok(())
@@ -368,34 +423,19 @@ impl EnvFrame {
 
     #[inline]
     pub fn get_cell(&self, name: SymbolId) -> LookupResult {
-        match &self.storage {
-            FrameStorage::Empty => LookupResult::Missing,
-            FrameStorage::Inline { len, items } => {
-                let n = *len as usize;
-                for &(k, v) in &items[..n] {
-                    if k == name {
-                        return v.as_lookup();
-                    }
-                }
-                LookupResult::Missing
+        let n = self.inline_len as usize;
+        let mut i = 0;
+        while i < n {
+            let (k, v) = self.inline[i];
+            if k == name {
+                return v.as_lookup();
             }
-            FrameStorage::Small(vec) => {
-                for &(k, v) in vec.iter() {
-                    if k == name {
-                        return match v {
-                            BindingCell::Bound(id) => LookupResult::Bound(id),
-                            BindingCell::Uninitialized => LookupResult::Uninitialized,
-                        };
-                    }
-                }
-                LookupResult::Missing
-            }
-            FrameStorage::Map(map) => match map.get(&name) {
-                Some(BindingCell::Bound(v)) => LookupResult::Bound(*v),
-                Some(BindingCell::Uninitialized) => LookupResult::Uninitialized,
-                None => LookupResult::Missing,
-            },
+            i += 1;
         }
+        if let Some(ov) = self.overflow.as_deref() {
+            return ov.get_cell(name);
+        }
+        LookupResult::Missing
     }
 
     #[inline]
@@ -405,29 +445,37 @@ impl EnvFrame {
 
     /// Iterate over all `(SymbolId, BindingCell)` entries in this frame.
     pub fn bindings_iter(&self) -> impl Iterator<Item = (SymbolId, BindingCell)> + '_ {
-        enum Iter<'a> {
-            Empty,
-            Inline(std::slice::Iter<'a, (SymbolId, PackedCell)>),
-            Small(std::slice::Iter<'a, (SymbolId, BindingCell)>),
+        enum OverflowIter<'a> {
+            None,
+            Vec(std::slice::Iter<'a, (SymbolId, BindingCell)>),
             Map(std::collections::hash_map::Iter<'a, SymbolId, BindingCell>),
+        }
+        struct Iter<'a> {
+            inline: std::slice::Iter<'a, (SymbolId, PackedCell)>,
+            overflow: OverflowIter<'a>,
         }
         impl Iterator for Iter<'_> {
             type Item = (SymbolId, BindingCell);
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
-                match self {
-                    Iter::Empty => None,
-                    Iter::Inline(it) => it.next().map(|&(k, v)| (k, v.unpack())),
-                    Iter::Small(it) => it.next().copied(),
-                    Iter::Map(it) => it.next().map(|(&k, &v)| (k, v)),
+                if let Some(&(k, v)) = self.inline.next() {
+                    return Some((k, v.unpack()));
+                }
+                match &mut self.overflow {
+                    OverflowIter::None => None,
+                    OverflowIter::Vec(it) => it.next().copied(),
+                    OverflowIter::Map(it) => it.next().map(|(&k, &v)| (k, v)),
                 }
             }
         }
-        match &self.storage {
-            FrameStorage::Empty => Iter::Empty,
-            FrameStorage::Inline { len, items } => Iter::Inline(items[..*len as usize].iter()),
-            FrameStorage::Small(vec) => Iter::Small(vec.iter()),
-            FrameStorage::Map(map) => Iter::Map(map.iter()),
+        let overflow = match self.overflow.as_deref() {
+            None => OverflowIter::None,
+            Some(OverflowStorage::Vec(v)) => OverflowIter::Vec(v.iter()),
+            Some(OverflowStorage::Map(m)) => OverflowIter::Map(m.iter()),
+        };
+        Iter {
+            inline: self.inline[..self.inline_len as usize].iter(),
+            overflow,
         }
     }
 }
@@ -497,7 +545,10 @@ impl EnvStore {
             let parent = f.parent;
             f.parent = None;
             f.lookup_parent = None;
-            f.storage = FrameStorage::Empty;
+            f.inline_len = 0;
+            if f.overflow.is_some() {
+                f.overflow = None;
+            }
             f.sealed = false;
             // Mark `escaped = true` while parked on the freelist so any redundant recycle
             // call is an idempotent no-op.
@@ -519,7 +570,10 @@ impl EnvStore {
         let f = &mut self.frames[id.0 as usize];
         f.parent = parent;
         f.lookup_parent = lookup_parent;
-        f.storage = FrameStorage::Empty;
+        f.inline_len = 0;
+        if f.overflow.is_some() {
+            f.overflow = None;
+        }
         f.sealed = false;
         f.escaped = false;
     }
@@ -531,7 +585,10 @@ impl EnvStore {
             let f = &mut self.frames[id.0 as usize];
             f.parent = parent;
             f.lookup_parent = lookup_parent;
-            f.storage = FrameStorage::Empty;
+            f.inline_len = 0;
+            if f.overflow.is_some() {
+                f.overflow = None;
+            }
             f.sealed = false;
             f.escaped = false;
             return id;
@@ -554,47 +611,72 @@ impl EnvStore {
         debug_assert_eq!(params.len(), args.len());
         let lookup_parent = self.collapse_lookup_parent(parent);
         let n = params.len();
-        let storage = if n == 0 {
-            FrameStorage::Empty
-        } else if n <= INLINE_BINDINGS {
-            let mut items = [ZERO_INLINE; INLINE_BINDINGS];
-            let mut all_packable = true;
+
+        // Fast path: <= 4 bindings written directly into inline slots (zero heap allocation).
+        if n <= INLINE_BINDINGS {
+            for i in 1..n {
+                let sym = params[i];
+                for &prev in &params[..i] {
+                    if prev == sym {
+                        return Err((sym, BindError::Duplicate));
+                    }
+                }
+            }
+            let all_packable = args.iter().all(|v| v.0 != UNINIT_VALUE_ID);
+            if all_packable {
+                if let Some(id) = self.free_frames.pop() {
+                    let f = &mut self.frames[id.0 as usize];
+                    f.parent = parent;
+                    f.lookup_parent = lookup_parent;
+                    for i in 0..n {
+                        f.inline[i] = (params[i], PackedCell::bound(args[i]));
+                    }
+                    f.inline_len = n as u8;
+                    if f.overflow.is_some() {
+                        f.overflow = None;
+                    }
+                    f.sealed = false;
+                    f.escaped = false;
+                    return Ok(id);
+                }
+                let mut inline = [ZERO_INLINE; INLINE_BINDINGS];
+                for i in 0..n {
+                    inline[i] = (params[i], PackedCell::bound(args[i]));
+                }
+                let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
+                self.frames.push(EnvFrame {
+                    overflow: None,
+                    inline,
+                    parent,
+                    lookup_parent,
+                    inline_len: n as u8,
+                    sealed: false,
+                    escaped: false,
+                });
+                return Ok(id);
+            }
+        }
+
+        let (inline_len, inline, overflow) = if n < SMALL_FRAME_THRESHOLD {
+            let mut inline = [ZERO_INLINE; INLINE_BINDINGS];
+            let mut inline_n = 0usize;
+            let mut vec = Vec::with_capacity(n.saturating_sub(INLINE_BINDINGS).max(1));
             for i in 0..n {
                 let sym = params[i];
-                for j in 0..i {
-                    if params[j] == sym {
+                for &prev in &params[..i] {
+                    if prev == sym {
                         return Err((sym, BindError::Duplicate));
                     }
                 }
                 let val = args[i];
-                if val.0 == UNINIT_VALUE_ID {
-                    all_packable = false;
-                    break;
+                if inline_n < INLINE_BINDINGS && val.0 != UNINIT_VALUE_ID {
+                    inline[inline_n] = (sym, PackedCell::bound(val));
+                    inline_n += 1;
+                } else {
+                    vec.push((sym, BindingCell::Bound(val)));
                 }
-                items[i] = (sym, PackedCell::bound(val));
             }
-            if all_packable {
-                FrameStorage::Inline {
-                    len: n as u8,
-                    items,
-                }
-            } else {
-                let mut vec = Vec::with_capacity(n);
-                for i in 0..n {
-                    vec.push((params[i], BindingCell::Bound(args[i])));
-                }
-                FrameStorage::Small(vec)
-            }
-        } else if n <= SMALL_FRAME_THRESHOLD {
-            let mut vec = Vec::with_capacity(n);
-            for i in 0..n {
-                let sym = params[i];
-                if vec.iter().any(|&(k, _)| k == sym) {
-                    return Err((sym, BindError::Duplicate));
-                }
-                vec.push((sym, BindingCell::Bound(args[i])));
-            }
-            FrameStorage::Small(vec)
+            (inline_n as u8, inline, Some(Box::new(OverflowStorage::Vec(vec))))
         } else {
             let mut map = HashMap::with_capacity_and_hasher(n * 2, FastIntBuildHasher);
             for i in 0..n {
@@ -603,22 +685,27 @@ impl EnvStore {
                     return Err((sym, BindError::Duplicate));
                 }
             }
-            FrameStorage::Map(map)
+            (0u8, [ZERO_INLINE; INLINE_BINDINGS], Some(Box::new(OverflowStorage::Map(map))))
         };
+
         if let Some(id) = self.free_frames.pop() {
             let f = &mut self.frames[id.0 as usize];
             f.parent = parent;
             f.lookup_parent = lookup_parent;
-            f.storage = storage;
+            f.inline = inline;
+            f.inline_len = inline_len;
+            f.overflow = overflow;
             f.sealed = false;
             f.escaped = false;
             return Ok(id);
         }
         let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
         self.frames.push(EnvFrame {
+            overflow,
+            inline,
             parent,
             lookup_parent,
-            storage,
+            inline_len,
             sealed: false,
             escaped: false,
         });
@@ -637,9 +724,11 @@ impl EnvStore {
         }
         let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
         self.frames.push(EnvFrame {
+            overflow: Some(Box::new(OverflowStorage::Map(map))),
+            inline: [ZERO_INLINE; INLINE_BINDINGS],
             parent: None,
             lookup_parent: None,
-            storage: FrameStorage::Map(map),
+            inline_len: 0,
             sealed: true,
             escaped: true,
         });
@@ -834,7 +923,10 @@ impl EnvStore {
             let f = &mut self.frames[idx];
             f.parent = None;
             f.lookup_parent = None;
-            f.storage = FrameStorage::Empty;
+            f.inline_len = 0;
+            if f.overflow.is_some() {
+                f.overflow = None;
+            }
             f.sealed = false;
             f.escaped = true;
             self.free_frames.push(FrameId(idx as u32));
@@ -1133,5 +1225,171 @@ mod tests {
         }
         assert_eq!(envs.frame_count(), count_before);
         assert_eq!(envs.free_frame_count(), 0);
+    }
+
+    #[test]
+    fn env_frame_inline_spill_map_promotion_and_seal() {
+        assert!(std::mem::size_of::<EnvFrame>() <= 64);
+
+        let mut envs = EnvStore::new();
+        let f = envs.alloc_frame(None);
+        assert!(envs.frame(f).is_empty());
+        assert!(envs.frame(f).overflow.is_none());
+
+        // 1..=4 bindings stay inline with zero overflow allocation.
+        for i in 1..=4u32 {
+            envs.bind_once_raw(f, SymbolId(i), ValueId(i * 10)).unwrap();
+            assert_eq!(envs.frame(f).inline_len, i as u8);
+            assert!(envs.frame(f).overflow.is_none());
+            assert_eq!(envs.lookup(f, SymbolId(i)), Some(ValueId(i * 10)));
+        }
+        // Duplicate in inline rejected.
+        assert_eq!(
+            envs.bind_once_raw(f, SymbolId(2), ValueId(999)),
+            Err(BindError::Duplicate)
+        );
+
+        // 5..=15 bindings spill to OverflowStorage::Vec while keeping first 4 inline.
+        for i in 5..=15u32 {
+            envs.bind_once_raw(f, SymbolId(i), ValueId(i * 10)).unwrap();
+            assert_eq!(envs.frame(f).inline_len, 4);
+            assert!(matches!(
+                envs.frame(f).overflow.as_deref(),
+                Some(OverflowStorage::Vec(_))
+            ));
+        }
+        assert_eq!(
+            envs.bind_once_raw(f, SymbolId(12), ValueId(999)),
+            Err(BindError::Duplicate)
+        );
+        for i in 1..=15u32 {
+            assert_eq!(envs.lookup(f, SymbolId(i)), Some(ValueId(i * 10)));
+        }
+
+        // 16th binding promotes to OverflowStorage::Map and clears inline_len to 0.
+        envs.bind_once_raw(f, SymbolId(16), ValueId(160)).unwrap();
+        assert_eq!(envs.frame(f).inline_len, 0);
+        assert!(matches!(
+            envs.frame(f).overflow.as_deref(),
+            Some(OverflowStorage::Map(_))
+        ));
+        for i in 1..=16u32 {
+            assert_eq!(envs.lookup(f, SymbolId(i)), Some(ValueId(i * 10)));
+        }
+        assert_eq!(envs.lookup(f, SymbolId(999)), None);
+        assert_eq!(envs.frame(f).bindings_iter().count(), 16);
+
+        // Medium frame (>= 8 bindings) promotes to Map on seal().
+        let medium = envs.alloc_frame(Some(f));
+        for i in 100..110u32 {
+            envs.bind_once_raw(medium, SymbolId(i), ValueId(i)).unwrap();
+        }
+        assert!(matches!(
+            envs.frame(medium).overflow.as_deref(),
+            Some(OverflowStorage::Vec(_))
+        ));
+        envs.seal(medium);
+        assert_eq!(envs.frame(medium).inline_len, 0);
+        assert!(matches!(
+            envs.frame(medium).overflow.as_deref(),
+            Some(OverflowStorage::Map(_))
+        ));
+        assert_eq!(
+            envs.bind_once_raw(medium, SymbolId(200), ValueId(200)),
+            Err(BindError::Sealed)
+        );
+        for i in 100..110u32 {
+            assert_eq!(envs.lookup(medium, SymbolId(i)), Some(ValueId(i)));
+        }
+        // Ancestor lookup still reaches f.
+        assert_eq!(envs.lookup(medium, SymbolId(1)), Some(ValueId(10)));
+    }
+
+    #[test]
+    fn env_frame_shadowing_reserved_init_and_reset_in_place() {
+        let mut envs = EnvStore::new();
+        let root = envs.alloc_frame(None);
+        envs.bind_once_raw(root, SymbolId(1), ValueId(10)).unwrap();
+        envs.bind_once_raw(root, SymbolId(2), ValueId(20)).unwrap();
+
+        // Shadowing via split_for_shadow preserves old frame bindings for earlier closures.
+        let child = envs.split_for_shadow(root);
+        assert!(envs.frame(root).is_sealed());
+        assert!(envs.has_in_ancestor(child, SymbolId(1)));
+        envs.bind_once_raw(child, SymbolId(1), ValueId(111)).unwrap();
+        assert_eq!(envs.lookup(root, SymbolId(1)), Some(ValueId(10)));
+        assert_eq!(envs.lookup(child, SymbolId(1)), Some(ValueId(111)));
+        assert_eq!(envs.lookup(child, SymbolId(2)), Some(ValueId(20)));
+
+        // Reserve & initialize across inline, Vec, and Map tiers.
+        let rec = envs.alloc_frame(Some(child));
+        envs.reserve_slot_raw(rec, SymbolId(10)).unwrap();
+        assert_eq!(envs.lookup_cell(rec, SymbolId(10)), LookupResult::Uninitialized);
+        assert_eq!(envs.lookup(rec, SymbolId(10)), None);
+        envs.init_reserved_raw(rec, SymbolId(10), ValueId(500)).unwrap();
+        assert_eq!(envs.lookup(rec, SymbolId(10)), Some(ValueId(500)));
+        assert_eq!(
+            envs.init_reserved_raw(rec, SymbolId(10), ValueId(501)),
+            Err(BindError::Duplicate)
+        );
+
+        // Reserve in overflow Vec and promote to Map before initializing.
+        for i in 11..=14u32 {
+            envs.bind_once_raw(rec, SymbolId(i), ValueId(i)).unwrap();
+        }
+        envs.reserve_slot_raw(rec, SymbolId(15)).unwrap();
+        envs.init_reserved_raw(rec, SymbolId(15), ValueId(515)).unwrap();
+        assert_eq!(envs.lookup(rec, SymbolId(15)), Some(ValueId(515)));
+        envs.reserve_slot_raw(rec, SymbolId(16)).unwrap();
+        for i in 17..=26u32 {
+            envs.bind_once_raw(rec, SymbolId(i), ValueId(i)).unwrap();
+        }
+        assert!(matches!(
+            envs.frame(rec).overflow.as_deref(),
+            Some(OverflowStorage::Map(_))
+        ));
+        assert_eq!(envs.lookup_cell(rec, SymbolId(16)), LookupResult::Uninitialized);
+        envs.init_reserved_raw(rec, SymbolId(16), ValueId(516)).unwrap();
+        assert_eq!(envs.lookup(rec, SymbolId(16)), Some(ValueId(516)));
+
+        // reset_frame_in_place clears overflow and inline slots cleanly for reuse.
+        envs.reset_frame_in_place(rec, Some(root));
+        assert!(envs.frame(rec).is_empty());
+        assert!(envs.frame(rec).overflow.is_none());
+        assert_eq!(envs.lookup(rec, SymbolId(16)), None);
+        assert_eq!(envs.lookup(rec, SymbolId(1)), Some(ValueId(10)));
+        envs.bind_once_raw(rec, SymbolId(1), ValueId(777)).unwrap();
+        assert_eq!(envs.lookup(rec, SymbolId(1)), Some(ValueId(777)));
+        assert!(envs.frame(rec).overflow.is_none());
+
+        // alloc_frame_with_bindings across inline, Vec, and Map + freelist reuse.
+        let params_small = [SymbolId(30), SymbolId(31), SymbolId(32)];
+        let args_small = [ValueId(300), ValueId(301), ValueId(302)];
+        let f_small = envs
+            .alloc_frame_with_bindings(Some(root), &params_small, &args_small)
+            .unwrap();
+        assert!(envs.frame(f_small).overflow.is_none());
+        assert_eq!(envs.lookup(f_small, SymbolId(31)), Some(ValueId(301)));
+        envs.recycle_unescaped_chain(f_small);
+        assert_eq!(envs.free_frame_count(), 1);
+
+        let f_reused = envs
+            .alloc_frame_with_bindings(Some(root), &[SymbolId(40)], &[ValueId(400)])
+            .unwrap();
+        assert_eq!(f_reused, f_small);
+        assert_eq!(envs.lookup(f_reused, SymbolId(40)), Some(ValueId(400)));
+        assert_eq!(envs.lookup(f_reused, SymbolId(31)), None);
+
+        let params_large: Vec<SymbolId> = (100..120).map(SymbolId).collect();
+        let args_large: Vec<ValueId> = (1000..1020).map(ValueId).collect();
+        let f_large = envs
+            .alloc_frame_with_bindings(Some(root), &params_large, &args_large)
+            .unwrap();
+        assert_eq!(envs.frame(f_large).inline_len, 0);
+        assert!(matches!(
+            envs.frame(f_large).overflow.as_deref(),
+            Some(OverflowStorage::Map(_))
+        ));
+        assert_eq!(envs.lookup(f_large, SymbolId(119)), Some(ValueId(1019)));
     }
 }
