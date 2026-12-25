@@ -8,6 +8,7 @@
 
 pub mod analysis;
 pub mod cqs;
+pub mod dataflow_plan;
 pub mod gamma;
 pub mod ids;
 pub mod revolve;
@@ -24,6 +25,11 @@ pub use cqs::{
     BurstDrainError, EffectEntry, EffectLog, PathSegment, ReadEvent, ReadTracker,
     ReadYourDeferredWriteError, ResourcePath, any_path_overlap, check_read_write_guard,
     find_overlapping_pair, paths_overlap, serialize_resource_path,
+};
+pub use dataflow_plan::{
+    DataflowPlan, DataflowWave, DedupGroup, IncrementalPlan, ProjectionHint, ScheduledPort,
+    compute_dataflow_waves, compute_incremental_recompute, extract_projection_hints,
+    find_dedup_groups,
 };
 pub use gamma::{
     DegradedExtension, GammaError, PendingLiveCall, PlaybackSession, ReplayResult, ResumeOutcome,
