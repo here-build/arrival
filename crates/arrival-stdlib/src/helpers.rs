@@ -2,11 +2,12 @@
 //! `arrival-stdlib` native capability packs.
 
 use arrival_core::{
-    AExact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
+    AExact, ArrivalError, OriginId, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
 };
 use arrival_eval::{EvalContext, NativeOutcome};
 use arrival_semantic_model::{DoorCategory, DoorMeta};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// Allocation cap matching TS `op-helpers.ts` (`1 << 24`).
 /// Prevents DoS allocations on size-parameterized constructors (`make-string`,
@@ -330,16 +331,43 @@ pub(crate) fn optional_slice_bounds(
     Ok((start, end))
 }
 
-pub(crate) fn dict_key_name(arena: &ValueArena, id: ValueId) -> Option<String> {
+pub(crate) fn dict_key_name<'a>(arena: &'a ValueArena, id: ValueId) -> Option<&'a str> {
     match arena.slot(id).payload {
-        ValuePayload::Keyword(sym) | ValuePayload::Symbol(sym) => {
-            Some(arena.symbol_name(sym).to_owned())
-        }
-        ValuePayload::String(_) => arena.as_string(id).map(|s| {
-            s.strip_prefix(':').unwrap_or(s).to_owned()
-        }),
+        ValuePayload::Keyword(sym) | ValuePayload::Symbol(sym) => Some(arena.symbol_name(sym)),
+        ValuePayload::String(_) => arena
+            .as_string(id)
+            .map(|s| s.strip_prefix(':').unwrap_or(s)),
         _ => None,
     }
+}
+
+/// Propagate a binary `ValueExtension` hook across `args` when `args.len() >= 2`.
+pub(crate) fn propagate_nary_ext(
+    ctx: &mut EvalContext<'_>,
+    op: &str,
+    args: &[ValueId],
+    result: ValueId,
+) {
+    if args.len() < 2 {
+        return;
+    }
+    if args.len() == 2 {
+        ctx.propagate_binary_ext(op, args[0], args[1], result);
+        return;
+    }
+    let Some(mut acc) = ctx.arena.extension_of(args[0]).cloned() else {
+        return;
+    };
+    for &arg in &args[1..] {
+        let Some(rhs) = ctx.arena.extension_of(arg).cloned() else {
+            return;
+        };
+        let Some(next) = ctx.extensions.propagate_binary(op, &acc, &rhs) else {
+            return;
+        };
+        acc = next;
+    }
+    ctx.arena.attach_extension(result, acc);
 }
 
 pub(crate) fn dict_key_matches(arena: &ValueArena, candidate: ValueId, key: ValueId) -> bool {
@@ -538,38 +566,68 @@ pub(crate) fn add_exact_delta(
 }
 
 pub(crate) fn format_datum_display(arena: &ValueArena, id: ValueId) -> String {
-    match arena.slot(id).payload {
+    let mut active = HashSet::new();
+    format_datum_display_inner(arena, id, &mut active)
+}
+
+fn format_datum_display_inner(
+    arena: &ValueArena,
+    id: ValueId,
+    active: &mut HashSet<OriginId>,
+) -> String {
+    let slot = arena.slot(id);
+    match slot.payload {
         ValuePayload::String(_) => arena.as_string(id).unwrap_or("").to_owned(),
         ValuePayload::Char(c) => c.to_string(),
         ValuePayload::Pair { .. } => {
+            if !active.insert(slot.origin) {
+                return "#<cycle>".to_owned();
+            }
             let mut out = String::from("(");
             let mut cur = id;
             let mut first = true;
+            let mut visited_spine = vec![slot.origin];
             while let Some((car, cdr)) = arena.as_pair(cur) {
                 if !first {
+                    let cur_origin = arena.origin(cur);
+                    if !active.insert(cur_origin) {
+                        out.push_str(" . #<cycle>)");
+                        for o in visited_spine {
+                            active.remove(&o);
+                        }
+                        return out;
+                    }
+                    visited_spine.push(cur_origin);
                     out.push(' ');
                 }
                 first = false;
-                out.push_str(&format_datum_display(arena, car));
+                out.push_str(&format_datum_display_inner(arena, car, active));
                 cur = cdr;
             }
             if !matches!(arena.slot(cur).payload, ValuePayload::Nil) {
                 out.push_str(" . ");
-                out.push_str(&format_datum_display(arena, cur));
+                out.push_str(&format_datum_display_inner(arena, cur, active));
             }
             out.push(')');
+            for o in visited_spine {
+                active.remove(&o);
+            }
             out
         }
         ValuePayload::Vector { .. } => {
+            if !active.insert(slot.origin) {
+                return "#<cycle>".to_owned();
+            }
             let elems = arena.as_vector(id).unwrap_or(&[]);
             let mut out = String::from("#(");
             for (i, &e) in elems.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                out.push_str(&format_datum_display(arena, e));
+                out.push_str(&format_datum_display_inner(arena, e, active));
             }
             out.push(')');
+            active.remove(&slot.origin);
             out
         }
         ValuePayload::Nil => "()".to_owned(),

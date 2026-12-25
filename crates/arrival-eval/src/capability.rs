@@ -7,8 +7,8 @@
 use crate::env::{CompiledResolutionChain, EnvStore, FastOp, FrameId, LexicalScope};
 use crate::trampoline::{Evaluator, StepOutcome};
 use arrival_core::{
-    AExact, ArrivalError, ExtensionRegistry, HostHandle, NativeProcValue, ProvSetId, SymbolId,
-    ValueArena, ValueId, ValuePayload, expand_program, read_program,
+    AExact, ArrivalError, ExtensionRegistry, HostHandle, MacroEnv, NativeProcValue, ProvSetId,
+    SymbolId, ValueArena, ValueId, ValuePayload, expand_program_with_env, read_program,
 };
 use arrival_semantic_model::{CapabilityManifest, DoorMeta, SymbolContractManifest};
 use std::collections::{HashMap, HashSet};
@@ -947,6 +947,9 @@ impl Vocabulary {
             .with_fast_ops(fast_ops.clone()),
         );
 
+        let mut prelude_envs_snapshot: Option<(EnvStore, FrameId)> = None;
+        let mut prelude_macros = MacroEnv::new();
+
         if !preludes.is_empty() {
             let mut envs = EnvStore::new();
             let prelude_root = envs.alloc_root_from_chain(&provisional);
@@ -969,13 +972,15 @@ impl Vocabulary {
                         return Err(e);
                     }
                 };
-                let expanded = match expand_program(&raw_forms, eval.arena_mut()) {
-                    Ok(ex) => ex,
-                    Err(e) => {
-                        *arena = eval.into_arena();
-                        return Err(e);
-                    }
-                };
+                let expanded =
+                    match expand_program_with_env(&raw_forms, eval.arena_mut(), &mut prelude_macros)
+                    {
+                        Ok(ex) => ex,
+                        Err(e) => {
+                            *arena = eval.into_arena();
+                            return Err(e);
+                        }
+                    };
                 let turn_frame = eval.envs_mut().alloc_frame(Some(current_frame));
                 eval.eval_forms_in_frame(&expanded.forms, turn_frame);
                 match eval.step_until_yield(None) {
@@ -1039,20 +1044,24 @@ impl Vocabulary {
                     }
                 }
             }
+            prelude_envs_snapshot = Some((returned_envs, current_frame));
         }
 
-        let final_chain = Arc::new(
-            CompiledResolutionChain::new(
-                bindings,
-                dag.order,
-                content_hash,
-                manifest,
-                doors,
-                natives,
-                host_fns,
-            )
-            .with_fast_ops(fast_ops),
-        );
+        let mut built_chain = CompiledResolutionChain::new(
+            bindings,
+            dag.order,
+            content_hash,
+            manifest,
+            doors,
+            natives,
+            host_fns,
+        )
+        .with_fast_ops(fast_ops)
+        .with_prelude_macros(prelude_macros);
+        if let Some((p_envs, top_frame)) = prelude_envs_snapshot {
+            built_chain = built_chain.with_prelude_envs(p_envs, top_frame);
+        }
+        let final_chain = Arc::new(built_chain);
 
         Ok(Self {
             chain: final_chain,
@@ -1204,6 +1213,8 @@ impl Vocabulary {
             current_frame = ext_frame;
         }
 
+        let mut prelude_macros = base_chain.prelude_macros().clone();
+
         if !preludes.is_empty() {
             let provisional = Arc::new(
                 CompiledResolutionChain::new(
@@ -1239,15 +1250,17 @@ impl Vocabulary {
                         return Err(e);
                     }
                 };
-                let expanded = match expand_program(&raw_forms, eval.arena_mut()) {
-                    Ok(ex) => ex,
-                    Err(e) => {
-                        let (a, ev) = eval.into_arena_and_envs();
-                        *arena = a;
-                        *envs = ev;
-                        return Err(e);
-                    }
-                };
+                let expanded =
+                    match expand_program_with_env(&raw_forms, eval.arena_mut(), &mut prelude_macros)
+                    {
+                        Ok(ex) => ex,
+                        Err(e) => {
+                            let (a, ev) = eval.into_arena_and_envs();
+                            *arena = a;
+                            *envs = ev;
+                            return Err(e);
+                        }
+                    };
                 let turn_frame = eval.envs_mut().alloc_frame(Some(current_frame));
                 eval.eval_forms_in_frame(&expanded.forms, turn_frame);
                 match eval.step_until_yield(None) {
@@ -1330,7 +1343,9 @@ impl Vocabulary {
             natives,
             host_fns,
         )
-        .with_fast_ops(fast_ops);
+        .with_fast_ops(fast_ops)
+        .with_prelude_envs(envs.clone(), current_frame)
+        .with_prelude_macros(prelude_macros);
 
         Ok(Some((final_chain, current_frame)))
     }

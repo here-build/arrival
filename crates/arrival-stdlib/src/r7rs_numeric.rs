@@ -2,10 +2,11 @@
 
 use crate::helpers::{
     alloc_number, apply_numeric_cmp, as_exact_index, as_number, format_float_radix,
-    format_int_radix, owned_door,
+    format_int_radix, owned_door, propagate_nary_ext,
 };
 use arrival_core::{
-    AExact, AInexact, ArrivalError, SchemeNumber, ValuePayload, parse_scheme_number_with_radix,
+    AExact, AInexact, ArrivalError, SchemeNumber, ValuePayload, numbers::complex_door,
+    parse_scheme_number_with_radix,
 };
 use arrival_eval::{NativeOutcome, RustCapability};
 use arrival_semantic_model::{RefPolicy, SymbolContractManifest};
@@ -79,8 +80,8 @@ pub fn numeric_capability() -> RustCapability {
                 acc = acc.add(as_number(ctx.arena, arg, "+")?)?;
             }
             let res = alloc_number(ctx.arena, acc);
-            if args.len() == 2 {
-                ctx.propagate_binary_ext("+", args[0], args[1], res);
+            if args.len() >= 2 {
+                propagate_nary_ext(ctx, "+", args, res);
             }
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -104,8 +105,8 @@ pub fn numeric_capability() -> RustCapability {
             let res = alloc_number(ctx.arena, acc);
             if args.len() == 1 {
                 ctx.propagate_unary_ext("-", args[0], res);
-            } else if args.len() == 2 {
-                ctx.propagate_binary_ext("-", args[0], args[1], res);
+            } else if args.len() >= 2 {
+                propagate_nary_ext(ctx, "-", args, res);
             }
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -121,8 +122,20 @@ pub fn numeric_capability() -> RustCapability {
                 acc = acc.mul(as_number(ctx.arena, arg, "*")?)?;
             }
             let res = alloc_number(ctx.arena, acc);
-            if args.len() == 2 {
-                ctx.propagate_binary_ext("*", args[0], args[1], res);
+            if args.len() >= 2 {
+                propagate_nary_ext(ctx, "*", args, res);
+            }
+            // Galois annihilation: exact `(* 0 x)` yields exact 0 independent of `x`,
+            // so only provenance carried by exact-zero operand(s) flows into the result.
+            if matches!(acc, SchemeNumber::Exact(e) if e.is_zero()) {
+                let zero_args: Vec<_> = args
+                    .iter()
+                    .copied()
+                    .filter(|&a| matches!(ctx.arena.as_exact(a), Some(e) if e.is_zero()))
+                    .collect();
+                if !zero_args.is_empty() {
+                    return Ok(NativeOutcome::Value(ctx.merge_prov(&zero_args, res)));
+                }
             }
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -729,6 +742,9 @@ pub fn numeric_capability() -> RustCapability {
         Arc::new(|ctx, args| {
             let a = as_number(ctx.arena, args[0], "expt")?;
             let e = as_number(ctx.arena, args[1], "expt")?;
+            if a.to_inexact().value() < 0.0 && !e.is_integer() {
+                return Err(complex_door());
+            }
             let res = alloc_number(ctx.arena, a.expt(e)?);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -758,8 +774,14 @@ pub fn numeric_capability() -> RustCapability {
         Some(2),
         Arc::new(|ctx, args| {
             let x = as_number(ctx.arena, args[0], "log")?.to_inexact();
+            if x.value() < 0.0 {
+                return Err(complex_door());
+            }
             let out = if args.len() == 2 {
                 let base = as_number(ctx.arena, args[1], "log")?.to_inexact();
+                if base.value() < 0.0 {
+                    return Err(complex_door());
+                }
                 AInexact(x.value().ln() / base.value().ln())
             } else {
                 x.log()
@@ -804,6 +826,9 @@ pub fn numeric_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let x = as_number(ctx.arena, args[0], "asin")?.to_inexact();
+            if x.value().abs() > 1.0 {
+                return Err(complex_door());
+            }
             let res = ctx.arena.alloc_inexact(AInexact(x.value().asin()));
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -814,6 +839,9 @@ pub fn numeric_capability() -> RustCapability {
         Some(1),
         Arc::new(|ctx, args| {
             let x = as_number(ctx.arena, args[0], "acos")?.to_inexact();
+            if x.value().abs() > 1.0 {
+                return Err(complex_door());
+            }
             let res = ctx.arena.alloc_inexact(AInexact(x.value().acos()));
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -903,7 +931,7 @@ pub fn numeric_capability() -> RustCapability {
             } else {
                 10
             };
-            let res = match parse_scheme_number_with_radix(s, radix) {
+            let res = match parse_scheme_number_with_radix(s.trim(), radix) {
                 Ok(n) => alloc_number(ctx.arena, n),
                 Err(_) => ctx.arena.bool_val(false),
             };

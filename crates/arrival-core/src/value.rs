@@ -36,6 +36,8 @@ impl ValueFlags {
     pub const HYGIENE_GENSYM: u16 = 1 << 4;
     /// Vector came from a borrowed JS array crossing the Wasm/host JSON boundary.
     pub const BORROWED_JS_ARRAY: u16 = 1 << 5;
+    /// Value's content is grounded in attested provenance (e.g. from Sigma).
+    pub const CONTENT_GROUNDED: u16 = 1 << 6;
 }
 
 /// Discriminant for every Arrival Scheme value representation.

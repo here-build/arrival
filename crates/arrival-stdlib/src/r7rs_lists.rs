@@ -324,17 +324,25 @@ pub fn lists_capability() -> RustCapability {
                     ));
                 }
             }
-            let (items, tail) = ctx.arena.split_list(args[0]);
-            if idx < items.len() {
-                let val = items[idx];
-                Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], val], val)))
-            } else {
-                Err(ArrivalError::type_error(
-                    format!("list of length > {idx}"),
-                    format!("length {} (tail {})", items.len(), ctx.arena.kind(tail).as_str()),
-                    format!("list-ref: index {idx} out of bounds"),
-                ))
+            let mut cur = args[0];
+            for _ in 0..idx {
+                let Some((_, cdr)) = ctx.arena.as_pair(cur) else {
+                    return Err(ArrivalError::type_error(
+                        format!("list of length > {idx}"),
+                        ctx.arena.kind(cur).as_str(),
+                        format!("list-ref: index {idx} out of bounds"),
+                    ));
+                };
+                cur = cdr;
             }
+            let Some((car, _)) = ctx.arena.as_pair(cur) else {
+                return Err(ArrivalError::type_error(
+                    format!("list of length > {idx}"),
+                    ctx.arena.kind(cur).as_str(),
+                    format!("list-ref: index {idx} out of bounds"),
+                ));
+            };
+            Ok(NativeOutcome::Value(ctx.merge_prov(&[args[0], car], car)))
         }),
     );
 

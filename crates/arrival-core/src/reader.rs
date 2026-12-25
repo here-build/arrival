@@ -1019,7 +1019,7 @@ impl<'a> Reader<'a> {
                 && !name.starts_with(':')
             {
                 let trimmed = name[..name.len() - 1].to_owned();
-                let kw = self.arena.alloc_keyword(&trimmed);
+                let kw = self.arena.alloc_keyword_fresh(&trimmed);
                 if let Some(sp) = self.arena.span(id) {
                     self.arena.set_span(kw, sp);
                 }
@@ -1115,7 +1115,7 @@ impl<'a> Reader<'a> {
         } else {
             body.to_owned()
         };
-        let id = self.arena.alloc_keyword(&decoded);
+        let id = self.arena.alloc_keyword_fresh(&decoded);
         self.arena.set_span(id, tok.span);
         Ok(id)
     }

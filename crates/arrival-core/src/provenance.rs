@@ -4,6 +4,7 @@
 use crate::arena::{FastIntBuildHasher, FastIntMap};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Interned handle to a provenance set inside a [`ProvTable`].
 #[must_use = "provenance set must be stamped onto a value or combined"]
@@ -18,7 +19,7 @@ enum ProvSet {
     /// Bit `k` set means mint ID `k` (in `0..64`) is a member.
     Inline(u64),
     /// Sorted, deduplicated mint IDs; always contains at least one ID `>= 64`.
-    Large(Vec<u32>),
+    Large(Arc<[u32]>),
 }
 
 /// Arena-local interned provenance set table.
@@ -29,7 +30,8 @@ enum ProvSet {
 pub struct ProvTable {
     sets: Vec<ProvSet>,
     inline_intern: FastIntMap<u64, ProvSetId>,
-    large_intern: HashMap<Vec<u32>, ProvSetId>,
+    large_intern: HashMap<Arc<[u32]>, ProvSetId>,
+    union_cache: FastIntMap<u64, ProvSetId>,
 }
 
 impl Default for ProvTable {
@@ -46,6 +48,7 @@ impl ProvTable {
             sets: vec![ProvSet::Inline(0)],
             inline_intern,
             large_intern: HashMap::new(),
+            union_cache: HashMap::with_hasher(FastIntBuildHasher),
         }
     }
 
@@ -56,6 +59,7 @@ impl ProvTable {
         self.inline_intern.clear();
         self.inline_intern.insert(0u64, EMPTY_PROVENANCE);
         self.large_intern.clear();
+        self.union_cache.clear();
     }
 
     /// Intern a singleton provenance set containing only `point_id`.
@@ -90,7 +94,7 @@ impl ProvTable {
         self.intern_large(out)
     }
 
-    /// Union of two provenance sets. `O(1)` for empty, identical, or inline bitmask sets.
+    /// Union of two provenance sets. `O(1)` for empty, identical, cached, or inline bitmask sets.
     pub fn union(&mut self, a: ProvSetId, b: ProvSetId) -> ProvSetId {
         if a == b || b == EMPTY_PROVENANCE {
             return a;
@@ -98,16 +102,21 @@ impl ProvTable {
         if a == EMPTY_PROVENANCE {
             return b;
         }
-        match (&self.sets[a.0 as usize], &self.sets[b.0 as usize]) {
+        let (lo, hi) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
+        let cache_key = (u64::from(lo) << 32) | u64::from(hi);
+        if let Some(&cached) = self.union_cache.get(&cache_key) {
+            return cached;
+        }
+        let result = match (&self.sets[a.0 as usize], &self.sets[b.0 as usize]) {
             (ProvSet::Inline(ma), ProvSet::Inline(mb)) => {
                 let merged = *ma | *mb;
                 if merged == *ma {
-                    return a;
+                    a
+                } else if merged == *mb {
+                    b
+                } else {
+                    self.intern_inline(merged)
                 }
-                if merged == *mb {
-                    return b;
-                }
-                self.intern_inline(merged)
             }
             (ProvSet::Inline(mask), ProvSet::Large(vec)) => {
                 let merged = merge_inline_and_large(*mask, vec);
@@ -121,7 +130,9 @@ impl ProvTable {
                 let merged = merge_sorted_slices(va, vb);
                 self.intern_large(merged)
             }
-        }
+        };
+        self.union_cache.insert(cache_key, result);
+        result
     }
 
     pub fn union_many(&mut self, ids: impl IntoIterator<Item = ProvSetId>) -> ProvSetId {
@@ -157,7 +168,7 @@ impl ProvTable {
                 push_inline_bits(*mask, &mut out);
                 out
             }
-            ProvSet::Large(vec) => vec.clone(),
+            ProvSet::Large(vec) => vec.to_vec(),
         }
     }
 
@@ -176,12 +187,13 @@ impl ProvTable {
     }
 
     fn intern_large(&mut self, vec: Vec<u32>) -> ProvSetId {
-        if let Some(&id) = self.large_intern.get(&vec) {
+        if let Some(&id) = self.large_intern.get(vec.as_slice()) {
             return id;
         }
         let id = ProvSetId(u32::try_from(self.sets.len()).expect("ProvTable overflow"));
-        self.large_intern.insert(vec.clone(), id);
-        self.sets.push(ProvSet::Large(vec));
+        let shared: Arc<[u32]> = Arc::from(vec);
+        self.large_intern.insert(Arc::clone(&shared), id);
+        self.sets.push(ProvSet::Large(shared));
         id
     }
 }

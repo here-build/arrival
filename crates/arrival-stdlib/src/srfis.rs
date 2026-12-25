@@ -2,8 +2,8 @@
 //! SRFI-189, and SRFI-235.
 
 use crate::helpers::{
-    alloc_number, as_exact_index, as_number, format_datum_display, format_datum_write,
-    optional_slice_bounds, owned_door, require_char, require_string,
+    alloc_number, as_exact_index, as_number, assert_allocatable, format_datum_display,
+    format_datum_write, optional_slice_bounds, owned_door, require_char, require_string,
 };
 use arrival_core::{AExact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{CapabilityNode, EvalContext, NativeOutcome, RustCapability, StampedValue};
@@ -104,6 +104,9 @@ pub const SRFI_26_MACRO_PRELUDE: &str = r#"
 "#;
 
 const SRFI_1_PRELUDE: &str = r#"
+(define (%srfi1-norm-seq x)
+  (if (vector? x) (vector->list x) x))
+
 (define (%srfi1-any-null? lists)
   (cond ((null? lists) #t)
         ((null? (car lists)) #t)
@@ -121,12 +124,12 @@ const SRFI_1_PRELUDE: &str = r#"
 (define (fold kons knil . lists)
   (cond ((null? lists) (error "fold: expected at least one list"))
         ((null? (cdr lists))
-         (let loop ((acc knil) (xs (car lists)))
+         (let loop ((acc knil) (xs (%srfi1-norm-seq (car lists))))
            (if (null? xs)
                acc
                (loop (kons (car xs) acc) (cdr xs)))))
         (else
-         (let loop ((acc knil) (ls lists))
+         (let loop ((acc knil) (ls (map %srfi1-norm-seq lists)))
            (if (%srfi1-any-null? ls)
                acc
                (loop (apply kons (append (%srfi1-cars ls) (list acc)))
@@ -135,12 +138,12 @@ const SRFI_1_PRELUDE: &str = r#"
 (define (fold-right kons knil . lists)
   (cond ((null? lists) (error "fold-right: expected at least one list"))
         ((null? (cdr lists))
-         (let rec ((xs (car lists)))
+         (let rec ((xs (%srfi1-norm-seq (car lists))))
            (if (null? xs)
                knil
                (kons (car xs) (rec (cdr xs))))))
         (else
-         (let rec ((ls lists))
+         (let rec ((ls (map %srfi1-norm-seq lists)))
            (if (%srfi1-any-null? ls)
                knil
                (apply kons (append (%srfi1-cars ls) (list (rec (%srfi1-cdrs ls))))))))))
@@ -186,20 +189,20 @@ const SRFI_1_PRELUDE: &str = r#"
 (define (filter-map f . lists)
   (cond ((null? lists) (error "filter-map: expected at least one list"))
         ((null? (cdr lists))
-         (let loop ((xs (car lists)) (acc '()))
+         (let loop ((xs (%srfi1-norm-seq (car lists))) (acc '()))
            (if (null? xs)
                (reverse acc)
                (let ((v (f (car xs))))
                  (loop (cdr xs) (if v (cons v acc) acc))))))
         (else
-         (let loop ((ls lists) (acc '()))
+         (let loop ((ls (map %srfi1-norm-seq lists)) (acc '()))
            (if (%srfi1-any-null? ls)
                (reverse acc)
                (let ((v (apply f (%srfi1-cars ls))))
                  (loop (%srfi1-cdrs ls) (if v (cons v acc) acc))))))))
 
 (define (partition pred xs)
-  (let loop ((rest xs) (yes '()) (no '()))
+  (let loop ((rest (%srfi1-norm-seq xs)) (yes '()) (no '()))
     (if (null? rest)
         (list (reverse yes) (reverse no))
         (let ((h (car rest)))
@@ -208,20 +211,20 @@ const SRFI_1_PRELUDE: &str = r#"
               (loop (cdr rest) yes (cons h no)))))))
 
 (define (remove pred xs)
-  (let loop ((rest xs) (acc '()))
+  (let loop ((rest (%srfi1-norm-seq xs)) (acc '()))
     (if (null? rest)
         (reverse acc)
         (let ((h (car rest)))
           (loop (cdr rest) (if (pred h) acc (cons h acc)))))))
 
 (define (find pred xs)
-  (let loop ((rest xs))
+  (let loop ((rest (%srfi1-norm-seq xs)))
     (cond ((null? rest) #f)
           ((pred (car rest)) (car rest))
           (else (loop (cdr rest))))))
 
 (define (find-tail pred xs)
-  (let loop ((rest xs))
+  (let loop ((rest (%srfi1-norm-seq xs)))
     (cond ((null? rest) #f)
           ((pred (car rest)) rest)
           (else (loop (cdr rest))))))
@@ -1195,6 +1198,7 @@ pub fn srfi_1_capability(deps: Vec<CapabilityNode>) -> RustCapability {
         Some(3),
         Arc::new(|ctx, args| {
             let count = as_exact_index(ctx.arena, args[0], "iota")?;
+            assert_allocatable(count, "iota")?;
             let start = if args.len() >= 2 {
                 as_number(ctx.arena, args[1], "iota")?
             } else {
@@ -1523,6 +1527,7 @@ pub fn srfi_13_capability(deps: Vec<CapabilityNode>) -> RustCapability {
                         format!("{name}: length must be a non-negative integer"),
                     )
                 })?;
+                assert_allocatable(len, name)?;
                 let fill = if args.len() == 3 {
                     require_char(ctx.arena, args[2], name)?
                 } else {

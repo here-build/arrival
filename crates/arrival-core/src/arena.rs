@@ -6,6 +6,7 @@
 //!   `promote_to(&mut SessionSlab)`.
 //! - [`SessionSlab`]: durable epoch-framed slab for a session / run.
 
+use crate::error::ArrivalError;
 use crate::extension::{BASE_EXT_TAG, ExtEntry, ExtTag, HostHandle};
 use crate::numbers::{AExact, AInexact};
 use crate::provenance::{EMPTY_PROVENANCE, ProvSetId, ProvTable};
@@ -147,6 +148,7 @@ pub struct ValueArena {
     lambdas: Vec<LambdaValue>,
     native_procs: Vec<NativeProcValue>,
     symbols: SymbolInterner,
+    keyword_cache: FastIntMap<SymbolId, ValueId>,
     pub prov: ProvTable,
     extensions: ExtensionTable,
     origin_read_cache: OriginReadCache,
@@ -176,6 +178,7 @@ impl ValueArena {
             lambdas: Vec::new(),
             native_procs: Vec::new(),
             symbols: SymbolInterner::new(),
+            keyword_cache: HashMap::with_hasher(FastIntBuildHasher),
             prov: ProvTable::new(),
             extensions: HashMap::with_hasher(FastIntBuildHasher),
             origin_read_cache: HashMap::with_hasher(FastIntBuildHasher),
@@ -289,10 +292,22 @@ impl ValueArena {
 
     pub fn alloc_keyword(&mut self, name: &str) -> ValueId {
         let sym = self.intern_symbol(name);
-        self.push_slot(ValuePayload::Keyword(sym), EMPTY_PROVENANCE, None, ValueFlags::NONE)
+        self.alloc_keyword_id(sym)
     }
 
     pub fn alloc_keyword_id(&mut self, sym: SymbolId) -> ValueId {
+        if let Some(&id) = self.keyword_cache.get(&sym) {
+            return id;
+        }
+        let id = self.push_slot(ValuePayload::Keyword(sym), EMPTY_PROVENANCE, None, ValueFlags::NONE);
+        self.keyword_cache.insert(sym, id);
+        id
+    }
+
+    /// Allocate a fresh (non-cached) keyword slot for callers that subsequently attach
+    /// source spans, flags, or extensions in-place.
+    pub fn alloc_keyword_fresh(&mut self, name: &str) -> ValueId {
+        let sym = self.intern_symbol(name);
         self.push_slot(ValuePayload::Keyword(sym), EMPTY_PROVENANCE, None, ValueFlags::NONE)
     }
 
@@ -664,19 +679,63 @@ impl ValueArena {
         }
     }
 
-    /// Collect a proper or improper list into `(items, tail)`.
+    /// Return `true` if `head` is a finite proper list (ends in `Nil` with no cycles).
+    /// Uses Floyd's tortoise-and-hare algorithm with zero heap allocation.
+    pub fn is_proper_list(&self, head: ValueId) -> bool {
+        let mut hare = head;
+        let mut tortoise = head;
+        let mut step_tortoise = false;
+        while let Some((_, cdr)) = self.as_pair(hare) {
+            hare = cdr;
+            if step_tortoise {
+                if let Some((_, t_cdr)) = self.as_pair(tortoise) {
+                    tortoise = t_cdr;
+                }
+                if self.origin(hare) == self.origin(tortoise) {
+                    return false;
+                }
+            }
+            step_tortoise = !step_tortoise;
+        }
+        matches!(self.slot(hare).payload, ValuePayload::Nil)
+    }
+
+    /// Collect a proper or improper list into `(items, tail)` using Floyd's tortoise-and-hare
+    /// cycle detection (zero `HashSet` allocation).
     pub fn split_list(&self, head: ValueId) -> (Vec<ValueId>, ValueId) {
         let mut items = Vec::new();
-        let mut cur = head;
-        let mut seen = HashSet::new();
-        while let Some((car, cdr)) = self.as_pair(cur) {
-            if !seen.insert(self.origin(cur)) {
-                return (items, cur);
-            }
+        let mut hare = head;
+        let mut tortoise = head;
+        let mut step_tortoise = false;
+        while let Some((car, cdr)) = self.as_pair(hare) {
             items.push(car);
-            cur = cdr;
+            hare = cdr;
+            if step_tortoise {
+                if let Some((_, t_cdr)) = self.as_pair(tortoise) {
+                    tortoise = t_cdr;
+                }
+                if self.origin(hare) == self.origin(tortoise) {
+                    // Phase 2: locate exact cycle entry `mu` and period `lambda`.
+                    let mut entry = head;
+                    let mut mu = 0usize;
+                    while self.origin(entry) != self.origin(hare) {
+                        entry = self.as_pair(entry).unwrap().1;
+                        hare = self.as_pair(hare).unwrap().1;
+                        mu += 1;
+                    }
+                    let mut cur = self.as_pair(entry).unwrap().1;
+                    let mut lambda = 1usize;
+                    while self.origin(cur) != self.origin(entry) {
+                        cur = self.as_pair(cur).unwrap().1;
+                        lambda += 1;
+                    }
+                    items.truncate(mu + lambda);
+                    return (items, entry);
+                }
+            }
+            step_tortoise = !step_tortoise;
         }
-        (items, cur)
+        (items, hare)
     }
 
     /// R7RS `eq?` obeying Ruling 2b: `.origin` identity is preserved across `with_provenance`
@@ -726,6 +785,27 @@ impl ValueArena {
     /// Co-inductive R7RS `equal?` that terminates on cyclic `#0=` graphs and preserves
     /// exact vs inexact separation (`(equal? 1 1.0)` is `false`).
     pub fn equal(&self, a: ValueId, b: ValueId) -> bool {
+        if self.eqv(a, b) {
+            return true;
+        }
+        match (self.slot(a).payload, self.slot(b).payload) {
+            (ValuePayload::String(ix), ValuePayload::String(iy)) => {
+                return self.strings[ix as usize] == self.strings[iy as usize];
+            }
+            (
+                ValuePayload::Bytevector { start: sx0, len: lx },
+                ValuePayload::Bytevector { start: sy0, len: ly },
+            ) => {
+                return lx == ly
+                    && self.byte_pool[sx0 as usize..(sx0 + lx) as usize]
+                        == self.byte_pool[sy0 as usize..(sy0 + ly) as usize];
+            }
+            (ValuePayload::Pair { .. }, ValuePayload::Pair { .. })
+            | (ValuePayload::Vector { .. }, ValuePayload::Vector { .. })
+            | (ValuePayload::Dict { .. }, ValuePayload::Dict { .. }) => {}
+            _ => return false,
+        }
+
         let mut seen: HashSet<(OriginId, OriginId)> = HashSet::new();
         let mut stack = vec![(a, b)];
 
@@ -792,11 +872,16 @@ impl ValueArena {
                     }
                     let ex = &self.dict_entries[sx0 as usize..(sx0 + lx) as usize];
                     let ey = &self.dict_entries[sy0 as usize..(sy0 + ly) as usize];
+                    let mut used = vec![false; ey.len()];
                     for (kx, vx) in ex {
-                        let matched = ey.iter().find(|(ky, _)| self.equal(*kx, *ky));
-                        let Some((_, vy)) = matched else {
+                        let matched = ey
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, (ky, _))| !used[*idx] && self.equal(*kx, *ky));
+                        let Some((idx, (_, vy))) = matched else {
                             return false;
                         };
+                        used[idx] = true;
                         stack.push((*vx, *vy));
                     }
                 }
@@ -940,13 +1025,14 @@ impl ValueArena {
         self.lambdas.clear();
         self.native_procs.clear();
         self.symbols.clear();
+        self.keyword_cache.clear();
         self.prov.clear();
         self.extensions.clear();
         self.origin_read_cache.clear();
         self.next_origin = SINGLETON_COUNT as u32;
     }
 
-    fn promote_value(&self, root: ValueId, target: &mut ValueArena) -> ValueId {
+    fn promote_value(&self, root: ValueId, target: &mut ValueArena) -> Result<ValueId, ArrivalError> {
         let mut id_map: FastIntMap<ValueId, ValueId> = HashMap::with_hasher(FastIntBuildHasher);
         let mut origin_map: FastIntMap<OriginId, OriginId> =
             HashMap::with_hasher(FastIntBuildHasher);
@@ -959,9 +1045,9 @@ impl ValueArena {
         target: &mut ValueArena,
         id_map: &mut FastIntMap<ValueId, ValueId>,
         origin_map: &mut FastIntMap<OriginId, OriginId>,
-    ) -> ValueId {
+    ) -> Result<ValueId, ArrivalError> {
         if let Some(&mapped) = id_map.get(&src_id) {
-            return mapped;
+            return Ok(mapped);
         }
         let src_slot = *self.slot(src_id);
         let dst_prov = if src_slot.prov == EMPTY_PROVENANCE {
@@ -1032,69 +1118,80 @@ impl ValueArena {
                     d
                 };
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Exact(e) => {
                 let dst = target.alloc_exact(e);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Inexact(i) => {
                 let dst = target.alloc_inexact(i);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Char(c) => {
                 let dst = target.alloc_char(c);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Symbol(s) => {
                 let name = self.symbol_name(s);
                 let dst = target.alloc_symbol(name);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Keyword(s) => {
                 let name = self.symbol_name(s);
-                let dst = target.alloc_keyword(name);
-                finish(target, dst, origin_map, prov);
+                let dst = if dst_prov == EMPTY_PROVENANCE
+                    && src_slot.span.is_none()
+                    && src_slot.flags == ValueFlags::NONE
+                    && src_slot.site_id.is_none()
+                    && src_slot.ext_tag == BASE_EXT_TAG
+                {
+                    prov.assert_canonical_empty();
+                    target.alloc_keyword(name)
+                } else {
+                    let d = target.alloc_keyword_fresh(name);
+                    finish(target, d, origin_map, prov);
+                    d
+                };
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::KernelKeyword(s) => {
                 let name = self.symbol_name(s);
                 let dst = target.alloc_kernel_keyword(name);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::String(idx) => {
                 let dst = target.alloc_string(self.strings[idx as usize].clone());
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Bytevector { start, len } => {
                 let bytes = &self.byte_pool[start as usize..(start + len) as usize];
                 let dst = target.alloc_bytevector(bytes);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::Pair { car, cdr } => {
                 let placeholder = target.alloc_placeholder();
                 id_map.insert(src_id, placeholder);
-                let dst_car = self.promote_inner(car, target, id_map, origin_map);
-                let dst_cdr = self.promote_inner(cdr, target, id_map, origin_map);
+                let dst_car = self.promote_inner(car, target, id_map, origin_map)?;
+                let dst_cdr = self.promote_inner(cdr, target, id_map, origin_map)?;
                 let tmp = target.cons(dst_car, dst_cdr);
                 finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
-                placeholder
+                Ok(placeholder)
             }
             ValuePayload::Vector { start, len } => {
                 let placeholder = target.alloc_placeholder();
@@ -1102,12 +1199,12 @@ impl ValueArena {
                 let mut dst_elems = Vec::with_capacity(len as usize);
                 for i in 0..len as usize {
                     let e = self.value_pool[start as usize + i];
-                    dst_elems.push(self.promote_inner(e, target, id_map, origin_map));
+                    dst_elems.push(self.promote_inner(e, target, id_map, origin_map)?);
                 }
                 let tmp = target.alloc_vector(&dst_elems, src_slot.flags);
                 finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
-                placeholder
+                Ok(placeholder)
             }
             ValuePayload::Dict { start, len } => {
                 let placeholder = target.alloc_placeholder();
@@ -1115,43 +1212,21 @@ impl ValueArena {
                 let mut dst_entries = Vec::with_capacity(len as usize);
                 for i in 0..len as usize {
                     let (k, v) = self.dict_entries[start as usize + i];
-                    let dk = self.promote_inner(k, target, id_map, origin_map);
-                    let dv = self.promote_inner(v, target, id_map, origin_map);
+                    let dk = self.promote_inner(k, target, id_map, origin_map)?;
+                    let dv = self.promote_inner(v, target, id_map, origin_map)?;
                     dst_entries.push((dk, dv));
                 }
                 let tmp = target.alloc_dict(&dst_entries, src_slot.flags);
                 finish(target, tmp, origin_map, prov);
                 target.tie_knot(placeholder, tmp);
-                placeholder
+                Ok(placeholder)
             }
-            ValuePayload::Lambda(idx) => {
-                let placeholder = target.alloc_placeholder();
-                id_map.insert(src_id, placeholder);
-                let lam = &self.lambdas[idx as usize];
-                let name = lam.name.map(|s| target.intern_symbol(self.symbol_name(s)));
-                let params = lam
-                    .params
-                    .iter()
-                    .map(|s| target.intern_symbol(self.symbol_name(*s)))
-                    .collect();
-                let rest_param = lam
-                    .rest_param
-                    .map(|s| target.intern_symbol(self.symbol_name(s)));
-                let body = lam
-                    .body
-                    .iter()
-                    .map(|b| self.promote_inner(*b, target, id_map, origin_map))
-                    .collect();
-                let tmp = target.alloc_lambda(LambdaValue {
-                    name,
-                    params,
-                    rest_param,
-                    body,
-                    env_id: lam.env_id,
-                });
-                finish(target, tmp, origin_map, prov);
-                target.tie_knot(placeholder, tmp);
-                placeholder
+            ValuePayload::Lambda(_) => {
+                let _ = prov.into_prov();
+                Err(ArrivalError::door_with_code(
+                    "E-HERMETIC-CLOSURE-ESCAPE",
+                    "cannot promote a Scheme closure out of a disposable scratch arena across EnvStore boundaries",
+                ))
             }
             ValuePayload::NativeProc(idx) => {
                 let np = &self.native_procs[idx as usize];
@@ -1164,31 +1239,31 @@ impl ValueArena {
                 });
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::HostProc(h) => {
                 let dst = target.alloc_host_proc(h);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::HostObject(h) => {
                 let dst = target.alloc_host_object(h);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::HostArray(h) => {
                 let dst = target.alloc_host_array(h);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
             ValuePayload::OpaqueHandle(h) => {
                 let dst = target.alloc_opaque_handle(h);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
-                dst
+                Ok(dst)
             }
         }
     }
@@ -1275,7 +1350,13 @@ impl WireScratchArena {
 
     /// Promote a reachable subgraph rooted at `root` into `target`, preserving cycles,
     /// provenance sets, `OriginId` sharing (Ruling 2b), and `ValueExtension` entries.
-    pub fn promote_to(&self, root: ValueId, target: &mut SessionSlab) -> ValueId {
+    /// Rejects `ValuePayload::Lambda` with `E-HERMETIC-CLOSURE-ESCAPE` so dangling `env_id`s
+    /// never leak across `EnvStore` boundaries.
+    pub fn promote_to(
+        &self,
+        root: ValueId,
+        target: &mut SessionSlab,
+    ) -> Result<ValueId, ArrivalError> {
         self.arena.promote_value(root, &mut target.arena)
     }
 }
@@ -1368,7 +1449,7 @@ mod tests {
         let pair = scratch.cons(stamped_val, ph);
         scratch.tie_knot(ph, pair);
 
-        let promoted = scratch.promote_to(ph, &mut slab);
+        let promoted = scratch.promote_to(ph, &mut slab).unwrap();
         let (p_car, p_cdr) = slab.as_pair(promoted).unwrap();
         assert_eq!(slab.as_string(p_car), Some("hello"));
         assert_eq!(slab.prov.members(slab.prov(p_car)), vec![70]);
@@ -1433,7 +1514,7 @@ mod tests {
         assert!(!scratch.eq(kw_lam_1, data_kw));
         assert!(!scratch.eq(kw_lam_1, sym));
 
-        let promoted = scratch.promote_to(kw_lam_1, &mut slab);
+        let promoted = scratch.promote_to(kw_lam_1, &mut slab).unwrap();
         assert_eq!(slab.kind(promoted), ValueKind::KernelKeyword);
         assert_eq!(slab.format_datum(promoted), "#<keyword lambda>");
     }
@@ -1455,14 +1536,31 @@ mod tests {
             (stamped_void, ValueKind::Void),
             (stamped_eof, ValueKind::Eof),
         ] {
-            let promoted = scratch.promote_to(src, &mut slab);
+            let promoted = scratch.promote_to(src, &mut slab).unwrap();
             assert_eq!(slab.kind(promoted), expected_kind);
             assert_eq!(slab.prov.members(slab.prov(promoted)), vec![7]);
         }
 
         // Unstamped canonical singletons still map to canonical IDs without extra slots.
-        assert_eq!(scratch.promote_to(scratch.nil(), &mut slab), ValueArena::NIL_ID);
-        assert_eq!(scratch.promote_to(scratch.void(), &mut slab), ValueArena::VOID_ID);
-        assert_eq!(scratch.promote_to(scratch.eof(), &mut slab), ValueArena::EOF_ID);
+        assert_eq!(scratch.promote_to(scratch.nil(), &mut slab).unwrap(), ValueArena::NIL_ID);
+        assert_eq!(scratch.promote_to(scratch.void(), &mut slab).unwrap(), ValueArena::VOID_ID);
+        assert_eq!(scratch.promote_to(scratch.eof(), &mut slab).unwrap(), ValueArena::EOF_ID);
+    }
+
+    #[test]
+    fn promote_rejects_escaping_lambda() {
+        let mut scratch = WireScratchArena::new();
+        let mut slab = SessionSlab::new();
+        let x = scratch.intern_symbol("x");
+        let body = scratch.alloc_symbol_id(x);
+        let lam = scratch.alloc_lambda(LambdaValue {
+            name: None,
+            params: vec![x],
+            rest_param: None,
+            body: vec![body],
+            env_id: 42,
+        });
+        let err = scratch.promote_to(lam, &mut slab).unwrap_err();
+        assert_eq!(err.code(), "E-HERMETIC-CLOSURE-ESCAPE");
     }
 }

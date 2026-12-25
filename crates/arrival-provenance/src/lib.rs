@@ -17,7 +17,8 @@ pub use analysis::{
     CandidateBox, CollapseDecision, CollapseResult, FlowBoxType, FlowEdgeKind, FlowGraph,
     FlowGraphEdge, FlowGraphNode, FlowNodeKind, FlowNodeStatus, GroundingVerdict, Slice,
     TRUTH_ORACLE_DISCLAIMER, backward_cone, build_slice, collapse_mdl, forward_cone,
-    grounding_verdict_from_sigma, grounding_verdict_per_leaf, wireframe_to_flow_graph,
+    grounding_verdict_from_arena, grounding_verdict_from_sigma, grounding_verdict_per_leaf,
+    wireframe_to_flow_graph,
 };
 pub use cqs::{
     BurstDrainError, EffectEntry, EffectLog, PathSegment, ReadEvent, ReadTracker,
@@ -26,9 +27,9 @@ pub use cqs::{
 };
 pub use gamma::{
     DegradedExtension, GammaError, PendingLiveCall, PlaybackSession, ReplayResult, ResumeOutcome,
-    UnrecordedCrossing, hash_host_args, hermetic_apply_wire, hermetic_apply_wire_json,
-    hermetic_apply_wire_json_with_prov, json_to_value, replay_with_playback, resume_exec,
-    value_to_json,
+    UnrecordedCrossing, canonical_sigma_json, hash_host_args, hermetic_apply_wire,
+    hermetic_apply_wire_json, hermetic_apply_wire_json_with_prov, json_to_value,
+    replay_with_playback, resume_exec, value_to_json,
 };
 pub use ids::{
     EvidenceTier, OrdinalPath, PARALLEL_BRANCH_MARKER, RecordId, RegionEpoch, RegionId,

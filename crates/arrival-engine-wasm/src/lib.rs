@@ -151,9 +151,9 @@ enum ExtensionPropagationJson {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExecOptionsJson {
-    #[serde(default)]
+    #[serde(default, alias = "step_budget")]
     step_budget: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "host_call_budget")]
     host_call_budget: Option<u64>,
     #[serde(default)]
     max_steps: Option<u64>,
@@ -1531,6 +1531,20 @@ fn validate_callable_id(arena: &ValueArena, handle_id: u32) -> Result<ValueId, A
     }
 }
 
+fn try_parse_float_wire(value: &JsonValue) -> Option<f64> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    match obj.get("__float")?.as_str()? {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        "-0" => Some(-0.0),
+        _ => None,
+    }
+}
+
 fn js_json_to_value(
     arena: &mut ValueArena,
     value: &JsonValue,
@@ -1538,6 +1552,9 @@ fn js_json_to_value(
 ) -> Result<ValueId, ArrivalError> {
     if try_parse_void_wire(value) {
         return Ok(arena.void());
+    }
+    if let Some(f) = try_parse_float_wire(value) {
+        return Ok(arena.alloc_inexact(AInexact(f)));
     }
     if let Some(items) = try_parse_list_wire(value) {
         let mut elems = Vec::with_capacity(items.len());
@@ -1620,7 +1637,7 @@ fn decode_resumed_value(
     value_json: &JsonValue,
     explicit_ext: Option<&JsonValue>,
     force_fresh_bool: bool,
-) -> Result<(ValueId, JsonValue, Option<ExtEntry>), ArrivalError> {
+) -> Result<(ValueId, Option<ExtEntry>), ArrivalError> {
     // Check `{ value, ext }` wrapper shape when no separate `ext_json` overrides it.
     let (inner_value, wrapped_ext) = if let Some(obj) = value_json.as_object()
         && obj.len() == 2
@@ -1655,7 +1672,54 @@ fn decode_resumed_value(
         arena.attach_extension(val_id, entry.clone());
     }
 
-    Ok((val_id, inner_value.clone(), parsed_ext))
+    Ok((val_id, parsed_ext))
+}
+
+fn decode_resumed_value_owned(
+    arena: &mut ValueArena,
+    exts: &ExtensionRegistry,
+    mut value_json: JsonValue,
+    explicit_ext: Option<&JsonValue>,
+    force_fresh_bool: bool,
+) -> Result<(ValueId, JsonValue, Option<ExtEntry>), ArrivalError> {
+    let is_wrapper = value_json.as_object().is_some_and(|obj| {
+        obj.len() == 2
+            && obj.contains_key("value")
+            && obj.get("ext").is_some_and(JsonValue::is_object)
+    });
+    let (inner_value, wrapped_ext) = if is_wrapper {
+        let map = value_json.as_object_mut().expect("checked object");
+        let inner = map.remove("value").expect("checked value");
+        let ext_obj = map.remove("ext").expect("checked ext");
+        (inner, Some(ext_obj))
+    } else {
+        (value_json, None)
+    };
+
+    let ext_spec = explicit_ext.or(wrapped_ext.as_ref());
+    let parsed_ext = match ext_spec {
+        Some(spec) => Some(parse_ext_entry(exts, spec)?),
+        None => None,
+    };
+
+    let needs_fresh = parsed_ext.is_some() || force_fresh_bool;
+    let val_id = js_json_to_value(arena, &inner_value, needs_fresh)?;
+
+    if let Some(entry) = &parsed_ext {
+        if ValueArena::is_canonical_singleton(val_id) {
+            return Err(ArrivalError::door_with_code(
+                "E-EXT-SINGLETON",
+                format!(
+                    "cannot attach extension tag {} onto singleton value kind '{}'",
+                    entry.tag.0,
+                    arena.kind(val_id).as_str()
+                ),
+            ));
+        }
+        arena.attach_extension(val_id, entry.clone());
+    }
+
+    Ok((val_id, inner_value, parsed_ext))
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,7 +1800,21 @@ fn build_extension_registry(
                         next.insert("negated".to_string(), serde_json::json!(!prev_neg));
                         Some(ExtPayload::Json(JsonValue::Object(next)))
                     })),
-                    binary: None,
+                    binary: Some(Arc::new(|op, lhs, rhs| {
+                        let (ExtPayload::Json(lo), ExtPayload::Json(ro)) = (lhs, rhs) else {
+                            return None;
+                        };
+                        let p1 = lo.get("p").and_then(JsonValue::as_f64)?;
+                        let p2 = ro.get("p").and_then(JsonValue::as_f64)?;
+                        let combined_p = match op {
+                            "and" => p1 * p2,
+                            "or" => p1 + p2 - p1 * p2,
+                            _ => return None,
+                        };
+                        let mut next = lo.as_object()?.clone();
+                        next.insert("p".to_string(), serde_json::json!(combined_p));
+                        Some(ExtPayload::Json(JsonValue::Object(next)))
+                    })),
                 },
                 SigmaCodec::json_passthrough(),
             ),
@@ -2431,7 +2509,7 @@ impl EngineSessionCore {
         let mut arg_ids = Vec::with_capacity(raw_args.len());
         for raw_arg in raw_args {
             match decode_resumed_value(&mut arena, &self.extensions, raw_arg, None, false) {
-                Ok((id, _, _)) => arg_ids.push(id),
+                Ok((id, _)) => arg_ids.push(id),
                 Err(err) => {
                     self.restore_live_state(arena, envs);
                     return Err(err);
@@ -2481,12 +2559,18 @@ impl EngineSessionCore {
         provenance_point: Option<u32>,
         run_id: Option<u32>,
     ) -> Result<StepOutcomeJson, ArrivalError> {
-        self.resume_with_value_attested(value_json, ext_json, provenance_point, run_id, false)
+        self.resume_with_value_attested(
+            value_json.clone(),
+            ext_json,
+            provenance_point,
+            run_id,
+            false,
+        )
     }
 
     fn resume_with_value_attested(
         &mut self,
-        value_json: &JsonValue,
+        value_json: JsonValue,
         ext_json: Option<&JsonValue>,
         provenance_point: Option<u32>,
         run_id: Option<u32>,
@@ -2502,7 +2586,7 @@ impl EngineSessionCore {
             .is_some_and(|origin| self.attested_origins.contains(&origin));
         let should_attest = attested || provenance_point.is_some() || inherited_attested;
 
-        let decoded = decode_resumed_value(
+        let decoded = decode_resumed_value_owned(
             active.evaluator.arena_mut(),
             &self.extensions,
             value_json,
@@ -2660,6 +2744,26 @@ impl EngineSessionCore {
             }
             self.remove_run_order(bid);
         }
+        let uncatchable_err = match code {
+            "E-BUDGET-EXCEEDED" => Some(ArrivalError::budget_exceeded(message)),
+            "E-ABORTED" => Some(ArrivalError::Aborted {
+                message: message.to_string(),
+                span: None,
+                hint: None,
+            }),
+            "E-HOST-CALL-BUDGET" | "E-REPLAY-DIVERGENCE" | "E-UNRECORDED-CROSSING" => {
+                Some(ArrivalError::door_with_code(code, message))
+            }
+            _ => None,
+        };
+        if let Some(err) = uncatchable_err {
+            let mut parent = self.take_run(parent_run_id, "abort_parallel_map")?;
+            if let Some(rec) = parent.recording.as_mut() {
+                rec.pending = None;
+            }
+            parent.evaluator.raise_uncatchable(err);
+            return self.drive_active_eval(parent_run_id, parent);
+        }
         self.resume_with_error(code, message, Some(parent_run_id))
     }
 
@@ -2777,7 +2881,10 @@ impl EngineSessionCore {
                     let coord = rec.next_coordinate()?;
                     let hash_args: Vec<JsonValue> = args
                         .iter()
-                        .map(|&v| value_to_wire_json(arena, &self.extensions, v))
+                        .map(|&v| {
+                            arrival_provenance::canonical_sigma_json(arena, v)
+                                .unwrap_or_else(|_| value_to_wire_json(arena, &self.extensions, v))
+                        })
                         .collect();
                     let args_hash = hash_host_args(&op, &hash_args);
                     rec.pending = Some(PendingRecordingCall {
@@ -3012,6 +3119,22 @@ impl EngineSessionCore {
 
                     // Spawn sibling branches for the remaining elements `idx + 1 .. len`.
                     for (_elem_idx, item_val, branch_track) in split.remaining {
+                        if let Some(limit) = split.host_call_budget
+                            && split
+                                .host_calls
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                >= limit
+                        {
+                            let err = ArrivalError::host_call_budget_exceeded(limit);
+                            let sibling_run_id = self.alloc_run_id();
+                            branches.push(ParallelMapBranchJson {
+                                run_id: sibling_run_id,
+                                outcome: StepOutcomeJson::Error {
+                                    error: WasmErrorJson::from_arrival(&err),
+                                },
+                            });
+                            break;
+                        }
                         let (arena, envs) = self.take_live_state();
                         let mut eval = Evaluator::with_state(
                             arena,
@@ -3023,15 +3146,18 @@ impl EngineSessionCore {
                         .with_emit_meta(branch_emit_meta)
                         .with_strict(branch_strict)
                         .with_per_form_results(false);
-                        if let Some(budget) = branch_step_budget {
-                            eval.set_step_budget(Some(budget));
-                        }
                         eval.set_base_branch_track(branch_track);
                         eval.start_apply(split.proc, vec![item_val]);
-                        eval.set_parallel_call_context(
+                        eval.set_parallel_branch_context(
                             split.last_call_site,
                             split.current_root_site,
                             split.user_ast_range,
+                            Arc::clone(&split.handlers),
+                            split.turn_frame,
+                            Arc::clone(&split.total_steps),
+                            Arc::clone(&split.host_calls),
+                            branch_step_budget,
+                            split.host_call_budget,
                         );
                         let sibling_run_id = self.alloc_run_id();
                         self.eval_order.push(sibling_run_id);
@@ -3153,8 +3279,16 @@ impl EngineSessionCore {
     ) -> Result<ResumeOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
         let base_arena = self.slab.arena().clone();
-        let mut resume_envs = EnvStore::new();
-        let top_frame = seed_env_frames(&mut resume_envs, &self.chain, &base_arena);
+        let mut resume_envs = self.envs.clone();
+        let mut top_frame = self.base_frame;
+        if !self.prelude_committed_defines.is_empty() {
+            let committed = resume_envs.alloc_frame(Some(top_frame));
+            for &(sym, val) in &self.prelude_committed_defines {
+                let _ = resume_envs.bind_once_raw(committed, sym, val);
+            }
+            resume_envs.seal(committed);
+            top_frame = committed;
+        }
         let resume_scope = SessionScope::from_frame(Arc::clone(&self.chain), top_frame);
 
         let mut eval = Evaluator::with_state(
@@ -3327,7 +3461,7 @@ impl EngineSessionCore {
             ));
         };
 
-        let (mut val_id, _, parsed_ext) = match decode_resumed_value(
+        let (mut val_id, parsed_ext) = match decode_resumed_value(
             active.eval.arena_mut(),
             &self.extensions,
             value_json,
@@ -3412,8 +3546,16 @@ impl EngineSessionCore {
     ) -> Result<ReplayOutcomeJson, ArrivalError> {
         self.ensure_alive()?;
         let base_arena = self.slab.arena().clone();
-        let mut replay_envs = EnvStore::new();
-        let top_frame = seed_env_frames(&mut replay_envs, &self.chain, &base_arena);
+        let mut replay_envs = self.envs.clone();
+        let mut top_frame = self.base_frame;
+        if !self.prelude_committed_defines.is_empty() {
+            let committed = replay_envs.alloc_frame(Some(top_frame));
+            for &(sym, val) in &self.prelude_committed_defines {
+                let _ = replay_envs.bind_once_raw(committed, sym, val);
+            }
+            replay_envs.seal(committed);
+            top_frame = committed;
+        }
         let replay_scope = SessionScope::from_frame(Arc::clone(&self.chain), top_frame);
 
         let mut eval = Evaluator::with_state(
@@ -3625,7 +3767,7 @@ impl WasmEngineSession {
         let outcome = self
             .inner
             .resume_with_value_attested(
-                &value,
+                value,
                 ext.as_ref(),
                 provenance_point,
                 run_id,
@@ -3986,6 +4128,13 @@ pub fn wasm_scan_oracle_prefix(prefix: &str, manifest_json: JsValue) -> Result<J
 /// Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
 #[wasm_bindgen(js_name = "revolvePlan")]
 pub fn wasm_revolve_plan(steps: u32, checkpoints: u32) -> Result<JsValue, JsValue> {
+    const MAX_REVOLVE_STEPS: u32 = 1_048_576;
+    if steps > MAX_REVOLVE_STEPS {
+        return Err(err_js(
+            "E-ALLOC-LIMIT",
+            format!("revolvePlan: steps {steps} exceeds maximum {MAX_REVOLVE_STEPS}"),
+        ));
+    }
     to_js(&revolve_plan(steps as usize, checkpoints as usize))
 }
 
@@ -5519,7 +5668,7 @@ mod tests {
         let out = session.start_exec("(sink-fn (src-val) 99)", opts.clone()).expect("start 1");
         assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
         let out = session
-            .resume_with_value_attested(&json!(37), None, None, None, true)
+            .resume_with_value_attested(json!(37), None, None, None, true)
             .expect("resume 1");
         match out {
             StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
@@ -5533,7 +5682,7 @@ mod tests {
         let out = session.start_exec("(sink-fn (+ (src-val) 1))", opts.clone()).expect("start 2");
         assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
         let out = session
-            .resume_with_value_attested(&json!(37), None, None, None, true)
+            .resume_with_value_attested(json!(37), None, None, None, true)
             .expect("resume 2");
         match out {
             StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
@@ -5547,7 +5696,7 @@ mod tests {
         let out = session.start_exec("(sink-fn (:price (src-val)))", opts.clone()).expect("start 3");
         assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
         let out = session
-            .resume_with_value_attested(&json!({ "price": 42, "ok": true }), None, None, None, true)
+            .resume_with_value_attested(json!({ "price": 42, "ok": true }), None, None, None, true)
             .expect("resume 3");
         match out {
             StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
@@ -5564,7 +5713,7 @@ mod tests {
         let out = session.start_exec("(sink-fn (:price (src-val)))", opts.clone()).expect("start 4");
         assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
         let out = session
-            .resume_with_value_attested(&handle, None, None, None, true)
+            .resume_with_value_attested(handle, None, None, None, true)
             .expect("resume handle 4");
         assert!(matches!(out, StepOutcomeJson::YieldReadField { key, .. } if key == "price"));
         let out = session
@@ -5582,7 +5731,7 @@ mod tests {
         let out = session.start_exec("(sink-fn (:ok (src-val)) #t)", opts).expect("start 5");
         assert!(matches!(out, StepOutcomeJson::YieldHostCall { host_fn_id: 1, .. }));
         let out = session
-            .resume_with_value_attested(&json!({ "ok": true }), None, None, None, true)
+            .resume_with_value_attested(json!({ "ok": true }), None, None, None, true)
             .expect("resume 5");
         match out {
             StepOutcomeJson::YieldHostCall { host_fn_id: 2, arg_attested, .. } => {
@@ -5801,5 +5950,130 @@ mod tests {
         }
         assert_eq!(session.eval_runs.len(), 0);
         assert!(session.parallel_branch_results.is_empty());
+    }
+
+    #[test]
+    fn wave0_vm01_vm03_int01_int02_prov05_regressions() {
+        // VM-01: hermetic_apply_wire calling prelude closure `(sort xs <)` never panics OOB
+        let mut session = EngineSessionCore::new(
+            vec![],
+            vec![ValueExtensionSpecJson {
+                name: "prob-bool".to_string(),
+                base_type: BaseType::Bool,
+                propagation: ExtensionPropagationJson::ProbabilisticBool,
+            }],
+            None,
+        )
+        .expect("init session");
+
+        let mut xs_ingress = BTreeMap::new();
+        xs_ingress.insert("xs".to_string(), json!([3, 1, 2]));
+        let sorted = session
+            .hermetic_apply_wire(
+                "(lambda (xs) (sort xs <))",
+                &xs_ingress,
+                HermeticApplyOptionsJson::default(),
+            )
+            .expect("hermetic sort");
+        assert_eq!(sorted, json!([1, 2, 3]));
+
+        // VM-01: closure escaping scratch arena returns E-HERMETIC-CLOSURE-ESCAPE
+        let mut x_ingress = BTreeMap::new();
+        x_ingress.insert("x".to_string(), json!(1));
+        let esc_err = session
+            .hermetic_apply_wire(
+                "(lambda (x) (lambda (y) (+ x y)))",
+                &x_ingress,
+                HermeticApplyOptionsJson::default(),
+            )
+            .unwrap_err();
+        assert_eq!(esc_err.code(), "E-HERMETIC-CLOSURE-ESCAPE");
+
+        // Pinned Arrival law (p0-34-red-regression): outer R7RS guard intercepts raise over inner try/catch
+        let out = session
+            .start_exec(
+                "(guard (e (#t 'outer)) (try (raise 'boom) (catch e 'inner)))",
+                ExecOptionsJson::default(),
+            )
+            .expect("try inside guard");
+        match out {
+            StepOutcomeJson::Done { values, .. } => assert_eq!(values, vec![json!("outer")]),
+            other => panic!("expected Done(outer), got {other:?}"),
+        }
+
+        // Pinned Arrival law (p0-34-red-regression): guard preserves raise-continuable resumption on fallthrough
+        let out = session
+            .start_exec(
+                "(with-exception-handler (lambda (e) 'outer) (lambda () (guard (e ((eq? e 'mine) 'guard-caught)) (raise-continuable 'boom))))",
+                ExecOptionsJson::default(),
+            )
+            .expect("raise-continuable fallthrough inside guard");
+        match out {
+            StepOutcomeJson::Done { values, .. } => {
+                assert_eq!(values, vec![json!("outer")]);
+            }
+            other => panic!("expected Done(outer), got {other:?}"),
+        }
+
+        // VM-03: ExecOptionsJson accepts snake_case aliases
+        let opts: ExecOptionsJson = serde_json::from_value(json!({
+            "step_budget": 1000,
+            "host_call_budget": 5
+        }))
+        .expect("snake_case ExecOptionsJson");
+        assert_eq!(opts.step_budget, Some(1000));
+        assert_eq!(opts.host_call_budget, Some(5));
+
+        // INT-01: { "__float": ... } round-trip in js_json_to_value
+        let mut arena = ValueArena::new();
+        let nan_id = js_json_to_value(&mut arena, &json!({ "__float": "NaN" }), false).unwrap();
+        assert!(arena.as_inexact(nan_id).unwrap().is_nan());
+        let inf_id = js_json_to_value(&mut arena, &json!({ "__float": "Infinity" }), false).unwrap();
+        assert!(arena.as_inexact(inf_id).unwrap().0 == f64::INFINITY);
+        let ninf_id =
+            js_json_to_value(&mut arena, &json!({ "__float": "-Infinity" }), false).unwrap();
+        assert!(arena.as_inexact(ninf_id).unwrap().0 == f64::NEG_INFINITY);
+        let neg0_id = js_json_to_value(&mut arena, &json!({ "__float": "-0" }), false).unwrap();
+        let neg0 = arena.as_inexact(neg0_id).unwrap().0;
+        assert!(neg0 == 0.0 && neg0.is_sign_negative());
+
+        // PROV-05: grounding_verdict_from_arena catches hollow container
+        let mut g_arena = ValueArena::new();
+        let p0 = g_arena.prov.mint(10);
+        let grounded_leaf = g_arena.alloc_string("real");
+        let grounded_leaf = g_arena.with_provenance(grounded_leaf, p0);
+        let fabricated_leaf = g_arena.alloc_string("fake");
+        let hollow = g_arena.alloc_list(&[grounded_leaf, fabricated_leaf]);
+        let hollow = g_arena.with_provenance(hollow, p0);
+        let mut sigma = SigmaStore::new();
+        let reg = RegionId::new("r1");
+        sigma.append(
+            &reg,
+            ProvenanceRecord::Mint(MintRecord {
+                id: RecordId::new(
+                    TemplateHash::new("t"),
+                    OrdinalPath(vec![0]),
+                    RegionEpoch::new("e"),
+                ),
+                coordinate: OrdinalPath(vec![0]),
+                op: "fetch".to_string(),
+                site_id: Some(10),
+                args_hash: "h".to_string(),
+                payload: json!("real"),
+                ext: None,
+                raised: false,
+                tier: EvidenceTier::Full,
+                stamp_ids: vec![10],
+            }),
+        );
+        let verdict = arrival_provenance::grounding_verdict_from_arena(&g_arena, hollow, &sigma, &reg);
+        match verdict {
+            arrival_provenance::GroundingVerdict::Ungrounded {
+                ungrounded_paths, ..
+            } => {
+                assert_eq!(ungrounded_paths, vec!["$[1]".to_string()]);
+            }
+            other => panic!("expected Ungrounded on hollow container, got {other:?}"),
+        }
     }
 }

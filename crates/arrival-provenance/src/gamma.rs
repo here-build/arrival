@@ -19,7 +19,7 @@ use crate::sigma::{MintRecord, ProvenanceRecord, ReplayDivergenceError, SigmaSto
 use arrival_core::{
     AExact, AInexact, ArrivalError, ExtensionRegistry, HostHandle, MAX_SAFE_INT, MIN_SAFE_INT,
     OriginId, SessionSlab, ValueArena, ValueFlags, ValueId, ValuePayload, WireScratchArena,
-    expand_program, read_program,
+    read_program,
 };
 use arrival_eval::{CompiledResolutionChain, EnvStore, Evaluator, StepOutcome};
 use arrival_semantic_model::EmittedWire;
@@ -448,9 +448,15 @@ fn hermetic_apply_inner(
     let owned_arena = caller_slab.arena().clone();
 
     let result = (|| -> Result<ValueId, ArrivalError> {
-        let mut envs = EnvStore::new();
-        let root_frame = envs.alloc_root_from_chain(chain);
-        let mut current_frame = root_frame;
+        let (envs, mut current_frame) =
+            if let (Some(p_envs), Some(top)) = (chain.prelude_envs(), chain.prelude_top_frame()) {
+                (p_envs.clone(), top)
+            } else {
+                let mut e = EnvStore::new();
+                let root_frame = e.alloc_root_from_chain(chain);
+                (e, root_frame)
+            };
+        let mut macro_env = chain.prelude_macros().clone();
 
         let mut eval = Evaluator::with_state(
             owned_arena,
@@ -463,7 +469,11 @@ fn hermetic_apply_inner(
         let eval_res = (|| -> Result<ValueId, ArrivalError> {
             if !prelude_source.trim().is_empty() {
                 let raw_prelude = read_program(prelude_source, eval.arena_mut())?;
-                let expanded_prelude = expand_program(&raw_prelude, eval.arena_mut())?;
+                let expanded_prelude = arrival_core::expand_program_with_env(
+                    &raw_prelude,
+                    eval.arena_mut(),
+                    &mut macro_env,
+                )?;
                 let prelude_frame = eval.envs_mut().alloc_frame(Some(current_frame));
                 eval.eval_forms_in_frame(&expanded_prelude.forms, prelude_frame);
                 match eval.step_until_yield(None) {
@@ -518,7 +528,8 @@ fn hermetic_apply_inner(
             let body_frame = eval.envs_mut().alloc_frame(Some(wire_frame));
             let app_src = wire_application(wire);
             let raw_app = read_program(&app_src, eval.arena_mut())?;
-            let expanded_app = expand_program(&raw_app, eval.arena_mut())?;
+            let expanded_app =
+                arrival_core::expand_program_with_env(&raw_app, eval.arena_mut(), &mut macro_env)?;
             eval.eval_forms_in_frame(&expanded_app.forms, body_frame);
 
             match eval.step_until_yield(None) {
@@ -558,7 +569,7 @@ fn hermetic_apply_inner(
 
         *scratch.deref_mut() = eval.into_arena();
         let egress_in_scratch = eval_res?;
-        Ok(scratch.promote_to(egress_in_scratch, caller_slab))
+        scratch.promote_to(egress_in_scratch, caller_slab)
     })();
 
     // Unconditionally return scratch arena to singleton baseline in O(1).
@@ -911,6 +922,15 @@ pub fn json_to_value(
             Ok(arena.alloc_dict(&entries, ValueFlags::NONE))
         }
     }
+}
+
+/// Canonical JSON serializer shared by `gamma` replay and `arrival-engine-wasm`
+/// recording so `hash_host_args` produces identical hashes on both paths.
+pub fn canonical_sigma_json(
+    arena: &ValueArena,
+    id: ValueId,
+) -> Result<serde_json::Value, ArrivalError> {
+    value_to_json(arena, id)
 }
 
 /// Convert an arena [`ValueId`] into a JSON value for `SigmaStore` persistence and

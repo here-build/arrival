@@ -3,9 +3,9 @@
 
 use crate::helpers::{
     as_exact_index, as_u8, assert_allocatable, cmp_char_chain, cmp_str_chain, dict_assoc_entries,
-    dict_key_matches, dict_key_name, optional_slice_bounds, owned_door, require_bytevector,
-    require_char, require_dict, require_dict_guarded, require_len_i64, require_proper_list,
-    require_string, require_vector, unicode_fold_char, unicode_fold_string,
+    dict_key_matches, dict_key_name, optional_slice_bounds, owned_door, propagate_nary_ext,
+    require_bytevector, require_char, require_dict, require_dict_guarded, require_len_i64,
+    require_proper_list, require_string, require_vector, unicode_fold_char, unicode_fold_string,
 };
 use arrival_core::{ArrivalError, ValueFlags, ValueId, ValuePayload};
 use arrival_eval::{NativeOutcome, RustCapability, StampedValue};
@@ -227,6 +227,9 @@ pub fn strings_capability() -> RustCapability {
             let (start, end) = optional_slice_bounds(ctx.arena, args, char_len, 1, "substring")?;
             let slice: String = s.chars().skip(start).take(end - start).collect();
             let res = ctx.arena.alloc_string(slice);
+            if start == end {
+                return Ok(NativeOutcome::Value(ctx.merge_prov(&args[1..], res)));
+            }
             ctx.propagate_unary_ext("substring", args[0], res);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -237,27 +240,24 @@ pub fn strings_capability() -> RustCapability {
         0,
         None,
         Arc::new(|ctx, args| {
-            let mut out = String::new();
+            let mut total_len: usize = 0;
+            for &arg in args {
+                let piece = require_string(ctx.arena, arg, "string-append")?;
+                total_len = total_len.saturating_add(piece.len());
+            }
+            assert_allocatable(total_len, "string-append")?;
+            let mut out = String::with_capacity(total_len);
             for &arg in args {
                 out.push_str(require_string(ctx.arena, arg, "string-append")?);
             }
             let res = ctx.arena.alloc_string(out);
-            if args.len() == 2 {
-                ctx.propagate_binary_ext("string-append", args[0], args[1], res);
+            if args.len() >= 2 {
+                propagate_nary_ext(ctx, "string-append", args, res);
             }
-            let mut combined = ctx.arena.prov(res);
-            for &arg in args {
-                let p = ctx.arena.prov(arg);
-                if p != arrival_core::EMPTY_PROVENANCE {
-                    combined = ctx.arena.prov.union(combined, p);
-                }
+            if !ctx.prov_armed {
+                return Ok(NativeOutcome::Value(StampedValue::unstamped(res)));
             }
-            let out_id = if combined == ctx.arena.prov(res) {
-                res
-            } else {
-                ctx.arena.merge_provenance(res, combined)
-            };
-            Ok(NativeOutcome::Value(StampedValue::unstamped(out_id)))
+            Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
     );
 
@@ -304,6 +304,9 @@ pub fn strings_capability() -> RustCapability {
             let (start, end) = optional_slice_bounds(ctx.arena, args, char_len, 1, "string-copy")?;
             let copy: String = s.chars().skip(start).take(end - start).collect();
             let res = ctx.arena.alloc_string(copy);
+            if start == end && args.len() > 1 {
+                return Ok(NativeOutcome::Value(ctx.merge_prov(&args[1..], res)));
+            }
             ctx.propagate_unary_ext("string-copy", args[0], res);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -572,6 +575,16 @@ pub fn strings_capability() -> RustCapability {
             let s = require_string(ctx.arena, args[0], "string-replace")?;
             let old = require_string(ctx.arena, args[1], "string-replace")?;
             let new = require_string(ctx.arena, args[2], "string-replace")?;
+            let est_len = if old.is_empty() {
+                s.len()
+                    .saturating_add((s.chars().count().saturating_add(1)).saturating_mul(new.len()))
+            } else {
+                let count = s.matches(old).count();
+                s.len()
+                    .saturating_sub(count.saturating_mul(old.len()))
+                    .saturating_add(count.saturating_mul(new.len()))
+            };
+            assert_allocatable(est_len, "string-replace")?;
             let out = s.replace(old, new);
             let res = ctx.arena.alloc_string(out);
             ctx.propagate_unary_ext("string-replace", args[0], res);
@@ -983,7 +996,22 @@ pub fn vectors_capability() -> RustCapability {
         0,
         None,
         Arc::new(|ctx, args| {
-            let mut out = Vec::new();
+            let mut total_len: usize = 0;
+            for &arg in args {
+                let v = ctx.arena.as_vector(arg).ok_or_else(|| {
+                    ArrivalError::type_error(
+                        "vector",
+                        ctx.arena.kind(arg).as_str(),
+                        format!(
+                            "vector-append: expected vector, got {}",
+                            ctx.arena.kind(arg).as_str()
+                        ),
+                    )
+                })?;
+                total_len = total_len.saturating_add(v.len());
+            }
+            assert_allocatable(total_len, "vector-append")?;
+            let mut out = Vec::with_capacity(total_len);
             for &arg in args {
                 out.extend(require_vector(ctx.arena, arg, "vector-append")?);
             }
@@ -1121,7 +1149,22 @@ pub fn bytevectors_capability() -> RustCapability {
         0,
         None,
         Arc::new(|ctx, args| {
-            let mut out = Vec::new();
+            let mut total_len: usize = 0;
+            for &arg in args {
+                let bv = ctx.arena.as_bytevector(arg).ok_or_else(|| {
+                    ArrivalError::type_error(
+                        "bytevector",
+                        ctx.arena.kind(arg).as_str(),
+                        format!(
+                            "bytevector-append: expected bytevector, got {}",
+                            ctx.arena.kind(arg).as_str()
+                        ),
+                    )
+                })?;
+                total_len = total_len.saturating_add(bv.len());
+            }
+            assert_allocatable(total_len, "bytevector-append")?;
+            let mut out = Vec::with_capacity(total_len);
             for &arg in args {
                 out.extend(require_bytevector(ctx.arena, arg, "bytevector-append")?);
             }
@@ -1409,6 +1452,7 @@ pub fn equality_capability() -> RustCapability {
                 .iter()
                 .map(|(k, _)| {
                     dict_key_name(ctx.arena, *k)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| ctx.arena.format_datum(*k))
                 })
                 .collect();
@@ -1570,6 +1614,7 @@ pub fn equality_capability() -> RustCapability {
                 .iter()
                 .map(|(k, v)| {
                     let name = dict_key_name(ctx.arena, *k)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| ctx.arena.format_datum(*k));
                     (name, *v)
                 })
@@ -1629,14 +1674,14 @@ pub fn equality_capability() -> RustCapability {
                     }
                 }
                 ValuePayload::HostObject(handle) => {
-                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                    if let Some(name) = dict_key_name(ctx.arena, key).map(str::to_owned) {
                         let sym = ctx.arena.intern_symbol(&name);
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
                     ctx.arena.nil()
                 }
                 ValuePayload::OpaqueHandle(handle) => {
-                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                    if let Some(name) = dict_key_name(ctx.arena, key).map(str::to_owned) {
                         let sym = ctx.arena.intern_symbol(&name);
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
@@ -1674,14 +1719,14 @@ pub fn equality_capability() -> RustCapability {
                 ValuePayload::Vector { len, .. } => array_key_index(ctx.arena, key, "@?")
                     .is_some_and(|idx| idx < len as usize),
                 ValuePayload::HostObject(handle) => {
-                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                    if let Some(name) = dict_key_name(ctx.arena, key).map(str::to_owned) {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
                     false
                 }
                 ValuePayload::OpaqueHandle(handle) => {
-                    if let Some(name) = dict_key_name(ctx.arena, key) {
+                    if let Some(name) = dict_key_name(ctx.arena, key).map(str::to_owned) {
                         let sym = ctx.arena.intern_symbol(&format!("\0__has__:{name}"));
                         return Ok(NativeOutcome::YieldReadField { handle, key: sym });
                     }
@@ -1718,6 +1763,7 @@ pub fn equality_capability() -> RustCapability {
                             .iter()
                             .map(|(k, _)| {
                                 dict_key_name(ctx.arena, *k)
+                                    .map(str::to_owned)
                                     .unwrap_or_else(|| ctx.arena.format_datum(*k))
                             })
                             .collect()
@@ -1969,11 +2015,6 @@ pub fn binding_capability() -> RustCapability {
             "scheme/r7rs/control",
             "promise?",
             "promise?: delayed evaluation is omitted from arrival by design — with delay/force/make-promise/delay-force all doored (§4.2.5), no promise value can exist to test; there is nothing for this predicate to recognize".to_string(),
-        ),
-        (
-            "scheme/r7rs/control",
-            "case-lambda",
-            "case-lambda: multi-arity lambda clauses are not yet implemented — express arity dispatch with lambda + guards (cond/case on argument shape, or one procedure per arity) instead".to_string(),
         ),
         ("scheme/r7rs/binding", "values", format!("values: {MULTI_RETURN}")),
         ("scheme/r7rs/binding", "call-with-values", format!("call-with-values: {MULTI_RETURN}")),

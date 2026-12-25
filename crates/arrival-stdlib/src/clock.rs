@@ -63,6 +63,12 @@ pub fn format_iso_utc_ms(ms: i64) -> String {
 /// (`YYYY-MM-DDTHH:MM:SS[.sss][Z|+HH:MM|-HH:MM]`) into Unix epoch milliseconds.
 pub fn parse_iso_to_ms(input: &str) -> Result<i64, ArrivalError> {
     let s = input.trim();
+    if !s.is_ascii() {
+        return Err(ArrivalError::door_with_code(
+            "E-CLOCK-PARSE",
+            format!("clock/parse-unix: non-ASCII characters in ISO-8601 date-time '{input}'"),
+        ));
+    }
     let bytes = s.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return Err(ArrivalError::door_with_code(
@@ -170,6 +176,29 @@ fn number_as_f64(arena: &arrival_core::ValueArena, id: ValueId, op: &str) -> Res
     Ok(f)
 }
 
+fn checked_add_delta_ms(started_at_ms: i64, delta_ms: f64, op: &str) -> Result<i64, ArrivalError> {
+    if !delta_ms.is_finite() {
+        return Err(ArrivalError::numeric_overflow(
+            op,
+            format!("{op}: non-finite time offset"),
+        ));
+    }
+    let rounded = delta_ms.round();
+    if rounded.abs() > i64::MAX as f64 {
+        return Err(ArrivalError::numeric_overflow(
+            op,
+            format!("{op}: time offset {rounded} ms exceeds i64 range"),
+        ));
+    }
+    let total = (started_at_ms as i128)
+        .checked_add(rounded as i128)
+        .and_then(|v| i64::try_from(v).ok())
+        .ok_or_else(|| {
+            ArrivalError::numeric_overflow(op, format!("{op}: resulting timestamp overflows i64"))
+        })?;
+    Ok(total)
+}
+
 fn dict_lookup(
     arena: &arrival_core::ValueArena,
     entries: &[(ValueId, ValueId)],
@@ -177,7 +206,7 @@ fn dict_lookup(
 ) -> Option<ValueId> {
     entries
         .iter()
-        .find(|&&(k, _)| dict_key_name(arena, k).as_deref() == Some(key_name))
+        .find(|&&(k, _)| dict_key_name(arena, k) == Some(key_name))
         .map(|&(_, v)| v)
 }
 
@@ -221,7 +250,11 @@ pub fn clock_capability(started_at_ms: i64) -> RustCapability {
         Some(1),
         Arc::new(move |ctx, args| {
             let hours = number_as_f64(ctx.arena, args[0], "clock/after-hours")?;
-            let target_ms = started_at_ms + (hours * 3_600_000.0).round() as i64;
+            let target_ms = checked_add_delta_ms(
+                started_at_ms,
+                hours * 3_600_000.0,
+                "clock/after-hours",
+            )?;
             let res = ctx.alloc_exact_i64(target_ms.div_euclid(1000))?;
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -233,7 +266,11 @@ pub fn clock_capability(started_at_ms: i64) -> RustCapability {
         Some(1),
         Arc::new(move |ctx, args| {
             let hours = number_as_f64(ctx.arena, args[0], "clock/iso-after-hours")?;
-            let target_ms = started_at_ms + (hours * 3_600_000.0).round() as i64;
+            let target_ms = checked_add_delta_ms(
+                started_at_ms,
+                hours * 3_600_000.0,
+                "clock/iso-after-hours",
+            )?;
             let res = ctx.arena.alloc_string(format_iso_utc_ms(target_ms));
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -284,7 +321,7 @@ pub fn clock_capability(started_at_ms: i64) -> RustCapability {
                     delta_ms += number_as_f64(ctx.arena, v, "clock/at")? * factor_ms;
                 }
             }
-            let target_ms = started_at_ms + (dir * delta_ms).round() as i64;
+            let target_ms = checked_add_delta_ms(started_at_ms, dir * delta_ms, "clock/at")?;
             let shape = dict_lookup(ctx.arena, &entries, "shape")
                 .and_then(|v| ctx.arena.as_string(v))
                 .unwrap_or("iso");
@@ -371,5 +408,58 @@ mod tests {
             eval_with_clock(ms, "(vector-chunk [1 2 3 4 5] 2)"),
             "#(#(1 2) #(3 4) #(5))"
         );
+    }
+
+    #[test]
+    fn wave0_vm02_vm05_stdlib_regressions() {
+        // UTF-8 mid-codepoint safety in clock parser
+        let err = parse_iso_to_ms("2026-12-23T12:00:€").unwrap_err();
+        assert_eq!(err.code(), "E-CLOCK-PARSE");
+
+        // Empty vector [] produces no phantom '() in SRFI-1 fold/remove
+        assert_eq!(eval_with_clock(0, "(fold cons '() [])"), "()");
+        assert_eq!(eval_with_clock(0, "(remove number? [])"), "()");
+
+        // 3-arg assoc comparator order: (cmp obj (caar cur))
+        assert_eq!(
+            eval_with_clock(0, "(assoc 5 '((1 a) (10 b)) <)"),
+            "(10 b)"
+        );
+
+        // deep-merge keyword/string key match + Nil skip
+        assert_eq!(
+            eval_with_clock(0, r#"(deep-merge {:a 1} {"a" 2} '())"#),
+            r#"{"a" 2}"#
+        );
+
+        // join-by with keyword and empty-string keys
+        assert_eq!(
+            eval_with_clock(
+                0,
+                r#"(join-by [{:k :a :v 1} {:k "" :v 2}] [{:k :a :w 10} {:k "" :w 20}] :k)"#
+            ),
+            r#"#({:k :a :v 1 :w 10} {:k "" :v 2 :w 20})"#
+        );
+
+        // Complex doors on log(<0), asin(|x|>1), acos(|x|>1), expt(<0 non-int)
+        for expr in [
+            "(log -1)",
+            "(asin 2)",
+            "(acos -2)",
+            "(expt -2 0.5)",
+        ] {
+            let mut arena = ValueArena::new();
+            let roots = base_roster_nodes();
+            let vocab = Vocabulary::assemble(&roots, &mut arena, Arc::new(ExtensionRegistry::new()))
+                .expect("assemble");
+            let (mut eval, scope) = Evaluator::from_vocabulary(&vocab, arena, false);
+            let raw = read_program(expr, eval.arena_mut()).expect("read");
+            let exp = expand_program(&raw, eval.arena_mut()).expect("expand");
+            eval.start_turn(&scope, &exp.forms);
+            match eval.step_until_yield(None) {
+                StepOutcome::Err(e) => assert_eq!(e.code(), "E-COMPLEX-UNSUPPORTED", "{expr}"),
+                other => panic!("expected E-COMPLEX-UNSUPPORTED for {expr}, got {other:?}"),
+            }
+        }
     }
 }

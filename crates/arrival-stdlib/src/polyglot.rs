@@ -2,15 +2,16 @@
 //! opt-in `arrival/schema` (`s/*`) and `arrival/overridable` (`define/overridable`).
 
 use crate::helpers::{
-    add_exact_delta, alloc_number, as_exact_index, as_number, dict_assoc_entries,
-    dict_key_matches, format_datum_display, owned_door, require_dict, require_proper_list,
-    require_string,
+    add_exact_delta, alloc_number, as_exact_index, as_number, assert_allocatable,
+    dict_assoc_entries, dict_key_matches, format_datum_display, owned_door, require_dict,
+    require_proper_list, require_string,
 };
 use arrival_core::{
-    AExact, AInexact, ArrivalError, SchemeNumber, ValueArena, ValueFlags, ValueId, ValuePayload,
+    AExact, AInexact, ArrivalError, OriginId, SchemeNumber, ValueArena, ValueFlags, ValueId,
+    ValuePayload,
 };
 use arrival_eval::{CapabilityNode, NativeOutcome, RustCapability, StampedValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Hygienic `syntax-rules` prelude for Clojure threading macros (`->`, `->>`, `some->`, `some->>`).
@@ -164,10 +165,12 @@ const CLOJURE_PRELUDE: &str = r#"
         (apply conj (cons to items)))))
 
 (define (mapv f coll)
-  (list->vector (map f (if (vector? coll) (vector->list coll) coll))))
+  (let ((res (map f (if (vector? coll) (vector->list coll) coll))))
+    (if (vector? res) res (list->vector res))))
 
 (define (filterv pred coll)
-  (list->vector (filter pred (if (vector? coll) (vector->list coll) coll))))
+  (let ((res (filter pred (if (vector? coll) (vector->list coll) coll))))
+    (if (vector? res) res (list->vector res))))
 
 (define (assoc x y . rest)
   (cond ((null? rest) (%clj-assoc x y))
@@ -178,7 +181,7 @@ const CLOJURE_PRELUDE: &str = r#"
          (let ((cmp (car rest)))
            (let loop ((cur y))
              (cond ((null? cur) #f)
-                   ((cmp (caar cur) x) (car cur))
+                   ((cmp x (caar cur)) (car cur))
                    (else (loop (cdr cur)))))))
         (else (apply %clj-assoc (cons x (cons y rest))))))
 
@@ -324,24 +327,40 @@ pub(crate) const POLYGLOT_PRELUDE_KEYWORDS: &[&str] = &[
     "->", "->>", "some->", "some->>", "~>", "~>>",
 ];
 
-fn flatten_into(arena: &ValueArena, id: ValueId, out: &mut Vec<ValueId>) {
+fn flatten_into(
+    arena: &ValueArena,
+    id: ValueId,
+    out: &mut Vec<ValueId>,
+    seen: &mut HashSet<OriginId>,
+) {
+    let origin = arena.origin(id);
     match arena.slot(id).payload {
         ValuePayload::Nil => {}
         ValuePayload::Pair { .. } => {
+            if !seen.insert(origin) {
+                return;
+            }
             let (items, tail) = arena.split_list(id);
             for item in items {
-                flatten_into(arena, item, out);
+                flatten_into(arena, item, out, seen);
             }
             if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
-                out.push(tail);
-            }
-        }
-        ValuePayload::Vector { .. } => {
-            if let Some(elems) = arena.as_vector(id) {
-                for &elem in elems {
-                    flatten_into(arena, elem, out);
+                if !seen.contains(&arena.origin(tail)) {
+                    out.push(tail);
                 }
             }
+            seen.remove(&origin);
+        }
+        ValuePayload::Vector { .. } => {
+            if !seen.insert(origin) {
+                return;
+            }
+            if let Some(elems) = arena.as_vector(id) {
+                for &elem in elems {
+                    flatten_into(arena, elem, out, seen);
+                }
+            }
+            seen.remove(&origin);
         }
         _ => out.push(id),
     }
@@ -627,6 +646,7 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
                 if !cont {
                     break;
                 }
+                assert_allocatable(out.len().saturating_add(1), "range")?;
                 out.push(alloc_number(ctx.arena, cur));
                 cur = cur.add(step)?;
             }
@@ -641,7 +661,8 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
         Some(1),
         Arc::new(|ctx, args| {
             let mut out = Vec::new();
-            flatten_into(ctx.arena, args[0], &mut out);
+            let mut seen = HashSet::new();
+            flatten_into(ctx.arena, args[0], &mut out, &mut seen);
             let res = ctx.arena.alloc_list(&out);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
         }),
@@ -814,7 +835,8 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
             }
             let mut acc = args[0];
             for &next in &args[1..] {
-                acc = deep_merge_values(ctx.arena, acc, next);
+                let mut seen = HashSet::new();
+                acc = deep_merge_values(ctx.arena, acc, next, &mut seen);
             }
             Ok(NativeOutcome::Value(ctx.merge_prov(args, acc)))
         }),
@@ -830,19 +852,25 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
             let extra_rows = collection_to_vec(ctx.arena, args[1], "join-by")?;
             let match_key = args[2];
 
-            let mut index: HashMap<String, ValueId> = HashMap::with_capacity(extra_rows.len());
+            let mut index: HashMap<String, (ValueId, ValueId)> =
+                HashMap::with_capacity(extra_rows.len());
             for &other in &extra_rows {
-                if let Some(key_text) = extract_join_key(ctx.arena, other, match_key) {
-                    index.insert(key_text, other);
+                if let Some((key_text, key_val)) = extract_join_key(ctx.arena, other, match_key) {
+                    index.insert(key_text, (other, key_val));
                 }
             }
 
             let mut merged = Vec::with_capacity(base_rows.len());
             for &row in &base_rows {
-                if let Some(key_text) = extract_join_key(ctx.arena, row, match_key)
-                    && let Some(&other) = index.get(&key_text)
+                if let Some((key_text, row_key_val)) = extract_join_key(ctx.arena, row, match_key)
+                    && let Some(&(other, other_key_val)) = index.get(&key_text)
                 {
-                    merged.push(deep_merge_values(ctx.arena, row, other));
+                    let mut seen = HashSet::new();
+                    let combined = deep_merge_values(ctx.arena, row, other, &mut seen);
+                    let stamped = ctx
+                        .merge_prov(&[row_key_val, other_key_val, match_key], combined)
+                        .value();
+                    merged.push(stamped);
                 } else {
                     merged.push(row);
                 }
@@ -873,7 +901,9 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
             }
             let mut chunks = Vec::with_capacity(items.len().div_ceil(size));
             for slice in items.chunks(size) {
-                chunks.push(ctx.arena.alloc_vector(slice, ValueFlags::NONE));
+                let chunk = ctx.arena.alloc_vector(slice, ValueFlags::NONE);
+                let stamped_chunk = ctx.merge_prov(args, chunk).value();
+                chunks.push(stamped_chunk);
             }
             let res = ctx.arena.alloc_vector(&chunks, ValueFlags::NONE);
             Ok(NativeOutcome::Value(ctx.merge_prov(args, res)))
@@ -885,7 +915,18 @@ pub fn polyglot_clojure_capability(deps: Vec<CapabilityNode>) -> RustCapability 
     b.build()
 }
 
-fn deep_merge_values(arena: &mut ValueArena, left: ValueId, right: ValueId) -> ValueId {
+fn deep_merge_values(
+    arena: &mut ValueArena,
+    left: ValueId,
+    right: ValueId,
+    seen: &mut HashSet<(OriginId, OriginId)>,
+) -> ValueId {
+    if matches!(arena.slot(right).payload, ValuePayload::Nil) {
+        return left;
+    }
+    if matches!(arena.slot(left).payload, ValuePayload::Nil) {
+        return right;
+    }
     let (Some(l_entries), Some(r_entries)) = (
         arena.as_dict(left).map(|s| s.to_vec()),
         arena.as_dict(right).map(|s| s.to_vec()),
@@ -893,33 +934,57 @@ fn deep_merge_values(arena: &mut ValueArena, left: ValueId, right: ValueId) -> V
         return right;
     };
 
+    let pair_key = (arena.origin(left), arena.origin(right));
+    if !seen.insert(pair_key) {
+        return right;
+    }
+
     let mut out = l_entries;
     for (rk, rv) in r_entries {
-        if let Some(pos) = out.iter().position(|(lk, _)| arena.equal(*lk, rk)) {
-            let merged_val = deep_merge_values(arena, out[pos].1, rv);
+        if let Some(pos) = out
+            .iter()
+            .position(|(lk, _)| dict_key_matches(arena, *lk, rk))
+        {
+            let merged_val = deep_merge_values(arena, out[pos].1, rv, seen);
             out[pos] = (rk, merged_val);
         } else {
             out.push((rk, rv));
         }
     }
-    arena.alloc_dict(&out, ValueFlags::NONE)
+    seen.remove(&pair_key);
+
+    let merged = arena.alloc_dict(&out, ValueFlags::NONE);
+    let container_prov = arena.prov.union(arena.prov(left), arena.prov(right));
+    if container_prov != arrival_core::EMPTY_PROVENANCE {
+        arena.merge_provenance(merged, container_prov)
+    } else {
+        merged
+    }
 }
 
-fn extract_join_key(arena: &ValueArena, row: ValueId, key: ValueId) -> Option<String> {
+fn extract_join_key(
+    arena: &ValueArena,
+    row: ValueId,
+    key: ValueId,
+) -> Option<(String, ValueId)> {
     let entries = arena.as_dict(row)?;
     let val = entries
         .iter()
         .find(|&&(k, _)| dict_key_matches(arena, k, key) || arena.equal(k, key))
         .map(|&(_, v)| v)?;
 
-    match arena.slot(val).payload {
-        ValuePayload::String(_) => {
-            let s = arena.as_string(val)?;
-            (!s.is_empty()).then(|| s.to_owned())
+    let key_text = match arena.slot(val).payload {
+        ValuePayload::String(_) => format!("s:{}", arena.as_string(val)?),
+        ValuePayload::Keyword(sym) => format!("k:{}", arena.symbol_name(sym)),
+        ValuePayload::Symbol(sym) => format!("y:{}", arena.symbol_name(sym)),
+        ValuePayload::Bool(b) => format!("b:{b}"),
+        ValuePayload::Char(c) => format!("c:{c}"),
+        ValuePayload::Exact(_) | ValuePayload::Inexact(_) => {
+            format!("n:{}", arena.format_datum(val))
         }
-        ValuePayload::Exact(_) | ValuePayload::Inexact(_) => Some(arena.format_datum(val)),
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((key_text, val))
 }
 
 /// `scheme/polyglot-racket` — Racket threading macros and numeric/dict conveniences.

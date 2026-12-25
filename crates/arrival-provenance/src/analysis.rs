@@ -4,14 +4,14 @@
 
 use crate::ids::{EvidenceTier, RegionId};
 use crate::sigma::{MintRecord, SigmaStore};
-use arrival_core::{ProvSetId, ProvTable};
+use arrival_core::{OriginId, ProvSetId, ProvTable, ValueArena, ValueFlags, ValueId, ValuePayload};
 use arrival_semantic_model::{
     CoreForm, CoreFormKind, WireParam, WireframeGraph, WireframeNode, WireframeProgram,
     classify_forms, free_vars,
 };
 use arrival_syntax::{ArrivalSyntaxError, ParseSyntaxOptions, parse_syntax};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// Normative disclaimer carried verbatim on every grounding verdict.
 pub const TRUTH_ORACLE_DISCLAIMER: &str = "This seal is a lineage-completeness oracle, not a truth oracle: `signable` means every leaf traces to recorded reads — it will sign a provably-traced fabrication from a lying tool. It never means 'true'.";
@@ -56,6 +56,132 @@ pub fn grounding_verdict_from_sigma(
     grounding_verdict_per_leaf(value, &leaf_prov, prov_table, sigma, region_id)
 }
 
+/// Check every leaf `(ValuePath, ValueId)` of an arena value against `SigmaStore`.
+///
+/// Unlike root-level broadcast, this performs a hollow-container check: a container
+/// carrying provenance only propagates it to children when `ValueFlags::CONTENT_GROUNDED`
+/// is set; otherwise each leaf is verified on its own `ProvSetId`, catching partial
+/// fabrications like `(list (fetch) "fabricated")`.
+pub fn grounding_verdict_from_arena(
+    arena: &ValueArena,
+    root: ValueId,
+    sigma: &SigmaStore,
+    region_id: &RegionId,
+) -> GroundingVerdict {
+    let mut leaves: Vec<(String, ProvSetId)> = Vec::new();
+    let mut active: HashSet<OriginId> = HashSet::new();
+    collect_arena_leaf_prov(
+        arena,
+        root,
+        "$",
+        arrival_core::EMPTY_PROVENANCE,
+        &mut active,
+        &mut leaves,
+    );
+    let leaf_prov: BTreeMap<String, ProvSetId> = leaves.iter().cloned().collect();
+    let leaf_paths: Vec<String> = leaves.into_iter().map(|(p, _)| p).collect();
+    grounding_verdict_for_paths(&leaf_paths, &leaf_prov, &arena.prov, sigma, region_id)
+}
+
+fn collect_arena_leaf_prov(
+    arena: &ValueArena,
+    id: ValueId,
+    path: &str,
+    inherited_grounded_prov: ProvSetId,
+    active: &mut HashSet<OriginId>,
+    out: &mut Vec<(String, ProvSetId)>,
+) {
+    let slot = arena.slot(id);
+    let effective_prov = if slot.prov != arrival_core::EMPTY_PROVENANCE {
+        slot.prov
+    } else {
+        inherited_grounded_prov
+    };
+    let child_inherited = if (slot.flags & ValueFlags::CONTENT_GROUNDED) != 0 {
+        effective_prov
+    } else {
+        inherited_grounded_prov
+    };
+    match slot.payload {
+        ValuePayload::Dict { len, .. } if len > 0 => {
+            if !active.insert(slot.origin) {
+                out.push((path.to_string(), effective_prov));
+                return;
+            }
+            if let Some(entries) = arena.as_dict(id) {
+                for &(k, v) in entries {
+                    let key_str = match arena.slot(k).payload {
+                        ValuePayload::Keyword(s) | ValuePayload::Symbol(s) => {
+                            arena.symbol_name(s).to_owned()
+                        }
+                        ValuePayload::String(_) => arena.as_string(k).unwrap_or_default().to_owned(),
+                        _ => arena.format_datum(k),
+                    };
+                    collect_arena_leaf_prov(
+                        arena,
+                        v,
+                        &format!("{path}.{key_str}"),
+                        child_inherited,
+                        active,
+                        out,
+                    );
+                }
+            }
+            active.remove(&slot.origin);
+        }
+        ValuePayload::Vector { len, .. } if len > 0 => {
+            if !active.insert(slot.origin) {
+                out.push((path.to_string(), effective_prov));
+                return;
+            }
+            if let Some(elems) = arena.as_vector(id) {
+                for (i, &el) in elems.iter().enumerate() {
+                    collect_arena_leaf_prov(
+                        arena,
+                        el,
+                        &format!("{path}[{i}]"),
+                        child_inherited,
+                        active,
+                        out,
+                    );
+                }
+            }
+            active.remove(&slot.origin);
+        }
+        ValuePayload::Pair { .. } => {
+            if !active.insert(slot.origin) {
+                out.push((path.to_string(), effective_prov));
+                return;
+            }
+            let (items, tail) = arena.split_list(id);
+            for (i, item) in items.iter().enumerate() {
+                collect_arena_leaf_prov(
+                    arena,
+                    *item,
+                    &format!("{path}[{i}]"),
+                    child_inherited,
+                    active,
+                    out,
+                );
+            }
+            if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+                collect_arena_leaf_prov(
+                    arena,
+                    tail,
+                    &format!("{path}[{}]", items.len()),
+                    child_inherited,
+                    active,
+                    out,
+                );
+            }
+            active.remove(&slot.origin);
+        }
+        _ => {
+            out.push((path.to_string(), effective_prov));
+        }
+    }
+}
+
 /// Check each leaf of `value` using its own entry in `leaf_provenance`.
 ///
 /// Catches partial fabrications where one leaf traces to a real read while a
@@ -69,7 +195,16 @@ pub fn grounding_verdict_per_leaf(
 ) -> GroundingVerdict {
     let mut leaves = Vec::new();
     collect_leaf_paths(value, "$", &mut leaves);
+    grounding_verdict_for_paths(&leaves, leaf_provenance, prov_table, sigma, region_id)
+}
 
+fn grounding_verdict_for_paths(
+    leaves: &[String],
+    leaf_provenance: &BTreeMap<String, ProvSetId>,
+    prov_table: &ProvTable,
+    sigma: &SigmaStore,
+    region_id: &RegionId,
+) -> GroundingVerdict {
     let mints: Vec<&MintRecord> = sigma.region_mints(region_id).collect();
     let has_explicit_site_ids = mints.iter().any(|m| m.site_id.is_some());
     let by_site_id: BTreeMap<u32, &MintRecord> = mints
@@ -83,7 +218,7 @@ pub fn grounding_verdict_per_leaf(
     let mut seen_ids = BTreeSet::new();
     let mut seen_ops = BTreeSet::new();
 
-    for path in &leaves {
+    for path in leaves {
         let Some(&prov_id) = leaf_provenance.get(path) else {
             ungrounded_paths.push(path.clone());
             continue;

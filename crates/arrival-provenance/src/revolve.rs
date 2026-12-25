@@ -89,12 +89,12 @@ pub fn revolve_plan(steps: usize, checkpoints: usize) -> RevolveSchedule {
 
     let r = minimal_recomputes(steps, checkpoints);
     let r_times_n = (r as u128).saturating_mul(steps as u128);
-    let subtrahend = binomial_capacity(checkpoints + 1, r.saturating_sub(1));
+    let subtrahend = binomial_capacity(checkpoints.saturating_add(1), r.saturating_sub(1));
     let max_recompute_steps = usize::try_from(r_times_n.saturating_sub(subtrahend)).unwrap_or(usize::MAX);
 
     // Place `c` ordered checkpoints along `[0, steps - 2]`: spending 1 slot leaves
     // `c - 1` slots at `local_r` covering at most `β(c - 1, local_r)` suffix steps.
-    let mut indices = Vec::with_capacity(checkpoints);
+    let mut indices = Vec::with_capacity(checkpoints.min(steps.saturating_sub(1)).min(1_048_576));
     let mut offset = 0usize;
     let mut remaining_len = steps;
     let mut remaining_c = checkpoints;

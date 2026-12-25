@@ -24,6 +24,7 @@ use arrival_core::{
 use arrival_syntax::Span;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Terminal or suspended outcome returned by [`Evaluator::step_until_yield`].
 #[derive(Debug, Clone)]
@@ -87,6 +88,12 @@ pub struct ParallelMapSplit {
     pub last_call_site: Option<(Option<SymbolId>, Span)>,
     pub current_root_site: Option<(SymbolId, Span)>,
     pub user_ast_range: Option<(u32, u32)>,
+    pub handlers: Arc<Vec<ValueId>>,
+    pub turn_frame: FrameId,
+    pub total_steps: Arc<AtomicU64>,
+    pub host_calls: Arc<AtomicU64>,
+    pub step_budget: Option<u64>,
+    pub host_call_budget: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -304,11 +311,13 @@ enum Frame {
         remaining: Vec<ValueId>,
         env: FrameId,
         tail: bool,
+        prev_ext: Option<ValueId>,
     },
     Or {
         remaining: Vec<ValueId>,
         env: FrameId,
         tail: bool,
+        prev_ext: Option<ValueId>,
     },
     DoInit {
         vars: Vec<DoVar>,
@@ -918,9 +927,9 @@ pub struct Evaluator {
     turn_frame: FrameId,
     turn_ran_expr: bool,
     turn_defines: HashSet<SymbolId>,
-    total_steps: u64,
+    total_steps: Arc<AtomicU64>,
     step_budget: Option<u64>,
-    host_calls: u64,
+    host_calls: Arc<AtomicU64>,
     host_call_budget: Option<u64>,
     last_error_stack: Vec<String>,
     last_offending_value: Option<ValueId>,
@@ -959,9 +968,9 @@ impl Evaluator {
             turn_frame: FrameId(0),
             turn_ran_expr: false,
             turn_defines: HashSet::new(),
-            total_steps: 0,
+            total_steps: Arc::new(AtomicU64::new(0)),
             step_budget: None,
-            host_calls: 0,
+            host_calls: Arc::new(AtomicU64::new(0)),
             host_call_budget: None,
             last_error_stack: Vec::new(),
             last_offending_value: None,
@@ -1019,7 +1028,7 @@ impl Evaluator {
     }
 
     pub fn host_calls(&self) -> u64 {
-        self.host_calls
+        self.host_calls.load(Ordering::Relaxed)
     }
 
     pub fn set_host_call_budget(&mut self, budget: Option<u64>) {
@@ -1027,7 +1036,7 @@ impl Evaluator {
     }
 
     pub fn reset_host_calls(&mut self) {
-        self.host_calls = 0;
+        self.host_calls.store(0, Ordering::Relaxed);
     }
 
     pub fn set_user_ast_range(&mut self, range: Option<(u32, u32)>) {
@@ -1086,7 +1095,7 @@ impl Evaluator {
     }
 
     pub fn total_steps(&self) -> u64 {
-        self.total_steps
+        self.total_steps.load(Ordering::Relaxed)
     }
 
     pub fn last_error_stack(&self) -> &[String] {
@@ -1237,7 +1246,8 @@ impl Evaluator {
             return;
         }
         let first = forms[0];
-        let remaining = forms[1..].to_vec();
+        let mut remaining = forms[1..].to_vec();
+        remaining.reverse();
         self.set_current_root_form(first);
         if !remaining.is_empty() || self.per_form_results {
             self.frames.push(Frame::TopLevelForms {
@@ -1344,7 +1354,7 @@ impl Evaluator {
         let first_eval = Evaluator {
             arena: ValueArena::default(),
             envs: EnvStore::default(),
-            regions: std::mem::take(&mut self.regions),
+            regions: self.regions.clone(),
             chain: Arc::clone(&self.chain),
             extensions: Arc::clone(&self.extensions),
             syms: self.syms.clone(),
@@ -1358,9 +1368,9 @@ impl Evaluator {
             turn_frame: self.turn_frame,
             turn_ran_expr: self.turn_ran_expr,
             turn_defines: HashSet::new(),
-            total_steps: self.total_steps,
+            total_steps: Arc::clone(&self.total_steps),
             step_budget: self.step_budget,
-            host_calls: self.host_calls,
+            host_calls: Arc::clone(&self.host_calls),
             host_call_budget: self.host_call_budget,
             last_error_stack: Vec::new(),
             last_offending_value: None,
@@ -1380,7 +1390,39 @@ impl Evaluator {
             last_call_site: self.last_call_site,
             current_root_site: self.current_root_site,
             user_ast_range: self.user_ast_range,
+            handlers: Arc::clone(&self.handlers),
+            turn_frame: self.turn_frame,
+            total_steps: Arc::clone(&self.total_steps),
+            host_calls: Arc::clone(&self.host_calls),
+            step_budget: self.step_budget,
+            host_call_budget: self.host_call_budget,
         })
+    }
+
+    /// Seed inherited call-site metadata, exception handlers, turn frame, and shared
+    /// budget counters for a child evaluator spawned by parallel `map`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_parallel_branch_context(
+        &mut self,
+        last_call_site: Option<(Option<SymbolId>, Span)>,
+        current_root_site: Option<(SymbolId, Span)>,
+        user_ast_range: Option<(u32, u32)>,
+        handlers: Arc<Vec<ValueId>>,
+        turn_frame: FrameId,
+        total_steps: Arc<AtomicU64>,
+        host_calls: Arc<AtomicU64>,
+        step_budget: Option<u64>,
+        host_call_budget: Option<u64>,
+    ) {
+        self.last_call_site = last_call_site;
+        self.current_root_site = current_root_site;
+        self.user_ast_range = user_ast_range;
+        self.handlers = handlers;
+        self.turn_frame = turn_frame;
+        self.total_steps = total_steps;
+        self.host_calls = host_calls;
+        self.step_budget = step_budget;
+        self.host_call_budget = host_call_budget;
     }
 
     /// Seed inherited call-site metadata for a child evaluator spawned by parallel `map`.
@@ -1615,7 +1657,7 @@ impl Evaluator {
                 return Some(StepOutcome::Err(err));
             }
             if let Some(total_limit) = total_budget
-                && self.total_steps >= total_limit
+                && self.total_steps.load(Ordering::Relaxed) >= total_limit
             {
                 let err = ArrivalError::budget_exceeded(format!(
                     "total execution budget exceeded ({total_limit} steps)"
@@ -1631,7 +1673,7 @@ impl Evaluator {
             }
 
             local_steps = local_steps.saturating_add(1);
-            self.total_steps = self.total_steps.saturating_add(1);
+            self.total_steps.fetch_add(1, Ordering::Relaxed);
 
             ctrl = match ctrl {
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail),
@@ -1774,7 +1816,8 @@ impl Evaluator {
                     return Control::Return(self.arena.alloc_vector(&[], ValueFlags::NONE));
                 }
                 let first = elems[0];
-                let remaining = elems[1..].to_vec();
+                let mut remaining = elems[1..].to_vec();
+                remaining.reverse();
                 self.frames.push(Frame::EvalVector {
                     evaluated: Vec::with_capacity(elems.len()),
                     remaining,
@@ -1793,13 +1836,11 @@ impl Evaluator {
                 if entries.is_empty() {
                     return Control::Return(self.arena.alloc_dict(&[], ValueFlags::NONE));
                 }
-                let (k0, v0) = entries[0];
-                let mut rest = Vec::with_capacity(entries.len());
-                rest.push((k0, v0));
-                rest.extend_from_slice(&entries[1..]);
-                let first_key = rest[0].0;
+                let mut rest = entries;
+                rest.reverse();
+                let first_key = rest.last().unwrap().0;
                 self.frames.push(Frame::EvalDict {
-                    evaluated: Vec::with_capacity(entries.len()),
+                    evaluated: Vec::with_capacity(rest.len()),
                     pending_key: None,
                     remaining: rest,
                     env,
@@ -1826,11 +1867,8 @@ impl Evaluator {
     }
 
     #[inline]
-    fn is_proper_list(&self, mut cursor: ValueId) -> bool {
-        while let ValuePayload::Pair { cdr, .. } = self.arena.slot(cursor).payload {
-            cursor = cdr;
-        }
-        matches!(self.arena.slot(cursor).payload, ValuePayload::Nil)
+    fn is_proper_list(&self, cursor: ValueId) -> bool {
+        self.arena.is_proper_list(cursor)
     }
 
     #[inline]
@@ -2074,10 +2112,12 @@ impl Evaluator {
             };
         }
         let first = args[0];
+        let mut remaining = args[1..].to_vec();
+        remaining.reverse();
         let is_top = self.is_top_level_frame(env);
         if is_top {
             self.frames.push(Frame::TopLevelForms {
-                remaining: args[1..].to_vec(),
+                remaining,
                 results: Vec::new(),
                 collect: false,
             });
@@ -2088,7 +2128,7 @@ impl Evaluator {
             };
         }
         self.frames.push(Frame::Sequence {
-            remaining: args[1..].to_vec(),
+            remaining,
             env,
             tail,
         });
@@ -2371,7 +2411,8 @@ impl Evaluator {
             env
         };
         let first_expr = exprs[0];
-        let remaining_exprs = exprs[1..].to_vec();
+        let mut remaining_exprs = exprs[1..].to_vec();
+        remaining_exprs.reverse();
         self.frames.push(Frame::LetInit {
             names,
             evaluated: Vec::with_capacity(exprs.len()),
@@ -2421,7 +2462,8 @@ impl Evaluator {
             return self.eval_body(body, child, tail);
         }
         let first_expr = exprs[0];
-        let remaining_exprs = exprs[1..].to_vec();
+        let mut remaining_exprs = exprs[1..].to_vec();
+        remaining_exprs.reverse();
         self.frames.push(Frame::LetrecInit {
             names,
             remaining_exprs,
@@ -2511,10 +2553,13 @@ impl Evaluator {
                 tail,
             };
         }
+        let mut remaining = args[1..].to_vec();
+        remaining.reverse();
         self.frames.push(Frame::And {
-            remaining: args[1..].to_vec(),
+            remaining,
             env,
             tail,
+            prev_ext: None,
         });
         Control::Eval {
             expr: args[0],
@@ -2534,10 +2579,13 @@ impl Evaluator {
                 tail,
             };
         }
+        let mut remaining = args[1..].to_vec();
+        remaining.reverse();
         self.frames.push(Frame::Or {
-            remaining: args[1..].to_vec(),
+            remaining,
             env,
             tail,
+            prev_ext: None,
         });
         Control::Eval {
             expr: args[0],
@@ -2838,8 +2886,9 @@ impl Evaluator {
                                 }
                             }
                         }
-                        let (items, tail) = self.arena.split_list(node);
+                        let (mut items, tail) = self.arena.split_list(node);
                         let _ = (car, cdr);
+                        items.reverse();
                         tasks.push(QqTask::BuildList {
                             remaining: items,
                             tail,
@@ -2851,7 +2900,8 @@ impl Evaluator {
                     }
                     ValuePayload::Vector { .. } => {
                         let flags = self.arena.flags(node);
-                        let elems = self.arena.as_vector(node).unwrap_or(&[]).to_vec();
+                        let mut elems = self.arena.as_vector(node).unwrap_or(&[]).to_vec();
+                        elems.reverse();
                         tasks.push(QqTask::BuildVector {
                             remaining: elems,
                             acc: Vec::new(),
@@ -2863,7 +2913,8 @@ impl Evaluator {
                     }
                     ValuePayload::Dict { .. } => {
                         let flags = self.arena.flags(node);
-                        let entries = self.arena.as_dict(node).unwrap_or(&[]).to_vec();
+                        let mut entries = self.arena.as_dict(node).unwrap_or(&[]).to_vec();
+                        entries.reverse();
                         tasks.push(QqTask::BuildDict {
                             remaining: entries,
                             acc: Vec::new(),
@@ -2917,7 +2968,7 @@ impl Evaluator {
                             tasks.push(QqTask::EvalNode { node: tail, depth });
                         }
                     } else {
-                        let next = remaining.remove(0);
+                        let next = remaining.pop().unwrap();
                         let is_splice = depth == 1
                             && is_unquote_splicing_in(&self.arena, self.syms.unquote_splicing, next);
                         if is_splice {
@@ -2984,7 +3035,7 @@ impl Evaluator {
                         let vec_id = self.arena.alloc_vector(&acc, flags);
                         values.push(vec_id);
                     } else {
-                        let next = remaining.remove(0);
+                        let next = remaining.pop().unwrap();
                         let is_splice = depth == 1
                             && is_unquote_splicing_in(&self.arena, self.syms.unquote_splicing, next);
                         if is_splice {
@@ -3025,7 +3076,11 @@ impl Evaluator {
                     if awaiting_val
                         && let (Some(k), Some(v)) = (pending_pair, values.pop())
                     {
-                        acc.push((k, v));
+                        if let Some(slot) = acc.iter_mut().find(|(ek, _)| self.arena.equal(*ek, k)) {
+                            *slot = (k, v);
+                        } else {
+                            acc.push((k, v));
+                        }
                     } else if let Some(val_node) = pending_pair
                         && let Some(k) = values.pop()
                     {
@@ -3066,7 +3121,7 @@ impl Evaluator {
                         let dict_id = self.arena.alloc_dict(&acc, flags);
                         values.push(dict_id);
                     } else {
-                        let (k, v) = remaining.remove(0);
+                        let (k, v) = remaining.pop().unwrap();
                         tasks.push(QqTask::BuildDict {
                             remaining,
                             acc,
@@ -3086,14 +3141,15 @@ impl Evaluator {
         if body.is_empty() {
             return Control::Return(self.arena.void());
         }
-        let first = body.remove(0);
-        if body.is_empty() {
+        if body.len() == 1 {
             return Control::Eval {
-                expr: first,
+                expr: body[0],
                 env,
                 tail,
             };
         }
+        body.reverse();
+        let first = body.pop().unwrap();
         self.frames.push(Frame::Sequence {
             remaining: body,
             env,
@@ -3833,13 +3889,13 @@ impl Evaluator {
         out_of_time: bool,
     ) -> Control {
         if let Some(limit) = self.host_call_budget
-            && self.host_calls >= limit
+            && self.host_calls.load(Ordering::Relaxed) >= limit
         {
             return Control::Raise(RaisedValue::Host(ArrivalError::host_call_budget_exceeded(
                 limit,
             )));
         }
-        self.host_calls += 1;
+        self.host_calls.fetch_add(1, Ordering::Relaxed);
         let region_id = self.regions.enter_region(out_of_time);
         let arg_prov = if self.prov_armed {
             let ids: Vec<ProvSetId> = args.iter().map(|&v| self.arena.prov(v)).collect();
@@ -3891,13 +3947,13 @@ impl Evaluator {
         args: Vec<ValueId>,
     ) -> Control {
         if let Some(limit) = self.host_call_budget
-            && self.host_calls >= limit
+            && self.host_calls.load(Ordering::Relaxed) >= limit
         {
             return Control::Raise(RaisedValue::Host(ArrivalError::host_call_budget_exceeded(
                 limit,
             )));
         }
-        self.host_calls += 1;
+        self.host_calls.fetch_add(1, Ordering::Relaxed);
         let region_id = self.regions.enter_region(false);
         let arg_prov = if self.prov_armed {
             let ids: Vec<ProvSetId> = args.iter().map(|&v| self.arena.prov(v)).collect();
@@ -4309,6 +4365,40 @@ impl Evaluator {
         Some(ctrl)
     }
 
+    fn combine_logical_ext(&mut self, op: &str, prev: Option<ValueId>, val: ValueId) -> ValueId {
+        let Some(prev_id) = prev else {
+            return val;
+        };
+        let (Some(le), Some(re)) = (
+            self.arena.extension_of(prev_id).cloned(),
+            self.arena.extension_of(val).cloned(),
+        ) else {
+            return val;
+        };
+        let Some(derived) = self.extensions.propagate_binary(op, &le, &re) else {
+            return val;
+        };
+        let out = match self.arena.slot(val).payload {
+            ValuePayload::Bool(b) => self.arena.alloc_bool_fresh(b),
+            _ => return val,
+        };
+        let out = if self.prov_armed {
+            let p = self
+                .arena
+                .prov
+                .union(self.arena.prov(prev_id), self.arena.prov(val));
+            if p != arrival_core::EMPTY_PROVENANCE {
+                self.arena.with_provenance(out, p)
+            } else {
+                out
+            }
+        } else {
+            out
+        };
+        self.arena.attach_extension(out, derived);
+        out
+    }
+
     fn step_raise_continuable(&mut self, obj: ValueId) -> Control {
         let Some((&handler, rest)) = self.handlers.split_last() else {
             return Control::Raise(RaisedValue::Scheme(obj));
@@ -4332,13 +4422,17 @@ impl Evaluator {
             RaisedValue::Host(ArrivalError::BudgetExceeded { .. } | ArrivalError::Aborted { .. })
         ) || matches!(
             &raised,
-            RaisedValue::Host(ArrivalError::Door { door_code, .. }) if door_code == "E-STACK-OVERFLOW"
+            RaisedValue::Host(ArrivalError::Door { door_code, .. })
+                if matches!(
+                    door_code.as_str(),
+                    "E-STACK-OVERFLOW"
+                        | "E-HOST-CALL-BUDGET"
+                        | "E-REPLAY-DIVERGENCE"
+                        | "E-UNRECORDED-CROSSING"
+                )
         );
         let has_outer_guard = !is_uncatchable
-            && self
-                .frames
-                .iter()
-                .any(|f| matches!(f, Frame::Guard { .. }));
+            && self.frames.iter().any(|f| matches!(f, Frame::Guard { .. }));
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::Guard {
@@ -4499,7 +4593,7 @@ impl Evaluator {
                     }
                     return Control::Idle(StepOutcome::Done(if collect { results } else { vals }));
                 }
-                let next = remaining.remove(0);
+                let next = remaining.pop().unwrap();
                 self.set_current_root_form(next);
                 if !remaining.is_empty() || collect {
                     self.frames.push(Frame::TopLevelForms {
@@ -4519,7 +4613,7 @@ impl Evaluator {
                 env,
                 tail,
             } => {
-                let next = remaining.remove(0);
+                let next = remaining.pop().unwrap();
                 let is_last = remaining.is_empty();
                 if !is_last {
                     self.frames.push(Frame::Sequence {
@@ -4683,7 +4777,7 @@ impl Evaluator {
                 if remaining.is_empty() {
                     return Control::Return(self.arena.alloc_vector(&evaluated, ValueFlags::NONE));
                 }
-                let next = remaining.remove(0);
+                let next = remaining.pop().unwrap();
                 self.frames.push(Frame::EvalVector {
                     evaluated,
                     remaining,
@@ -4702,7 +4796,7 @@ impl Evaluator {
                 env,
             } => match pending_key {
                 None => {
-                    let val_expr = remaining[0].1;
+                    let val_expr = remaining.last().unwrap().1;
                     self.frames.push(Frame::EvalDict {
                         evaluated,
                         pending_key: Some(val),
@@ -4716,14 +4810,21 @@ impl Evaluator {
                     }
                 }
                 Some(key_val) => {
-                    evaluated.push((key_val, val));
-                    remaining.remove(0);
+                    if let Some(slot) = evaluated
+                        .iter_mut()
+                        .find(|(ek, _)| self.arena.equal(*ek, key_val))
+                    {
+                        *slot = (key_val, val);
+                    } else {
+                        evaluated.push((key_val, val));
+                    }
+                    remaining.pop();
                     if remaining.is_empty() {
                         return Control::Return(
                             self.arena.alloc_dict(&evaluated, ValueFlags::NONE),
                         );
                     }
-                    let next_key = remaining[0].0;
+                    let next_key = remaining.last().unwrap().0;
                     self.frames.push(Frame::EvalDict {
                         evaluated,
                         pending_key: None,
@@ -4759,7 +4860,7 @@ impl Evaluator {
                     eval_env = next_env;
                 }
                 if !remaining_exprs.is_empty() {
-                    let next_expr = remaining_exprs.remove(0);
+                    let next_expr = remaining_exprs.pop().unwrap();
                     self.frames.push(Frame::LetInit {
                         names,
                         evaluated,
@@ -4820,7 +4921,7 @@ impl Evaluator {
                     return Control::Raise(RaisedValue::Host(err));
                 }
                 if !remaining_exprs.is_empty() {
-                    let next_expr = remaining_exprs.remove(0);
+                    let next_expr = remaining_exprs.pop().unwrap();
                     self.frames.push(Frame::LetrecInit {
                         names,
                         remaining_exprs,
@@ -4967,12 +5068,19 @@ impl Evaluator {
                 mut remaining,
                 env,
                 tail,
+                prev_ext,
             } => {
-                if !self.is_truthy(val) {
-                    return Control::Return(val);
+                let effective = self.combine_logical_ext("and", prev_ext, val);
+                if !self.is_truthy(effective) || remaining.is_empty() {
+                    return Control::Return(effective);
                 }
-                let next = remaining.remove(0);
-                if remaining.is_empty() {
+                let next = remaining.pop().unwrap();
+                let next_prev = if self.arena.extension_of(effective).is_some() {
+                    Some(effective)
+                } else {
+                    None
+                };
+                if remaining.is_empty() && next_prev.is_none() {
                     return Control::Eval {
                         expr: next,
                         env,
@@ -4983,6 +5091,7 @@ impl Evaluator {
                     remaining,
                     env,
                     tail,
+                    prev_ext: next_prev,
                 });
                 Control::Eval {
                     expr: next,
@@ -4994,12 +5103,19 @@ impl Evaluator {
                 mut remaining,
                 env,
                 tail,
+                prev_ext,
             } => {
-                if self.is_truthy(val) {
-                    return Control::Return(val);
+                let effective = self.combine_logical_ext("or", prev_ext, val);
+                if self.is_truthy(effective) || remaining.is_empty() {
+                    return Control::Return(effective);
                 }
-                let next = remaining.remove(0);
-                if remaining.is_empty() {
+                let next = remaining.pop().unwrap();
+                let next_prev = if self.arena.extension_of(effective).is_some() {
+                    Some(effective)
+                } else {
+                    None
+                };
+                if remaining.is_empty() && next_prev.is_none() {
                     return Control::Eval {
                         expr: next,
                         env,
@@ -5010,6 +5126,7 @@ impl Evaluator {
                     remaining,
                     env,
                     tail,
+                    prev_ext: next_prev,
                 });
                 Control::Eval {
                     expr: next,

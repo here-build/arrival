@@ -706,6 +706,9 @@ pub struct CompiledResolutionChain {
     natives: Vec<NativeDef>,
     fast_ops: Vec<FastOp>,
     host_fns: HashMap<u32, HostFnSpec>,
+    prelude_envs: Option<EnvStore>,
+    prelude_top_frame: Option<FrameId>,
+    prelude_macros: arrival_core::MacroEnv,
 }
 
 impl std::fmt::Debug for CompiledResolutionChain {
@@ -745,12 +748,38 @@ impl CompiledResolutionChain {
             natives,
             fast_ops: Vec::new(),
             host_fns,
+            prelude_envs: None,
+            prelude_top_frame: None,
+            prelude_macros: arrival_core::MacroEnv::new(),
         }
     }
 
     pub(crate) fn with_fast_ops(mut self, fast_ops: Vec<FastOp>) -> Self {
         self.fast_ops = fast_ops;
         self
+    }
+
+    pub(crate) fn with_prelude_envs(mut self, envs: EnvStore, top_frame: FrameId) -> Self {
+        self.prelude_envs = Some(envs);
+        self.prelude_top_frame = Some(top_frame);
+        self
+    }
+
+    pub(crate) fn with_prelude_macros(mut self, macros: arrival_core::MacroEnv) -> Self {
+        self.prelude_macros = macros;
+        self
+    }
+
+    pub fn prelude_envs(&self) -> Option<&EnvStore> {
+        self.prelude_envs.as_ref()
+    }
+
+    pub fn prelude_top_frame(&self) -> Option<FrameId> {
+        self.prelude_top_frame
+    }
+
+    pub fn prelude_macros(&self) -> &arrival_core::MacroEnv {
+        &self.prelude_macros
     }
 
     #[inline]
@@ -830,6 +859,17 @@ pub type SessionScope = LexicalScope;
 
 impl LexicalScope {
     pub fn new(base_chain: Arc<CompiledResolutionChain>, envs: &mut EnvStore) -> Self {
+        if envs.frame_count() == 0
+            && let (Some(p_envs), Some(top_frame)) =
+                (base_chain.prelude_envs(), base_chain.prelude_top_frame())
+        {
+            *envs = p_envs.clone();
+            return Self {
+                base_chain,
+                current_frame: top_frame,
+                turn_count: 0,
+            };
+        }
         let root_frame = envs.alloc_root_from_chain(&base_chain);
         Self {
             base_chain,

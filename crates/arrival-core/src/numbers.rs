@@ -35,18 +35,6 @@ fn check_safe_i128(v: i128, op: &str) -> Result<i64, ArrivalError> {
     })
 }
 
-fn checked_add_safe(a: i64, b: i64, op: &str) -> Result<i64, ArrivalError> {
-    check_safe_i128((a as i128) + (b as i128), op)
-}
-
-fn checked_sub_safe(a: i64, b: i64, op: &str) -> Result<i64, ArrivalError> {
-    check_safe_i128((a as i128) - (b as i128), op)
-}
-
-fn checked_mul_safe(a: i64, b: i64, op: &str) -> Result<i64, ArrivalError> {
-    check_safe_i128((a as i128) * (b as i128), op)
-}
-
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let t = b;
@@ -138,26 +126,53 @@ impl AExact {
         AInexact(self.num as f64 / self.denom as f64)
     }
 
+    pub fn mint_i128(mut num: i128, mut denom: i128, op: &str) -> Result<Self, ArrivalError> {
+        if denom == 0 {
+            return Err(ArrivalError::door_with_code(
+                "E-DIV-BY-ZERO",
+                format!("division by zero in {op}"),
+            ));
+        }
+        if denom < 0 {
+            num = num.checked_neg().ok_or_else(|| {
+                ArrivalError::numeric_overflow(op, format!("exact overflow in {op}"))
+            })?;
+            denom = denom.checked_neg().ok_or_else(|| {
+                ArrivalError::numeric_overflow(op, format!("exact overflow in {op}"))
+            })?;
+        }
+        if num == 0 {
+            return Ok(Self::ZERO);
+        }
+        let g = gcd_u128(num.unsigned_abs(), denom.unsigned_abs()) as i128;
+        let red_num = num / g;
+        let red_denom = denom / g;
+        let safe_num = check_safe_i128(red_num, op)?;
+        let safe_denom = check_safe_i128(red_denom, op)?;
+        Ok(Self {
+            num: safe_num,
+            denom: safe_denom,
+        })
+    }
+
     pub fn add(self, other: Self) -> Result<Self, ArrivalError> {
-        let lhs = checked_mul_safe(self.num, other.denom, "exact +")?;
-        let rhs = checked_mul_safe(other.num, self.denom, "exact +")?;
-        let num = checked_add_safe(lhs, rhs, "exact +")?;
-        let denom = checked_mul_safe(self.denom, other.denom, "exact +")?;
-        Self::mint(num, denom, "exact +")
+        let num = (self.num as i128) * (other.denom as i128)
+            + (other.num as i128) * (self.denom as i128);
+        let denom = (self.denom as i128) * (other.denom as i128);
+        Self::mint_i128(num, denom, "exact +")
     }
 
     pub fn sub(self, other: Self) -> Result<Self, ArrivalError> {
-        let lhs = checked_mul_safe(self.num, other.denom, "exact -")?;
-        let rhs = checked_mul_safe(other.num, self.denom, "exact -")?;
-        let num = checked_sub_safe(lhs, rhs, "exact -")?;
-        let denom = checked_mul_safe(self.denom, other.denom, "exact -")?;
-        Self::mint(num, denom, "exact -")
+        let num = (self.num as i128) * (other.denom as i128)
+            - (other.num as i128) * (self.denom as i128);
+        let denom = (self.denom as i128) * (other.denom as i128);
+        Self::mint_i128(num, denom, "exact -")
     }
 
     pub fn mul(self, other: Self) -> Result<Self, ArrivalError> {
-        let num = checked_mul_safe(self.num, other.num, "exact *")?;
-        let denom = checked_mul_safe(self.denom, other.denom, "exact *")?;
-        Self::mint(num, denom, "exact *")
+        let num = (self.num as i128) * (other.num as i128);
+        let denom = (self.denom as i128) * (other.denom as i128);
+        Self::mint_i128(num, denom, "exact *")
     }
 
     pub fn div(self, other: Self) -> Result<Self, ArrivalError> {
@@ -167,9 +182,9 @@ impl AExact {
                 "division by zero in exact /",
             ));
         }
-        let num = checked_mul_safe(self.num, other.denom, "exact /")?;
-        let denom = checked_mul_safe(self.denom, other.num, "exact /")?;
-        Self::mint(num, denom, "exact /")
+        let num = (self.num as i128) * (other.denom as i128);
+        let denom = (self.denom as i128) * (other.num as i128);
+        Self::mint_i128(num, denom, "exact /")
     }
 
     pub fn neg(self) -> Result<Self, ArrivalError> {
@@ -561,7 +576,9 @@ impl AInexact {
         Ok(Self(self.0.powf(exponent.0)))
     }
 
-    /// Convert finite float to exact rational via its shortest decimal representation.
+    /// Convert finite float to exact rational, preserving clean short decimals and
+    /// falling back to IEEE-754 binary64 bit decomposition (`mantissa * 2^exp`) + best
+    /// safe-range convergent when the shortest decimal denominator exceeds `MAX_SAFE_INT`.
     pub fn to_exact(self) -> Result<AExact, ArrivalError> {
         if self.0.is_nan() {
             return Err(ArrivalError::door_with_code(
@@ -578,21 +595,111 @@ impl AInexact {
         if self.0 == 0.0 {
             return Ok(AExact::ZERO);
         }
+        if self.0.abs() > MAX_SAFE_INT as f64 {
+            return Err(ArrivalError::numeric_overflow(
+                "inexact->exact",
+                format!(
+                    "exact overflow in inexact->exact: {} exceeds safe integer range ±{MAX_SAFE_INT}",
+                    self.0
+                ),
+            ));
+        }
         if self.0.fract() == 0.0 {
-            if self.0.abs() > MAX_SAFE_INT as f64 {
-                return Err(ArrivalError::numeric_overflow(
-                    "inexact->exact",
-                    format!(
-                        "exact overflow in inexact->exact: {} exceeds safe integer range ±{MAX_SAFE_INT}",
-                        self.0
-                    ),
-                ));
-            }
             let n = self.0 as i64;
             return AExact::mint(n, 1, "inexact->exact");
         }
         let s = format!("{}", self.0);
-        parse_decimal_to_exact(&s, "inexact->exact")
+        if let Ok(exact) = parse_decimal_to_exact(&s, "inexact->exact") {
+            return Ok(exact);
+        }
+
+        // Decompose IEEE-754 binary64 bits directly: value = (-1)^sign * mantissa * 2^exp2.
+        let bits = self.0.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+        let frac_bits = bits & 0x000f_ffff_ffff_ffff;
+        let (mut mantissa, mut exp2): (u64, i32) = if exp_bits == 0 {
+            (frac_bits, 1 - 1023 - 52)
+        } else {
+            ((1u64 << 52) | frac_bits, exp_bits - 1023 - 52)
+        };
+        let tz = mantissa.trailing_zeros();
+        mantissa >>= tz;
+        exp2 += tz as i32;
+
+        if exp2 >= 0 {
+            let shifted = (mantissa as i128)
+                .checked_shl(exp2 as u32)
+                .ok_or_else(|| {
+                    ArrivalError::numeric_overflow(
+                        "inexact->exact",
+                        format!("exact overflow in inexact->exact: {}", self.0),
+                    )
+                })?;
+            let signed = if neg { -shifted } else { shifted };
+            return AExact::mint_i128(signed, 1, "inexact->exact");
+        }
+
+        let shift = (-exp2) as u32;
+        if shift <= 52 {
+            let denom = 1i64 << shift;
+            let num = if neg {
+                -(mantissa as i64)
+            } else {
+                mantissa as i64
+            };
+            return AExact::mint(num, denom, "inexact->exact");
+        }
+
+        // Denominator 2^shift exceeds MAX_SAFE_INT (e.g. 1.0/3.0 has shift=54).
+        // Compute the best continued-fraction convergent within ±MAX_SAFE_INT.
+        if self.0.abs() < 1.0 / (MAX_SAFE_INT as f64) || shift > 126 {
+            return Err(ArrivalError::numeric_overflow(
+                "inexact->exact",
+                format!(
+                    "exact overflow in inexact->exact: {} cannot be represented within ±{MAX_SAFE_INT}",
+                    self.0
+                ),
+            ));
+        }
+
+        let mut num = mantissa as u128;
+        let mut den = 1u128 << shift;
+        let mut p0: u128 = 0;
+        let mut q0: u128 = 1;
+        let mut p1: u128 = 1;
+        let mut q1: u128 = 0;
+        let max_safe = MAX_SAFE_INT as u128;
+        while den != 0 {
+            let a = num / den;
+            let rem = num % den;
+            let Some(p2) = a.checked_mul(p1).and_then(|v| v.checked_add(p0)) else {
+                break;
+            };
+            let Some(q2) = a.checked_mul(q1).and_then(|v| v.checked_add(q0)) else {
+                break;
+            };
+            if p2 > max_safe || q2 > max_safe {
+                break;
+            }
+            p0 = p1;
+            q0 = q1;
+            p1 = p2;
+            q1 = q2;
+            num = den;
+            den = rem;
+        }
+        if p1 == 0 || q1 == 0 {
+            return Err(ArrivalError::numeric_overflow(
+                "inexact->exact",
+                format!(
+                    "exact overflow in inexact->exact: {} cannot be represented within ±{MAX_SAFE_INT}",
+                    self.0
+                ),
+            ));
+        }
+        let signed = if neg { -(p1 as i64) } else { p1 as i64 };
+        AExact::mint(signed, q1 as i64, "inexact->exact")
     }
 }
 
@@ -606,7 +713,11 @@ impl fmt::Display for AInexact {
             f.write_str("-inf.0")
         } else if self.0.fract() == 0.0 {
             if self.0 == 0.0 {
-                f.write_str("0.0")
+                if self.0.is_sign_negative() {
+                    f.write_str("-0.0")
+                } else {
+                    f.write_str("0.0")
+                }
             } else {
                 write!(f, "{:.0}.0", self.0)
             }
@@ -899,7 +1010,7 @@ fn integer_sqrt_exact(n: u64) -> Option<u64> {
 /// Parse an exact decimal string (optional sign, optional `.`, optional `e`/`E` exponent)
 /// into a normalized `AExact`, failing on overflow.
 fn parse_decimal_to_exact(raw: &str, op: &str) -> Result<AExact, ArrivalError> {
-    let s = raw.trim();
+    let s = raw;
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -908,10 +1019,10 @@ fn parse_decimal_to_exact(raw: &str, op: &str) -> Result<AExact, ArrivalError> {
         (false, s)
     };
 
-    let (mantissa, exp10): (&str, i32) =
+    let (mantissa, exp10): (&str, i64) =
         if let Some(pos) = rest.find(['e', 'E', 's', 'S', 'f', 'F', 'd', 'D', 'l', 'L']) {
             let e_str = &rest[pos + 1..];
-            let e_val: i32 = e_str
+            let e_val: i64 = e_str
                 .parse()
                 .map_err(|_| ArrivalError::syntax(format!("invalid exponent in number: {raw}")))?;
             (&rest[..pos], e_val)
@@ -924,26 +1035,40 @@ fn parse_decimal_to_exact(raw: &str, op: &str) -> Result<AExact, ArrivalError> {
         None => (mantissa, ""),
     };
 
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(ArrivalError::syntax_with_code(
+            "E-NUMERIC-CONSTANT",
+            format!("empty mantissa in number: {raw}"),
+        ));
+    }
+
     let mut digits = String::with_capacity(int_part.len() + frac_part.len());
     digits.push_str(int_part);
     digits.push_str(frac_part);
+    if !digits.bytes().all(|ch| ch.is_ascii_digit()) {
+        return Err(ArrivalError::syntax(format!("invalid digit in number: {raw}")));
+    }
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() {
         return Ok(AExact::ZERO);
     }
 
-    let mut scale: i32 = exp10 - (frac_part.len() as i32);
+    let mut scale: i64 = exp10.saturating_sub(frac_part.len() as i64);
     let mut sig = trimmed;
     while sig.ends_with('0') && scale < 0 {
         sig = &sig[..sig.len() - 1];
-        scale += 1;
+        scale = scale.saturating_add(1);
+    }
+
+    if scale.abs() > 40 {
+        return Err(ArrivalError::numeric_overflow(
+            op,
+            format!("exact overflow in {op}: {raw} exceeds safe integer range ±{MAX_SAFE_INT}"),
+        ));
     }
 
     let mut num: i128 = 0;
     for ch in sig.bytes() {
-        if !ch.is_ascii_digit() {
-            return Err(ArrivalError::syntax(format!("invalid digit in number: {raw}")));
-        }
         num = num.checked_mul(10).and_then(|v| v.checked_add((ch - b'0') as i128)).ok_or_else(|| {
             ArrivalError::numeric_overflow(
                 op,
@@ -983,13 +1108,7 @@ fn parse_decimal_to_exact(raw: &str, op: &str) -> Result<AExact, ArrivalError> {
         num = -num;
     }
 
-    // Reduce before final safe-range check if a decimal like `0.25` was `25/100`.
-    let g = gcd_u128(num.unsigned_abs(), denom.unsigned_abs()) as i128;
-    let red_num = num / g;
-    let red_denom = denom / g;
-    let safe_num = check_safe_i128(red_num, op)?;
-    let safe_denom = check_safe_i128(red_denom, op)?;
-    AExact::mint(safe_num, safe_denom, op)
+    AExact::mint_i128(num, denom, op)
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
@@ -1069,7 +1188,13 @@ pub fn parse_scheme_number_with_radix(
     raw: &str,
     default_radix: u32,
 ) -> Result<SchemeNumber, ArrivalError> {
-    let s = raw.trim();
+    if !(2..=36).contains(&default_radix) {
+        return Err(ArrivalError::syntax_with_code(
+            "E-NUMERIC-CONSTANT",
+            format!("invalid radix {default_radix}: expected integer in 2..=36"),
+        ));
+    }
+    let s = raw;
     if s.is_empty() {
         return Err(ArrivalError::syntax("empty number literal"));
     }
@@ -1454,5 +1579,32 @@ mod tests {
         assert!(!looks_like_number("1+"));
         assert!(!looks_like_number("1-"));
         assert!(looks_like_number("1+2i"));
+    }
+
+    #[test]
+    fn wave0_vm05_numeric_tower_regressions() {
+        // Empty mantissa and huge exponent guards
+        assert!(parse_scheme_number("#e.").is_err());
+        assert!(parse_scheme_number("#ee5").is_err());
+        assert_eq!(
+            parse_scheme_number("#e1e2000000000").unwrap_err().code(),
+            "E-NUMERIC-OVERFLOW"
+        );
+        // No silent trim and radix validation
+        assert!(parse_scheme_number_with_radix(" 42 ", 10).is_err());
+        assert!(parse_scheme_number_with_radix("10", 1).is_err());
+        assert!(parse_scheme_number_with_radix("10", 37).is_err());
+
+        // GCD reduction in i128 before MAX_SAFE_INT check
+        let a = AExact::new(1, MAX_SAFE_INT).unwrap();
+        let sum = a.add(a).unwrap();
+        assert_eq!(sum, AExact::new(2, MAX_SAFE_INT).unwrap());
+        let diff = sum.sub(a).unwrap();
+        assert_eq!(diff, a);
+
+        // IEEE-754 binary64 fallback for (exact (/ 1.0 3.0))
+        assert_eq!(AInexact(1.0 / 3.0).to_exact().unwrap(), AExact::new(1, 3).unwrap());
+        assert_eq!(AInexact(-0.0).to_string(), "-0.0");
+        assert_eq!(AInexact(0.0).to_string(), "0.0");
     }
 }

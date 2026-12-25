@@ -164,6 +164,8 @@ pub struct SigmaStore {
     regions: BTreeMap<RegionId, Vec<ProvenanceRecord>>,
     /// Maps `record.id.canonical_key()` -> `(region_id, index)` for idempotent upsert.
     record_positions: BTreeMap<String, (RegionId, usize)>,
+    /// Policy 1 index: `(region_id, op, coordinate)` -> latest mint index in `regions[region_id]`.
+    coord_index: BTreeMap<(RegionId, String, OrdinalPath), usize>,
     /// Policy 2 index: `args_hash` -> latest mint location and timestamp.
     args_index: BTreeMap<String, ArgsIndexRef>,
 }
@@ -202,6 +204,10 @@ impl SigmaStore {
         };
 
         if let ProvenanceRecord::Mint(mint) = &stream[record_idx] {
+            self.coord_index.insert(
+                (region_id.clone(), mint.op.clone(), mint.coordinate.clone()),
+                record_idx,
+            );
             self.args_index.insert(
                 mint.args_hash.clone(),
                 ArgsIndexRef {
@@ -255,14 +261,14 @@ impl SigmaStore {
         coordinate: &OrdinalPath,
         expected_args_hash: Option<&str>,
     ) -> Result<Option<&MintRecord>, ReplayDivergenceError> {
-        let Some(stream) = self.regions.get(region_id) else {
+        let Some(&idx) =
+            self.coord_index
+                .get(&(region_id.clone(), op.to_owned(), coordinate.clone()))
+        else {
             return Ok(None);
         };
-        let found = stream.iter().rev().find_map(|rec| match rec {
-            ProvenanceRecord::Mint(m) if m.op == op && &m.coordinate == coordinate => Some(m),
-            _ => None,
-        });
-        let Some(mint) = found else {
+        let Some(ProvenanceRecord::Mint(mint)) = self.regions.get(region_id).and_then(|s| s.get(idx))
+        else {
             return Ok(None);
         };
         if let Some(expected) = expected_args_hash
