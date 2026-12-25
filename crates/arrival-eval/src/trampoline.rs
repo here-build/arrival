@@ -1082,6 +1082,14 @@ impl Evaluator {
         self.do_bytecode_cache.len()
     }
 
+    #[cfg(test)]
+    pub fn bytecode_chunks(&self) -> Vec<Arc<BytecodeChunk>> {
+        self.bytecode_cache
+            .values()
+            .filter_map(|opt| opt.as_ref().map(Arc::clone))
+            .collect()
+    }
+
     pub fn with_emit_meta(mut self, enabled: bool) -> Self {
         self.emit_meta = enabled;
         self
@@ -2548,6 +2556,7 @@ impl Evaluator {
                     }
                     let step_cap = step_cap.max(1);
                     let mut vm_steps: u64 = 0;
+                    let track_meta = self.track_meta();
                     let exit = {
                         let mut vm_ctx = VmExecCtx {
                             arena: &mut self.arena,
@@ -2555,9 +2564,11 @@ impl Evaluator {
                             chain: &self.chain,
                             extensions: &self.extensions,
                             host_schedule: &mut self.host_schedule,
+                            bytecode_cache: &mut self.bytecode_cache,
                             turn_frame: self.turn_frame,
                             strict: self.strict,
                             emit_meta: self.emit_meta,
+                            track_meta,
                             step_cap,
                         };
                         run_vm(*vm_state, &mut vm_ctx, &mut vm_steps)
@@ -2608,6 +2619,12 @@ impl Evaluator {
                                 tail_env: None,
                             }
                         }
+                        VmExit::DirectTailCall { callee, args } => Control::Apply {
+                            callee,
+                            args: ArgBuf::from_vec(args),
+                            tail: true,
+                            tail_env: None,
+                        },
                     }
                 }
                 Control::Idle(outcome) => {

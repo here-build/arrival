@@ -16,10 +16,12 @@
 use crate::capability::{EvalContext, HostScheduleBuf, NativeOutcome};
 use crate::env::{CompiledResolutionChain, EnvStore, FastOp, FrameId, LookupResult};
 use arrival_core::{
-    AExact, ArrivalError, BASE_EXT_TAG, ExtensionRegistry, HostHandle, LambdaValue, MAX_SAFE_INT,
-    MIN_SAFE_INT, OriginId, SchemeNumber, SymbolId, ValueArena, ValueFlags, ValueId, ValuePayload,
+    AExact, ArrivalError, BASE_EXT_TAG, ExtensionRegistry, FastIntMap, HostHandle, LambdaValue,
+    MAX_SAFE_INT, MIN_SAFE_INT, OriginId, SchemeNumber, SymbolId, ValueArena, ValueFlags, ValueId,
+    ValuePayload,
 };
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Maximum nested self-call frames inside the bytecode VM before raising `E-STACK-OVERFLOW`.
@@ -41,6 +43,7 @@ pub enum Op {
     PushNil,
     GetLocal(u16),
     SetLocal(u16),
+    GetCapture(u16),
     GetEnv(SymbolId),
     Pop,
     Dup,
@@ -85,6 +88,8 @@ pub enum Op {
     // Calls
     CallSelf(u8),
     TailCallSelf(u8),
+    CallKnown { const_idx: u16, argc: u8 },
+    TailCallKnown { const_idx: u16, argc: u8 },
     CallNative { proc_id: u32, argc: u8 },
 }
 
@@ -94,8 +99,11 @@ const _: () = assert!(std::mem::size_of::<Op>() <= 8);
 #[derive(Debug, Clone)]
 pub struct BytecodeChunk {
     pub ops: Vec<Op>,
-    /// All `ValueId` constants referenced by `Op::PushConst` (traced by GC).
+    /// All `ValueId` constants referenced by `Op::PushConst`, `Op::CallKnown`, and
+    /// `Op::TailCallKnown` (traced by GC).
     pub consts: Vec<ValueId>,
+    /// Immutable captured free-variable values referenced by `Op::GetCapture` (traced by GC).
+    pub captures: Vec<ValueId>,
     pub num_params: u16,
     pub num_locals: u16,
     /// If the chunk contains `CallSelf` / `TailCallSelf`, the symbol that must still
@@ -104,11 +112,16 @@ pub struct BytecodeChunk {
     /// Sealed bindings assumed by inlined super-instructions or `CallNative` calls.
     /// Checked at entry for `do` chunks (which may be entered from varying `env`s).
     pub sealed_guards: Vec<(SymbolId, ValueId)>,
+    /// Non-sealed lexical bindings assumed by `CallKnown` / `GetCapture` / constant folding
+    /// in `do` chunks (checked at entry since `do` chunks may be entered from varying `env`s).
+    pub env_guards: Vec<(SymbolId, ValueId)>,
 }
 
-/// Call frame pushed by `Op::CallSelf`.
-#[derive(Debug, Clone, Copy)]
+/// Call frame pushed by `Op::CallSelf` or `Op::CallKnown`.
+#[derive(Debug, Clone)]
 pub struct VmFrame {
+    pub chunk: Arc<BytecodeChunk>,
+    pub closure_env: FrameId,
     pub bp: usize,
     pub pc: usize,
 }
@@ -166,6 +179,18 @@ impl BytecodeVmState {
         for &v in &self.chunk.consts {
             on_value(v);
         }
+        for &v in &self.chunk.captures {
+            on_value(v);
+        }
+        for frame in &self.vm_frames {
+            on_frame(frame.closure_env);
+            for &v in &frame.chunk.consts {
+                on_value(v);
+            }
+            for &v in &frame.chunk.captures {
+                on_value(v);
+            }
+        }
     }
 }
 
@@ -196,9 +221,16 @@ pub enum VmExit {
         origin: OriginId,
         key: SymbolId,
     },
-    /// A `CallNative` returned `NativeOutcome::TailCall`.
+    /// A `CallNative` returned `NativeOutcome::TailCall`, or `CallKnown` / `TailCallKnown`
+    /// targeted an uncompilable lambda while caller VM frames remain.
     SuspendTailCall {
         state: Box<BytecodeVmState>,
+        callee: ValueId,
+        args: Vec<ValueId>,
+    },
+    /// `TailCallKnown` targeted an uncompilable lambda with no remaining VM caller frames:
+    /// transfer directly to AST `Control::Apply` in true tail position.
+    DirectTailCall {
         callee: ValueId,
         args: Vec<ValueId>,
     },
@@ -215,15 +247,67 @@ struct NamedLoop {
     start_pc: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LocalBinding {
+    /// Stack slot relative to `bp`.
+    Slot(u16),
+    /// Immutable compile-time exact `i32` integer (`BASE_EXT_TAG`).
+    ConstInt(i32),
+    /// Immutable compile-time constant `ValueId` (bool, nil, quoted datum, etc.).
+    ConstVal(ValueId),
+}
+
+/// Recursively scan `exprs` for `(set! target ...)` forms (ignoring `quote`d datums)
+/// so constant/copy propagation and flat captures never fold a `set!`-mutated variable.
+fn collect_set_targets(arena: &ValueArena, exprs: &[ValueId], out: &mut HashSet<SymbolId>) {
+    let mut stack: Vec<ValueId> = exprs.to_vec();
+    while let Some(expr) = stack.pop() {
+        let ValuePayload::Pair { car: head, cdr: rest } = arena.slot(expr).payload else {
+            continue;
+        };
+        if let Some(head_sym) = arena.as_symbol(head) {
+            match arena.symbol_name(head_sym) {
+                "quote" => continue,
+                "set!" => {
+                    let (args, tail) = arena.split_list(rest);
+                    if let Some(&first) = args.first()
+                        && let Some(target_sym) = arena.as_symbol(first)
+                    {
+                        out.insert(target_sym);
+                    }
+                    for &arg in args.iter().skip(1) {
+                        stack.push(arg);
+                    }
+                    if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+                        stack.push(tail);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        stack.push(head);
+        let (items, tail) = arena.split_list(rest);
+        for item in items {
+            stack.push(item);
+        }
+        if !matches!(arena.slot(tail).payload, ValuePayload::Nil) {
+            stack.push(tail);
+        }
+    }
+}
+
 struct Compiler<'a> {
     arena: &'a ValueArena,
     envs: &'a EnvStore,
     chain: &'a CompiledResolutionChain,
     def_env: FrameId,
     track_meta: bool,
+    is_do: bool,
     ops: Vec<Op>,
     consts: Vec<ValueId>,
-    scopes: Vec<Vec<(SymbolId, u16)>>,
+    captures: Vec<ValueId>,
+    scopes: Vec<Vec<(SymbolId, LocalBinding)>>,
     next_slot: u16,
     max_locals: u16,
     self_name: Option<SymbolId>,
@@ -231,10 +315,13 @@ struct Compiler<'a> {
     used_self_call: bool,
     named_loops: Vec<NamedLoop>,
     sealed_guards: Vec<(SymbolId, ValueId)>,
+    env_guards: Vec<(SymbolId, ValueId)>,
+    mutated_vars: HashSet<SymbolId>,
     void_id: ValueId,
 }
 
 impl<'a> Compiler<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         arena: &'a ValueArena,
         envs: &'a EnvStore,
@@ -243,6 +330,8 @@ impl<'a> Compiler<'a> {
         self_name: Option<SymbolId>,
         self_arity: usize,
         track_meta: bool,
+        is_do: bool,
+        mutated_vars: HashSet<SymbolId>,
     ) -> Self {
         Self {
             arena,
@@ -250,8 +339,10 @@ impl<'a> Compiler<'a> {
             chain,
             def_env,
             track_meta,
+            is_do,
             ops: Vec::with_capacity(32),
             consts: Vec::new(),
+            captures: Vec::new(),
             scopes: Vec::with_capacity(4),
             next_slot: 0,
             max_locals: 0,
@@ -260,6 +351,8 @@ impl<'a> Compiler<'a> {
             used_self_call: false,
             named_loops: Vec::new(),
             sealed_guards: Vec::new(),
+            env_guards: Vec::new(),
+            mutated_vars,
             void_id: arena.void(),
         }
     }
@@ -270,6 +363,24 @@ impl<'a> Compiler<'a> {
         idx
     }
 
+    fn intern_const(&mut self, val: ValueId) -> Option<u16> {
+        if let Some(pos) = self.consts.iter().position(|&v| v == val) {
+            return u16::try_from(pos).ok();
+        }
+        let idx = u16::try_from(self.consts.len()).ok()?;
+        self.consts.push(val);
+        Some(idx)
+    }
+
+    fn intern_capture(&mut self, val: ValueId) -> Option<u16> {
+        if let Some(pos) = self.captures.iter().position(|&v| v == val) {
+            return u16::try_from(pos).ok();
+        }
+        let idx = u16::try_from(self.captures.len()).ok()?;
+        self.captures.push(val);
+        Some(idx)
+    }
+
     fn emit_const(&mut self, val: ValueId) {
         if !self.consts.contains(&val) {
             self.consts.push(val);
@@ -277,9 +388,41 @@ impl<'a> Compiler<'a> {
         self.emit(Op::PushConst(val));
     }
 
+    fn emit_const_val(&mut self, val: ValueId) {
+        let slot = *self.arena.slot(val);
+        if slot.ext_tag == BASE_EXT_TAG {
+            match slot.payload {
+                ValuePayload::Exact(e)
+                    if e.denom() == 1
+                        && e.num() >= ValueArena::SMALL_INT_MIN
+                        && e.num() <= ValueArena::SMALL_INT_MAX =>
+                {
+                    self.emit(Op::PushSmallInt(e.num() as i32));
+                    return;
+                }
+                ValuePayload::Bool(b) => {
+                    self.emit(Op::PushBool(b));
+                    return;
+                }
+                ValuePayload::Nil => {
+                    self.emit(Op::PushNil);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.emit_const(val);
+    }
+
     fn record_sealed_guard(&mut self, sym: SymbolId, val: ValueId) {
         if !self.sealed_guards.iter().any(|&(s, _)| s == sym) {
             self.sealed_guards.push((sym, val));
+        }
+    }
+
+    fn record_env_guard(&mut self, sym: SymbolId, val: ValueId) {
+        if !self.env_guards.iter().any(|&(s, _)| s == sym) {
+            self.env_guards.push((sym, val));
         }
     }
 
@@ -301,17 +444,17 @@ impl<'a> Compiler<'a> {
         self.next_slot = saved_next_slot;
     }
 
-    fn bind_local(&mut self, sym: SymbolId, slot: u16) {
+    fn bind_local(&mut self, sym: SymbolId, binding: LocalBinding) {
         if let Some(top) = self.scopes.last_mut() {
-            top.push((sym, slot));
+            top.push((sym, binding));
         }
     }
 
-    fn lookup_local(&self, sym: SymbolId) -> Option<u16> {
+    fn lookup_local(&self, sym: SymbolId) -> Option<LocalBinding> {
         for scope in self.scopes.iter().rev() {
-            for &(s, slot) in scope.iter().rev() {
+            for &(s, binding) in scope.iter().rev() {
                 if s == sym {
-                    return Some(slot);
+                    return Some(binding);
                 }
             }
         }
@@ -352,6 +495,130 @@ impl<'a> Compiler<'a> {
         }
         match slot.payload {
             ValuePayload::Exact(e) if e.denom() == 1 => i32::try_from(e.num()).ok(),
+            _ => None,
+        }
+    }
+
+    /// Recognize an `i32` compile-time constant: either a literal, a constant-propagated
+    /// `let` binding (`LocalBinding::ConstInt`), or an immutable sealed / flat-captured
+    /// outer integer constant.
+    fn extract_i32_const(&mut self, expr: ValueId) -> Option<i32> {
+        if let Some(k) = self.extract_i32_literal(expr) {
+            return Some(k);
+        }
+        let ValuePayload::Symbol(sym) = self.arena.slot(expr).payload else {
+            return None;
+        };
+        if let Some(binding) = self.lookup_local(sym) {
+            return match binding {
+                LocalBinding::ConstInt(k) => Some(k),
+                LocalBinding::ConstVal(v) => self.extract_i32_literal(v),
+                LocalBinding::Slot(_) => None,
+            };
+        }
+        if self.lookup_named_loop(sym).is_some() {
+            return None;
+        }
+        if let Some((val, true)) = self.envs.lookup_with_sealed(self.def_env, sym) {
+            if let Some(k) = self.extract_i32_literal(val) {
+                self.record_sealed_guard(sym, val);
+                return Some(k);
+            }
+            return None;
+        }
+        if !self.mutated_vars.contains(&sym)
+            && let LookupResult::Bound(val) = self.envs.lookup_cell(self.def_env, sym)
+            && let Some(k) = self.extract_i32_literal(val)
+        {
+            if self.is_do {
+                self.record_env_guard(sym, val);
+            }
+            return Some(k);
+        }
+        None
+    }
+
+    /// Attempt to classify a non-mutated `let` / `let*` RHS as either a compile-time constant
+    /// or a zero-copy alias to an existing immutable local slot.
+    fn try_const_or_copy_binding(
+        &mut self,
+        rhs: ValueId,
+        mutated_locals: &HashSet<SymbolId>,
+    ) -> Option<LocalBinding> {
+        let slot = *self.arena.slot(rhs);
+        match slot.payload {
+            ValuePayload::Exact(e) => {
+                if slot.ext_tag == BASE_EXT_TAG
+                    && e.denom() == 1
+                    && let Ok(k) = i32::try_from(e.num())
+                {
+                    return Some(LocalBinding::ConstInt(k));
+                }
+                Some(LocalBinding::ConstVal(rhs))
+            }
+            ValuePayload::Bool(_)
+            | ValuePayload::Nil
+            | ValuePayload::Inexact(_)
+            | ValuePayload::String(_)
+            | ValuePayload::Char(_)
+            | ValuePayload::Keyword(_)
+            | ValuePayload::Void => Some(LocalBinding::ConstVal(rhs)),
+            ValuePayload::Pair { car: head, cdr: rest } => {
+                if let Some(head_sym) = self.arena.as_symbol(head)
+                    && self.is_unshadowed_special(head_sym)
+                    && self.arena.symbol_name(head_sym) == "quote"
+                {
+                    let (args, tail) = self.arena.split_list(rest);
+                    if matches!(self.arena.slot(tail).payload, ValuePayload::Nil) && args.len() == 1
+                    {
+                        return Some(LocalBinding::ConstVal(args[0]));
+                    }
+                }
+                None
+            }
+            ValuePayload::Symbol(sym) => {
+                if let Some(existing) = self.lookup_local(sym) {
+                    return match existing {
+                        LocalBinding::ConstInt(k) => Some(LocalBinding::ConstInt(k)),
+                        LocalBinding::ConstVal(v) => Some(LocalBinding::ConstVal(v)),
+                        LocalBinding::Slot(src_slot) => {
+                            if !mutated_locals.contains(&sym) {
+                                Some(LocalBinding::Slot(src_slot))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                }
+                if self.lookup_named_loop(sym).is_some() {
+                    return None;
+                }
+                if let Some((val, true)) = self.envs.lookup_with_sealed(self.def_env, sym) {
+                    if self.arena.as_kernel_keyword(val).is_some() {
+                        return None;
+                    }
+                    self.record_sealed_guard(sym, val);
+                    if let Some(k) = self.extract_i32_literal(val) {
+                        return Some(LocalBinding::ConstInt(k));
+                    }
+                    return Some(LocalBinding::ConstVal(val));
+                }
+                if !self.mutated_vars.contains(&sym)
+                    && !mutated_locals.contains(&sym)
+                    && let LookupResult::Bound(val) = self.envs.lookup_cell(self.def_env, sym)
+                {
+                    if self.arena.as_kernel_keyword(val).is_some() {
+                        return None;
+                    }
+                    if self.is_do {
+                        self.record_env_guard(sym, val);
+                    }
+                    if let Some(k) = self.extract_i32_literal(val) {
+                        return Some(LocalBinding::ConstInt(k));
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -423,15 +690,25 @@ impl<'a> Compiler<'a> {
                 Some(())
             }
             ValuePayload::Symbol(sym) => {
-                if let Some(local_slot) = self.lookup_local(sym) {
-                    self.emit(Op::GetLocal(local_slot));
+                if let Some(binding) = self.lookup_local(sym) {
+                    match binding {
+                        LocalBinding::Slot(local_slot) => {
+                            self.emit(Op::GetLocal(local_slot));
+                        }
+                        LocalBinding::ConstInt(k) => {
+                            self.emit(Op::PushSmallInt(k));
+                        }
+                        LocalBinding::ConstVal(val) => {
+                            self.emit_const_val(val);
+                        }
+                    }
                     return Some(());
                 }
                 // Named-let loop symbol referenced as a first-class value: bail out.
                 if self.lookup_named_loop(sym).is_some() {
                     return None;
                 }
-                // Constant-fold immutable sealed scalar/value bindings when safe, otherwise GetEnv.
+                // Constant-fold immutable sealed scalar/value bindings when safe.
                 if let Some((val, true)) = self.envs.lookup_with_sealed(self.def_env, sym) {
                     if self.arena.as_kernel_keyword(val).is_some() {
                         return None;
@@ -439,6 +716,21 @@ impl<'a> Compiler<'a> {
                     self.record_sealed_guard(sym, val);
                     self.emit_const(val);
                     return Some(());
+                }
+                // Copy-by-value flat capture for initialized, non-mutated lexical bindings.
+                if !self.mutated_vars.contains(&sym)
+                    && let LookupResult::Bound(val) = self.envs.lookup_cell(self.def_env, sym)
+                {
+                    if self.arena.as_kernel_keyword(val).is_some() {
+                        return None;
+                    }
+                    if self.is_do {
+                        self.record_env_guard(sym, val);
+                    }
+                    if let Some(idx) = self.intern_capture(val) {
+                        self.emit(Op::GetCapture(idx));
+                        return Some(());
+                    }
                 }
                 self.emit(Op::GetEnv(sym));
                 Some(())
@@ -535,8 +827,13 @@ impl<'a> Compiler<'a> {
                     return Some(());
                 }
 
-                // Sealed prelude native proc?
-                self.compile_sealed_native_call(head_sym, &args)
+                // Sealed prelude native proc vs known fixed-arity lambda call.
+                if let Some((val, true)) = self.envs.lookup_with_sealed(self.def_env, head_sym)
+                    && self.arena.as_native_proc(val).is_some()
+                {
+                    return self.compile_sealed_native_call(head_sym, &args);
+                }
+                self.compile_known_lambda_call(head_sym, &args, tail)
             }
             // Vector/dict literals evaluate elements in Arrival; bail out to AST trampoline.
             _ => None,
@@ -688,19 +985,60 @@ impl<'a> Compiler<'a> {
         let saved_next_slot = self.next_slot;
 
         if is_star {
+            let mut mutated_locals = HashSet::new();
+            collect_set_targets(self.arena, &exprs, &mut mutated_locals);
+            collect_set_targets(self.arena, body, &mut mutated_locals);
             self.push_scope();
             for (&sym, &init_expr) in names.iter().zip(exprs.iter()) {
+                if !mutated_locals.contains(&sym)
+                    && let Some(binding) =
+                        self.try_const_or_copy_binding(init_expr, &mutated_locals)
+                {
+                    self.bind_local(sym, binding);
+                    continue;
+                }
                 self.compile_expr(init_expr, false, None)?;
                 let slot = self.alloc_slot()?;
                 self.emit(Op::SetLocal(slot));
-                self.bind_local(sym, slot);
+                self.bind_local(sym, LocalBinding::Slot(slot));
             }
             let res = self.compile_body(body, tail, tail_loop);
             self.pop_scope(saved_next_slot);
             return res;
         }
 
-        // Parallel `let` / named `let`: evaluate all inits in outer scope first.
+        // Regular parallel `let`: constant & copy propagation for non-mutated bindings.
+        if named.is_none() {
+            let mut mutated_locals = HashSet::new();
+            collect_set_targets(self.arena, body, &mut mutated_locals);
+            let mut resolved_bindings = Vec::with_capacity(names.len());
+            let mut runtime_slots = Vec::new();
+            for (&sym, &init_expr) in names.iter().zip(exprs.iter()) {
+                if !mutated_locals.contains(&sym)
+                    && let Some(binding) =
+                        self.try_const_or_copy_binding(init_expr, &mutated_locals)
+                {
+                    resolved_bindings.push((sym, binding));
+                    continue;
+                }
+                self.compile_expr(init_expr, false, None)?;
+                let slot = self.alloc_slot()?;
+                runtime_slots.push(slot);
+                resolved_bindings.push((sym, LocalBinding::Slot(slot)));
+            }
+            for &slot in runtime_slots.iter().rev() {
+                self.emit(Op::SetLocal(slot));
+            }
+            self.push_scope();
+            for (sym, binding) in resolved_bindings {
+                self.bind_local(sym, binding);
+            }
+            let res = self.compile_body(body, tail, tail_loop);
+            self.pop_scope(saved_next_slot);
+            return res;
+        }
+
+        // Named `let` loop: evaluate all inits in outer scope first; loop vars require mutable slots.
         for &init_expr in &exprs {
             self.compile_expr(init_expr, false, None)?;
         }
@@ -714,24 +1052,19 @@ impl<'a> Compiler<'a> {
 
         self.push_scope();
         for (&sym, &slot) in names.iter().zip(slots.iter()) {
-            self.bind_local(sym, slot);
+            self.bind_local(sym, LocalBinding::Slot(slot));
         }
 
-        if let Some(loop_name) = named {
-            let start_pc = u32::try_from(self.ops.len()).ok()?;
-            let loop_idx = self.named_loops.len();
-            self.named_loops.push(NamedLoop {
-                name: loop_name,
-                slots,
-                start_pc,
-            });
-            let res = self.compile_body(body, tail, Some(loop_idx));
-            self.named_loops.pop();
-            self.pop_scope(saved_next_slot);
-            return res;
-        }
-
-        let res = self.compile_body(body, tail, tail_loop);
+        let loop_name = named.unwrap();
+        let start_pc = u32::try_from(self.ops.len()).ok()?;
+        let loop_idx = self.named_loops.len();
+        self.named_loops.push(NamedLoop {
+            name: loop_name,
+            slots,
+            start_pc,
+        });
+        let res = self.compile_body(body, tail, Some(loop_idx));
+        self.named_loops.pop();
         self.pop_scope(saved_next_slot);
         res
     }
@@ -791,7 +1124,7 @@ impl<'a> Compiler<'a> {
 
         self.push_scope();
         for (&sym, &slot) in names.iter().zip(slots.iter()) {
-            self.bind_local(sym, slot);
+            self.bind_local(sym, LocalBinding::Slot(slot));
         }
 
         let loop_start = u32::try_from(self.ops.len()).ok()?;
@@ -864,12 +1197,12 @@ impl<'a> Compiler<'a> {
         let fast_op = self.chain.fast_op(np.proc_id);
         match (fast_op, argc) {
             (FastOp::Add, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
                     self.emit(Op::AddConst(k));
                     return Some(());
                 }
-                if let Some(k) = self.extract_i32_literal(args[0]) {
+                if let Some(k) = self.extract_i32_const(args[0]) {
                     self.compile_expr(args[1], false, None)?;
                     self.emit(Op::AddConst(k));
                     return Some(());
@@ -880,7 +1213,7 @@ impl<'a> Compiler<'a> {
                 return Some(());
             }
             (FastOp::Sub, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
                     self.emit(Op::SubConst(k));
                     return Some(());
@@ -903,7 +1236,7 @@ impl<'a> Compiler<'a> {
                 return Some(());
             }
             (FastOp::NumLt, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
                     self.emit(Op::LtConst(k));
                     return Some(());
@@ -914,7 +1247,7 @@ impl<'a> Compiler<'a> {
                 return Some(());
             }
             (FastOp::NumLe, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
                     self.emit(Op::LeConst(k));
                     return Some(());
@@ -925,7 +1258,7 @@ impl<'a> Compiler<'a> {
                 return Some(());
             }
             (FastOp::NumGt, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
                     self.emit(Op::GtConst(k));
                     return Some(());
@@ -936,7 +1269,7 @@ impl<'a> Compiler<'a> {
                 return Some(());
             }
             (FastOp::NumGe, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
                     self.emit(Op::GeConst(k));
                     return Some(());
@@ -947,8 +1280,13 @@ impl<'a> Compiler<'a> {
                 return Some(());
             }
             (FastOp::NumEq, 2) => {
-                if let Some(k) = self.extract_i32_literal(args[1]) {
+                if let Some(k) = self.extract_i32_const(args[1]) {
                     self.compile_expr(args[0], false, None)?;
+                    self.emit(Op::EqConst(k));
+                    return Some(());
+                }
+                if let Some(k) = self.extract_i32_const(args[0]) {
+                    self.compile_expr(args[1], false, None)?;
                     self.emit(Op::EqConst(k));
                     return Some(());
                 }
@@ -1030,6 +1368,44 @@ impl<'a> Compiler<'a> {
         });
         Some(())
     }
+
+    fn compile_known_lambda_call(
+        &mut self,
+        head_sym: SymbolId,
+        args: &[ValueId],
+        tail: bool,
+    ) -> Option<()> {
+        if self.mutated_vars.contains(&head_sym) {
+            return None;
+        }
+        let callee_id = self.envs.lookup(self.def_env, head_sym)?;
+        let lam = self.arena.as_lambda(callee_id)?;
+        if lam.rest_param.is_some()
+            || lam.params.len() != args.len()
+            || args.len() > u8::MAX as usize
+        {
+            return None;
+        }
+        if self.is_do {
+            self.record_env_guard(head_sym, callee_id);
+        }
+        let const_idx = self.intern_const(callee_id)?;
+        for &arg in args {
+            self.compile_expr(arg, false, None)?;
+        }
+        if tail {
+            self.emit(Op::TailCallKnown {
+                const_idx,
+                argc: args.len() as u8,
+            });
+        } else {
+            self.emit(Op::CallKnown {
+                const_idx,
+                argc: args.len() as u8,
+            });
+        }
+        Some(())
+    }
 }
 
 fn is_trampoline_builtin_name(name: &str) -> bool {
@@ -1093,6 +1469,8 @@ pub fn compile_lambda(
     }
 
     let def_env = FrameId(lam.env_id);
+    let mut mutated_vars = HashSet::new();
+    collect_set_targets(arena, &lam.body, &mut mutated_vars);
     let mut c = Compiler::new(
         arena,
         envs,
@@ -1101,11 +1479,13 @@ pub fn compile_lambda(
         lam.name,
         lam.params.len(),
         track_meta,
+        false,
+        mutated_vars,
     );
     c.push_scope();
     for &p in &lam.params {
         let slot = c.alloc_slot()?;
-        c.bind_local(p, slot);
+        c.bind_local(p, LocalBinding::Slot(slot));
     }
     c.compile_body(&lam.body, true, None)?;
     c.emit(Op::Return);
@@ -1113,10 +1493,12 @@ pub fn compile_lambda(
     Some(Arc::new(BytecodeChunk {
         ops: c.ops,
         consts: c.consts,
+        captures: c.captures,
         num_params: lam.params.len() as u16,
         num_locals: c.max_locals,
         self_name: if c.used_self_call { lam.name } else { None },
         sealed_guards: c.sealed_guards,
+        env_guards: c.env_guards,
     }))
 }
 
@@ -1130,27 +1512,46 @@ pub fn compile_do(
     env: FrameId,
     track_meta: bool,
 ) -> Option<Arc<BytecodeChunk>> {
-    let mut c = Compiler::new(arena, envs, chain, env, None, 0, track_meta);
+    let mut mutated_vars = HashSet::new();
+    collect_set_targets(arena, do_args, &mut mutated_vars);
+    let mut c = Compiler::new(
+        arena,
+        envs,
+        chain,
+        env,
+        None,
+        0,
+        track_meta,
+        true,
+        mutated_vars,
+    );
     c.compile_do_form(do_args, true, None)?;
     c.emit(Op::Return);
 
     Some(Arc::new(BytecodeChunk {
         ops: c.ops,
         consts: c.consts,
+        captures: c.captures,
         num_params: 0,
         num_locals: c.max_locals,
         self_name: None,
         sealed_guards: c.sealed_guards,
+        env_guards: c.env_guards,
     }))
 }
 
-/// Verify that every sealed guard baked into `chunk` still resolves identically in `env`.
+/// Verify that every sealed and lexical guard baked into `chunk` still resolves identically in `env`.
 #[inline]
 pub fn verify_sealed_guards(envs: &EnvStore, env: FrameId, chunk: &BytecodeChunk) -> bool {
     for &(sym, expected_val) in &chunk.sealed_guards {
         match envs.lookup_with_sealed(env, sym) {
             Some((v, true)) if v == expected_val => {}
             _ => return false,
+        }
+    }
+    for &(sym, expected_val) in &chunk.env_guards {
+        if envs.lookup(env, sym) != Some(expected_val) {
+            return false;
         }
     }
     true
@@ -1167,10 +1568,37 @@ pub struct VmExecCtx<'a> {
     pub chain: &'a CompiledResolutionChain,
     pub extensions: &'a ExtensionRegistry,
     pub host_schedule: &'a mut HostScheduleBuf,
+    pub bytecode_cache: &'a mut FastIntMap<ValueId, Option<Arc<BytecodeChunk>>>,
     pub turn_frame: FrameId,
     pub strict: bool,
     pub emit_meta: bool,
+    pub track_meta: bool,
     pub step_cap: u64,
+}
+
+#[inline]
+fn compile_or_get_bytecode(
+    ctx: &mut VmExecCtx<'_>,
+    callee_id: ValueId,
+) -> Option<(Arc<BytecodeChunk>, FrameId)> {
+    let lam = ctx.arena.as_lambda(callee_id)?;
+    if lam.rest_param.is_some() {
+        return None;
+    }
+    let lam_env_id = FrameId(lam.env_id);
+    let chunk = if let Some(cached) = ctx.bytecode_cache.get(&callee_id) {
+        cached.clone()?
+    } else {
+        let compiled = compile_lambda(ctx.arena, ctx.envs, ctx.chain, lam, ctx.track_meta);
+        ctx.bytecode_cache.insert(callee_id, compiled.clone());
+        compiled?
+    };
+    if let Some(self_sym) = chunk.self_name
+        && ctx.envs.lookup(lam_env_id, self_sym) != Some(callee_id)
+    {
+        return None;
+    }
+    Some((chunk, lam_env_id))
 }
 
 /// Execute `state` until completion, runtime error, host suspension, or `step_cap` steps.
@@ -1181,10 +1609,8 @@ pub fn run_vm(
     ctx: &mut VmExecCtx<'_>,
     steps_taken: &mut u64,
 ) -> VmExit {
-    let chunk = Arc::clone(&state.chunk);
-    let ops = chunk.ops.as_slice();
-    let num_locals = chunk.num_locals as usize;
-    let closure_env = state.closure_env;
+    let mut cur_chunk = Arc::clone(&state.chunk);
+    let mut cur_closure_env = state.closure_env;
     let void_id = ctx.arena.void();
     let step_cap = ctx.step_cap;
 
@@ -1201,6 +1627,8 @@ pub fn run_vm(
 
     macro_rules! save_state {
         ($push_ret:expr) => {{
+            state.chunk = cur_chunk;
+            state.closure_env = cur_closure_env;
             state.pc = pc;
             state.bp = bp;
             state.push_return_value = $push_ret;
@@ -1209,7 +1637,7 @@ pub fn run_vm(
     }
 
     loop {
-        let op = ops[pc];
+        let op = cur_chunk.ops[pc];
         pc += 1;
 
         match op {
@@ -1237,7 +1665,11 @@ pub fn run_vm(
                 let val = state.vm_stack.pop().expect("vm stack underflow on SetLocal");
                 state.vm_stack[bp + slot as usize] = val;
             }
-            Op::GetEnv(sym) => match ctx.envs.lookup_cell(closure_env, sym) {
+            Op::GetCapture(idx) => {
+                let val = cur_chunk.captures[idx as usize];
+                state.vm_stack.push(val);
+            }
+            Op::GetEnv(sym) => match ctx.envs.lookup_cell(cur_closure_env, sym) {
                 LookupResult::Bound(v) => state.vm_stack.push(v),
                 LookupResult::Uninitialized => {
                     let name = ctx.arena.symbol_name(sym).to_owned();
@@ -1288,6 +1720,8 @@ pub fn run_vm(
                 if let Some(frame) = state.vm_frames.pop() {
                     state.vm_stack.truncate(bp);
                     state.vm_stack.push(ret);
+                    cur_chunk = frame.chunk;
+                    cur_closure_env = frame.closure_env;
                     bp = frame.bp;
                     pc = frame.pc;
                 } else {
@@ -1846,7 +2280,13 @@ pub fn run_vm(
                 vm_steps += 1;
                 let argc_usize = argc as usize;
                 let new_bp = state.vm_stack.len() - argc_usize;
-                state.vm_frames.push(VmFrame { bp, pc });
+                state.vm_frames.push(VmFrame {
+                    chunk: Arc::clone(&cur_chunk),
+                    closure_env: cur_closure_env,
+                    bp,
+                    pc,
+                });
+                let num_locals = cur_chunk.num_locals as usize;
                 if num_locals > argc_usize {
                     state.vm_stack.resize(new_bp + num_locals, void_id);
                 }
@@ -1866,7 +2306,7 @@ pub fn run_vm(
                 if arg_start != bp {
                     state.vm_stack.copy_within(arg_start.., bp);
                 }
-                let target_len = bp + num_locals;
+                let target_len = bp + cur_chunk.num_locals as usize;
                 if state.vm_stack.len() > target_len {
                     state.vm_stack.truncate(target_len);
                 } else if state.vm_stack.len() < target_len {
@@ -1878,6 +2318,96 @@ pub fn run_vm(
                         state: save_state!(false),
                         hit_cap: true,
                     });
+                }
+            }
+            Op::CallKnown { const_idx, argc } => {
+                let callee_id = cur_chunk.consts[const_idx as usize];
+                let argc_usize = argc as usize;
+                if let Some((target_chunk, target_env)) = compile_or_get_bytecode(ctx, callee_id) {
+                    if state.vm_frames.len() >= MAX_VM_FRAMES {
+                        flush_and_return!(VmExit::Raise(ArrivalError::door_with_code(
+                            "E-STACK-OVERFLOW",
+                            format!(
+                                "maximum bytecode recursion depth exceeded ({MAX_VM_FRAMES} frames)"
+                            ),
+                        )));
+                    }
+                    vm_steps += 1;
+                    let new_bp = state.vm_stack.len() - argc_usize;
+                    state.vm_frames.push(VmFrame {
+                        chunk: Arc::clone(&cur_chunk),
+                        closure_env: cur_closure_env,
+                        bp,
+                        pc,
+                    });
+                    cur_chunk = target_chunk;
+                    cur_closure_env = target_env;
+                    let target_num_locals = cur_chunk.num_locals as usize;
+                    if target_num_locals > argc_usize {
+                        state.vm_stack.resize(new_bp + target_num_locals, void_id);
+                    }
+                    bp = new_bp;
+                    pc = 0;
+                    if vm_steps >= step_cap {
+                        flush_and_return!(VmExit::StepCapHit {
+                            state: save_state!(false),
+                            hit_cap: true,
+                        });
+                    }
+                } else {
+                    let arg_start = state.vm_stack.len() - argc_usize;
+                    let args = state.vm_stack.split_off(arg_start);
+                    flush_and_return!(VmExit::SuspendTailCall {
+                        state: save_state!(true),
+                        callee: callee_id,
+                        args,
+                    });
+                }
+            }
+            Op::TailCallKnown { const_idx, argc } => {
+                let callee_id = cur_chunk.consts[const_idx as usize];
+                let argc_usize = argc as usize;
+                if let Some((target_chunk, target_env)) = compile_or_get_bytecode(ctx, callee_id) {
+                    vm_steps += 1;
+                    let arg_start = state.vm_stack.len() - argc_usize;
+                    if arg_start != bp {
+                        state.vm_stack.copy_within(arg_start.., bp);
+                    }
+                    cur_chunk = target_chunk;
+                    cur_closure_env = target_env;
+                    let target_len = bp + cur_chunk.num_locals as usize;
+                    if state.vm_stack.len() > target_len {
+                        state.vm_stack.truncate(target_len);
+                    } else if state.vm_stack.len() < target_len {
+                        state.vm_stack.resize(target_len, void_id);
+                    }
+                    pc = 0;
+                    if vm_steps >= step_cap {
+                        flush_and_return!(VmExit::StepCapHit {
+                            state: save_state!(false),
+                            hit_cap: true,
+                        });
+                    }
+                } else {
+                    let arg_start = state.vm_stack.len() - argc_usize;
+                    let args = state.vm_stack.split_off(arg_start);
+                    if let Some(frame) = state.vm_frames.pop() {
+                        state.vm_stack.truncate(bp);
+                        cur_chunk = frame.chunk;
+                        cur_closure_env = frame.closure_env;
+                        bp = frame.bp;
+                        pc = frame.pc;
+                        flush_and_return!(VmExit::SuspendTailCall {
+                            state: save_state!(true),
+                            callee: callee_id,
+                            args,
+                        });
+                    } else {
+                        flush_and_return!(VmExit::DirectTailCall {
+                            callee: callee_id,
+                            args,
+                        });
+                    }
                 }
             }
             Op::CallNative { proc_id, argc } => {
@@ -2445,5 +2975,211 @@ mod tests {
         assert!(slices >= 5, "expected multiple YieldTimeSlice pauses, got {slices}");
         assert!(saw_gc_roots, "expected GC roots while paused mid-bytecode");
         assert_eq!(expect_int(&eval, final_outcome), 1_999_000);
+    }
+
+    #[test]
+    fn bytecode_multi_function_call_known() {
+        let (eval, outcome) = eval_program(
+            "
+            (define (square x) (* x x))
+            (define (sum-sq n acc)
+              (if (= n 0)
+                  acc
+                  (sum-sq (- n 1) (+ acc (square n)))))
+            (sum-sq 100 0)
+            ",
+        );
+        // sum_{i=1}^{100} i^2 = 100 * 101 * 201 / 6 = 338350
+        assert_eq!(expect_int(&eval, outcome), 338_350);
+        let chunks = eval.bytecode_chunks();
+        assert!(
+            chunks.len() >= 2,
+            "expected both `sum-sq` and `square` to compile, got {}",
+            chunks.len()
+        );
+        let has_call_known = chunks
+            .iter()
+            .any(|c| c.ops.iter().any(|op| matches!(op, super::Op::CallKnown { .. })));
+        let has_tail_self = chunks
+            .iter()
+            .any(|c| c.ops.iter().any(|op| matches!(op, super::Op::TailCallSelf(_))));
+        assert!(has_call_known, "expected Op::CallKnown in sum-sq");
+        assert!(has_tail_self, "expected Op::TailCallSelf in sum-sq");
+    }
+
+    #[test]
+    fn bytecode_mutual_tail_recursion_50k() {
+        let (eval, outcome) = eval_program(
+            "
+            (define (my-even? n)
+              (if (= n 0) #t (my-odd? (- n 1))))
+            (define (my-odd? n)
+              (if (= n 0) #f (my-even? (- n 1))))
+            (my-even? 50000)
+            ",
+        );
+        match outcome {
+            StepOutcome::Done(vals) => {
+                assert_eq!(eval.arena().as_bool(*vals.last().unwrap()), Some(true));
+            }
+            other => panic!("expected Done(#t), got {other:?}"),
+        }
+        let chunks = eval.bytecode_chunks();
+        assert!(chunks.len() >= 2);
+        let tail_known_chunks = chunks
+            .iter()
+            .filter(|c| {
+                c.ops
+                    .iter()
+                    .any(|op| matches!(op, super::Op::TailCallKnown { .. }))
+            })
+            .count();
+        assert!(
+            tail_known_chunks >= 2,
+            "expected both my-even? and my-odd? to use TailCallKnown, got {tail_known_chunks}"
+        );
+
+        // Odd case as well
+        let (eval2, outcome2) = eval_program(
+            "
+            (define (my-even? n)
+              (if (= n 0) #t (my-odd? (- n 1))))
+            (define (my-odd? n)
+              (if (= n 0) #f (my-even? (- n 1))))
+            (my-even? 50001)
+            ",
+        );
+        match outcome2 {
+            StepOutcome::Done(vals) => {
+                assert_eq!(eval2.arena().as_bool(*vals.last().unwrap()), Some(false));
+            }
+            other => panic!("expected Done(#f), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytecode_flat_captures() {
+        let (eval, outcome) = eval_program(
+            "
+            (let ((k 3) (offset 7))
+              (define (f x) (+ (* x k) offset))
+              (f 10))
+            ",
+        );
+        assert_eq!(expect_int(&eval, outcome), 37);
+        let chunks = eval.bytecode_chunks();
+        assert_eq!(chunks.len(), 1);
+        let chunk = &chunks[0];
+        assert!(
+            !chunk.ops.iter().any(|op| matches!(op, super::Op::GetEnv(_))),
+            "expected zero Op::GetEnv in flat-captured lambda, ops={:?}",
+            chunk.ops
+        );
+        assert!(
+            chunk
+                .ops
+                .iter()
+                .any(|op| matches!(op, super::Op::GetCapture(_))),
+            "expected Op::GetCapture for captured `k`, ops={:?}",
+            chunk.ops
+        );
+    }
+
+    #[test]
+    fn bytecode_let_const_and_copy_propagation() {
+        let (eval, outcome) = eval_program(
+            "
+            (define (run)
+              (let ((step 1) (limit 1000))
+                (let loop ((i 0) (acc 0))
+                  (let ((j i))
+                    (if (= j limit)
+                        acc
+                        (loop (+ j step) (+ acc j)))))))
+            (run)
+            ",
+        );
+        assert_eq!(expect_int(&eval, outcome), 499_500);
+        let chunks = eval.bytecode_chunks();
+        assert_eq!(chunks.len(), 1);
+        let chunk = &chunks[0];
+        assert!(
+            chunk.ops.contains(&super::Op::AddConst(1)),
+            "expected Op::AddConst(1), ops={:?}",
+            chunk.ops
+        );
+        assert!(
+            chunk.ops.contains(&super::Op::EqConst(1000)),
+            "expected Op::EqConst(1000), ops={:?}",
+            chunk.ops
+        );
+        assert_eq!(
+            chunk.num_locals, 2,
+            "expected only 2 slots (i and acc), zero redundant slots for step/limit/j"
+        );
+
+        // `let*` transitive constant & copy propagation
+        let (eval2, outcome2) = eval_program(
+            "
+            (define (run-star x)
+              (let* ((a 5) (b a) (y x))
+                (+ y b)))
+            (run-star 37)
+            ",
+        );
+        assert_eq!(expect_int(&eval2, outcome2), 42);
+        let chunks2 = eval2.bytecode_chunks();
+        assert_eq!(chunks2.len(), 1);
+        assert!(chunks2[0].ops.contains(&super::Op::AddConst(5)));
+        assert_eq!(chunks2[0].num_locals, 1);
+    }
+
+    #[test]
+    fn bytecode_mutation_safety() {
+        // `set!` is a prohibited dynamic in Arrival; verify `(let ((x 1)) (set! x 2) x)`
+        // is NOT falsely constant-folded to `1` and properly triggers ProhibitedDynamics.
+        let (_, outcome) = eval_program(
+            "
+            (define (f)
+              (let ((x 1))
+                (set! x 2)
+                x))
+            (f)
+            ",
+        );
+        match outcome {
+            StepOutcome::Err(arrival_core::ArrivalError::ProhibitedDynamics { .. }) => {}
+            other => panic!("expected ProhibitedDynamics for set!, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytecode_call_known_uncompilable_fallback() {
+        // `safe-div` uses `guard` so it cannot compile to bytecode; calling it from a
+        // compiled function via both non-tail CallKnown and tail TailCallKnown must
+        // cleanly suspend to AST trampoline and resume.
+        let (eval, outcome) = eval_program(
+            "
+            (define (safe-val x)
+              (guard (e (#t -1))
+                (+ x 10)))
+            (define (non-tail-caller n)
+              (+ (safe-val n) (safe-val (* n 2))))
+            (define (tail-caller n)
+              (safe-val (+ n 1)))
+            (+ (non-tail-caller 5) (tail-caller 3))
+            ",
+        );
+        // non-tail-caller(5) = (5+10) + (10+10) = 35; tail-caller(3) = 4+10 = 14 => 49
+        assert_eq!(expect_int(&eval, outcome), 49);
+        let chunks = eval.bytecode_chunks();
+        let has_call_known = chunks
+            .iter()
+            .any(|c| c.ops.iter().any(|op| matches!(op, super::Op::CallKnown { .. })));
+        let has_tail_call_known = chunks
+            .iter()
+            .any(|c| c.ops.iter().any(|op| matches!(op, super::Op::TailCallKnown { .. })));
+        assert!(has_call_known, "expected CallKnown in non-tail-caller");
+        assert!(has_tail_call_known, "expected TailCallKnown in tail-caller");
     }
 }
