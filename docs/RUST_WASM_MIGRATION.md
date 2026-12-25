@@ -16,7 +16,7 @@
 Итого: 2 часа 20 минут без учета опционального шага 6 (2 часа 45 минут с ним).
 
 > [!IMPORTANT]
-> `ValueExtension` экспортируется из подпути `@here.build/arrival/wasm-host` (см. [index.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/index.ts#L17-L32)), а не из корневого barrel `@here.build/arrival`. `AString`, `ABool`, `AJSObject`, `AJSArray` экспортируются из `@here.build/arrival/reflect-internals`.
+> `ValueExtension` экспортируется из подпути `@here.build/arrival/wasm-host` (см. [index.ts](../packages/arrival/src/wasm-host/index.ts#L17-L32)), а не из корневого barrel `@here.build/arrival`. `AString`, `ABool`, `AJSObject`, `AJSArray` экспортируются из `@here.build/arrival/reflect-internals`.
 
 ---
 
@@ -119,13 +119,13 @@
 3. `packages-runtime/scheme-program/src/index.ts:2` и `packages/harness-scheme/src/file-path.ts:1`: реэкспорт `filePathOf` и `stampFilePath` (стоит добавить туда `FilePathExtension`, чтобы передавать его в `extensions: [FilePathExtension]` при создании `RustExecSession` или `client.createSession`).
 4. `packages/harness/src/server/scheme-repl/__tests__/env.test.ts:483-485`: использует `filePathOf(...)`, контракт не меняется.
 
-Реальный пример `ValueExtension.define` с `propagation: "drop-on-derive"` и тестом на `string-append` уже есть в [rust-engine.e2e.test.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L90-L116) и [rust-engine.e2e.test.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L259-L292).
+Реальный пример `ValueExtension.define` с `propagation: "drop-on-derive"` и тестом на `string-append` уже есть в [rust-engine.e2e.test.ts](../packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L90-L116) и [rust-engine.e2e.test.ts](../packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L259-L292).
 
 ---
 
 ## 2. `env-capability-meta-reactivity/src/diff.ts`: замена `isBorrowedJs`
 
-В `../inhuman-harness-public/env-capabilities/env-capability-meta-reactivity/src/diff.ts` (строки 28-30 и 79-81) используется проверка `"source" in value` на `AValue`. В `packages/arrival/src/membrane/{AJSObject,AJSArray}.ts` поле `source` определено именно на `AJSObject` (строка 60) и `AJSArray` (строка 84), а при работе через Rust/Wasm и `Worker` объекты пересекают границу как `HostHandleWire` (`{ __hostHandle: { realmId, handleId, originId, kind } }`, см. [host-slab.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/host-slab.ts#L16-L32)).
+В `../inhuman-harness-public/env-capabilities/env-capability-meta-reactivity/src/diff.ts` (строки 28-30 и 79-81) используется проверка `"source" in value` на `AValue`. В `packages/arrival/src/membrane/{AJSObject,AJSArray}.ts` поле `source` определено именно на `AJSObject` (строка 60) и `AJSArray` (строка 84), а при работе через Rust/Wasm и `Worker` объекты пересекают границу как `HostHandleWire` (`{ __hostHandle: { realmId, handleId, originId, kind } }`, см. [host-slab.ts](../packages/arrival/src/wasm-host/host-slab.ts#L16-L32)).
 
 ### Before / After diff: `env-capabilities/env-capability-meta-reactivity/src/diff.ts`
 
@@ -182,7 +182,7 @@
 
 ## 3. Миграция `@inhuman.tools/arrival-mercury` на `@here.build/arrival-mercury`
 
-В [packages/arrival-mercury/package.json](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-mercury/package.json#L29-L46) ровно 4 публичных входа: `.`, `./product`, `./circuit`, `./type-emit`.
+В [packages/arrival-mercury/package.json](../packages/arrival-mercury/package.json#L29-L46) ровно 4 публичных входа: `.`, `./product`, `./circuit`, `./type-emit`.
 
 ### Точный список 5 пакетов-потребителей в `inhuman-saas`
 
@@ -247,7 +247,7 @@ export * from "@here.build/arrival-mercury/type-emit";
 
 ### Важная проверка совместимости (что уже есть в `@here.build/arrival-mercury`, а что пока legacy)
 
-Сверено с [packages/arrival-mercury/src/index.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-mercury/src/index.ts), [product.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-mercury/src/product.ts), [circuit.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-mercury/src/circuit.ts) и [type-emit.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival-mercury/src/type-emit.ts):
+Сверено с [packages/arrival-mercury/src/index.ts](../packages/arrival-mercury/src/index.ts), [product.ts](../packages/arrival-mercury/src/product.ts), [circuit.ts](../packages/arrival-mercury/src/circuit.ts) и [type-emit.ts](../packages/arrival-mercury/src/type-emit.ts):
 
 - **Переключаются сразу (1:1):**
   - `.`: `SchemeSemanticModel`, `compileSource`, `buildWireframe`, `validateProgram`, `scanOraclePrefix`, `emitTypes`, `encodeSchemeIdent`, `decodeSchemeIdent`, `initMercuryWasm`, `initMercuryWasmSync`, `isMercuryWasmReady`, `baseRosterManifest`
@@ -268,7 +268,7 @@ export * from "@here.build/arrival-mercury/type-emit";
 
 ### Before / After diff: `saas/studio/vite.config.ts`
 
-Сейчас в `../inhuman-saas/saas/studio/vite.config.ts` (строки 79-81) в `optimizeDeps` задан только `esbuildOptions`, без `exclude`. Без `exclude` Vite может попытаться пребандлить пакеты с `.wasm` (`new URL("../../wasm/arrival_engine_wasm_bg.wasm", import.meta.url)` из [engine-loader.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/engine-loader.ts#L49)) и сломать резолв бинарника. Также стоит добавить `@here.build/arrival-mercury` в `resolve.dedupe` (строка 65) и `optimizeDeps.exclude`.
+Сейчас в `../inhuman-saas/saas/studio/vite.config.ts` (строки 79-81) в `optimizeDeps` задан только `esbuildOptions`, без `exclude`. Без `exclude` Vite может попытаться пребандлить пакеты с `.wasm` (`new URL("../../wasm/arrival_engine_wasm_bg.wasm", import.meta.url)` из [engine-loader.ts](../packages/arrival/src/wasm-host/engine-loader.ts#L49)) и сломать резолв бинарника. Также стоит добавить `@here.build/arrival-mercury` в `resolve.dedupe` (строка 65) и `optimizeDeps.exclude`.
 
 ```diff
 -  resolve: { dedupe: ["yjs", "@here.build/plexus", "mobx", "@here.build/arrival"] },
@@ -331,7 +331,7 @@ await model.dispose();
 await session.dispose();
 ```
 
-Сверено с [worker.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/worker.ts#L301-L307) (`attachArrivalSharedWorker`), [client.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/client.ts#L263-L444) (`connectArrivalWorker`) и тестом [rust-engine.e2e.test.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L343-L380). Обратите внимание: `worker.port` удовлетворяет `MessagePortLike`, а `client.dispose()` отписывает слушатель и сбрасывает `HostSlab`.
+Сверено с [worker.ts](../packages/arrival/src/wasm-host/worker.ts#L301-L307) (`attachArrivalSharedWorker`), [client.ts](../packages/arrival/src/wasm-host/client.ts#L263-L444) (`connectArrivalWorker`) и тестом [rust-engine.e2e.test.ts](../packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L343-L380). Обратите внимание: `worker.port` удовлетворяет `MessagePortLike`, а `client.dispose()` отписывает слушатель и сбрасывает `HostSlab`.
 
 ### Проверка `wrangler` для `workerd` (`saas/mcp-worker`)
 
@@ -342,7 +342,7 @@ await session.dispose();
 - Durable Object `MCP_SESSION` (`class_name = "McpSessionDO"`) использует `new_sqlite_classes = ["McpSessionDO"]`.
 - `engine-loader.ts` (строки 17-22) подгружает `node:fs` только динамически через `process.getBuiltinModule("node:fs")`, поэтому бандлер `wrangler` не падает на статическом импорте `node:fs`.
 
-Для инициализации Wasm внутри Cloudflare Worker / Durable Object (где нет `fs.readFileSync`) используйте статический импорт `.wasm` и `initArrivalWasmSync` из `@here.build/arrival/wasm-host` (см. [engine-loader.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/engine-loader.ts#L33-L40)):
+Для инициализации Wasm внутри Cloudflare Worker / Durable Object (где нет `fs.readFileSync`) используйте статический импорт `.wasm` и `initArrivalWasmSync` из `@here.build/arrival/wasm-host` (см. [engine-loader.ts](../packages/arrival/src/wasm-host/engine-loader.ts#L33-L40)):
 
 ```ts
 import { initArrivalWasmSync } from "@here.build/arrival/wasm-host";
@@ -351,7 +351,7 @@ import arrivalWasm from "@here.build/arrival/wasm/arrival_engine_wasm_bg.wasm";
 initArrivalWasmSync(arrivalWasm);
 ```
 
-Замечание по экспорту: в [packages/arrival/package.json](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/package.json#L28-L106) бинарник лежит в `"files": ["dist", "wasm", ...]`, но отдельного поля `./wasm/arrival_engine_wasm_bg.wasm` в `"exports"` сейчас нет. Если `wrangler` ругнется на `ERR_PACKAGE_PATH_NOT_EXPORTED`, используйте относительный путь до `node_modules/@here.build/arrival/wasm/arrival_engine_wasm_bg.wasm` (или добавьте `"./wasm/*": "./wasm/*"` в `packages/arrival/package.json`) и прогоните:
+Замечание по экспорту: в [packages/arrival/package.json](../packages/arrival/package.json#L28-L106) бинарник лежит в `"files": ["dist", "wasm", ...]`, но отдельного поля `./wasm/arrival_engine_wasm_bg.wasm` в `"exports"` сейчас нет. Если `wrangler` ругнется на `ERR_PACKAGE_PATH_NOT_EXPORTED`, используйте относительный путь до `node_modules/@here.build/arrival/wasm/arrival_engine_wasm_bg.wasm` (или добавьте `"./wasm/*": "./wasm/*"` в `packages/arrival/package.json`) и прогоните:
 
 ```bash
 pnpm --filter @here.build/arrival run workerd
@@ -445,7 +445,7 @@ pnpm --filter @here.build/arrival run workerd
 
 Сейчас в `../inhuman-harness-public/env-capabilities/env-capability-decision-jev/src/capability.ts` (строки 98-101, 141-147) `noulVote` сжимает число `answer.noul` в строку `"yes" | "no" | null`, теряя вероятность, альтернативы и возможность переживать гибернацию Durable Object через Σ-лог без повторного LLM-вызова.
 
-Ниже рабочий шаблон, повторяющий протестированный контракт из [rust-engine.e2e.test.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L48-L88) и [rust-engine.e2e.test.ts](file:///Users/jabher/WebstormProjects/arrival/packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L183-L257):
+Ниже рабочий шаблон, повторяющий протестированный контракт из [rust-engine.e2e.test.ts](../packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L48-L88) и [rust-engine.e2e.test.ts](../packages/arrival/src/wasm-host/__tests__/rust-engine.e2e.test.ts#L183-L257):
 
 ```ts
 import { EnvCapability } from "@here.build/arrival";

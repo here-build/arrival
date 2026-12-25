@@ -69,7 +69,7 @@
   "dependencies": {
     "@here.build/lexical-namer": "0.9.0",
     "@here.build/arrival-syntax": "workspace:^",
-    "pluralize": "8.0.0"
+    "pluralize": "^8.0.0"
   },
   "devDependencies": {
     "@here.build/eslint-configs": "0.9.0",

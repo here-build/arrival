@@ -27,10 +27,10 @@ description: "Рабочие заметки для tutorial об интегра�
 
 ## Источники
 
-- [Живое описание среды](/Users/jabher/WebstormProjects/here.build/harness/packages/harness-scheme-runtime/src/catalog-description.ts)
-- [Capability и диспетчеризация](/Users/jabher/WebstormProjects/here.build/harness/packages/harness-scheme-runtime/src/env.ts)
-- [Каталог привязок](/Users/jabher/WebstormProjects/here.build/harness/packages/harness-scheme-runtime/src/bound-tools.ts)
-- [Исполнение и ошибки](/Users/jabher/WebstormProjects/here.build/harness/packages/harness-scheme-runtime/src/interpret.ts)
-- [Описание режимов](/Users/jabher/WebstormProjects/here.build/harness/packages/harness-server/src/scheme-repl/README.md)
+- Живое описание среды: `harness/packages/harness-scheme-runtime/src/catalog-description.ts`
+- Capability и диспетчеризация: `harness/packages/harness-scheme-runtime/src/env.ts`
+- Каталог привязок: `harness/packages/harness-scheme-runtime/src/bound-tools.ts`
+- Исполнение и ошибки: `harness/packages/harness-scheme-runtime/src/interpret.ts`
+- Описание режимов: `harness/packages/harness-server/src/scheme-repl/README.md`
 
 [Карта документации](../README.md)

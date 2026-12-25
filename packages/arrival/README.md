@@ -181,7 +181,7 @@ and the engine reaches them only through explicit crossings. That seam is load-b
   `sigmaCodec` instead of degrading to plain JSON.
 
 `RustExecSession`, `initArrivalWasm`, and `ValueExtension` are exported from the package root
-and from `@here.build/arrival/wasm-host` (plus `/wasm-host/worker` and `/wasm-host/client`).
+and from `@here.build/arrival/wasm-host` (plus `/worker` and `/client`).
 
 ## Membrane, provenance, uneval, seal
 
@@ -363,9 +363,8 @@ re-exported from `@here.build/arrival` root) for `instanceof` matching.
 **Subpath exports** — granular, tree-shaken entries (see `package.json` `exports` for the
 authoritative list): `/reflect-internals`, `/lsp-internals`, `/host-internals`, `/capability`,
 `/capabilities`, `/capabilities/overridable`, `/capabilities/schema`,
-`/resources`, `/emit`, `/schema-tag`, `/attestation`, `/provenance`, `/provenance/store`,
-`/type-layer`, `/errors`, `/wasm-host` (+ `/wasm-host/worker`, `/wasm-host/client`).
-`/grammar.ebnf` is the reader eBNF (raw text, not JS). `(require …)` lives in
+`/emit`, `/schema-tag`, `/attestation`, `/provenance`, `/provenance/store`,
+`/type-layer`, `/errors`, `/wasm-host`, `/worker`, `/client`, `/wasm/*`. `(require …)` lives in
 `@here.build/arrival-modules`.
 
 **Decomposed processing** — for cases the three declared doors (`capabilities` / `config` /

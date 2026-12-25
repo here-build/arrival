@@ -1,6 +1,19 @@
 import "@here.build/arrival-env";
 
-const isNil = (element: any) => element?.constructor?.name === "ANil";
+const isRecord = (value: unknown): value is Record<PropertyKey, unknown> =>
+  typeof value === "object" && value !== null;
+
+const isNil = (element: unknown): boolean =>
+  isRecord(element) && (element.kind === "nil" || element.constructor?.name === "ANil");
+
+type PairLike = {
+  readonly kind?: unknown;
+  readonly car: unknown;
+  readonly cdr: unknown;
+};
+
+const isPair = (value: unknown): value is PairLike =>
+  isRecord(value) && (value.kind === "pair" || value.constructor?.name === "APair") && "car" in value && "cdr" in value;
 
 /**
  * S-expression serializer for Arrival — two phases over any JavaScript value.
@@ -217,10 +230,10 @@ const beginCollectorPass = (): void => {
 /** The binary leaf under `obj`, if it is one: a `Blob` itself, or an AValue whose `toJS`
  *  projection is a Blob — the same `"arrival/toJS"` protocol-key dispatch as the
  *  empty-provenance branch below, but provenance-blind: the pixels are the leaf either way. */
-const binaryLeafOf = (obj: any): Blob | undefined => {
+const binaryLeafOf = (obj: unknown): Blob | undefined => {
   if (obj instanceof Blob) return obj;
-  if (typeof obj["arrival/toJS"] === "function" && typeof obj.kind === "string") {
-    const projected = obj["arrival/toJS"]();
+  if (isRecord(obj) && typeof obj["arrival/toJS"] === "function" && typeof obj.kind === "string") {
+    const projected: unknown = (obj["arrival/toJS"] as () => unknown)();
     if (projected instanceof Blob) return projected;
   }
   return undefined;
@@ -451,12 +464,11 @@ type PrimarySelection = { array: readonly unknown[]; kind: "top" | "second" } | 
  *  elevation — ambiguity means every array falls back to `defaultLimit`). */
 function selectPrimaryArray(root: unknown, maxItems: number): PrimarySelection {
   if (
-    root !== null &&
-    typeof root === "object" &&
-    (root as { constructor?: { name?: string }; __vector__?: unknown }).constructor?.name === "AVector" &&
-    Array.isArray((root as { __vector__?: unknown }).__vector__)
+    isRecord(root) &&
+    (root.kind === "vector" || root.constructor?.name === "AVector") &&
+    Array.isArray(root.__vector__)
   ) {
-    return { array: (root as { __vector__: readonly unknown[] }).__vector__, kind: "top" };
+    return { array: root.__vector__ as readonly unknown[], kind: "top" };
   }
   const unwrapped = unwrapForSelection(root);
   if (Array.isArray(unwrapped)) return { array: unwrapped, kind: "top" };
@@ -540,10 +552,10 @@ export type SExprSerializable =
   | null
   | symbol
   | SExprSerializable[]
-  | { [key: string | symbol]: any };
+  | { [key: string | symbol]: unknown };
 
-export type SExpr = string | number | bigint | boolean | null | SExpr[] | { [key: symbol]: any };
-export type SExprDefinition = [typeof SEXPR_TAG, string, ...any[]];
+export type SExpr = string | number | bigint | boolean | null | SExpr[] | { [key: symbol]: unknown };
+export type SExprDefinition = [typeof SEXPR_TAG, string, ...unknown[]];
 
 // Context object for Symbol.toSExpr implementations
 const serializationContext = {
@@ -573,7 +585,7 @@ const serializationContext = {
 /**
  * Convert any value to an s-expression representation
  */
-export function toSExpr(obj: any, visited: Set<any> = new Set()): SExpr {
+export function toSExpr(obj: unknown, visited: Set<unknown> = new Set()): SExpr {
   // null/undefined
   if (obj === null || isNil(obj)) return "nil";
   if (obj === undefined) return "undefined";
@@ -582,11 +594,12 @@ export function toSExpr(obj: any, visited: Set<any> = new Set()): SExpr {
   // so a value legitimately reused across SIBLING branches isn't a false cycle, while a
   // genuine back-edge (an ancestor still on the stack) is. This walks the tree in O(n) —
   // the previous `new Set(visited_)` clone-per-node was O(n²) on deep/wide structures.
-  const track = typeof obj === "object" && obj !== null && !isNil(obj);
+  const track = isRecord(obj) && !isNil(obj);
   if (track) {
     if (visited.has(obj)) {
-      if (typeof obj[Symbol.SExpr] === "function" && "uuid" in obj) {
-        return ["circular-reference-to", [obj[Symbol.SExpr](), toSExpr(obj.uuid)]];
+      const sexprNameFn = obj[Symbol.SExpr];
+      if (typeof sexprNameFn === "function" && "uuid" in obj) {
+        return ["circular-reference-to", [String(sexprNameFn.call(obj)), toSExpr(obj.uuid)]];
       } else {
         throw new Error("Circular reference detected");
       }
@@ -601,13 +614,13 @@ export function toSExpr(obj: any, visited: Set<any> = new Set()): SExpr {
   }
 }
 
-function callableNameOf(obj: Record<string, unknown>, ctorName: string | undefined): string | undefined {
+function callableNameOf(obj: Record<PropertyKey, unknown>, kind: unknown): string | undefined {
   let raw: unknown;
-  if (ctorName === "ALambda") {
+  if (kind === "lambda") {
     raw = obj.__name__ ?? obj.name;
     if (raw === "lambda") return undefined;
-  } else if (ctorName === "DoorProcedure") {
-    raw = (obj.door as { name?: unknown } | undefined)?.name ?? obj.name;
+  } else if (isRecord(obj.door)) {
+    raw = obj.door.name ?? obj.name;
   } else {
     raw = obj.name;
   }
@@ -616,18 +629,34 @@ function callableNameOf(obj: Record<string, unknown>, ctorName: string | undefin
   return undefined;
 }
 
+function serializeCustomToSExpr(obj: Record<PropertyKey, unknown>, visited: Set<unknown>): SExpr {
+  const sexprNameFn = obj[Symbol.SExpr];
+  const ctor = obj.constructor as { displayName?: unknown; name?: unknown } | undefined;
+  const rawDisplayName =
+    (typeof sexprNameFn === "function" ? sexprNameFn.call(obj) : undefined) ??
+    obj.displayName ??
+    ctor?.displayName ??
+    obj.name ??
+    ctor?.name;
+  const displayName = String(rawDisplayName);
+  const toSExprFn = obj[Symbol.toSExpr] as (ctx: typeof serializationContext) => unknown[];
+  const contents = toSExprFn.call(obj, serializationContext);
+  const processedContents = contents.map((item) => processItem(item, visited));
+  return [displayName, ...processedContents];
+}
+
 /**
  * Dispatch a value to its s-expression form. Always called by toSExpr with `obj`
  * already registered in `visited` (the cycle path-set), so recursive calls share
  * one set rather than cloning it at every node.
  */
-function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
+function toSExprDispatch(obj: unknown, visited: Set<unknown>): SExpr {
   // Handle special marker objects from context helpers
-  if (obj && typeof obj === "object") {
+  if (isRecord(obj)) {
     if (EXPR_MARKER in obj) {
       // Expression created by context.expr
-      const expr = obj as any;
-      return [toSExpr(expr.head, visited), ...expr.args.map((arg: any) => toSExpr(arg, visited))];
+      const args = Array.isArray(obj.args) ? obj.args : [];
+      return [toSExpr(obj.head, visited), ...args.map((arg) => toSExpr(arg, visited))];
     }
     if (SYMBOL_MARKER in obj) {
       return { [SYMBOL_MARKER]: String(obj[SYMBOL_MARKER]) };
@@ -642,98 +671,117 @@ function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
     }
     if (TAGGED_MARKER in obj) {
       // Tagged literal — pass through
-      return obj;
+      return obj as SExpr;
     }
     if (CHAR_MARKER in obj || BYTEVECTOR_MARKER in obj || RAW_TOKEN_MARKER in obj || TRUNCATED_MARKER in obj) {
-      return obj;
+      return obj as SExpr;
     }
   }
 
   // Handle scheme value types directly before generic Symbol.toSExpr / toJS
-  if (obj && typeof obj === "object") {
-    const ctorName: string | undefined = obj.constructor?.name;
+  if (isRecord(obj)) {
+    const kind = typeof obj.kind === "string" ? obj.kind : undefined;
+    const ctorName = typeof obj.constructor?.name === "string" ? obj.constructor.name : undefined;
     const showLineageEnvelope = activeLineageEnvelopes && obj.provenance instanceof Set && obj.provenance.size > 0;
 
     if (!showLineageEnvelope) {
       // SchemeExact (exact integers/rationals) — num/denom are safe-integer `number`s.
-      if (ctorName === "AExact" && "num" in obj && "denom" in obj) {
-        return obj.denom === 1 ? (obj.num as number) : { [RAW_TOKEN_MARKER]: `${obj.num}/${obj.denom}` };
+      if ((kind === "number" || ctorName === "AExact") && typeof obj.num === "number" && typeof obj.denom === "number") {
+        return obj.denom === 1 ? obj.num : { [RAW_TOKEN_MARKER]: `${obj.num}/${obj.denom}` };
       }
 
       // SchemeInexact (floats/reals)
-      if (ctorName === "AInexact" && "real" in obj) {
+      if ((kind === "number" || ctorName === "AInexact") && typeof obj.real === "number") {
         return obj.real;
       }
 
       // SchemeBoolean
-      if (ctorName === "ABool" && typeof obj.value === "boolean") {
+      if ((kind === "boolean" || ctorName === "ABool") && typeof obj.value === "boolean") {
         return obj.value;
       }
 
       // SchemeSymbol / AKeywordSymbol
-      if ((ctorName === "ASymbol" || ctorName === "AKeywordSymbol") && "__name__" in obj) {
+      if (
+        (kind === "symbol" || kind === "keyword" || ctorName === "ASymbol" || ctorName === "AKeywordSymbol") &&
+        "__name__" in obj
+      ) {
         const name = String(obj.__name__);
         return name.startsWith(":") ? name : { [SYMBOL_MARKER]: name };
       }
 
-      // SchemeString — always emits an escaped R7RS double-quoted string.
-      if (ctorName === "AString" && "__string__" in obj) {
+      // SchemeString (including ValueExtension subclasses of AString) — always emits an escaped R7RS double-quoted string.
+      if ((kind === "string" || ctorName === "AString") && "__string__" in obj) {
         return { [FORCE_QUOTED_STRING_MARKER]: capString(String(obj.__string__)) };
       }
 
       // SchemeCharacter
-      if (ctorName === "ACharacter" && "__char__" in obj) {
+      if ((kind === "character" || ctorName === "ACharacter") && "__char__" in obj) {
         return { [CHAR_MARKER]: String(obj.__char__) };
       }
 
       // Pair (linked list structure)
-      if (ctorName === "APair" && "car" in obj && "cdr" in obj) {
+      if (isPair(obj)) {
         return ["list", ...convertPairToArray(obj, visited)];
       }
 
       // Nil (empty list)
-      if (ctorName === "ANil") {
+      if (kind === "nil" || ctorName === "ANil") {
         return "nil";
       }
 
       // Void
-      if (ctorName === "AVoid") {
+      if (kind === "void" || ctorName === "AVoid") {
         return "undefined";
       }
 
       // Vector — serialized as `[...]` directly from `__vector__` (no toJS copy)
-      if (ctorName === "AVector" && Array.isArray(obj.__vector__)) {
+      if ((kind === "vector" || ctorName === "AVector") && Array.isArray(obj.__vector__)) {
         return ["list", ...capItems(obj.__vector__ as readonly unknown[], (item) => toSExpr(item, visited))];
       }
 
       // Bytevector — serialized directly as `#u8(...)`
-      if (ctorName === "ABytevector" && obj.__bytevector__ instanceof Uint8Array) {
+      if ((kind === "bytevector" || ctorName === "ABytevector") && obj.__bytevector__ instanceof Uint8Array) {
         return { [BYTEVECTOR_MARKER]: capItems([...obj.__bytevector__], (b) => b) };
       }
 
       // ADict — serialized directly from `keys()`/`get()` so nested ANil/AExact preserve exact shape
-      if (ctorName === "ADict" && typeof obj.keys === "function" && typeof obj.get === "function") {
-        const keys = obj.keys() as string[];
+      if (
+        (kind === "dict" || ctorName === "ADict") &&
+        typeof obj.keys === "function" &&
+        typeof obj.get === "function"
+      ) {
+        const keys = (obj.keys as () => string[])();
+        const get = obj.get as (k: string) => unknown;
         const entries = capEntriesWithElision(keys, activeCaps.defaultLimit, (key) => [
           `:${key}`,
-          toSExpr(obj.get(key), visited),
+          toSExpr(get.call(obj, key), visited),
         ]);
         return ["dict", ...entries];
       }
 
       // Callables (ALambda, ANativeProcedure, ARosettaProcedure, DoorProcedure)
       if (
+        kind === "lambda" ||
+        kind === "procedure" ||
         ctorName === "ALambda" ||
         ctorName === "ANativeProcedure" ||
         ctorName === "ARosettaProcedure" ||
         ctorName === "DoorProcedure"
       ) {
-        const name = callableNameOf(obj as Record<string, unknown>, ctorName);
+        const effectiveKind = kind ?? (ctorName === "ALambda" ? "lambda" : "procedure");
+        const name = callableNameOf(obj, effectiveKind);
         return name ? ["procedure", { [SYMBOL_MARKER]: name }] : "<function>";
       }
 
-      // Opaque handle
-      if (ctorName === "AOpaqueHandle" && typeof obj.className === "string") {
+      // Opaque handle — honor `[Symbol.toSExpr]` on the handle or its wrapped host instance
+      if ((kind === "opaque" || ctorName === "AOpaqueHandle") && typeof obj.className === "string") {
+        if (typeof obj[Symbol.toSExpr] === "function") {
+          return serializeCustomToSExpr(obj, visited);
+        }
+        const wrapped = obj.instance;
+        if (isRecord(wrapped) && typeof wrapped[Symbol.toSExpr] === "function") {
+          return toSExpr(wrapped, visited);
+        }
         return ["opaque", { [SYMBOL_MARKER]: obj.className }];
       }
 
@@ -743,13 +791,15 @@ function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
       }
 
       // Macro (macro objects)
-      if (ctorName === "Macro") {
-        return ["macro", obj.name || "<anonymous>"];
+      if (obj["arrival/is-macro"] === true || ctorName === "Macro") {
+        const macroName = typeof obj.name === "string" && obj.name.length > 0 ? obj.name : "<anonymous>";
+        return ["macro", macroName];
       }
 
       // Syntax (special syntax objects)
       if (ctorName === "Syntax") {
-        return ["syntax", obj.name || "<syntax>"];
+        const syntaxName = typeof obj.name === "string" && obj.name.length > 0 ? obj.name : "<syntax>";
+        return ["syntax", syntaxName];
       }
     }
   }
@@ -759,15 +809,8 @@ function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
   // `displayName`, then own/constructor `name` — so an anonymous instance still tags with its
   // class name. `Symbol.toSExpr` returns the PARTS only; the head is supplied here and every
   // part is recursed through `processItem` (nested `Symbol.toSExpr` applied where present).
-  if (obj && typeof obj === "object" && (obj as any)[Symbol.toSExpr]) {
-    const displayName =
-      obj[Symbol.SExpr]?.() ?? obj.displayName ?? obj.constructor.displayName ?? obj.name ?? obj.constructor.name;
-    const contents = obj[Symbol.toSExpr](serializationContext);
-
-    // Convert contents to arrival
-    const processedContents = contents.map((item: any) => processItem(item, visited));
-
-    return [displayName, ...processedContents];
+  if (isRecord(obj) && typeof obj[Symbol.toSExpr] === "function") {
+    return serializeCustomToSExpr(obj, visited);
   }
 
   // Already an s-expression (tagged array)
@@ -832,18 +875,17 @@ function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
   // lineage-debugging consumers; empty provenance still renders plain either way (nothing to
   // show).
   if (
-    typeof obj === "object" &&
-    obj !== null &&
+    isRecord(obj) &&
     obj.provenance instanceof Set &&
     !(activeLineageEnvelopes && obj.provenance.size > 0) &&
     typeof obj["arrival/toJS"] === "function" &&
     typeof obj.kind === "string"
   ) {
-    return toSExpr(obj["arrival/toJS"](), visited);
+    return toSExpr((obj["arrival/toJS"] as () => unknown)(), visited);
   }
 
   // Plain object → dict IR `["dict", :k, v, …]`, formatted as `{:k v …}`
-  if (typeof obj === "object" && obj !== null) {
+  if (isRecord(obj)) {
     const all = Object.entries(obj).filter(([, value]) => typeof value !== "function");
     const entries = capEntriesWithElision(all, activeCaps.defaultLimit, ([key, value]) => [
       `:${key}`,
@@ -852,9 +894,10 @@ function toSExprDispatch(obj: any, visited: Set<any>): SExpr {
     return ["dict", ...entries];
   }
 
-  // Primitives (string, number, boolean) — a long string primitive is capped too.
+  // Primitives (string, number, boolean, bigint) — a long string primitive is capped too.
   if (typeof obj === "string") return capString(obj);
-  return obj;
+  if (typeof obj === "number" || typeof obj === "bigint" || typeof obj === "boolean") return obj;
+  return String(obj);
 }
 
 /**
@@ -1112,21 +1155,26 @@ export function formatSExpr(sexpr: SExpr, indent = 0): string {
 
 /** Is `current` the improper-list dotted tail (non-nil, non-empty-object cdr)? Shared by both
  *  the streaming OFF path and the materialized ON (middle-elision) path below. */
-const isImproperTail = (current: any): boolean =>
-  current && !isNil(current) && !(current.constructor?.name === "Object" && Object.keys(current).length === 0);
+const isImproperTail = (current: unknown): boolean => {
+  if (!current || isNil(current)) return false;
+  if (isRecord(current) && Object.getPrototypeOf(current) === Object.prototype && Object.keys(current).length === 0) {
+    return false;
+  }
+  return true;
+};
 
 /** Middle-elision variant of `convertPairToArray`, taken when elision is ON. Unlike the
  *  streaming OFF path, this MATERIALIZES the list first — a tail window needs to know the
  *  total length, which a forward-only cdr walk can't get cheaply. Scheme list observations
  *  share the same practical size ceiling as their JS-array sibling, so this is the same
  *  trade-off `capItems` already accepts, not a new cost story. */
-function convertPairToArrayElided(pair: any, visited: Set<any>): SExpr[] {
-  const items: any[] = [];
-  let current = pair;
-  while (current && current.constructor?.name === "APair") {
+function convertPairToArrayElided(pair: PairLike, visited: Set<unknown>): SExpr[] {
+  const items: unknown[] = [];
+  let current: unknown = pair;
+  while (isPair(current)) {
     items.push(current.car);
     current = current.cdr;
-    if (current && typeof current === "object" && visited.has(current)) {
+    if (isRecord(current) && visited.has(current)) {
       throw new Error("Circular reference in Pair");
     }
   }
@@ -1137,7 +1185,7 @@ function convertPairToArrayElided(pair: any, visited: Set<any>): SExpr[] {
 }
 
 // Convert Pair linked list to JavaScript array
-function convertPairToArray(pair: any, visited: Set<any>): SExpr[] {
+function convertPairToArray(pair: PairLike, visited: Set<unknown>): SExpr[] {
   if (Number.isFinite(activeCaps.elideHead) && activeCaps.elideHead + activeCaps.elideTail > 0) {
     return convertPairToArrayElided(pair, visited);
   }
@@ -1145,16 +1193,16 @@ function convertPairToArray(pair: any, visited: Set<any>): SExpr[] {
   // OFF path — TODAY's behaviour, unchanged: streaming, the tail of a huge list is never
   // serialized (only cheap-counted for the `+N more of TOTAL` marker).
   const result: SExpr[] = [];
-  let current = pair;
+  let current: unknown = pair;
   let shown = 0;
 
-  while (current && current.constructor?.name === "APair") {
+  while (isPair(current)) {
     // Cap hit: cheap-count the rest (cdr walk, NO serialize) for the marker, then stop —
     // the tail of a thousand-element list is never serialized.
     if (shown >= activeCaps.maxItems) {
       let rest = 0;
-      let c: any = current;
-      while (c && c.constructor?.name === "APair") {
+      let c: unknown = current;
+      while (isPair(c)) {
         rest++;
         c = c.cdr;
       }
@@ -1171,7 +1219,7 @@ function convertPairToArray(pair: any, visited: Set<any>): SExpr[] {
     current = current.cdr;
 
     // Handle circular references
-    if (current && typeof current === "object" && visited.has(current)) {
+    if (isRecord(current) && visited.has(current)) {
       throw new Error("Circular reference in Pair");
     }
   }
@@ -1186,7 +1234,7 @@ function convertPairToArray(pair: any, visited: Set<any>): SExpr[] {
 }
 
 // Helper to process items from Symbol.toSExpr
-function processItem(item: any, visited: Set<any>): SExpr {
+function processItem(item: unknown, visited: Set<unknown>): SExpr {
   return toSExpr(item, visited);
 }
 
@@ -1207,7 +1255,7 @@ const FLOOR_STRING = 80;
  * result still exceeds `maxTotalChars` the limits SHRINK fairly and re-render — never a
  * tail-cut that would gut a sibling (e.g. PSSCAN in a `[PSLIST PSSCAN]` diff).
  */
-export const toSExprString = (obj: any, optsOrIndent: number | SerializeOpts = 0): string => {
+export const toSExprString = (obj: unknown, optsOrIndent: number | SerializeOpts = 0): string => {
   const opts: SerializeOpts = typeof optsOrIndent === "number" ? { indent: optsOrIndent } : optsOrIndent;
   const indent = opts.indent ?? 0;
   const format = opts.format ?? ((sexpr: SExpr) => formatSExpr(sexpr, indent));
@@ -1344,7 +1392,7 @@ function pruneTreeToBudget(
   return { tree, standaloneText: `${formatFn(tree)}\n${formatFn(marker)}` };
 }
 
-function toSExprStringImpl(obj: any, opts: SerializeOpts, format: (sexpr: SExpr) => string): string {
+function toSExprStringImpl(obj: unknown, opts: SerializeOpts, format: (sexpr: SExpr) => string): string {
   // No caps requested → unchanged behaviour. (`beginCollectorPass` is a no-op unless the render
   // came through `serializeWithExtras` — the plain path stays byte-identical.) The new elision
   // knobs count as "caps requested" too — a caller that sets ONLY `elideHead`/`elideTail` (no
@@ -1466,7 +1514,7 @@ export type SerializedWithElisions = {
  * (harness overflow dumps). The SAME walk + caps + shrink-to-fit machinery renders
  * `text`; `toSExprString` itself never sets the sink, so its behaviour is untouched.
  */
-export function toSExprStringWithElisions(obj: any, opts: SerializeOpts = {}): SerializedWithElisions {
+export function toSExprStringWithElisions(obj: unknown, opts: SerializeOpts = {}): SerializedWithElisions {
   const sink: ElisionRecord[] = [];
   const previous = activeElisionSink;
   activeElisionSink = sink;
@@ -1519,4 +1567,4 @@ export function serializeWithExtras(value: unknown, opts: SerializeWithExtrasOpt
 /**
  * Helper to create s-expression definitions
  */
-export const sexpr = (tag: string, ...args: any[]): SExprDefinition => [SEXPR_TAG, tag, ...args];
+export const sexpr = (tag: string, ...args: unknown[]): SExprDefinition => [SEXPR_TAG, tag, ...args];

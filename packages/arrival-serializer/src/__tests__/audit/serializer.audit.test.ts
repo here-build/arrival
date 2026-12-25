@@ -1,5 +1,15 @@
 import { EnvCapability, execState, parse, symbol, z } from "@here.build/arrival";
-import { ABytevector, ACharacter, ADict, AExact, ASymbol, AVector, nil } from "@here.build/arrival/reflect-internals";
+import {
+  ABytevector,
+  ACharacter,
+  ADict,
+  AExact,
+  AString,
+  ASymbol,
+  AVector,
+  nil,
+} from "@here.build/arrival/reflect-internals";
+import { ValueExtension } from "@here.build/arrival/wasm-host";
 import "@here.build/arrival-env";
 import { describe, expect, it } from "vitest";
 
@@ -200,5 +210,81 @@ describe("Audit 3: arrival-serializer contracts & parseability", () => {
       const forms = await parse(text);
       expect(forms).toHaveLength(1);
     }
+  });
+
+  it("serializes ValueExtension subclasses of AString as quoted strings, not bare symbols", async () => {
+    class FilePathString extends AString {
+      readonly meta: { path: string };
+
+      constructor(value: string, meta: { path: string }, provenance?: ReadonlySet<number>) {
+        super(value, provenance);
+        this.meta = meta;
+      }
+
+      override withProvenance(p: ReadonlySet<number>): FilePathString {
+        return new FilePathString(this.__string__, this.meta, p);
+      }
+    }
+
+    const FilePathExt = ValueExtension.define<string, { path: string }, FilePathString>("audit/file-path@1", {
+      base: AString,
+      facade: FilePathString,
+      propagation: "drop-on-derive",
+      sigmaCodec: {
+        encode: (meta) => ({ path: meta.path }),
+        decode: (raw) => ({ path: String((raw as { path?: unknown }).path ?? "") }),
+      },
+    });
+
+    // Direct subclass instance with an identifier-like string payload
+    const direct = new FilePathString("hello", { path: "/tmp/a.txt" });
+    expect(toSExprString(direct)).toBe('"hello"');
+
+    // Round-tripped through execState with a capability returning the ValueExtension
+    const cap = EnvCapability.define("audit/value-ext-string", {
+      symbols: () => ({
+        "audit/read-word": symbol.rosetta`audit/read-word: returns extended string`(
+          { input: [], output: [z.dynamic] },
+          function () {
+            return FilePathExt.mint("identifier-like", { path: "/tmp/b.txt" });
+          },
+        ),
+      }),
+    });
+    const { values } = await execState("(audit/read-word)", {
+      capabilities: [cap],
+      extensions: [FilePathExt],
+    });
+    expect(values[0]).toBeInstanceOf(FilePathString);
+    expect(toSExprString(values[0])).toBe('"identifier-like"');
+  });
+
+  it("honors [Symbol.toSExpr] on AOpaqueHandle wrapped instances and falls back to (opaque ClassName)", async () => {
+    class CustomOpaque {
+      constructor(readonly label: string) {}
+
+      [Symbol.SExpr]() {
+        return "CustomOpaque";
+      }
+
+      [Symbol.toSExpr](ctx: SExprSerializationContext) {
+        return [ctx.keyword("label"), ctx.string(this.label)];
+      }
+    }
+    Object.defineProperty(CustomOpaque, Symbol.for("scheme:interop-boundary"), { value: true });
+
+    const cap = EnvCapability.define("audit/opaque-tosexpr", {
+      symbols: () => ({
+        "audit/custom-opaque": symbol.rosetta`audit/custom-opaque: returns CustomOpaque`(
+          { input: [], output: [z.instance(CustomOpaque)] },
+          function () {
+            return new CustomOpaque("alpha");
+          },
+        ),
+      }),
+    });
+
+    const { values } = await execState("(audit/custom-opaque)", { capabilities: [cap] });
+    expect(toSExprString(values[0])).toBe('(CustomOpaque :label "alpha")');
   });
 });

@@ -72,7 +72,7 @@
     "@here.build/arrival": "workspace:^",
     "@here.build/arrival-sugarcoat": "workspace:^",
     "@here.build/arrival-syntax": "workspace:^",
-    "tslib": "2.8.1"
+    "tslib": "^2.8.1"
   },
   "devDependencies": {
     "@here.build/eslint-configs": "0.9.0",

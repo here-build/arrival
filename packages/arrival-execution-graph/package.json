@@ -69,9 +69,9 @@
   "dependencies": {
     "@here.build/arrival": "workspace:^",
     "@here.build/arrival-provenance": "workspace:^",
-    "elkjs": "0.11.1",
-    "mobx": "6.15.0",
-    "tslib": "2.8.1"
+    "elkjs": "^0.11.1",
+    "mobx": "^6.15.0",
+    "tslib": "^2.8.1"
   },
   "peerDependencies": {
     "react": "^19.2.0",
