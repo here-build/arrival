@@ -89,7 +89,7 @@
     "@here.build/arrival": "workspace:^",
     "@here.build/arrival-modules": "workspace:^",
     "@here.build/arrival-sugarcoat": "workspace:^",
-    "@here.build/eslint-configs": "0.9.0",
+    "@here.build/eslint-configs": "^0.10.0",
     "@here.build/tsconfig": "0.9.0",
     "@types/node": "24.0.0",
     "@typescript/typescript-wasip1-wasm": "7.1.2",

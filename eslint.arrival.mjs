@@ -13,6 +13,7 @@ export const arrivalIgnores = [
   "**/dist/**",
   "**/dist-cases/**",
   "**/vendor/**",
+  "**/wasm/**",
   "**/*.generated.ts",
 ];
 
@@ -25,6 +26,10 @@ export const arrivalDomainRules = {
   "sonarjs/redundant-type-aliases": "off",
   "sonarjs/updated-loop-counter": "off",
   "sonarjs/slow-regex": "off",
+  "sonarjs/super-linear-regex": "off",
+  "sonarjs/prefer-specific-assertions": "off",
+  "sonarjs/parameterized-tests": "off",
+  "sonarjs/no-floating-point-equality": "off",
   "sonarjs/no-alphabetical-sort": "off",
   "sonarjs/no-inverted-boolean-check": "off",
   "sonarjs/unused-import": "off",
@@ -124,6 +129,10 @@ export function arrivalOverlay({ tsconfigRootDir, extraRules = {}, extraIgnores 
       },
     },
     { rules: { ...arrivalDomainRules, ...extraRules } },
+    {
+      files: ["**/*.test-d.{ts,tsx}"],
+      rules: { "sonarjs/assertions-in-tests": "off" },
+    },
     {
       files: ["src/**/*.{ts,tsx}"],
       ignores: arrivalNonProdIgnores,

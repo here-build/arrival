@@ -16,10 +16,64 @@
     "docs:preview": "pnpm --filter @here.build/arrival-docs preview"
   },
   "devDependencies": {
-    "prettier": "3.8.1",
+    "prettier": "^3.9.6",
     "turbo": "^2.9.0"
   },
   "packageManager": "pnpm@10.3.0",
+  "pnpm": {
+    "overrides": {
+      "eslint-plugin-sonarjs": "^4.2.3"
+    },
+    "packageExtensions": {
+      "@here.build/eslint-configs": {
+        "dependencies": {
+          "typescript": "^6.0.0",
+          "@typescript-eslint/parser": "^8.77.0",
+          "@typescript-eslint/utils": "^8.77.0"
+        }
+      },
+      "typescript-eslint": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/eslint-plugin": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/parser": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/project-service": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/tsconfig-utils": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/type-utils": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/typescript-estree": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      },
+      "@typescript-eslint/utils": {
+        "dependencies": {
+          "typescript": "^6.0.0"
+        }
+      }
+    }
+  },
   "engines": {
     "node": ">=22"
   }

@@ -322,12 +322,8 @@ export function getArrivalWorkerClient(): ArrivalWorkerClient {
 const client = getArrivalWorkerClient();
 const session = await client.createSession({
   realmId: 1,
-  capabilities: [
-    /* main-thread EnvCapability packs, пробрасываются reverse RPC */
-  ],
-  extensions: [
-    /* например FilePathExtension */
-  ],
+  capabilities: [/* main-thread EnvCapability packs, пробрасываются reverse RPC */],
+  extensions: [/* например FilePathExtension */],
 });
 const values = await session.exec("(+ (/ 1 3) (/ 2 3))");
 const model = await client.createModel("(define x 42)");

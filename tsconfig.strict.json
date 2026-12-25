@@ -1,4 +1,5 @@
 {
+  "files": ["./eslint-configs.d.ts"],
   "compilerOptions": {
     "noImplicitAny": true,
     "noImplicitReturns": true,
