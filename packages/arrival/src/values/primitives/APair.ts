@@ -295,18 +295,15 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
     // Circular list can't materialize to a finite array. isCircularList needed
     // because have_cycles() misses runtime knot cycles.
     invariant(!isCircularList(this), "cannot convert a circular list to an array");
-    let result: unknown[] = [];
-    if (this.car instanceof APair) {
-      if (deep) {
-        result.push(this.car.to_array());
-      } else {
-        result.push(this.car);
-      }
-    } else {
-      const car = this.car;
-      // deep=false preserves Scheme values. deep=true valueOf()s, EXCEPT ASymbol/AString/
-      // AExact/AInexact which stay wrapped (downstream expects boxed).
-      if (deep && car !== null && car !== undefined && typeof car === "object" && "valueOf" in car) {
+    const result: unknown[] = [];
+    let cur: unknown = this;
+    while (cur instanceof APair) {
+      const car = cur.car;
+      if (car instanceof APair) {
+        result.push(deep ? car.to_array(true) : car);
+      } else if (deep && car !== null && car !== undefined && typeof car === "object" && "valueOf" in car) {
+        // deep=false preserves Scheme values. deep=true valueOf()s, EXCEPT ASymbol/AString/
+        // AExact/AInexact which stay wrapped (downstream expects boxed).
         if (car instanceof ASymbol || car instanceof AString || car instanceof AExact || car instanceof AInexact) {
           result.push(car);
         } else {
@@ -315,9 +312,7 @@ export class APair<Car extends SchemeValue, Cdr extends SchemeValue> extends AVa
       } else {
         result.push(car);
       }
-    }
-    if (this.cdr instanceof APair) {
-      result = [...result, ...this.cdr.to_array(deep)];
+      cur = cur.cdr;
     }
     return result as APairAsListValue<Car, Cdr>[];
   }

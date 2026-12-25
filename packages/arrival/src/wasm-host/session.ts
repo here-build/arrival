@@ -39,6 +39,8 @@ import {
   R7RSError,
   RedefinitionError,
   RegionEscapeError,
+  ReplayDivergenceError,
+  ReplayScopeError,
   RunDisposedError,
   type SourceLocation,
   SpecialFormShapeError,
@@ -49,7 +51,7 @@ import {
   VocabularyCapabilityConflictError,
   WorldFlipError,
 } from "../errors.js";
-import { applyMembraneClosure, CONSTANT_CTX, RunContext, type RunEmission } from "../run/RunContext.js";
+import { applyMembraneClosure, CONSTANT_CTX, RunContext } from "../run/RunContext.js";
 import { makeCallCtx, type CallCtx } from "../run/CallCtx.js";
 import { disposeRunContext } from "../run/run-lifecycle.js";
 import { applyResourcePathCqs } from "../run/resource-paths.js";
@@ -92,7 +94,7 @@ import { ADict, foldKeyName, type DictKey } from "../values/primitives/ADict.js"
 import { AExact } from "../values/primitives/AExact.js";
 import { AInexact } from "../values/primitives/AInexact.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
-import { nil } from "../values/primitives/ANil.js";
+import { ANil, nil } from "../values/primitives/ANil.js";
 import { __tieKnot, APair } from "../values/primitives/APair.js";
 import { ARosettaProcedure, type RosettaMembrane } from "../values/primitives/ARosettaProcedure.js";
 import { AString } from "../values/primitives/AString.js";
@@ -181,6 +183,7 @@ export interface ExecOptions {
   readonly maxSteps?: number;
   readonly sliceSteps?: number;
   readonly budgetMs?: number;
+  readonly hostCallBudget?: number;
   readonly signal?: AbortSignal;
   readonly provArmed?: boolean;
   readonly strict?: boolean;
@@ -612,27 +615,28 @@ function isBaseRosterCapabilityName(name: string): boolean {
   return name.startsWith("scheme/") || name.startsWith("srfi/") || name === "arrival/core";
 }
 
-const branchWindowsByEmission = new WeakMap<RunEmission, Map<string, ClosureCallWindow>>();
+const branchWindowsByRunCtx = new WeakMap<RunContext, Map<string, ClosureCallWindow>>();
 
 function getBranchWindow(
-  emission: RunEmission | undefined,
+  runCtx: RunContext,
   branchTrack: readonly number[] | undefined,
 ): ClosureCallWindow | undefined {
-  if (emission === undefined || branchTrack === undefined || branchTrack.length === 0) return undefined;
-  let byKey = branchWindowsByEmission.get(emission);
+  if (branchTrack === undefined || branchTrack.length === 0) return undefined;
+  let byKey = branchWindowsByRunCtx.get(runCtx);
   if (byKey === undefined) {
     byKey = new Map();
-    branchWindowsByEmission.set(emission, byKey);
+    branchWindowsByRunCtx.set(runCtx, byKey);
   }
   const key = branchTrack.join(",");
   let win = byKey.get(key);
   if (win === undefined) {
-    const ordinalPath: OrdinalPath = [...emission.coordinate.ordinalPath, ...branchTrack];
+    const baseCoord = runCtx.emission?.coordinate;
+    const ordinalPath: OrdinalPath = [...(baseCoord?.ordinalPath ?? [0]), ...branchTrack];
     win = {
       coordinate: {
-        templateHash: emission.coordinate.templateHash,
+        templateHash: baseCoord?.templateHash ?? "",
         ordinalPath,
-        regionEpoch: emission.coordinate.regionEpoch,
+        regionEpoch: baseCoord?.regionEpoch ?? "",
       },
       calls: new Map(),
       instance: 0,
@@ -696,6 +700,7 @@ function missingConfigDoor(
 }
 
 function assertNoWorldFlip(symbolName: string, value: unknown, seen?: WeakSet<object>): void {
+  if (getFacadeRecord(value) !== undefined) return;
   if (value instanceof AValue) throw new WorldFlipError(symbolName, value.constructor.name);
   if (value === null || typeof value !== "object") return;
   const marked = seen ?? new WeakSet<object>();
@@ -1292,7 +1297,7 @@ async function invokeRosettaThroughMembrane(
 
     let producedQueries: readonly ResourcePath[] = [];
     let producedEffects: readonly ResourcePath[] = [];
-    const branchWindow = getBranchWindow(emission, branchTrack);
+    const branchWindow = getBranchWindow(runCtx, branchTrack);
 
     if (!suppressEmission && runCtx.playback !== undefined && !membrane.forwards) {
       const pb = runCtx.playback;
@@ -1865,7 +1870,7 @@ function compileCapabilities(
                   : args;
                 const rawResult = await def["arrival/tagless-final/apply"](
                   callArgs as never,
-                  makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack)) as never,
+                  makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx, stampOut?.branchTrack)) as never,
                 );
                 if (stampOut !== undefined && isAttested(rawResult)) {
                   stampOut.attested = true;
@@ -1925,7 +1930,7 @@ function compileCapabilities(
               const tap = runCtx.observation.tap;
               const trace = tap instanceof EvalTrace ? tap : undefined;
               const traceInv = trace?.enterCrossing(key, stampOut?.site, stampOut?.parentTraceInv);
-              const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx.emission, stampOut?.branchTrack));
+              const callCtx = makeHostCallCtx(runCtx, cfg, resources, traceInv, getBranchWindow(runCtx, stampOut?.branchTrack));
               try {
                 const inSchema = contract && "in" in contract ? contract.in : undefined;
                 const argAttested = stampOut?.argAttested;
@@ -2118,6 +2123,16 @@ export function encodeValueForWasm(
   };
 }
 
+function encodeNumberWire(value: number): number | { readonly __float: string } {
+  if (!Number.isFinite(value)) {
+    return { __float: Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity" };
+  }
+  if (Object.is(value, -0)) {
+    return { __float: "-0" };
+  }
+  return value;
+}
+
 function encodePlainOrHandle(
   value: unknown,
   slab: HostSlab,
@@ -2126,7 +2141,10 @@ function encodePlainOrHandle(
   schemeCallableOwner?: object,
 ): unknown {
   if (value === null || value === undefined) return null;
-  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+  if (typeof value === "number") {
+    return encodeNumberWire(value);
+  }
+  if (typeof value === "boolean" || typeof value === "string") {
     return value;
   }
   if (typeof value === "bigint") {
@@ -2157,7 +2175,7 @@ function encodePlainOrHandle(
   if (value instanceof AJSObject) {
     return slab.internWire(value.source, "object");
   }
-  if (value === nil) {
+  if (value instanceof ANil) {
     return { __list: [] };
   }
   if (value instanceof APair) {
@@ -2170,16 +2188,26 @@ function encodePlainOrHandle(
       items.push(encodePlainOrHandle(cur.car, slab, extensionsByName, internObjects, schemeCallableOwner));
       cur = cur.cdr;
     }
-    if (cur === nil) {
+    if (cur instanceof ANil) {
       return { __list: items };
     }
     items.push(encodePlainOrHandle(cur, slab, extensionsByName, internObjects, schemeCallableOwner));
     return items;
   }
+  if (value instanceof AVector) {
+    return value.__vector__.map((el) =>
+      encodePlainOrHandle(el, slab, extensionsByName, internObjects, schemeCallableOwner),
+    );
+  }
   if (value instanceof ADict) {
     const out: Record<string, unknown> = {};
     for (const k of value.keys()) {
-      out[k] = encodePlainOrHandle(value.get(k), slab, extensionsByName, false, schemeCallableOwner);
+      Object.defineProperty(out, k, {
+        value: encodePlainOrHandle(value.get(k), slab, extensionsByName, false, schemeCallableOwner),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -2203,6 +2231,9 @@ function encodePlainOrHandle(
       return slab.internWire(wrapSchemeCallableForSlab(value, runCtx), "proc");
     }
     const jsVal = value["arrival/toJS"]();
+    if (typeof jsVal === "number") {
+      return encodeNumberWire(jsVal);
+    }
     if (typeof jsVal === "function") {
       return slab.internWire(jsVal, "proc");
     }
@@ -2223,7 +2254,12 @@ function encodePlainOrHandle(
     if (isPlainObject(value)) {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        out[k] = encodePlainOrHandle(v, slab, extensionsByName, false, schemeCallableOwner);
+        Object.defineProperty(out, k, {
+          value: encodePlainOrHandle(v, slab, extensionsByName, false, schemeCallableOwner),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     }
@@ -2725,7 +2761,24 @@ export function decodeBoxedWireValue(
     if (typeof extObj.typeName === "string") {
       const extDef = extensionsByName.get(extObj.typeName);
       if (extDef) {
-        return extDef.materialize(baseVal, extObj.meta) as SchemeValue;
+        const rawBase = baseVal instanceof AValue ? baseVal["arrival/toJS"]() : baseVal;
+        const facade = extDef.materialize(rawBase, extObj.meta);
+        if (facade instanceof AValue && baseVal instanceof AValue) {
+          if (baseVal.provenance.size > 0) {
+            // Attach provenance directly onto the materialized facade instance so its
+            // FACADE_RECORDS WeakMap identity is preserved.
+            Object.defineProperty(facade, "provenance", {
+              value: baseVal.provenance,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          if (isAttested(baseVal)) {
+            attest(facade);
+          }
+        }
+        return facade as SchemeValue;
       }
     }
     return baseVal;
@@ -3355,7 +3408,7 @@ export class RustExecSession {
           const emission = runCtx.emission;
           const branchTrack = stampOut?.branchTrack;
           const hasBranchTrack = branchTrack !== undefined && branchTrack.length > 0;
-          const branchWindow = getBranchWindow(emission, branchTrack);
+          const branchWindow = getBranchWindow(runCtx, branchTrack);
           const site = stampOut?.site;
           const rootSite = stampOut?.rootSite ?? runCtx.observation.rootSite;
           const argsHash = safeArgsHash("overridable/resolve", [bindingName, defaultVal]);
@@ -3586,192 +3639,284 @@ export class RustExecSession {
       return true;
     };
 
-    while (
-      outcome.kind === "yieldHostCall" ||
-      outcome.kind === "yieldHostProcCall" ||
-      outcome.kind === "yieldReadField" ||
-      outcome.kind === "yieldParallelMap" ||
-      outcome.kind === "yieldTimeSlice"
-    ) {
-      if (isCancelled?.()) return [];
-      const runId = outcome.runId;
-      if (outcome.kind === "yieldTimeSlice") {
-        if (traceStepBudget !== undefined && sliceSteps !== undefined) {
-          traceSteps += sliceSteps;
+    let activeRunId: number | undefined;
+    try {
+      while (
+        outcome.kind === "yieldHostCall" ||
+        outcome.kind === "yieldHostProcCall" ||
+        outcome.kind === "yieldReadField" ||
+        outcome.kind === "yieldParallelMap" ||
+        outcome.kind === "yieldTimeSlice"
+      ) {
+        if (isCancelled?.()) {
+          activeRunId = undefined;
+          return [];
         }
-        const hit = checkBound();
-        if (hit !== null) {
-          if (triggerBound(hit, runId)) {
-            throw terminalBound!.error;
+        const runId = outcome.runId;
+        activeRunId = runId;
+        if (outcome.kind === "yieldTimeSlice") {
+          if (traceStepBudget !== undefined && sliceSteps !== undefined) {
+            traceSteps += sliceSteps;
           }
+          const hit = checkBound();
+          if (hit !== null) {
+            if (triggerBound(hit, runId)) {
+              activeRunId = undefined;
+              throw terminalBound!.error;
+            }
+            continue;
+          }
+          const now = performance.now();
+          if (now - lastMacroYield >= MACRO_YIELD_INTERVAL_MS) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            lastMacroYield = performance.now();
+          } else {
+            await Promise.resolve();
+          }
+          if (isCancelled?.()) {
+            activeRunId = undefined;
+            return [];
+          }
+          const postYieldHit = checkBound();
+          if (postYieldHit !== null) {
+            if (triggerBound(postYieldHit, runId)) {
+              activeRunId = undefined;
+              throw terminalBound!.error;
+            }
+            continue;
+          }
+          outcome = this.wasmSession.continueSlice(runId) as StepOutcome;
           continue;
         }
-        const now = performance.now();
-        if (now - lastMacroYield >= MACRO_YIELD_INTERVAL_MS) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          lastMacroYield = performance.now();
-        } else {
-          await Promise.resolve();
-        }
-        if (isCancelled?.()) return [];
-        const postYieldHit = checkBound();
-        if (postYieldHit !== null) {
-          if (triggerBound(postYieldHit, runId)) {
-            throw terminalBound!.error;
-          }
-          continue;
-        }
-        outcome = this.wasmSession.continueSlice(runId) as StepOutcome;
-        continue;
-      }
 
-      if (outcome.kind === "yieldParallelMap") {
-        const branchEntries = outcome.branches;
-        const branchRunIds = branchEntries.map((b) => b.runId);
-        let fanCancelled = false;
-        const branchIsCancelled = (): boolean => fanCancelled || Boolean(isCancelled?.());
-        const tap = this.runCtx.observation.tap;
-        const trace = tap instanceof EvalTrace ? tap : undefined;
-        const fanInv = trace?.enterCrossing("map", undefined, parentTraceInv ?? null);
-        const iterInvs =
-          fanInv !== undefined && trace !== undefined
-            ? branchEntries.map(() => trace.enterCrossing("apply", undefined, fanInv))
-            : undefined;
-        try {
-          await Promise.all(
-            branchEntries.map(async (b, idx) => {
-              const iterInv = iterInvs?.[idx];
-              try {
-                if (b.outcome.kind === "done") {
-                  await this.emitHostSchedules(b.outcome.hostSchedules);
+        if (outcome.kind === "yieldParallelMap") {
+          const branchEntries = outcome.branches;
+          const branchRunIds = branchEntries.map((b) => b.runId);
+          let fanCancelled = false;
+          const branchIsCancelled = (): boolean => fanCancelled || Boolean(isCancelled?.());
+          const tap = this.runCtx.observation.tap;
+          const trace = tap instanceof EvalTrace ? tap : undefined;
+          const fanInv = trace?.enterCrossing("map", undefined, parentTraceInv ?? null);
+          const iterInvs =
+            fanInv !== undefined && trace !== undefined
+              ? branchEntries.map(() => trace.enterCrossing("apply", undefined, fanInv))
+              : undefined;
+          try {
+            await Promise.all(
+              branchEntries.map(async (b, idx) => {
+                const iterInv = iterInvs?.[idx];
+                try {
+                  if (b.outcome.kind === "done") {
+                    await this.emitHostSchedules(b.outcome.hostSchedules);
+                    if (iterInv !== undefined && trace !== undefined) {
+                      trace.exitCrossing(iterInv, theVoid);
+                    }
+                    return;
+                  }
+                  if (b.outcome.kind === "error") {
+                    throw rustErrorToArrivalError(b.outcome.error, sourceCode);
+                  }
+                  await this.driveOutcome(
+                    b.outcome,
+                    sourceCode,
+                    onCrossing,
+                    signal,
+                    deadline,
+                    budgetMs,
+                    traceCap,
+                    sliceSteps,
+                    branchIsCancelled,
+                    iterInv,
+                  );
                   if (iterInv !== undefined && trace !== undefined) {
                     trace.exitCrossing(iterInv, theVoid);
                   }
-                  return;
+                } catch (branchError) {
+                  if (iterInv !== undefined && trace !== undefined) {
+                    trace.failCrossing(iterInv, branchError);
+                  }
+                  throw branchError;
                 }
-                if (b.outcome.kind === "error") {
-                  throw rustErrorToArrivalError(b.outcome.error, sourceCode);
+              }),
+            );
+            if (fanInv !== undefined && trace !== undefined) {
+              trace.exitCrossing(fanInv, theVoid);
+            }
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            outcome = this.wasmSession.resumeParallelMap(runId, branchRunIds) as StepOutcome;
+          } catch (error) {
+            if (fanInv !== undefined && trace !== undefined) {
+              trace.failCrossing(fanInv, error);
+            }
+            fanCancelled = true;
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            if (error instanceof ReplayDivergenceError || error instanceof ReplayScopeError) {
+              for (const bRunId of branchRunIds) {
+                try {
+                  this.wasmSession.abortActive("E-REPLAY-ERROR", error.message, false, bRunId);
+                } catch {
+                  // Branch may already have terminated.
                 }
-                await this.driveOutcome(
-                  b.outcome,
-                  sourceCode,
-                  onCrossing,
-                  signal,
-                  deadline,
-                  budgetMs,
-                  traceCap,
-                  sliceSteps,
-                  branchIsCancelled,
-                  iterInv,
-                );
-                if (iterInv !== undefined && trace !== undefined) {
-                  trace.exitCrossing(iterInv, theVoid);
-                }
-              } catch (branchError) {
-                if (iterInv !== undefined && trace !== undefined) {
-                  trace.failCrossing(iterInv, branchError);
-                }
-                throw branchError;
               }
-            }),
-          );
-          if (fanInv !== undefined && trace !== undefined) {
-            trace.exitCrossing(fanInv, theVoid);
+              this.wasmSession.abortActive("E-REPLAY-ERROR", error.message, false, runId);
+              activeRunId = undefined;
+              throw error;
+            }
+            const isAbortErr =
+              (error instanceof DOMException && error.name === "AbortError") ||
+              (error instanceof Error && error.name === "AbortError");
+            const boundHit: BoundHit | null =
+              error instanceof ExecBoundRejected
+                ? error.hit
+                : error instanceof BudgetExceededError
+                  ? { code: "E-BUDGET-EXCEEDED", message: error.message, error }
+                  : isAbortErr
+                    ? { code: "E-ABORTED", message: "aborted", error }
+                    : checkBound();
+            if (boundHit !== null) {
+              for (const bRunId of branchRunIds) {
+                try {
+                  this.wasmSession.abortActive(boundHit.code, boundHit.message, false, bRunId);
+                } catch {
+                  // Branch may already have terminated.
+                }
+              }
+              if (triggerBound(boundHit, runId)) {
+                activeRunId = undefined;
+                throw terminalBound!.error;
+              }
+              continue;
+            }
+            const { code: errCode, message } = parseErrorCodeAndMessage(error);
+            lastHostError = { error, message };
+            outcome = this.wasmSession.abortParallelMap(runId, branchRunIds, errCode, message) as StepOutcome;
           }
-          if (isCancelled?.()) return [];
-          outcome = this.wasmSession.resumeParallelMap(runId, branchRunIds) as StepOutcome;
-        } catch (error) {
-          if (fanInv !== undefined && trace !== undefined) {
-            trace.failCrossing(fanInv, error);
-          }
-          fanCancelled = true;
-          if (isCancelled?.()) return [];
-          const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          lastHostError = { error, message };
-          outcome = this.wasmSession.abortParallelMap(runId, branchRunIds, errCode, message) as StepOutcome;
-        }
-        continue;
-      }
-
-      const activeDeadline = unwinding ? finallyDeadline : deadline;
-      if (outcome.kind === "yieldHostCall") {
-        await this.emitHostSchedules(outcome.hostSchedules);
-        if (isCancelled?.()) return [];
-        const fnEntry = this.hostFns.get(outcome.hostFnId);
-        if (!fnEntry) {
-          outcome = this.wasmSession.resume_with_error(
-            "E-UNKNOWN-HOST-FN",
-            `Unknown hostFnId ${outcome.hostFnId}`,
-            runId,
-          ) as StepOutcome;
           continue;
         }
-        const t0 = hasObserver ? performance.now() : 0;
-        if (hasObserver) {
-          onCrossing({
-            kind: "start",
-            op: fnEntry.name,
-            capName: fnEntry.capName,
-            hostFnId: fnEntry.hostFnId,
-          });
-        }
-        const stampBox: HostFnStampBox = {
-          ...(outcome.site === undefined ? {} : { site: outcome.site }),
-          ...(outcome.rootSite === undefined ? {} : { rootSite: outcome.rootSite }),
-          ...(outcome.branchTrack === undefined || outcome.branchTrack.length === 0
-            ? {}
-            : { branchTrack: outcome.branchTrack }),
-          ...(outcome.argAttested === undefined || outcome.argAttested.length === 0
-            ? {}
-            : { argAttested: outcome.argAttested }),
-          ...(parentTraceInv === undefined ? {} : { parentTraceInv }),
-        };
-        let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
-        try {
-          const decodedArgs = fnEntry.isRemote
-            ? outcome.args.map(unwrapKeywordWireDeep)
-            : !fnEntry.isRosetta
-              ? outcome.args.map((arg) =>
-                  decodeBoxedWireValue(
-                    arg,
+
+        const activeDeadline = unwinding ? finallyDeadline : deadline;
+        if (outcome.kind === "yieldHostCall") {
+          await this.emitHostSchedules(outcome.hostSchedules);
+          if (isCancelled?.()) {
+            activeRunId = undefined;
+            return [];
+          }
+          const fnEntry = this.hostFns.get(outcome.hostFnId);
+          if (!fnEntry) {
+            outcome = this.wasmSession.resume_with_error(
+              "E-UNKNOWN-HOST-FN",
+              `Unknown hostFnId ${outcome.hostFnId}`,
+              runId,
+            ) as StepOutcome;
+            continue;
+          }
+          const t0 = hasObserver ? performance.now() : 0;
+          if (hasObserver) {
+            onCrossing({
+              kind: "start",
+              op: fnEntry.name,
+              capName: fnEntry.capName,
+              hostFnId: fnEntry.hostFnId,
+            });
+          }
+          const stampBox: HostFnStampBox = {
+            ...(outcome.site === undefined ? {} : { site: outcome.site }),
+            ...(outcome.rootSite === undefined ? {} : { rootSite: outcome.rootSite }),
+            ...(outcome.branchTrack === undefined || outcome.branchTrack.length === 0
+              ? {}
+              : { branchTrack: outcome.branchTrack }),
+            ...(outcome.argAttested === undefined || outcome.argAttested.length === 0
+              ? {}
+              : { argAttested: outcome.argAttested }),
+            ...(parentTraceInv === undefined ? {} : { parentTraceInv }),
+          };
+          let encoded: { value: unknown; ext: { typeName: string; payload: unknown } | null };
+          try {
+            const decodedArgs = fnEntry.isRemote
+              ? outcome.args.map(unwrapKeywordWireDeep)
+              : !fnEntry.isRosetta
+                ? outcome.args.map((arg) =>
+                    decodeBoxedWireValue(
+                      arg,
+                      this.slab,
+                      this.extensionsByName,
+                      this.runCtx,
+                      new Map(),
+                      this.callableInvoker,
+                    ),
+                  )
+                : outcome.args.map((arg) =>
+                    decodeValueFromWasm(
+                      arg,
+                      this.slab,
+                      this.extensionsByName,
+                      true,
+                      this.callableInvoker,
+                      this.strictMembrane && fnEntry.isRosetta,
+                    ),
+                  );
+            const rawResult = await raceExecBound(
+              fnEntry.invoke(decodedArgs, stampBox),
+              signal,
+              activeDeadline,
+              budgetMs,
+              unwinding,
+            );
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            encoded =
+              fnEntry.voidOut && rawResult === undefined
+                ? { value: { __void: true }, ext: null }
+                : encodeValueForWasm(
+                    rawResult,
                     this.slab,
                     this.extensionsByName,
-                    this.runCtx,
-                    new Map(),
-                    this.callableInvoker,
-                  ),
-                )
-              : outcome.args.map((arg) =>
-                  decodeValueFromWasm(
-                    arg,
-                    this.slab,
-                    this.extensionsByName,
-                    true,
-                    this.callableInvoker,
-                    this.strictMembrane && fnEntry.isRosetta,
-                  ),
-                );
-          const rawResult = await raceExecBound(
-            fnEntry.invoke(decodedArgs, stampBox),
-            signal,
-            activeDeadline,
-            budgetMs,
-            unwinding,
-          );
-          if (isCancelled?.()) return [];
-          encoded =
-            fnEntry.voidOut && rawResult === undefined
-              ? { value: { __void: true }, ext: null }
-              : encodeValueForWasm(
-                  rawResult,
-                  this.slab,
-                  this.extensionsByName,
-                  stampBox.internObjects ?? fnEntry.isRosetta,
-                  this,
-                );
-        } catch (error) {
-          if (isCancelled?.()) return [];
-          if (error instanceof ExecBoundRejected) {
+                    stampBox.internObjects ?? fnEntry.isRosetta,
+                    this,
+                  );
+          } catch (error) {
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            if (error instanceof ReplayDivergenceError || error instanceof ReplayScopeError) {
+              if (hasObserver) {
+                onCrossing({
+                  kind: "reject",
+                  op: fnEntry.name,
+                  capName: fnEntry.capName,
+                  hostFnId: fnEntry.hostFnId,
+                  durationMs: performance.now() - t0,
+                });
+              }
+              this.wasmSession.abortActive("E-REPLAY-ERROR", error.message, false, runId);
+              activeRunId = undefined;
+              throw error;
+            }
+            if (error instanceof ExecBoundRejected) {
+              if (hasObserver) {
+                onCrossing({
+                  kind: "reject",
+                  op: fnEntry.name,
+                  capName: fnEntry.capName,
+                  hostFnId: fnEntry.hostFnId,
+                  durationMs: performance.now() - t0,
+                });
+              }
+              if (triggerBound(error.hit, runId)) {
+                activeRunId = undefined;
+                throw terminalBound!.error;
+              }
+              continue;
+            }
             if (hasObserver) {
               onCrossing({
                 kind: "reject",
@@ -3781,176 +3926,186 @@ export class RustExecSession {
                 durationMs: performance.now() - t0,
               });
             }
-            if (triggerBound(error.hit, runId)) {
-              throw terminalBound!.error;
-            }
+            const { code: errCode, message } = parseErrorCodeAndMessage(error);
+            lastHostError = { error, message };
+            outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
             continue;
           }
           if (hasObserver) {
             onCrossing({
-              kind: "reject",
+              kind: "resolve",
               op: fnEntry.name,
               capName: fnEntry.capName,
               hostFnId: fnEntry.hostFnId,
               durationMs: performance.now() - t0,
             });
           }
-          const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          lastHostError = { error, message };
-          outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
-          continue;
-        }
-        if (hasObserver) {
-          onCrossing({
-            kind: "resolve",
-            op: fnEntry.name,
-            capName: fnEntry.capName,
-            hostFnId: fnEntry.hostFnId,
-            durationMs: performance.now() - t0,
-          });
-        }
-        outcome = this.wasmSession.resume_with_value(
-          encoded.value,
-          encoded.ext,
-          stampBox.stampId ?? null,
-          runId,
-          stampBox.attested ?? null,
-        ) as StepOutcome;
-      } else if (outcome.kind === "yieldHostProcCall") {
-        const { realmId, handleId, args } = outcome;
-        try {
-          let rawResult: unknown;
-          if (realmId === this.slab.realmId) {
-            const fn = this.slab.resolve(handleId);
-            if (typeof fn !== "function") {
-              throw new TypeError(
-                `HostProc handle ${realmId}:${handleId} is not callable (got ${typeof fn})`,
+          outcome = this.wasmSession.resume_with_value(
+            encoded.value,
+            encoded.ext,
+            stampBox.stampId ?? null,
+            runId,
+            stampBox.attested ?? null,
+          ) as StepOutcome;
+        } else if (outcome.kind === "yieldHostProcCall") {
+          const { realmId, handleId, args } = outcome;
+          try {
+            let rawResult: unknown;
+            if (realmId === this.slab.realmId) {
+              const fn = this.slab.resolve(handleId);
+              if (typeof fn !== "function") {
+                throw new TypeError(
+                  `HostProc handle ${realmId}:${handleId} is not callable (got ${typeof fn})`,
+                );
+              }
+              const decodedArgs = args.map((arg) =>
+                decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
+              );
+              rawResult = await raceExecBound(
+                applyMembraneClosure(this.runCtx, () => (fn as (...a: unknown[]) => unknown)(...decodedArgs)),
+                signal,
+                activeDeadline,
+                budgetMs,
+                unwinding,
+              );
+            } else if (this.invokeRemoteHostProc) {
+              rawResult = await raceExecBound(
+                applyMembraneClosure(this.runCtx, () => this.invokeRemoteHostProc!(realmId, handleId, args)),
+                signal,
+                activeDeadline,
+                budgetMs,
+                unwinding,
+              );
+            } else {
+              throw new Error(
+                `Cross-realm HostProc call for realmId=${realmId}, handleId=${handleId} has no invokeRemoteHostProc handler`,
               );
             }
-            const decodedArgs = args.map((arg) =>
-              decodeValueFromWasm(arg, this.slab, this.extensionsByName, true, this.callableInvoker),
-            );
-            rawResult = await raceExecBound(
-              applyMembraneClosure(this.runCtx, () => (fn as (...a: unknown[]) => unknown)(...decodedArgs)),
-              signal,
-              activeDeadline,
-              budgetMs,
-              unwinding,
-            );
-          } else if (this.invokeRemoteHostProc) {
-            rawResult = await raceExecBound(
-              applyMembraneClosure(this.runCtx, () => this.invokeRemoteHostProc!(realmId, handleId, args)),
-              signal,
-              activeDeadline,
-              budgetMs,
-              unwinding,
-            );
-          } else {
-            throw new Error(
-              `Cross-realm HostProc call for realmId=${realmId}, handleId=${handleId} has no invokeRemoteHostProc handler`,
-            );
-          }
-          if (isCancelled?.()) return [];
-          const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true, this);
-          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
-        } catch (error) {
-          if (isCancelled?.()) return [];
-          if (error instanceof ExecBoundRejected) {
-            if (triggerBound(error.hit, runId)) {
-              throw terminalBound!.error;
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
             }
-            continue;
-          }
-          const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          lastHostError = { error, message };
-          outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
-        }
-      } else {
-        const { handle, key } = outcome;
-        try {
-          let fieldValue: unknown;
-          if (handle.realmId === this.slab.realmId) {
-            const target = this.slab.resolve(handle.handleId);
-            if (typeof target === "object" && target !== null && isMarkedInteropPrivate(target)) {
-              const targetRec = target as Record<PropertyKey, unknown>;
-              const hasLookup =
-                typeof targetRec[Symbol.for("arrival/opaque-lookup")] === "object" &&
-                targetRec[Symbol.for("arrival/opaque-lookup")] !== null;
-              const hasElements = typeof targetRec[Symbol.for("arrival/opaque-elements")] === "function";
-              const isElementKey =
-                key === "\0__length__" ||
-                key === "\0__car__" ||
-                key === "\0__cdr__" ||
-                key.startsWith("\0__elements__:") ||
-                key.startsWith("\0__elem__:") ||
-                key.startsWith("\0__vref__:");
-              const isLookupKey = key === "\0__keys__" || key.startsWith("\0__has__:") || !key.startsWith("\0__");
-              const allowedByProtocol =
-                (isElementKey && hasElements) ||
-                (key.startsWith("\0__has__:") && (hasLookup || hasElements)) ||
-                (isLookupKey && hasLookup);
-              if (!allowedByProtocol) {
-                const label = target.constructor?.name ?? "opaque";
-                if (key.startsWith("\0__elements__:")) {
-                  const op = key.slice("\0__elements__:".length);
-                  throw new TypeError(`${op}: cannot iterate over opaque handle #<${label}>`);
-                }
-                throw new TypeError(`:${key}: cannot access field on opaque handle #<${label}>`);
+            const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true, this);
+            outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
+          } catch (error) {
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            if (error instanceof ExecBoundRejected) {
+              if (triggerBound(error.hit, runId)) {
+                activeRunId = undefined;
+                throw terminalBound!.error;
               }
+              continue;
             }
-            if (target instanceof Error && key === "stack") {
-              fieldValue = null;
+            const { code: errCode, message } = parseErrorCodeAndMessage(error);
+            lastHostError = { error, message };
+            outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
+          }
+        } else {
+          const { handle, key } = outcome;
+          try {
+            let fieldValue: unknown;
+            if (handle.realmId === this.slab.realmId) {
+              const target = this.slab.resolve(handle.handleId);
+              if (typeof target === "object" && target !== null && isMarkedInteropPrivate(target)) {
+                const targetRec = target as Record<PropertyKey, unknown>;
+                const hasLookup =
+                  typeof targetRec[Symbol.for("arrival/opaque-lookup")] === "object" &&
+                  targetRec[Symbol.for("arrival/opaque-lookup")] !== null;
+                const hasElements = typeof targetRec[Symbol.for("arrival/opaque-elements")] === "function";
+                const isElementKey =
+                  key === "\0__length__" ||
+                  key === "\0__car__" ||
+                  key === "\0__cdr__" ||
+                  key.startsWith("\0__elements__:") ||
+                  key.startsWith("\0__elem__:") ||
+                  key.startsWith("\0__vref__:");
+                const isLookupKey = key === "\0__keys__" || key.startsWith("\0__has__:") || !key.startsWith("\0__");
+                const allowedByProtocol =
+                  (isElementKey && hasElements) ||
+                  (key.startsWith("\0__has__:") && (hasLookup || hasElements)) ||
+                  (isLookupKey && hasLookup);
+                if (!allowedByProtocol) {
+                  const label = target.constructor?.name ?? "opaque";
+                  if (key.startsWith("\0__elements__:")) {
+                    const op = key.slice("\0__elements__:".length);
+                    throw new TypeError(`${op}: cannot iterate over opaque handle #<${label}>`);
+                  }
+                  throw new TypeError(`:${key}: cannot access field on opaque handle #<${label}>`);
+                }
+              }
+              if (target instanceof Error && key === "stack") {
+                fieldValue = null;
+              } else {
+                try {
+                  fieldValue = applyMembraneClosure(this.runCtx, () => this.slab.readField(handle.handleId, key));
+                } catch (error) {
+                  if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
+                    fieldValue = null;
+                  } else {
+                    throw error;
+                  }
+                }
+                if (typeof fieldValue === "function" && target !== null && typeof target === "object") {
+                  fieldValue = (fieldValue as (...args: unknown[]) => unknown).bind(target);
+                }
+              }
+            } else if (this.readRemoteField) {
+              fieldValue = await raceExecBound(
+                applyMembraneClosure(this.runCtx, () => this.readRemoteField!(handle.realmId, handle.handleId, key)),
+                signal,
+                activeDeadline,
+                budgetMs,
+                unwinding,
+              );
             } else {
-              try {
-                fieldValue = applyMembraneClosure(this.runCtx, () => this.slab.readField(handle.handleId, key));
-              } catch (error) {
-                if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
-                  fieldValue = null;
-                } else {
-                  throw error;
-                }
-              }
-              if (typeof fieldValue === "function" && target !== null && typeof target === "object") {
-                fieldValue = (fieldValue as (...args: unknown[]) => unknown).bind(target);
-              }
+              throw new Error(
+                `Cross-realm field read for realmId=${handle.realmId}, handleId=${handle.handleId}, key=${key} has no readRemoteField handler`,
+              );
             }
-          } else if (this.readRemoteField) {
-            fieldValue = await raceExecBound(
-              applyMembraneClosure(this.runCtx, () => this.readRemoteField!(handle.realmId, handle.handleId, key)),
-              signal,
-              activeDeadline,
-              budgetMs,
-              unwinding,
-            );
-          } else {
-            throw new Error(
-              `Cross-realm field read for realmId=${handle.realmId}, handleId=${handle.handleId}, key=${key} has no readRemoteField handler`,
-            );
-          }
-          if (isCancelled?.()) return [];
-          const encoded =
-            (key === "\0__cdr__" || key.startsWith("\0__elements__:")) && Array.isArray(fieldValue)
-              ? {
-                  value: {
-                    __list: fieldValue.map((el) =>
-                      encodePlainOrHandle(el, this.slab, this.extensionsByName, true, this),
-                    ),
-                  },
-                  ext: null,
-                }
-              : encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
-          outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
-        } catch (error) {
-          if (isCancelled?.()) return [];
-          if (error instanceof ExecBoundRejected) {
-            if (triggerBound(error.hit, runId)) {
-              throw terminalBound!.error;
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
             }
-            continue;
+            const encoded =
+              (key === "\0__cdr__" || key.startsWith("\0__elements__:")) && Array.isArray(fieldValue)
+                ? {
+                    value: {
+                      __list: fieldValue.map((el) =>
+                        encodePlainOrHandle(el, this.slab, this.extensionsByName, true, this),
+                      ),
+                    },
+                    ext: null,
+                  }
+                : encodeValueForWasm(fieldValue, this.slab, this.extensionsByName, true, this);
+            outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
+          } catch (error) {
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            if (error instanceof ExecBoundRejected) {
+              if (triggerBound(error.hit, runId)) {
+                activeRunId = undefined;
+                throw terminalBound!.error;
+              }
+              continue;
+            }
+            const { code: errCode, message } = parseErrorCodeAndMessage(error);
+            lastHostError = { error, message };
+            outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
           }
-          const { code: errCode, message } = parseErrorCodeAndMessage(error);
-          lastHostError = { error, message };
-          outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
+        }
+      }
+      activeRunId = undefined;
+    } finally {
+      if (activeRunId !== undefined) {
+        try {
+          this.wasmSession.abortActive("E-ABORTED", "aborted", false, activeRunId);
+        } catch {
+          // Run may already have completed or been aborted.
         }
       }
     }
@@ -3997,6 +4152,9 @@ export class RustExecSession {
     const wantsEmitMeta =
       (this.runCtx.emission !== undefined && !this.runCtx.silent) ||
       this.runCtx.playback !== undefined ||
+      this.runCtx.resourcePaths !== undefined ||
+      this.runCtx.effects !== undefined ||
+      this.runCtx.reads !== undefined ||
       hasEvalTrace;
     if (propagateProv && opts.provArmed === undefined) {
       wireOpts.provArmed = true;
@@ -4135,7 +4293,11 @@ export class RustExecSession {
   }
 
   /** Invoke an exported Scheme callable returning raw wire output (for Worker RPC). */
-  async invokeSchemeCallableWire(handleId: number, args: unknown[]): Promise<unknown> {
+  async invokeSchemeCallableWire(
+    handleId: number,
+    args: unknown[],
+    opts?: { readonly hostCallBudget?: number },
+  ): Promise<unknown> {
     if (this.disposed) {
       throw new RunDisposedError();
     }
@@ -4148,6 +4310,7 @@ export class RustExecSession {
     const outcome = this.wasmSession.startCallCallable(handleId, encodedArgs, {
       perFormResults: false,
       ...(sliceSteps === undefined ? {} : { sliceSteps }),
+      ...(opts?.hostCallBudget === undefined ? {} : { hostCallBudget: opts.hostCallBudget }),
     }) as StepOutcome;
     const values = await this.driveOutcome(outcome, undefined, undefined, signal);
     return values.length > 0 ? values[0] : undefined;

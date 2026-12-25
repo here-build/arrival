@@ -13,7 +13,7 @@ import {
   sugarcoatIdeBackend,
   type SchemeStructuralOptions,
 } from "../index.js";
-import { setSchemeIdeOpenPath, useSchemeIde } from "./use-scheme-ide.js";
+import { getSchemeIdeAudit, setSchemeIdeOpenPath, useSchemeIde } from "./use-scheme-ide.js";
 
 // Stable identity — @uiw/react-codemirror reconfigures ALL extensions whenever
 // `basicSetup` or `onChange` identity changes. A fresh object/callback per
@@ -106,7 +106,9 @@ export function SchemeEditor({
     setSchemeIdeOpenPath(path);
     return () => {
       // Only clear if we still own the slot (another editor may have taken over).
-      setSchemeIdeOpenPath(null);
+      if (getSchemeIdeAudit().openPath === path) {
+        setSchemeIdeOpenPath(null);
+      }
     };
   }, [path]);
 
@@ -128,6 +130,8 @@ export function SchemeEditor({
   onNavigateRef.current = onNavigate;
   const textRef = useRef(text);
   textRef.current = text;
+  const viewRef = useRef(view);
+  viewRef.current = view;
 
   // Seed sugarcoat only on entering sugarcoat (view dep). A text change while sugarcoat
   // is active came from sugarcoat itself — reseeding would destroy formatting.
@@ -144,8 +148,22 @@ export function SchemeEditor({
 
   // External file change (not our optimistic echo) re-seeds text.
   // value === text for our own edits (studio is optimistic).
+  // When in sugarcoat mode, re-derive sugarcoat from the new value so switching
+  // files never displays or clobbers the new file with stale sugarcoat text.
   useEffect(() => {
-    if (value !== textRef.current) setText(value);
+    if (value !== textRef.current) {
+      textRef.current = value;
+      setText(value);
+      if (viewRef.current === "sugarcoat") {
+        try {
+          setSugarcoat(schemeToSugarcoat(value));
+          setSugarcoatErr(null);
+        } catch (error) {
+          setSugarcoat(value);
+          setSugarcoatErr(errMsg(error));
+        }
+      }
+    }
   }, [value]);
 
   // Surface the parse state to the studio's switch (only meaningful in sugarcoat).

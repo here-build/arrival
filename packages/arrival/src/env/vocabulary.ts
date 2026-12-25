@@ -363,6 +363,7 @@ export async function buildVocabularyMetadata(
   capabilities: readonly EnvCapability[],
   config: object | undefined,
 ): Promise<Vocabulary> {
+  if (!isArrivalWasmReady()) await initArrivalWasm();
   const { order, closureByName, sortedClosure } = linearizeCapabilities(capabilities);
   return memoized(rootMetadataMemo, sortedClosure, config, () => buildFresh(order, closureByName, config));
 }

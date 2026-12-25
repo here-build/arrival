@@ -371,7 +371,7 @@ x`,
   ])(
     "4. groundingVerdictFromSigma ($label)",
     async ({ source, expectedVerdict, expectedChecks, hasReverseChain, resultOverride, focusLimit, attestation }) => {
-      const run = await runSigma(source);
+      const run = await runSigma(source, { eagerStamps: true });
       const sigmaResult = resultOverride === undefined ? run.sigmaState.values.at(-1) : resultOverride;
       const commonOpts = {
         ...(focusLimit === undefined ? {} : { focusLimit }),

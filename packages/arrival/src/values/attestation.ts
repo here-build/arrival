@@ -26,6 +26,7 @@ import { AVoid } from "./primitives/AVoid.js";
 import { ASymbol } from "./primitives/ASymbol.js";
 import { APair } from "./primitives/APair.js";
 import { AVector } from "./primitives/AVector.js";
+import { ADict } from "./primitives/ADict.js";
 import type { SchemeValue } from "./types.js";
 
 const attested = new WeakSet<AValue>();
@@ -70,6 +71,10 @@ function walk(v: unknown, seen: Set<unknown>): void {
   }
   if (v instanceof AVector) {
     for (const el of v.__vector__) walk(el, seen);
+    return;
+  }
+  if (v instanceof ADict) {
+    for (const key of v.keys()) walk(v.get(key), seen);
   }
   // AJSObject / AJSArray: attest WRAPPER only — entries box lazily and inherit at pluck.
 }

@@ -137,7 +137,7 @@ describe("Wave 3.1 — verdict.ts", () => {
     expect(vCleared.checks.grounding).toBe("fail");
   });
 
-  it("ignores #; and #_ datum comments in sourceStringLiterals while keeping Gate 2 AString-only", async () => {
+  it("ignores #; and #_ datum comments in sourceStringLiterals and catches numeric/symbol/char literals in Gate 2 (PROV-05)", async () => {
     expect(sourceStringLiterals('#; "SRC:q" (evidence-read "q")').has("SRC:q")).toBe(false);
     expect(sourceStringLiterals('#_ (list "SRC:q") (evidence-read "q")').has("SRC:q")).toBe(false);
     expect(sourceStringLiterals(String.raw`"foo\"`).has('foo"')).toBe(true);
@@ -148,12 +148,39 @@ describe("Wave 3.1 — verdict.ts", () => {
     const bagUnder = await runTraced(`#_ (list "SRC:q") (evidence-read "q")`);
     expect(groundingVerdict(bagUnder).verdict).toBe("signable");
 
-    // Gate 2 remains AString-only: grounded symbol is not caught by typedLiteral
+    // PROV-05: Gate 2 catches source-typed symbol literals
     const bagSym = await runTraced(`(begin 'SRC:k (string->symbol (evidence-read "k")))`);
     const vSym = groundingVerdict(bagSym);
     expect(vSym.checks.grounding).toBe("pass");
-    expect(vSym.checks.typedLiteral).toBe("pass");
-    expect(vSym.verdict).toBe("signable");
+    expect(vSym.checks.typedLiteral).toBe("fail");
+    expect(vSym.verdict).toBe("unsigned");
+
+    // PROV-05: Galois annihilation drops provenance on exact (* 0 x), failing Gate 1 immediately
+    const bagNumAnnihilated = await runTraced(`(+ (* 0 (string-length (evidence-read "a"))) 9999999)`);
+    const vNumAnnihilated = groundingVerdict(bagNumAnnihilated);
+    expect(vNumAnnihilated.checks.grounding).toBe("fail");
+    expect(vNumAnnihilated.verdict).toBe("unsigned");
+
+    // PROV-05: Gate 2 also catches source-typed numeric literals when provenance survives Gate 1
+    const bagNum = await runTraced(`(begin 12 (+ 7 (string-length (evidence-read "a"))))`);
+    const vNum = groundingVerdict(bagNum);
+    expect(vNum.checks.grounding).toBe("pass");
+    expect(vNum.checks.typedLiteral).toBe("fail");
+    expect(vNum.verdict).toBe("unsigned");
+
+    // PROV-05: Gate 2 catches char literals
+    const bagChar = await runTraced(`(begin #\\S (string-ref (evidence-read "a") 0))`);
+    const vChar = groundingVerdict(bagChar);
+    expect(vChar.checks.grounding).toBe("pass");
+    expect(vChar.checks.typedLiteral).toBe("fail");
+    expect(vChar.verdict).toBe("unsigned");
+
+    // V6: legitimately derived string findings remain signable
+    const bagDerived = await runTraced(`(string-upcase (evidence-read "a"))`);
+    const vDerived = groundingVerdict(bagDerived);
+    expect(vDerived.checks.grounding).toBe("pass");
+    expect(vDerived.checks.typedLiteral).toBe("pass");
+    expect(vDerived.verdict).toBe("signable");
   });
 });
 

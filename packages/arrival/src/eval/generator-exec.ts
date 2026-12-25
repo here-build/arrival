@@ -105,6 +105,8 @@ export interface ExecOptions {
   signal?: AbortSignal;
   /** Wall-clock execution budget (ms). */
   budgetMs?: number;
+  /** Maximum number of host-function calls allowed per exec turn. */
+  hostCallBudget?: number;
   /** The run cache (run/run-cache.ts). */
   cache?: RunCache;
   /** The effect log (run/effect-log.ts). */
@@ -195,12 +197,12 @@ export async function validateSource(
   code: string | SchemeValue,
   options: ValidateSourceOptions = {},
 ): Promise<readonly Diagnostic[]> {
+  if (!isArrivalWasmReady()) {
+    await initArrivalWasm();
+  }
   const { capabilities, config, scope, program: passedProgram, strict } = options;
   const normalizedCaps = normalizeCapabilitiesOption(capabilities, "validateSource");
   if (typeof code === "string" && passedProgram === undefined) {
-    if (!isArrivalWasmReady()) {
-      await initArrivalWasm();
-    }
     const wasm = getArrivalWasmSync();
     if (wasm !== null) {
       return validateSourceViaWasm(wasm, code, normalizedCaps, config, scope);
@@ -468,6 +470,7 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
       ...(options.strict === undefined ? {} : { strict: options.strict }),
       ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
       ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
+      ...(options.hostCallBudget === undefined ? {} : { hostCallBudget: options.hostCallBudget }),
       ...(ephemeralScope ? { ephemeralScope: true } : {}),
       ...(options.tap instanceof EvalTrace ? { tap: options.tap } : {}),
       ...(options.eagerStamps ? { provArmed: true, includeProv: true } : {}),
@@ -554,6 +557,7 @@ export async function execWireApplication(
       ...(options.strict === undefined ? {} : { strict: options.strict }),
       ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
       ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
+      ...(options.hostCallBudget === undefined ? {} : { hostCallBudget: options.hostCallBudget }),
       ephemeralScope: true,
       ...(options.eagerStamps ? { provArmed: true, includeProv: true } : {}),
       perFormResults: true,
@@ -647,6 +651,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
         ...(options.strict === undefined ? {} : { strict: options.strict }),
         ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
         ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
+        ...(options.hostCallBudget === undefined ? {} : { hostCallBudget: options.hostCallBudget }),
         ...(ephemeralScope ? { ephemeralScope: true } : {}),
         ...(options.tap instanceof EvalTrace ? { tap: options.tap } : {}),
         ...(options.eagerStamps ? { provArmed: true } : {}),
@@ -717,6 +722,7 @@ export async function exec(code: string | SchemeValue, options: ExecOptions = {}
       ...(options.strict === undefined ? {} : { strict: options.strict }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.budgetMs === undefined ? {} : { budgetMs: options.budgetMs }),
+      ...(options.hostCallBudget === undefined ? {} : { hostCallBudget: options.hostCallBudget }),
       ...(options.tap instanceof EvalTrace ? { tap: options.tap } : {}),
       perFormResults: true,
     });

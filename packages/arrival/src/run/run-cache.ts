@@ -73,7 +73,7 @@ export class MemoryRunCache implements RunCache {
  * unshared fire; a `view` key is total BY CONSTRUCTION — its shape gate admits data codecs
  * only).
  */
-export function canonicalJson(value: unknown): string {
+function canonicalJsonInner(value: unknown, ancestors: Set<object>): string {
   if (value === null) return "null";
   switch (typeof value) {
     case "boolean":
@@ -93,23 +93,37 @@ export function canonicalJson(value: unknown): string {
     default:
       throw new TypeError(`canonicalJson: a ${typeof value} is not JSON-representable — it cannot key a cache entry`);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
+  if (ancestors.has(value)) {
+    throw new TypeError("canonicalJson: cyclic reference cannot be represented as canonical JSON");
   }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    const canonFn = (value as Record<symbol, unknown>)[Symbol.for("arrival/canonical-json")];
-    if (typeof canonFn === "function") {
-      return canonicalJson(canonFn.call(value));
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((v) => canonicalJsonInner(v, ancestors)).join(",")}]`;
     }
-    throw new TypeError(
-      "canonicalJson: a non-plain object (class instance / Map / Set / …) has no canonical JSON form — it cannot key a cache entry",
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      const canonFn = (value as Record<symbol, unknown>)[Symbol.for("arrival/canonical-json")];
+      if (typeof canonFn === "function") {
+        return canonicalJsonInner(canonFn.call(value), ancestors);
+      }
+      throw new TypeError(
+        "canonicalJson: a non-plain object (class instance / Map / Set / …) has no canonical JSON form — it cannot key a cache entry",
+      );
+    }
+    // UTF-16 code-unit order (JSON canonical keys) — not localeCompare, which is locale-sensitive.
+    const keys = Object.keys(value as Record<string, unknown>).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts = keys.map(
+      (k) => `${JSON.stringify(k)}:${canonicalJsonInner((value as Record<string, unknown>)[k], ancestors)}`,
     );
+    return `{${parts.join(",")}}`;
+  } finally {
+    ancestors.delete(value);
   }
-  // UTF-16 code-unit order (JSON canonical keys) — not localeCompare, which is locale-sensitive.
-  const keys = Object.keys(value as Record<string, unknown>).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const parts = keys.map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`);
-  return `{${parts.join(",")}}`;
+}
+
+export function canonicalJson(value: unknown): string {
+  return canonicalJsonInner(value, new Set());
 }
 
 /** The content key: `hash(symbolName ‖ canonicalJson(decodedArgs))` — keyed by PENETRATION

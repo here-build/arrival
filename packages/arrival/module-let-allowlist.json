@@ -23,5 +23,20 @@
     "path": "src/env/AmbientRuntime.ts",
     "class": "load-time wiring seam",
     "why": "mintPlainFrame / mintResolvingFrame: assigned once at module init to break an import cycle; no run data."
+  },
+  {
+    "path": "src/env/base-roster.ts",
+    "class": "lazy immutable singleton",
+    "why": "cachedBaseRoster: lazily hydrated immutable BASE_ROSTER array from Rust/Wasm after initArrivalWasm() for browser import safety (0.14.5); no per-run data."
+  },
+  {
+    "path": "src/type-layer/compile-host.ts",
+    "class": "lazy immutable singleton",
+    "why": "cachedTs7: lazily required TypeScript 7 module handle so importing type-layer does not fail in browser bundles (0.14.2); no per-run data."
+  },
+  {
+    "path": "src/type-layer/diagnose.ts",
+    "class": "lazy immutable singleton",
+    "why": "cachedTs7Ast: lazily required TypeScript 7 AST helpers for browser bundle safety (0.14.2); no per-run data."
   }
 ]

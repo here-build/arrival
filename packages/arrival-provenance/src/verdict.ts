@@ -42,9 +42,26 @@
  * versus "is it a source read verbatim, never recomputed?" (required).
  */
 
-import { decodeSchemeStringTolerant, parseSyntax, type Node as SyntaxNode } from "@here.build/arrival-syntax";
+import {
+  decodeBarSymbol,
+  decodeSchemeStringTolerant,
+  parseSyntax,
+  type Node as SyntaxNode,
+} from "@here.build/arrival-syntax";
 import { ANil, parseSync } from "@here.build/arrival";
-import { AValue, APair, AVoid, ABool, AString, AVector, ADict, ASymbol } from "@here.build/arrival/reflect-internals";
+import {
+  AValue,
+  APair,
+  AVoid,
+  ABool,
+  ACharacter,
+  AExact,
+  AInexact,
+  AString,
+  AVector,
+  ADict,
+  ASymbol,
+} from "@here.build/arrival/reflect-internals";
 import {
   buildSliceFromForms,
   symSourceName,
@@ -383,37 +400,173 @@ function readVerbIndex(trace: EvalTrace, want: ReadonlySet<number>): Map<number,
 
 // ── The typed-literal (laundering) gate ──────────────────────────────────────────
 
-/** Every string literal the program's author TYPED in the source. Parsed via
- *  `@here.build/arrival-syntax` (`parseSyntax`) so `#\"` char literals, line/block
- *  comments, `#;`/`#_` datum comments, and `\x<hex>;` / `\a` / `\n` escapes match leaf
- *  values accurately. */
-export function sourceStringLiterals(source: string): Set<string> {
-  const out = new Set<string>();
+/** All typed literals collected from a Scheme program's source text for Gate 2. */
+export interface SourceLiterals {
+  readonly strings: ReadonlySet<string>;
+  readonly numbers: ReadonlySet<number>;
+  readonly symbols: ReadonlySet<string>;
+  readonly chars: ReadonlySet<string>;
+}
+
+const NAMED_SCHEME_CHARS: Readonly<Record<string, string>> = {
+  alarm: "\x07",
+  backspace: "\b",
+  delete: "\x7f",
+  escape: "\x1b",
+  newline: "\n",
+  null: "\0",
+  return: "\r",
+  space: " ",
+  tab: "\t",
+};
+
+function parseSourceChar(atom: string): string | undefined {
+  if (!atom.startsWith("#\\")) return undefined;
+  const body = atom.slice(2);
+  if (body.length === 0) return undefined;
+  const named = NAMED_SCHEME_CHARS[body.toLowerCase()];
+  if (named !== undefined) return named;
+  if ((body[0] === "x" || body[0] === "X") && body.length > 1 && /^[0-9a-fA-F]+$/.test(body.slice(1))) {
+    const cp = Number.parseInt(body.slice(1), 16);
+    if (cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+      return String.fromCodePoint(cp);
+    }
+    return undefined;
+  }
+  const chars = [...body];
+  return chars.length === 1 ? chars[0] : undefined;
+}
+
+function parseSourceNumber(atom: string): number | undefined {
+  if (atom.length === 0) return undefined;
+  const lower = atom.toLowerCase();
+  if (lower === "+inf.0") return Number.POSITIVE_INFINITY;
+  if (lower === "-inf.0") return Number.NEGATIVE_INFINITY;
+  if (lower === "+nan.0" || lower === "-nan.0") return Number.NaN;
+  const radixMatch = /^#([bodx])([+-]?[0-9a-f]+)$/.exec(lower);
+  if (radixMatch !== null) {
+    const radix = radixMatch[1] === "b" ? 2 : radixMatch[1] === "o" ? 8 : radixMatch[1] === "d" ? 10 : 16;
+    const n = Number.parseInt(radixMatch[2]!, radix);
+    return Number.isNaN(n) ? undefined : n;
+  }
+  const rationalMatch = /^([+-]?\d+)\/(\d+)$/.exec(atom);
+  if (rationalMatch !== null) {
+    const num = Number(rationalMatch[1]);
+    const den = Number(rationalMatch[2]);
+    if (den !== 0 && Number.isFinite(num) && Number.isFinite(den)) return num / den;
+    return undefined;
+  }
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEsSfFdDlL][+-]?\d+)?$/.test(atom)) {
+    const normalized = atom.replace(/[sSfFdDlL]/, "e");
+    const n = Number(normalized);
+    return Number.isNaN(n) ? undefined : n;
+  }
+  return undefined;
+}
+
+function isSpecialNonSymbolAtom(atom: string): boolean {
+  return (
+    atom === "#t" ||
+    atom === "#f" ||
+    atom === "#true" ||
+    atom === "#false" ||
+    atom === "#null" ||
+    atom === "#void" ||
+    atom === "."
+  );
+}
+
+/** Every literal (string, number, quoted symbol, character) the program's author
+ *  TYPED in the source. Parsed via `@here.build/arrival-syntax` (`parseSyntax`) so
+ *  `#\"` char literals, line/block comments, `#;`/`#_` datum comments, and `\x<hex>;`
+ *  / `\a` / `\n` escapes match leaf values accurately. */
+export function sourceLiterals(source: string): SourceLiterals {
+  const strings = new Set<string>();
+  const numbers = new Set<number>();
+  const symbols = new Set<string>();
+  const chars = new Set<string>();
   const { forms } = parseSyntax(source, { tolerant: true });
-  const walk = (node: SyntaxNode): void => {
+  const walk = (node: SyntaxNode, quoteDepth: number): void => {
     if ("list" in node) {
-      for (const child of node.list) walk(child);
+      const items = node.list;
+      if (items.length >= 2 && !("list" in items[0]!)) {
+        const head = items[0]!;
+        if (head.str !== true) {
+          if (head.atom === "quote") {
+            for (let i = 1; i < items.length; i++) walk(items[i]!, quoteDepth + 1);
+            return;
+          }
+          if (head.atom === "quasiquote") {
+            for (let i = 1; i < items.length; i++) walk(items[i]!, quoteDepth + 1);
+            return;
+          }
+          if ((head.atom === "unquote" || head.atom === "unquote-splicing") && quoteDepth > 0) {
+            for (let i = 1; i < items.length; i++) walk(items[i]!, quoteDepth - 1);
+            return;
+          }
+        }
+      }
+      for (const child of items) walk(child, quoteDepth);
       return;
     }
     if (node.str === true) {
-      out.add(node.decoded ?? decodeSchemeStringTolerant(node.atom));
+      strings.add(node.decoded ?? decodeSchemeStringTolerant(node.atom));
+      return;
+    }
+    const ch = parseSourceChar(node.atom);
+    if (ch !== undefined) {
+      chars.add(ch);
+      return;
+    }
+    const num = parseSourceNumber(node.atom);
+    if (num !== undefined) {
+      numbers.add(num);
+      return;
+    }
+    if (quoteDepth > 0 && !isSpecialNonSymbolAtom(node.atom)) {
+      if (node.atom.startsWith("|") && node.atom.endsWith("|") && node.atom.length >= 2) {
+        const decoded = decodeBarSymbol(node.atom);
+        symbols.add(decoded.ok ? decoded.value : node.atom);
+      } else {
+        symbols.add(node.atom);
+      }
     }
   };
-  for (const form of forms) walk(form);
-  return out;
+  for (const form of forms) walk(form, 0);
+  return { strings, numbers, symbols, chars };
 }
 
-/** The leaves whose string content exactly equals a source-typed literal — authored,
- *  not read, regardless of the (causal, control-flow-inherited) provenance they
- *  carry. Row objects are atomic leaves, so a field INSIDE a read row that happens
- *  to match a search literal is untouched — only values the author ASSEMBLED into
- *  the result are checked. */
+/** Every string literal the program's author TYPED in the source. */
+export function sourceStringLiterals(source: string): Set<string> {
+  return new Set(sourceLiterals(source).strings);
+}
+
+/** The leaves whose value exactly equals a source-typed literal — authored, not read,
+ *  regardless of the (causal, control-flow-inherited) provenance they carry. Row
+ *  objects are atomic leaves, so a field INSIDE a read row that happens to match a
+ *  search literal is untouched — only values the author ASSEMBLED into the result
+ *  are checked. */
 function typedLiteralLeaves(leaves: readonly unknown[], source: string): string[] {
-  const literals = sourceStringLiterals(source);
-  if (literals.size === 0) return [];
+  const literals = sourceLiterals(source);
+  if (
+    literals.strings.size === 0 &&
+    literals.numbers.size === 0 &&
+    literals.symbols.size === 0 &&
+    literals.chars.size === 0
+  ) {
+    return [];
+  }
   const typed: string[] = [];
   for (const leaf of leaves) {
-    if (leaf instanceof AString && literals.has(leaf.__string__)) typed.push(leaf.__string__);
+    if (leaf instanceof AString && literals.strings.has(leaf.__string__)) {
+      typed.push(JSON.stringify(leaf.__string__));
+    } else if ((leaf instanceof AExact || leaf instanceof AInexact) && literals.numbers.has(leaf.valueOf())) {
+      typed.push(String(leaf));
+    } else if (leaf instanceof ASymbol && literals.symbols.has(symSourceName(leaf))) {
+      typed.push(String(leaf));
+    } else if (leaf instanceof ACharacter && literals.chars.has(leaf.valueOf())) {
+      typed.push(String(leaf));
+    }
   }
   return typed;
 }
@@ -597,7 +750,7 @@ export function groundingVerdict(opts: GroundingVerdictOptions): GroundingVerdic
       "unsigned",
       { grounding: "pass", typedLiteral: "fail", attestation: "n/a", focus: "n/a" },
       `laundering gate — ${typed.length} value(s) equal a literal typed in the program source ` +
-        `(${typed.map((t) => JSON.stringify(t)).join(", ")}); a sealed value must be READ from a ` +
+        `(${typed.join(", ")}); a sealed value must be READ from a ` +
         "source (e.g. (:field row)), never typed or grepped-for. Derive it from the source value.",
       undefined,
     );

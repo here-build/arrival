@@ -5,7 +5,8 @@ import { AKernelKeyword } from "../values/AKernelKeyword.js";
 import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
 import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
-import { RunDisposedError } from "../errors.js";
+import { InteropAccessError, RunDisposedError } from "../errors.js";
+import { isMarkedInteropPrivate } from "../membrane/interop-access.js";
 import { HostSlab, isHostHandleWire } from "./host-slab.js";
 import {
   isEngineRpcResponse,
@@ -219,7 +220,16 @@ function encodeClientInner(
   schemeCallableOwner?: object,
 ): unknown {
   if (value === null || value === undefined) return null;
-  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return { __float: Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity" };
+    }
+    if (Object.is(value, -0)) {
+      return { __float: "-0" };
+    }
+    return value;
+  }
+  if (typeof value === "boolean" || typeof value === "string") return value;
   if (typeof value === "bigint") return Number(value);
   if (typeof value === "function") {
     const ref = getSchemeCallableRef(value);
@@ -233,13 +243,21 @@ function encodeClientInner(
     return value.map((item) => encodeClientInner(item, slab, extensionsByName, internObjects, schemeCallableOwner));
   }
   if (typeof value === "object") {
+    if (isMarkedInteropPrivate(value)) {
+      return slab.internWire(value, "opaque");
+    }
     if (internObjects) {
       return slab.internWire(value, "object");
     }
     if (isPlainObject(value)) {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        out[k] = encodeClientInner(v, slab, extensionsByName, false, schemeCallableOwner);
+        Object.defineProperty(out, k, {
+          value: encodeClientInner(v, slab, extensionsByName, false, schemeCallableOwner),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     }
@@ -348,7 +366,62 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
           const result = await (fn as (...a: unknown[]) => unknown)(...decodedArgs);
           return encodeClientValue(result, bridge.slab, bridge.extensionsByName, bridge);
         }
-        const fieldValue = bridge.slab.readField(data.handleId, data.key);
+        const target = bridge.slab.resolve(data.handleId);
+        const key = data.key;
+        if (typeof target === "object" && target !== null && isMarkedInteropPrivate(target)) {
+          const targetRec = target as Record<PropertyKey, unknown>;
+          const hasLookup =
+            typeof targetRec[Symbol.for("arrival/opaque-lookup")] === "object" &&
+            targetRec[Symbol.for("arrival/opaque-lookup")] !== null;
+          const hasElements = typeof targetRec[Symbol.for("arrival/opaque-elements")] === "function";
+          const isElementKey =
+            key === "\0__length__" ||
+            key === "\0__car__" ||
+            key === "\0__cdr__" ||
+            key.startsWith("\0__elements__:") ||
+            key.startsWith("\0__elem__:") ||
+            key.startsWith("\0__vref__:");
+          const isLookupKey = key === "\0__keys__" || key.startsWith("\0__has__:") || !key.startsWith("\0__");
+          const allowedByProtocol =
+            (isElementKey && hasElements) ||
+            (key.startsWith("\0__has__:") && (hasLookup || hasElements)) ||
+            (isLookupKey && hasLookup);
+          if (!allowedByProtocol) {
+            const label = target.constructor?.name ?? "opaque";
+            if (key.startsWith("\0__elements__:")) {
+              const op = key.slice("\0__elements__:".length);
+              throw new TypeError(`${op}: cannot iterate over opaque handle #<${label}>`);
+            }
+            throw new TypeError(`:${key}: cannot access field on opaque handle #<${label}>`);
+          }
+        }
+        let fieldValue: unknown;
+        if (target instanceof Error && key === "stack") {
+          fieldValue = null;
+        } else {
+          try {
+            fieldValue = bridge.slab.readField(data.handleId, key);
+          } catch (error) {
+            if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
+              fieldValue = null;
+            } else {
+              throw error;
+            }
+          }
+          if (typeof fieldValue === "function" && target !== null && typeof target === "object") {
+            fieldValue = (fieldValue as (...args: unknown[]) => unknown).bind(target);
+          }
+        }
+        if ((key === "\0__cdr__" || key.startsWith("\0__elements__:")) && Array.isArray(fieldValue)) {
+          return {
+            value: {
+              __list: fieldValue.map((el) =>
+                encodeClientInner(el, bridge.slab, bridge.extensionsByName, true, bridge),
+              ),
+            },
+            ext: null,
+          };
+        }
         return encodeClientValue(fieldValue, bridge.slab, bridge.extensionsByName, bridge);
       };
 
@@ -505,6 +578,17 @@ export function connectArrivalWorker(port: MessagePortLike): ArrivalWorkerClient
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      try {
+        const req: EngineRpcRequest<"disconnect"> = {
+          kind: "arrival-engine-rpc:req",
+          id: nextId++,
+          method: "disconnect",
+          args: [],
+        };
+        port.postMessage(req);
+      } catch {
+        // Port may already be closed or terminated.
+      }
       port.removeEventListener("message", listener);
       for (const bridge of hostSessions.values()) {
         bridge.disposed = true;

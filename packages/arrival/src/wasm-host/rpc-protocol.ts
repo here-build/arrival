@@ -37,7 +37,8 @@ export type EngineRpcMethod =
   | "modelWireframe"
   | "modelCompileTs"
   | "modelEmitVirtualTs"
-  | "modelDispose";
+  | "modelDispose"
+  | "disconnect";
 
 export interface EngineRpcRequestMap {
   readonly ping: readonly [];
@@ -57,6 +58,7 @@ export interface EngineRpcRequestMap {
   readonly modelCompileTs: readonly [modelId: string, register: "run" | "read", typeFacts?: unknown];
   readonly modelEmitVirtualTs: readonly [modelId: string];
   readonly modelDispose: readonly [modelId: string];
+  readonly disconnect: readonly [];
 }
 
 export interface EngineRpcResponseMap {
@@ -77,6 +79,7 @@ export interface EngineRpcResponseMap {
   readonly modelCompileTs: unknown;
   readonly modelEmitVirtualTs: unknown;
   readonly modelDispose: true;
+  readonly disconnect: true;
 }
 
 export interface EngineRpcRequest<M extends EngineRpcMethod = EngineRpcMethod> {
@@ -160,7 +163,8 @@ export function isEngineRpcRequest(value: unknown): value is EngineRpcRequest {
     value !== null &&
     (value as { kind?: unknown }).kind === "arrival-engine-rpc:req" &&
     typeof (value as { id?: unknown }).id === "number" &&
-    typeof (value as { method?: unknown }).method === "string"
+    typeof (value as { method?: unknown }).method === "string" &&
+    Array.isArray((value as { args?: unknown }).args)
   );
 }
 
@@ -174,13 +178,23 @@ export function isEngineRpcResponse(value: unknown): value is EngineRpcResponse 
 }
 
 export function isHostReverseRpcRequest(value: unknown): value is HostReverseRpcRequest {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as { kind?: unknown }).kind === "arrival-engine-rpc:host-req" &&
-    typeof (value as { id?: unknown }).id === "number" &&
-    typeof (value as { sessionId?: unknown }).sessionId === "string"
-  );
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    (value as { kind?: unknown }).kind !== "arrival-engine-rpc:host-req" ||
+    typeof (value as { id?: unknown }).id !== "number" ||
+    typeof (value as { sessionId?: unknown }).sessionId !== "string"
+  ) {
+    return false;
+  }
+  const op = (value as { op?: unknown }).op;
+  if (op === "hostCall" || op === "callHostProc") {
+    return Array.isArray((value as { args?: unknown }).args);
+  }
+  if (op === "readField") {
+    return typeof (value as { key?: unknown }).key === "string";
+  }
+  return false;
 }
 
 export function isHostReverseRpcResponse(value: unknown): value is HostReverseRpcResponse {

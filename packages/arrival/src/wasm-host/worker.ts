@@ -270,7 +270,30 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
         }
         return true;
       }
+      case "disconnect": {
+        cleanup();
+        return true;
+      }
     }
+  };
+
+  let cleanedUp = false;
+  const cleanup = (): void => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    port.removeEventListener("message", listener);
+    for (const session of sessions.values()) {
+      session.dispose();
+    }
+    sessions.clear();
+    for (const model of models.values()) {
+      model.free();
+    }
+    models.clear();
+    for (const slot of pendingHostCalls.values()) {
+      slot.reject(new Error("Arrival worker detached"));
+    }
+    pendingHostCalls.clear();
   };
 
   const listener = (event: { readonly data: unknown }): void => {
@@ -292,6 +315,10 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
     }
 
     if (!isEngineRpcRequest(data)) return;
+    if (data.method === "disconnect") {
+      cleanup();
+      return;
+    }
     void dispatch(data).then(
       (value) => {
         const res: EngineRpcResponse = { kind: "arrival-engine-rpc:res", id: data.id, ok: true, value };
@@ -312,21 +339,7 @@ export function attachArrivalWorker(port: MessagePortLike, opts?: AttachArrivalW
   port.addEventListener("message", listener);
   port.start?.();
 
-  return () => {
-    port.removeEventListener("message", listener);
-    for (const session of sessions.values()) {
-      session.dispose();
-    }
-    sessions.clear();
-    for (const model of models.values()) {
-      model.free();
-    }
-    models.clear();
-    for (const slot of pendingHostCalls.values()) {
-      slot.reject(new Error("Arrival worker detached"));
-    }
-    pendingHostCalls.clear();
-  };
+  return cleanup;
 }
 
 /**

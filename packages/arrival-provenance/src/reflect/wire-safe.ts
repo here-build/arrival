@@ -39,9 +39,13 @@ function findWireUnsafe(
   if (value === null || value === undefined) return undefined;
   switch (typeof value) {
     case "undefined":
-    case "number":
     case "string":
     case "boolean":
+      return undefined;
+    case "number":
+      if (!Number.isFinite(value)) {
+        return { path, value, reason: `a non-finite number (${String(value)})` };
+      }
       return undefined;
     case "bigint":
       return { path, value, reason: "a bigint" };
@@ -65,6 +69,14 @@ function findWireUnsafe(
       return { path: `${path}[${String(sym)}]`, value: sym, reason: "a symbol-keyed property on Uint8Array" };
     }
     for (const k of Object.getOwnPropertyNames(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, k);
+      if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+        return {
+          path: formatPropPath(path, k),
+          value: undefined,
+          reason: `an accessor property (${JSON.stringify(k)}) on Uint8Array`,
+        };
+      }
       if (!isCanonicalIndex(k, value.length)) {
         return {
           path: formatPropPath(path, k),
@@ -86,7 +98,16 @@ function findWireUnsafe(
       return { path: `${path}[${String(sym)}]`, value: sym, reason: "a symbol key on an array" };
     }
     for (const k of Object.getOwnPropertyNames(value)) {
-      if (k !== "length" && !isCanonicalIndex(k, value.length)) {
+      if (k === "length") continue;
+      const desc = Object.getOwnPropertyDescriptor(value, k);
+      if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+        return {
+          path: formatPropPath(path, k),
+          value: undefined,
+          reason: `an accessor property (${JSON.stringify(k)}) on an array`,
+        };
+      }
+      if (!isCanonicalIndex(k, value.length)) {
         return {
           path: formatPropPath(path, k),
           value: (value as unknown as Record<string, unknown>)[k],
@@ -118,6 +139,14 @@ function findWireUnsafe(
     ancestors.add(value);
     try {
       for (const k of Object.getOwnPropertyNames(value)) {
+        const desc = Object.getOwnPropertyDescriptor(value, k);
+        if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+          return {
+            path: formatPropPath(path, k),
+            value: undefined,
+            reason: `an accessor property (${JSON.stringify(k)})`,
+          };
+        }
         const hit = findWireUnsafe((value as Record<string, unknown>)[k], formatPropPath(path, k), ancestors, verified);
         if (hit !== undefined) return hit;
       }
