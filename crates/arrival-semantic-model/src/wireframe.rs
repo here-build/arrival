@@ -1,5 +1,6 @@
 use crate::coreform::{
-    CoreForm, CoreFormKind, Literal, classify_forms, free_vars, render_core_form,
+    CoreForm, CoreFormKind, DictEntry, LetKind, Literal, NodeId, ParamList, classify_forms,
+    free_vars, render_core_form,
 };
 use crate::manifest::{CapabilityManifest, SymbolProvenanceMeta};
 use crate::query_db::FormWireframeSummary;
@@ -341,31 +342,125 @@ pub fn summarize_form_wireframe(
     }
 }
 
-/// Builds the whole-program `WireframeProgram` with pure-selector mux collapse and
-/// wire-locality verification (`FV(body) ⊆ params ∪ prelude ∪ base`).
+/// Builds the whole-program `WireframeProgram` with pure-selector mux collapse,
+/// `let`/`define` cut-edge linkages, container literal port extraction, closure capture
+/// propagation, and wire-locality verification (`FV(body) ⊆ params ∪ prelude ∪ base`).
 pub fn build_wireframe(forms: &[CoreForm], manifest: &CapabilityManifest) -> WireframeProgram {
     let prelude = classify_program_prelude(forms, manifest);
+
+    let mut template_sigs: BTreeMap<String, ParamList> = BTreeMap::new();
+    let mut value_define_names: BTreeSet<String> = BTreeSet::new();
+    for form in forms {
+        match &form.kind {
+            CoreFormKind::DefineFn { name, params, .. }
+                if prelude.port_reaching_names.contains(name) =>
+            {
+                template_sigs.insert(name.clone(), params.clone());
+            }
+            CoreFormKind::Define { name, .. } if prelude.port_reaching_names.contains(name) => {
+                value_define_names.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let build_one_template = |form: &CoreForm,
+                              params: &ParamList,
+                              body: &[CoreForm],
+                              define_captures: &BTreeMap<String, Vec<String>>|
+     -> WireframeGraph {
+        let mut builder =
+            GraphBuilder::new(manifest, &prelude, &template_sigs, define_captures);
+        for v in &value_define_names {
+            builder.locals.insert(v.clone());
+            builder.bindings.insert(v.clone(), BindingValue::OuterPort);
+        }
+        for p in params.iter_names() {
+            builder.locals.insert(p.to_string());
+            builder.bindings.insert(p.to_string(), BindingValue::Param);
+        }
+        let template_expr = body_to_expr(body, form.span);
+        builder.finish_expr(&template_expr, None)
+    };
+
+    // Pass 1: build every template graph and collect direct value-define captures + callees.
+    let empty_captures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut define_captures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut callees_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut templates = BTreeMap::new();
 
     for form in forms {
         if let CoreFormKind::DefineFn { name, params, body } = &form.kind
             && prelude.port_reaching_names.contains(name)
         {
-            let mut builder = GraphBuilder::new(manifest, &prelude);
-            for p in params.iter_names() {
-                builder.locals.insert(p.to_string());
-            }
-            let template_expr = body_to_expr(body, form.span);
-            let graph = builder.finish_expr(&template_expr, None);
+            let graph = build_one_template(form, params, body, &empty_captures);
+            let formals: BTreeSet<String> = params.iter_names().map(str::to_string).collect();
+            let caps: Vec<String> = capture_names(&graph, &formals)
+                .into_iter()
+                .filter(|c| value_define_names.contains(c))
+                .collect();
+            let mut callees = BTreeSet::new();
+            collect_template_callees(&graph, &mut callees);
+            callees_of.insert(name.clone(), callees);
+            define_captures.insert(name.clone(), caps.clone());
             templates.insert(
                 name.clone(),
                 DefineTemplate {
                     params: params.params.clone(),
                     rest: params.rest.clone(),
-                    captures: Vec::new(),
+                    captures: caps,
                     graph,
                 },
             );
+        }
+    }
+
+    // Transitive fixpoint over template call graph so forward calls & mutual/self recursion
+    // propagate captured top-level value defines.
+    let any_captures = define_captures.values().any(|c| !c.is_empty());
+    if any_captures {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let names: Vec<String> = template_sigs.keys().cloned().collect();
+            for name in names {
+                let mut cur = define_captures.get(&name).cloned().unwrap_or_default();
+                let mut cur_set: BTreeSet<String> = cur.iter().cloned().collect();
+                if let Some(callees) = callees_of.get(&name) {
+                    for callee in callees {
+                        if let Some(callee_caps) = define_captures.get(callee) {
+                            for cap in callee_caps {
+                                if cur_set.insert(cap.clone()) {
+                                    cur.push(cap.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                define_captures.insert(name, cur);
+            }
+        }
+
+        // Pass 2: rebuild templates with transitive captures populated so nested TemplateRef /
+        // Closure(Define) nodes wire `capture:*` edges.
+        templates.clear();
+        for form in forms {
+            if let CoreFormKind::DefineFn { name, params, body } = &form.kind
+                && prelude.port_reaching_names.contains(name)
+            {
+                let graph = build_one_template(form, params, body, &define_captures);
+                let caps = define_captures.get(name).cloned().unwrap_or_default();
+                templates.insert(
+                    name.clone(),
+                    DefineTemplate {
+                        params: params.params.clone(),
+                        rest: params.rest.clone(),
+                        captures: caps,
+                        graph,
+                    },
+                );
+            }
         }
     }
 
@@ -383,7 +478,8 @@ pub fn build_wireframe(forms: &[CoreForm], manifest: &CapabilityManifest) -> Wir
         }
     }
 
-    let mut main_builder = GraphBuilder::new(manifest, &prelude);
+    let mut main_builder =
+        GraphBuilder::new(manifest, &prelude, &template_sigs, &define_captures);
     let main = main_builder.finish_sequence(&main_exprs);
 
     let mut program = WireframeProgram {
@@ -543,6 +639,31 @@ fn body_to_expr(body: &[CoreForm], span: Span) -> CoreForm {
     }
 }
 
+#[derive(Debug, Clone)]
+enum BindingValue {
+    /// Bound to a parameter (lambda / define-fn / named-let param) or opaque local.
+    Param,
+    /// Bound to an outer port-reaching variable captured across a closure/fan/binder/template boundary.
+    OuterPort,
+    /// Bound directly to a cut node in the current graph.
+    Cut(usize),
+    /// Bound to a pure expression referencing one or more cut nodes in the current graph.
+    Residual {
+        wire_expr: CoreForm,
+        node_cuts: Vec<(String, usize)>,
+    },
+    /// Bound to a pure expression with no port dependencies.
+    PureExpr(CoreForm),
+}
+
+struct PendingCapture {
+    node: usize,
+    names: Vec<String>,
+    bindings: BTreeMap<String, BindingValue>,
+    locals: BTreeSet<String>,
+    span: Span,
+}
+
 enum Lowered {
     Cut(usize),
     Pure,
@@ -557,22 +678,58 @@ enum Lowered {
 struct GraphBuilder<'a> {
     manifest: &'a CapabilityManifest,
     prelude: &'a PreludeClassification,
+    template_sigs: &'a BTreeMap<String, ParamList>,
+    define_captures: &'a BTreeMap<String, Vec<String>>,
     nodes: Vec<WireframeNode>,
     wires: Vec<Wire>,
     locals: BTreeSet<String>,
+    bindings: BTreeMap<String, BindingValue>,
+    pending_captures: Vec<PendingCapture>,
     active_loop: Option<String>,
 }
 
 impl<'a> GraphBuilder<'a> {
-    fn new(manifest: &'a CapabilityManifest, prelude: &'a PreludeClassification) -> Self {
+    fn new(
+        manifest: &'a CapabilityManifest,
+        prelude: &'a PreludeClassification,
+        template_sigs: &'a BTreeMap<String, ParamList>,
+        define_captures: &'a BTreeMap<String, Vec<String>>,
+    ) -> Self {
         Self {
             manifest,
             prelude,
+            template_sigs,
+            define_captures,
             nodes: Vec::new(),
             wires: Vec::new(),
             locals: BTreeSet::new(),
+            bindings: BTreeMap::new(),
+            pending_captures: Vec::new(),
             active_loop: None,
         }
+    }
+
+    /// Creates a child builder for a private interior (`Closure`, `Fan`, `Binder`),
+    /// downgrading outer graph-local `Cut`/`Residual` bindings to `OuterPort` so
+    /// references inside the interior become `Slot` params detected as `captures`.
+    fn child_builder(&self) -> Self {
+        let mut inner = Self::new(
+            self.manifest,
+            self.prelude,
+            self.template_sigs,
+            self.define_captures,
+        );
+        inner.locals = self.locals.clone();
+        for (name, val) in &self.bindings {
+            let downgraded = match val {
+                BindingValue::Cut(_)
+                | BindingValue::Residual { .. }
+                | BindingValue::OuterPort => BindingValue::OuterPort,
+                BindingValue::Param | BindingValue::PureExpr(_) => BindingValue::Param,
+            };
+            inner.bindings.insert(name.clone(), downgraded);
+        }
+        inner
     }
 
     fn push_node(&mut self, node: WireframeNode) -> usize {
@@ -581,7 +738,26 @@ impl<'a> GraphBuilder<'a> {
         idx
     }
 
+    fn flush_pending_captures(&mut self) {
+        let pending = std::mem::take(&mut self.pending_captures);
+        for cap in pending {
+            let saved_bindings = std::mem::replace(&mut self.bindings, cap.bindings);
+            let saved_locals = std::mem::replace(&mut self.locals, cap.locals);
+            for name in cap.names {
+                let ref_expr = CoreForm {
+                    id: NodeId(0),
+                    span: cap.span,
+                    kind: CoreFormKind::Ref { name: name.clone() },
+                };
+                self.wire_slot(cap.node, &format!("capture:{name}"), &ref_expr);
+            }
+            self.bindings = saved_bindings;
+            self.locals = saved_locals;
+        }
+    }
+
     fn emit_wire(&mut self, consumer: WireConsumer, expr: &CoreForm, node_cuts: &[(String, usize)]) {
+        let substituted = substitute_pure_exprs(expr, &self.bindings, &BTreeSet::new());
         let mut params = Vec::new();
         let mut param_refs = Vec::new();
         let mut seen = BTreeSet::new();
@@ -600,7 +776,7 @@ impl<'a> GraphBuilder<'a> {
 
         // Remaining free lexical variables (not prelude, not base — unless shadowed by a local)
         // become slot parameters.
-        let body_fvs = free_vars(expr, &BTreeSet::new());
+        let body_fvs = free_vars(&substituted, &BTreeSet::new());
         for fv in body_fvs {
             if !self.locals.contains(&fv)
                 && (self.prelude.prelude_names.contains(&fv) || self.manifest.is_base_name(&fv))
@@ -613,8 +789,8 @@ impl<'a> GraphBuilder<'a> {
             }
         }
 
-        let fact = detect_fact_tag(expr, &self.locals);
-        let body_src = render_core_form(expr);
+        let fact = detect_fact_tag(&substituted, &self.locals);
+        let body_src = render_core_form(&substituted);
         let source = format!("(lambda ({}) {body_src})", params.join(" "));
 
         self.wires.push(Wire {
@@ -697,6 +873,8 @@ impl<'a> GraphBuilder<'a> {
             }
         };
 
+        self.flush_pending_captures();
+
         WireframeGraph {
             nodes: std::mem::take(&mut self.nodes),
             wires: std::mem::take(&mut self.wires),
@@ -710,8 +888,9 @@ impl<'a> GraphBuilder<'a> {
         };
         for expr in init {
             if let CoreFormKind::Define { name, value } = &expr.kind {
-                let _ = self.lower(value);
+                let binding_val = self.lower_to_binding(value);
                 self.locals.insert(name.clone());
+                self.bindings.insert(name.clone(), binding_val);
             } else {
                 let _ = self.lower(expr);
             }
@@ -722,26 +901,209 @@ impl<'a> GraphBuilder<'a> {
         }
     }
 
-    fn reaches_port(&self, expr: &CoreForm) -> bool {
-        let mut reaches = false;
-        expr.visit(&mut |node| {
-            if reaches {
-                return;
+    fn lower_to_binding(&mut self, value: &CoreForm) -> BindingValue {
+        match self.lower(value) {
+            Lowered::Cut(idx) => BindingValue::Cut(idx),
+            Lowered::Residual {
+                wire_expr,
+                node_cuts,
+            } => BindingValue::Residual {
+                wire_expr,
+                node_cuts,
+            },
+            Lowered::Pure => {
+                let substituted = substitute_pure_exprs(value, &self.bindings, &BTreeSet::new());
+                BindingValue::PureExpr(substituted)
             }
-            match &node.kind {
-                CoreFormKind::App { callee, .. } => {
-                    if let CoreFormKind::Ref { name } = &callee.kind
+        }
+    }
+
+    fn lower_subexpr(
+        &mut self,
+        sub: &CoreForm,
+        node_cuts: &mut Vec<(String, usize)>,
+    ) -> (CoreForm, bool) {
+        match self.lower(sub) {
+            Lowered::Cut(cut_idx) => {
+                let pname = format!("n{cut_idx}");
+                node_cuts.push((pname.clone(), cut_idx));
+                (
+                    CoreForm {
+                        id: sub.id,
+                        span: sub.span,
+                        kind: CoreFormKind::Ref { name: pname },
+                    },
+                    true,
+                )
+            }
+            Lowered::Residual {
+                wire_expr,
+                node_cuts: sub_cuts,
+            } => {
+                node_cuts.extend(sub_cuts);
+                (wire_expr, true)
+            }
+            Lowered::Pure => (sub.clone(), false),
+        }
+    }
+
+    fn reaches_port(&self, expr: &CoreForm) -> bool {
+        self.reaches_port_with_shadow(expr, &BTreeSet::new())
+    }
+
+    fn reaches_port_with_shadow(&self, expr: &CoreForm, shadowed: &BTreeSet<String>) -> bool {
+        match &expr.kind {
+            CoreFormKind::Door { .. } => true,
+            CoreFormKind::Ref { name } => {
+                if shadowed.contains(name) {
+                    return false;
+                }
+                match self.bindings.get(name) {
+                    Some(
+                        BindingValue::Cut(_)
+                        | BindingValue::Residual { .. }
+                        | BindingValue::OuterPort,
+                    ) => true,
+                    Some(BindingValue::Param | BindingValue::PureExpr(_)) => false,
+                    None => {
+                        role_of_symbol(name, self.manifest) != PortRole::Pure
+                            || self.prelude.port_reaching_names.contains(name)
+                    }
+                }
+            }
+            CoreFormKind::App { callee, args } => {
+                if let CoreFormKind::Ref { name } = &callee.kind
+                    && !shadowed.contains(name)
+                {
+                    if self.active_loop.as_deref() == Some(name.as_str()) {
+                        return true;
+                    }
+                    if name == "case-lambda" && !self.locals.contains(name) {
+                        return args.iter().any(|clause| {
+                            if let Some((params, body)) = extract_case_lambda_clause(clause) {
+                                let mut inner = shadowed.clone();
+                                for p in params.iter_names() {
+                                    inner.insert(p.to_string());
+                                }
+                                body.iter()
+                                    .any(|b| self.reaches_port_with_shadow(b, &inner))
+                            } else {
+                                self.reaches_port_with_shadow(clause, shadowed)
+                            }
+                        });
+                    }
+                    if !self.locals.contains(name)
                         && (role_of_symbol(name, self.manifest) != PortRole::Pure
                             || self.prelude.port_reaching_names.contains(name))
                     {
-                        reaches = true;
+                        return true;
                     }
                 }
-                CoreFormKind::Door { .. } => reaches = true,
-                _ => {}
+                self.reaches_port_with_shadow(callee, shadowed)
+                    || args
+                        .iter()
+                        .any(|a| self.reaches_port_with_shadow(a, shadowed))
             }
-        });
-        reaches
+            CoreFormKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.reaches_port_with_shadow(cond, shadowed)
+                    || self.reaches_port_with_shadow(then_branch, shadowed)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|el| self.reaches_port_with_shadow(el, shadowed))
+            }
+            CoreFormKind::And { args } | CoreFormKind::Or { args } => args
+                .iter()
+                .any(|a| self.reaches_port_with_shadow(a, shadowed)),
+            CoreFormKind::Lambda { params, body }
+            | CoreFormKind::DefineFn { params, body, .. } => {
+                let mut inner = shadowed.clone();
+                for p in params.iter_names() {
+                    inner.insert(p.to_string());
+                }
+                body.iter()
+                    .any(|b| self.reaches_port_with_shadow(b, &inner))
+            }
+            CoreFormKind::Let {
+                let_kind,
+                bindings,
+                body,
+            } => match let_kind {
+                LetKind::Let => {
+                    if bindings
+                        .iter()
+                        .any(|b| self.reaches_port_with_shadow(&b.value, shadowed))
+                    {
+                        return true;
+                    }
+                    let mut inner = shadowed.clone();
+                    for b in bindings {
+                        inner.insert(b.name.clone());
+                    }
+                    body.iter()
+                        .any(|e| self.reaches_port_with_shadow(e, &inner))
+                }
+                LetKind::LetStar => {
+                    let mut inner = shadowed.clone();
+                    for b in bindings {
+                        if self.reaches_port_with_shadow(&b.value, &inner) {
+                            return true;
+                        }
+                        inner.insert(b.name.clone());
+                    }
+                    body.iter()
+                        .any(|e| self.reaches_port_with_shadow(e, &inner))
+                }
+                LetKind::LetRec | LetKind::LetRecStar => {
+                    let mut inner = shadowed.clone();
+                    for b in bindings {
+                        inner.insert(b.name.clone());
+                    }
+                    bindings
+                        .iter()
+                        .any(|b| self.reaches_port_with_shadow(&b.value, &inner))
+                        || body
+                            .iter()
+                            .any(|e| self.reaches_port_with_shadow(e, &inner))
+                }
+            },
+            CoreFormKind::NamedLet {
+                name,
+                bindings,
+                body,
+            } => {
+                if bindings
+                    .iter()
+                    .any(|b| self.reaches_port_with_shadow(&b.value, shadowed))
+                {
+                    return true;
+                }
+                let mut inner = shadowed.clone();
+                inner.insert(name.clone());
+                for b in bindings {
+                    inner.insert(b.name.clone());
+                }
+                body.iter()
+                    .any(|e| self.reaches_port_with_shadow(e, &inner))
+            }
+            CoreFormKind::Begin { body } => body
+                .iter()
+                .any(|e| self.reaches_port_with_shadow(e, shadowed)),
+            CoreFormKind::Define { value, .. } => self.reaches_port_with_shadow(value, shadowed),
+            CoreFormKind::Dict { entries } => entries.iter().any(|e| {
+                self.reaches_port_with_shadow(&e.key, shadowed)
+                    || self.reaches_port_with_shadow(&e.value, shadowed)
+            }),
+            CoreFormKind::Vector { items } => items
+                .iter()
+                .any(|i| self.reaches_port_with_shadow(i, shadowed)),
+            CoreFormKind::Lit { .. }
+            | CoreFormKind::Quote { .. }
+            | CoreFormKind::Require { .. } => false,
+        }
     }
 
     fn lower(&mut self, expr: &CoreForm) -> Lowered {
@@ -815,14 +1177,18 @@ impl<'a> GraphBuilder<'a> {
                     return Lowered::Pure;
                 }
                 let params: Vec<String> = bindings.iter().map(|b| b.name.clone()).collect();
-                let mut inner = GraphBuilder::new(self.manifest, self.prelude);
-                inner.locals = self.locals.clone();
+                let mut inner = self.child_builder();
+                inner.locals.remove(name);
+                inner.bindings.remove(name);
                 for p in &params {
                     inner.locals.insert(p.clone());
+                    inner.bindings.insert(p.clone(), BindingValue::Param);
                 }
                 inner.active_loop = Some(name.clone());
                 let body_expr = body_to_expr(body, expr.span);
                 let interior = inner.finish_expr(&body_expr, Some(expr.span));
+                let formal_set: BTreeSet<String> = params.iter().cloned().collect();
+                let captures = capture_names(&interior, &formal_set);
 
                 let binder_idx = self.push_node(WireframeNode::Binder {
                     op: "named-let".to_string(),
@@ -830,50 +1196,139 @@ impl<'a> GraphBuilder<'a> {
                     cycles: true,
                     params,
                     interior: Box::new(interior),
-                    captures: Vec::new(),
+                    captures: captures.clone(),
                 });
                 for (i, b) in bindings.iter().enumerate() {
                     self.wire_slot(binder_idx, &format!("arg{i}"), &b.value);
                 }
+                if !captures.is_empty() {
+                    self.pending_captures.push(PendingCapture {
+                        node: binder_idx,
+                        names: captures,
+                        bindings: self.bindings.clone(),
+                        locals: self.locals.clone(),
+                        span: expr.span,
+                    });
+                }
                 Lowered::Cut(binder_idx)
             }
             CoreFormKind::Lambda { params, body } => {
-                let body_expr = body_to_expr(body, expr.span);
-                if !self.reaches_port(&body_expr) {
-                    return Lowered::Pure;
-                }
-                let mut inner = GraphBuilder::new(self.manifest, self.prelude);
-                inner.locals = self.locals.clone();
-                for p in params.iter_names() {
-                    inner.locals.insert(p.to_string());
-                }
-                let template = inner.finish_expr(&body_expr, Some(expr.span));
-                let idx = self.push_node(WireframeNode::Closure {
-                    span: expr.span,
-                    site_id: None,
-                    params: params.params.clone(),
-                    rest: params.rest.clone(),
-                    template: Some(Box::new(template)),
-                    ref_target: None,
-                    captures: Vec::new(),
-                });
-                Lowered::Cut(idx)
+                self.lower_lambda(params, body, expr.span)
             }
             CoreFormKind::App { callee, args } => self.lower_app(callee, args, expr),
-            CoreFormKind::Let { bindings, body, .. } => {
+            CoreFormKind::Let {
+                let_kind,
+                bindings,
+                body,
+            } => {
                 if !self.reaches_port(expr) {
                     return Lowered::Pure;
                 }
-                let saved = self.locals.clone();
-                for b in bindings {
-                    let _ = self.lower(&b.value);
-                    self.locals.insert(b.name.clone());
+                let saved_locals = self.locals.clone();
+                let saved_bindings = self.bindings.clone();
+
+                match let_kind {
+                    LetKind::Let => {
+                        let lowered_vals: Vec<(String, BindingValue)> = bindings
+                            .iter()
+                            .map(|b| (b.name.clone(), self.lower_to_binding(&b.value)))
+                            .collect();
+                        for (name, val) in lowered_vals {
+                            self.locals.insert(name.clone());
+                            self.bindings.insert(name, val);
+                        }
+                    }
+                    LetKind::LetStar => {
+                        for b in bindings {
+                            let val = self.lower_to_binding(&b.value);
+                            self.locals.insert(b.name.clone());
+                            self.bindings.insert(b.name.clone(), val);
+                        }
+                    }
+                    LetKind::LetRec | LetKind::LetRecStar => {
+                        // Compute transitive port-reachingness across mutually recursive siblings.
+                        let sibling_names: BTreeSet<String> =
+                            bindings.iter().map(|b| b.name.clone()).collect();
+                        let mut port_siblings: BTreeSet<String> = BTreeSet::new();
+                        for b in bindings {
+                            if self.reaches_port_with_shadow(&b.value, &sibling_names) {
+                                port_siblings.insert(b.name.clone());
+                            }
+                        }
+                        loop {
+                            let mut changed = false;
+                            for b in bindings {
+                                if port_siblings.contains(&b.name) {
+                                    continue;
+                                }
+                                let fvs = free_vars(&b.value, &BTreeSet::new());
+                                if fvs.iter().any(|fv| port_siblings.contains(fv)) {
+                                    port_siblings.insert(b.name.clone());
+                                    changed = true;
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+
+                        // Pre-populate all sibling bindings so captures see port-reaching siblings.
+                        for b in bindings {
+                            self.locals.insert(b.name.clone());
+                            let pre = if port_siblings.contains(&b.name) {
+                                BindingValue::OuterPort
+                            } else {
+                                BindingValue::Param
+                            };
+                            self.bindings.insert(b.name.clone(), pre);
+                        }
+
+                        let pending_start = self.pending_captures.len();
+                        for b in bindings {
+                            let val = match self.lower(&b.value) {
+                                Lowered::Cut(idx) => BindingValue::Cut(idx),
+                                Lowered::Residual {
+                                    wire_expr,
+                                    node_cuts,
+                                } => BindingValue::Residual {
+                                    wire_expr,
+                                    node_cuts,
+                                },
+                                Lowered::Pure => {
+                                    let fvs = free_vars(&b.value, &BTreeSet::new());
+                                    if fvs.iter().any(|fv| sibling_names.contains(fv)) {
+                                        // Pure recursive sibling: avoid infinite substitution.
+                                        BindingValue::Param
+                                    } else {
+                                        let substituted = substitute_pure_exprs(
+                                            &b.value,
+                                            &self.bindings,
+                                            &BTreeSet::new(),
+                                        );
+                                        BindingValue::PureExpr(substituted)
+                                    }
+                                }
+                            };
+                            self.bindings.insert(b.name.clone(), val);
+                        }
+
+                        // Update capture snapshots created during sibling lowering so
+                        // mutually-recursive / forward sibling captures wire to their Cut nodes.
+                        let final_bindings = self.bindings.clone();
+                        let final_locals = self.locals.clone();
+                        for cap in &mut self.pending_captures[pending_start..] {
+                            cap.bindings = final_bindings.clone();
+                            cap.locals = final_locals.clone();
+                        }
+                    }
                 }
+
                 let mut last = Lowered::Pure;
                 for form in body {
                     last = self.lower(form);
                 }
-                self.locals = saved;
+                self.locals = saved_locals;
+                self.bindings = saved_bindings;
                 last
             }
             CoreFormKind::Begin { body } => {
@@ -887,23 +1342,414 @@ impl<'a> GraphBuilder<'a> {
                 last
             }
             CoreFormKind::Define { name, value } => {
-                let lowered = self.lower(value);
+                let binding_val = self.lower_to_binding(value);
                 self.locals.insert(name.clone());
+                let res = binding_to_lowered(&binding_val);
+                self.bindings.insert(name.clone(), binding_val);
+                res
+            }
+            CoreFormKind::DefineFn { name, params, body } => {
+                let lam_form = CoreForm {
+                    id: expr.id,
+                    span: expr.span,
+                    kind: CoreFormKind::Lambda {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                };
+                let lowered = self.lower_lambda(params, body, expr.span);
+                let binding_val = match &lowered {
+                    Lowered::Cut(idx) => BindingValue::Cut(*idx),
+                    Lowered::Residual {
+                        wire_expr,
+                        node_cuts,
+                    } => BindingValue::Residual {
+                        wire_expr: wire_expr.clone(),
+                        node_cuts: node_cuts.clone(),
+                    },
+                    Lowered::Pure => BindingValue::PureExpr(lam_form),
+                };
+                self.locals.insert(name.clone());
+                self.bindings.insert(name.clone(), binding_val);
                 lowered
             }
+            CoreFormKind::Dict { entries } => {
+                let mut node_cuts: Vec<(String, usize)> = Vec::new();
+                let mut rewritten_entries: Vec<DictEntry> = Vec::with_capacity(entries.len());
+                let mut any_changed = false;
+                for entry in entries {
+                    let (rk, k_changed) = self.lower_subexpr(&entry.key, &mut node_cuts);
+                    let (rv, v_changed) = self.lower_subexpr(&entry.value, &mut node_cuts);
+                    any_changed |= k_changed || v_changed;
+                    rewritten_entries.push(DictEntry { key: rk, value: rv });
+                }
+                if node_cuts.is_empty() && !any_changed {
+                    Lowered::Pure
+                } else {
+                    Lowered::Residual {
+                        wire_expr: CoreForm {
+                            id: expr.id,
+                            span: expr.span,
+                            kind: CoreFormKind::Dict {
+                                entries: rewritten_entries,
+                            },
+                        },
+                        node_cuts,
+                    }
+                }
+            }
+            CoreFormKind::Vector { items } => {
+                let mut node_cuts: Vec<(String, usize)> = Vec::new();
+                let mut rewritten_items: Vec<CoreForm> = Vec::with_capacity(items.len());
+                let mut any_changed = false;
+                for item in items {
+                    let (ri, changed) = self.lower_subexpr(item, &mut node_cuts);
+                    any_changed |= changed;
+                    rewritten_items.push(ri);
+                }
+                if node_cuts.is_empty() && !any_changed {
+                    Lowered::Pure
+                } else {
+                    Lowered::Residual {
+                        wire_expr: CoreForm {
+                            id: expr.id,
+                            span: expr.span,
+                            kind: CoreFormKind::Vector {
+                                items: rewritten_items,
+                            },
+                        },
+                        node_cuts,
+                    }
+                }
+            }
+            CoreFormKind::Ref { name } => match self.bindings.get(name) {
+                Some(BindingValue::Cut(idx)) => Lowered::Cut(*idx),
+                Some(BindingValue::Residual {
+                    wire_expr,
+                    node_cuts,
+                }) => Lowered::Residual {
+                    wire_expr: wire_expr.clone(),
+                    node_cuts: node_cuts.clone(),
+                },
+                Some(
+                    BindingValue::Param
+                    | BindingValue::OuterPort
+                    | BindingValue::PureExpr(_),
+                ) => Lowered::Pure,
+                None => {
+                    if let Some(sig) = self.template_sigs.get(name) {
+                        let captures = self
+                            .define_captures
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_default();
+                        let idx = self.push_node(WireframeNode::Closure {
+                            span: expr.span,
+                            site_id: None,
+                            params: sig.params.clone(),
+                            rest: sig.rest.clone(),
+                            template: None,
+                            ref_target: Some(ClosureRefTarget::Define { name: name.clone() }),
+                            captures: captures.clone(),
+                        });
+                        if !captures.is_empty() {
+                            self.pending_captures.push(PendingCapture {
+                                node: idx,
+                                names: captures,
+                                bindings: self.bindings.clone(),
+                                locals: self.locals.clone(),
+                                span: expr.span,
+                            });
+                        }
+                        Lowered::Cut(idx)
+                    } else {
+                        let role = role_of_symbol(name, self.manifest);
+                        if role != PortRole::Pure {
+                            let role_str = match role {
+                                PortRole::Source => "source",
+                                PortRole::Sink => "sink",
+                                PortRole::Fan => "fan",
+                                PortRole::Opaque => "opaque",
+                                PortRole::Pure => unreachable!(),
+                            };
+                            let idx = self.push_node(WireframeNode::Closure {
+                                span: expr.span,
+                                site_id: None,
+                                params: Vec::new(),
+                                rest: None,
+                                template: None,
+                                ref_target: Some(ClosureRefTarget::Port {
+                                    op: name.clone(),
+                                    role: role_str.to_string(),
+                                }),
+                                captures: Vec::new(),
+                            });
+                            Lowered::Cut(idx)
+                        } else {
+                            Lowered::Pure
+                        }
+                    }
+                }
+            },
             CoreFormKind::Lit { .. }
-            | CoreFormKind::Ref { .. }
             | CoreFormKind::Quote { .. }
-            | CoreFormKind::Require { .. }
-            | CoreFormKind::Dict { .. }
-            | CoreFormKind::Vector { .. }
-            | CoreFormKind::DefineFn { .. } => Lowered::Pure,
+            | CoreFormKind::Require { .. } => Lowered::Pure,
+        }
+    }
+
+    fn lower_lambda(&mut self, params: &ParamList, body: &[CoreForm], span: Span) -> Lowered {
+        let mut formal_set: BTreeSet<String> = BTreeSet::new();
+        for p in params.iter_names() {
+            formal_set.insert(p.to_string());
+        }
+        let body_expr = body_to_expr(body, span);
+        if !self.reaches_port_with_shadow(&body_expr, &formal_set) {
+            return Lowered::Pure;
+        }
+        let mut inner = self.child_builder();
+        for p in params.iter_names() {
+            inner.locals.insert(p.to_string());
+            inner.bindings.insert(p.to_string(), BindingValue::Param);
+        }
+        let template = inner.finish_expr(&body_expr, Some(span));
+        let captures = capture_names(&template, &formal_set);
+        let idx = self.push_node(WireframeNode::Closure {
+            span,
+            site_id: None,
+            params: params.params.clone(),
+            rest: params.rest.clone(),
+            template: Some(Box::new(template)),
+            ref_target: None,
+            captures: captures.clone(),
+        });
+        if !captures.is_empty() {
+            self.pending_captures.push(PendingCapture {
+                node: idx,
+                names: captures,
+                bindings: self.bindings.clone(),
+                locals: self.locals.clone(),
+                span,
+            });
+        }
+        Lowered::Cut(idx)
+    }
+
+    fn lower_case_lambda(&mut self, clauses: &[CoreForm], full: &CoreForm) -> Lowered {
+        let mut parsed: Vec<(ParamList, &[CoreForm])> = Vec::with_capacity(clauses.len());
+        let mut any_reaches = false;
+        for clause in clauses {
+            let Some((params, body)) = extract_case_lambda_clause(clause) else {
+                return Lowered::Pure;
+            };
+            let formal_set: BTreeSet<String> = params.iter_names().map(str::to_string).collect();
+            if body
+                .iter()
+                .any(|b| self.reaches_port_with_shadow(b, &formal_set))
+            {
+                any_reaches = true;
+            }
+            parsed.push((params, body));
+        }
+        if !any_reaches {
+            return Lowered::Pure;
+        }
+
+        let mut inner = self.child_builder();
+        let mux_idx = inner.push_node(WireframeNode::Mux {
+            op: "case-lambda".to_string(),
+            span: full.span,
+            arms: parsed.len(),
+        });
+        let mut all_captures: Vec<String> = Vec::new();
+        let mut seen_captures: BTreeSet<String> = BTreeSet::new();
+
+        for (i, (params, body)) in parsed.iter().enumerate() {
+            let saved_bindings = inner.bindings.clone();
+            let saved_locals = inner.locals.clone();
+            let formal_set: BTreeSet<String> = params.iter_names().map(str::to_string).collect();
+            for p in &formal_set {
+                inner.locals.insert(p.clone());
+                inner.bindings.insert(p.clone(), BindingValue::Param);
+            }
+            let wire_start = inner.wires.len();
+            let body_expr = body_to_expr(body, full.span);
+            inner.wire_slot(mux_idx, &format!("arm{i}"), &body_expr);
+            for w in &inner.wires[wire_start..] {
+                for pref in &w.emitted.param_refs {
+                    if let WireParam::Slot { name } = pref
+                        && !formal_set.contains(name)
+                        && seen_captures.insert(name.clone())
+                    {
+                        all_captures.push(name.clone());
+                    }
+                }
+            }
+            inner.bindings = saved_bindings;
+            inner.locals = saved_locals;
+        }
+
+        let out_idx = inner.push_node(WireframeNode::OutPort { span: full.span });
+        inner.emit_cut_wire(
+            WireConsumer {
+                node: out_idx,
+                slot: "out".to_string(),
+            },
+            mux_idx,
+            full.span,
+        );
+        inner.flush_pending_captures();
+        let template = WireframeGraph {
+            nodes: std::mem::take(&mut inner.nodes),
+            wires: std::mem::take(&mut inner.wires),
+            egress: Some(out_idx),
+        };
+
+        let (rep_params, rep_rest) = parsed
+            .first()
+            .map(|(p, _)| (p.params.clone(), p.rest.clone()))
+            .unwrap_or_default();
+
+        let idx = self.push_node(WireframeNode::Closure {
+            span: full.span,
+            site_id: None,
+            params: rep_params,
+            rest: rep_rest,
+            template: Some(Box::new(template)),
+            ref_target: None,
+            captures: all_captures.clone(),
+        });
+        if !all_captures.is_empty() {
+            self.pending_captures.push(PendingCapture {
+                node: idx,
+                names: all_captures,
+                bindings: self.bindings.clone(),
+                locals: self.locals.clone(),
+                span: full.span,
+            });
+        }
+        Lowered::Cut(idx)
+    }
+
+    fn try_static_field_projection(
+        &mut self,
+        step: &WirePathStep,
+        target: &CoreForm,
+        op: &str,
+        span: Span,
+    ) -> Option<usize> {
+        match (step, &target.kind) {
+            (WirePathStep::Key { key }, CoreFormKind::Dict { entries }) => {
+                let target_key = key.strip_prefix(':').unwrap_or(key);
+                let mut static_keys: Vec<&str> = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let k = match &entry.key.kind {
+                        CoreFormKind::Lit {
+                            value: Literal::Keyword(s),
+                        }
+                        | CoreFormKind::Lit {
+                            value: Literal::String(s),
+                        } => s.strip_prefix(':').unwrap_or(s.as_str()),
+                        _ => return None,
+                    };
+                    static_keys.push(k);
+                }
+                let match_idx = static_keys.iter().rposition(|&k| k == target_key)?;
+                let field_idx = self.push_node(WireframeNode::Field {
+                    op: op.to_string(),
+                    step: step.clone(),
+                    span,
+                });
+                for (i, entry) in entries.iter().enumerate() {
+                    if i != match_idx {
+                        let _ = self.lower(&entry.value);
+                    }
+                }
+                self.wire_slot(field_idx, "source", &entries[match_idx].value);
+                Some(field_idx)
+            }
+            (WirePathStep::Index { index }, CoreFormKind::Vector { items })
+                if *index < items.len() =>
+            {
+                let field_idx = self.push_node(WireframeNode::Field {
+                    op: op.to_string(),
+                    step: step.clone(),
+                    span,
+                });
+                for (i, item) in items.iter().enumerate() {
+                    if i != *index {
+                        let _ = self.lower(item);
+                    }
+                }
+                self.wire_slot(field_idx, "source", &items[*index]);
+                Some(field_idx)
+            }
+            (step, CoreFormKind::App { callee, args }) => {
+                let CoreFormKind::Ref { name: ctor } = &callee.kind else {
+                    return None;
+                };
+                if self.locals.contains(ctor) {
+                    return None;
+                }
+                match (ctor.as_str(), step) {
+                    ("cons", WirePathStep::Car) if args.len() == 2 => {
+                        let field_idx = self.push_node(WireframeNode::Field {
+                            op: op.to_string(),
+                            step: step.clone(),
+                            span,
+                        });
+                        let _ = self.lower(&args[1]);
+                        self.wire_slot(field_idx, "source", &args[0]);
+                        Some(field_idx)
+                    }
+                    ("cons", WirePathStep::Cdr) if args.len() == 2 => {
+                        let field_idx = self.push_node(WireframeNode::Field {
+                            op: op.to_string(),
+                            step: step.clone(),
+                            span,
+                        });
+                        let _ = self.lower(&args[0]);
+                        self.wire_slot(field_idx, "source", &args[1]);
+                        Some(field_idx)
+                    }
+                    ("list", WirePathStep::Car) if !args.is_empty() => {
+                        let field_idx = self.push_node(WireframeNode::Field {
+                            op: op.to_string(),
+                            step: step.clone(),
+                            span,
+                        });
+                        for arg in &args[1..] {
+                            let _ = self.lower(arg);
+                        }
+                        self.wire_slot(field_idx, "source", &args[0]);
+                        Some(field_idx)
+                    }
+                    ("list", WirePathStep::Index { index }) if *index < args.len() => {
+                        let field_idx = self.push_node(WireframeNode::Field {
+                            op: op.to_string(),
+                            step: step.clone(),
+                            span,
+                        });
+                        for (i, arg) in args.iter().enumerate() {
+                            if i != *index {
+                                let _ = self.lower(arg);
+                            }
+                        }
+                        self.wire_slot(field_idx, "source", &args[*index]);
+                        Some(field_idx)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
     fn lower_app(&mut self, callee: &CoreForm, args: &[CoreForm], full: &CoreForm) -> Lowered {
         let CoreFormKind::Ref { name } = &callee.kind else {
-            return if self.reaches_port(full) {
+            if !self.reaches_port(full) {
+                return Lowered::Pure;
+            }
+            if matches!(callee.kind, CoreFormKind::Lit { .. }) {
                 let idx = self.push_node(WireframeNode::Opaque {
                     op: "dynamic-apply".to_string(),
                     span: full.span,
@@ -912,9 +1758,31 @@ impl<'a> GraphBuilder<'a> {
                 for (i, arg) in args.iter().enumerate() {
                     self.wire_slot(idx, &format!("arg{i}"), arg);
                 }
-                Lowered::Cut(idx)
-            } else {
+                return Lowered::Cut(idx);
+            }
+            let mut node_cuts: Vec<(String, usize)> = Vec::new();
+            let (rewritten_callee, callee_changed) = self.lower_subexpr(callee, &mut node_cuts);
+            let mut rewritten_args: Vec<CoreForm> = Vec::with_capacity(args.len());
+            let mut any_changed = callee_changed;
+            for arg in args {
+                let (ra, changed) = self.lower_subexpr(arg, &mut node_cuts);
+                any_changed |= changed;
+                rewritten_args.push(ra);
+            }
+            return if node_cuts.is_empty() && !any_changed {
                 Lowered::Pure
+            } else {
+                Lowered::Residual {
+                    wire_expr: CoreForm {
+                        id: full.id,
+                        span: full.span,
+                        kind: CoreFormKind::App {
+                            callee: Box::new(rewritten_callee),
+                            args: rewritten_args,
+                        },
+                    },
+                    node_cuts,
+                }
             };
         };
 
@@ -927,160 +1795,204 @@ impl<'a> GraphBuilder<'a> {
             return Lowered::Cut(recur_idx);
         }
 
-        // Static structural field projection over a port-reaching expression.
-        if let Some(step) = projection_step(name, args)
-            && args.first().is_some_and(|a| self.reaches_port(a))
+        // `case-lambda` multi-arity closure form.
+        if name == "case-lambda" && !self.locals.contains(name) {
+            return self.lower_case_lambda(args, full);
+        }
+
+        // Local binding holding a Cut/Residual callable (e.g. local closure or aliased port).
+        if let Some(BindingValue::Cut(_) | BindingValue::Residual { .. }) = self.bindings.get(name)
         {
-            let field_idx = self.push_node(WireframeNode::Field {
-                op: name.clone(),
-                step,
-                span: full.span,
-            });
-            self.wire_slot(field_idx, "source", &args[0]);
-            return Lowered::Cut(field_idx);
+            let mut node_cuts: Vec<(String, usize)> = Vec::new();
+            let (rewritten_callee, _) = self.lower_subexpr(callee, &mut node_cuts);
+            let mut rewritten_args: Vec<CoreForm> = Vec::with_capacity(args.len());
+            for arg in args {
+                let (ra, _) = self.lower_subexpr(arg, &mut node_cuts);
+                rewritten_args.push(ra);
+            }
+            return Lowered::Residual {
+                wire_expr: CoreForm {
+                    id: full.id,
+                    span: full.span,
+                    kind: CoreFormKind::App {
+                        callee: Box::new(rewritten_callee),
+                        args: rewritten_args,
+                    },
+                },
+                node_cuts,
+            };
         }
 
-        // Call to a port-reaching top-level define -> TemplateRef.
-        if self.prelude.port_reaching_names.contains(name) {
-            let tref_idx = self.push_node(WireframeNode::TemplateRef {
-                name: name.clone(),
-                span: full.span,
-            });
-            for (i, arg) in args.iter().enumerate() {
-                self.wire_slot(tref_idx, &format!("arg{i}"), arg);
+        if !self.locals.contains(name) {
+            // Static structural field projection over a port-reaching expression.
+            if let Some(step) = projection_step(name, args)
+                && args.first().is_some_and(|a| self.reaches_port(a))
+            {
+                if let Some(field_idx) =
+                    self.try_static_field_projection(&step, &args[0], name, full.span)
+                {
+                    return Lowered::Cut(field_idx);
+                }
+                let field_idx = self.push_node(WireframeNode::Field {
+                    op: name.clone(),
+                    step,
+                    span: full.span,
+                });
+                self.wire_slot(field_idx, "source", &args[0]);
+                return Lowered::Cut(field_idx);
             }
-            return Lowered::Cut(tref_idx);
-        }
 
-        match role_of_symbol(name, self.manifest) {
-            PortRole::Source => {
-                let idx = self.push_node(WireframeNode::Source {
-                    op: name.clone(),
+            // Call to a port-reaching top-level define -> TemplateRef (+ capture wires).
+            if self.prelude.port_reaching_names.contains(name) {
+                let tref_idx = self.push_node(WireframeNode::TemplateRef {
+                    name: name.clone(),
                     span: full.span,
-                    site_id: None,
                 });
                 for (i, arg) in args.iter().enumerate() {
-                    self.wire_slot(idx, &format!("arg{i}"), arg);
+                    self.wire_slot(tref_idx, &format!("arg{i}"), arg);
                 }
-                Lowered::Cut(idx)
-            }
-            PortRole::Sink => {
-                let idx = self.push_node(WireframeNode::Sink {
-                    op: name.clone(),
-                    span: full.span,
-                    site_id: None,
-                });
-                for (i, arg) in args.iter().enumerate() {
-                    self.wire_slot(idx, &format!("arg{i}"), arg);
+                if let Some(caps) = self.define_captures.get(name)
+                    && !caps.is_empty()
+                {
+                    self.pending_captures.push(PendingCapture {
+                        node: tref_idx,
+                        names: caps.clone(),
+                        bindings: self.bindings.clone(),
+                        locals: self.locals.clone(),
+                        span: full.span,
+                    });
                 }
-                Lowered::Cut(idx)
+                return Lowered::Cut(tref_idx);
             }
-            PortRole::Fan => {
-                let (template, element_params, element_rest, fn_op) =
-                    if let Some(cb) = args.first() {
-                        match &cb.kind {
-                            CoreFormKind::Lambda { params, body } => {
-                                let mut inner = GraphBuilder::new(self.manifest, self.prelude);
-                                inner.locals = self.locals.clone();
-                                for p in params.iter_names() {
-                                    inner.locals.insert(p.to_string());
+
+            match role_of_symbol(name, self.manifest) {
+                PortRole::Source => {
+                    let idx = self.push_node(WireframeNode::Source {
+                        op: name.clone(),
+                        span: full.span,
+                        site_id: None,
+                    });
+                    for (i, arg) in args.iter().enumerate() {
+                        self.wire_slot(idx, &format!("arg{i}"), arg);
+                    }
+                    return Lowered::Cut(idx);
+                }
+                PortRole::Sink => {
+                    let idx = self.push_node(WireframeNode::Sink {
+                        op: name.clone(),
+                        span: full.span,
+                        site_id: None,
+                    });
+                    for (i, arg) in args.iter().enumerate() {
+                        self.wire_slot(idx, &format!("arg{i}"), arg);
+                    }
+                    return Lowered::Cut(idx);
+                }
+                PortRole::Fan => {
+                    let (template, element_params, element_rest, fn_op, captures) =
+                        if let Some(cb) = args.first() {
+                            match &cb.kind {
+                                CoreFormKind::Lambda { params, body } => {
+                                    let mut inner = self.child_builder();
+                                    let mut formal_set = BTreeSet::new();
+                                    for p in params.iter_names() {
+                                        inner.locals.insert(p.to_string());
+                                        inner
+                                            .bindings
+                                            .insert(p.to_string(), BindingValue::Param);
+                                        formal_set.insert(p.to_string());
+                                    }
+                                    let body_expr = body_to_expr(body, cb.span);
+                                    let tpl = inner.finish_expr(&body_expr, Some(cb.span));
+                                    let caps = capture_names(&tpl, &formal_set);
+                                    (
+                                        Some(Box::new(tpl)),
+                                        params.params.clone(),
+                                        params.rest.clone(),
+                                        None,
+                                        caps,
+                                    )
                                 }
-                                let body_expr = body_to_expr(body, cb.span);
-                                let tpl = inner.finish_expr(&body_expr, Some(cb.span));
-                                (
-                                    Some(Box::new(tpl)),
-                                    params.params.clone(),
-                                    params.rest.clone(),
-                                    None,
-                                )
+                                CoreFormKind::Ref { name: fn_name } => {
+                                    (None, Vec::new(), None, Some(fn_name.clone()), Vec::new())
+                                }
+                                _ => (None, Vec::new(), None, None, Vec::new()),
                             }
-                            CoreFormKind::Ref { name: fn_name } => {
-                                (None, Vec::new(), None, Some(fn_name.clone()))
-                            }
-                            _ => (None, Vec::new(), None, None),
-                        }
-                    } else {
-                        (None, Vec::new(), None, None)
-                    };
+                        } else {
+                            (None, Vec::new(), None, None, Vec::new())
+                        };
 
-                let fan_idx = self.push_node(WireframeNode::Fan {
-                    op: name.clone(),
-                    span: full.span,
-                    site_id: None,
-                    length_preserving: name == "map",
-                    template,
-                    element_params,
-                    element_rest,
-                    fn_op,
-                    captures: Vec::new(),
-                });
-                for (i, arg) in args.iter().skip(1).enumerate() {
-                    let slot = if i == 0 {
-                        "source".to_string()
-                    } else {
-                        format!("source{i}")
-                    };
-                    self.wire_slot(fan_idx, &slot, arg);
-                }
-                Lowered::Cut(fan_idx)
-            }
-            PortRole::Opaque => {
-                let idx = self.push_node(WireframeNode::Opaque {
-                    op: name.clone(),
-                    span: full.span,
-                    site_id: None,
-                });
-                for (i, arg) in args.iter().enumerate() {
-                    self.wire_slot(idx, &format!("arg{i}"), arg);
-                }
-                Lowered::Cut(idx)
-            }
-            PortRole::Pure => {
-                // Pure op: only cut if any argument itself reaches a port, preserving
-                // the outer pure expression as a residual wire over the cut inputs.
-                if args.iter().any(|a| self.reaches_port(a)) {
-                    let mut node_cuts: Vec<(String, usize)> = Vec::new();
-                    let mut rewritten_args: Vec<CoreForm> = Vec::with_capacity(args.len());
-                    for arg in args {
-                        match self.lower(arg) {
-                            Lowered::Cut(cut_idx) => {
-                                let pname = format!("n{cut_idx}");
-                                node_cuts.push((pname.clone(), cut_idx));
-                                rewritten_args.push(CoreForm {
-                                    id: arg.id,
-                                    span: arg.span,
-                                    kind: CoreFormKind::Ref { name: pname },
-                                });
-                            }
-                            Lowered::Residual {
-                                wire_expr,
-                                node_cuts: sub_cuts,
-                            } => {
-                                node_cuts.extend(sub_cuts);
-                                rewritten_args.push(wire_expr);
-                            }
-                            Lowered::Pure => rewritten_args.push(arg.clone()),
-                        }
+                    let fan_idx = self.push_node(WireframeNode::Fan {
+                        op: name.clone(),
+                        span: full.span,
+                        site_id: None,
+                        length_preserving: name == "map",
+                        template,
+                        element_params,
+                        element_rest,
+                        fn_op,
+                        captures: captures.clone(),
+                    });
+                    for (i, arg) in args.iter().skip(1).enumerate() {
+                        let slot = if i == 0 {
+                            "source".to_string()
+                        } else {
+                            format!("source{i}")
+                        };
+                        self.wire_slot(fan_idx, &slot, arg);
                     }
-                    if node_cuts.is_empty() {
-                        Lowered::Pure
-                    } else {
-                        Lowered::Residual {
-                            wire_expr: CoreForm {
-                                id: full.id,
-                                span: full.span,
-                                kind: CoreFormKind::App {
-                                    callee: Box::new(callee.clone()),
-                                    args: rewritten_args,
-                                },
-                            },
-                            node_cuts,
-                        }
+                    if !captures.is_empty() {
+                        self.pending_captures.push(PendingCapture {
+                            node: fan_idx,
+                            names: captures,
+                            bindings: self.bindings.clone(),
+                            locals: self.locals.clone(),
+                            span: full.span,
+                        });
                     }
-                } else {
-                    Lowered::Pure
+                    return Lowered::Cut(fan_idx);
+                }
+                PortRole::Opaque => {
+                    let idx = self.push_node(WireframeNode::Opaque {
+                        op: name.clone(),
+                        span: full.span,
+                        site_id: None,
+                    });
+                    for (i, arg) in args.iter().enumerate() {
+                        self.wire_slot(idx, &format!("arg{i}"), arg);
+                    }
+                    return Lowered::Cut(idx);
+                }
+                PortRole::Pure => {}
+            }
+        }
+
+        // Pure op (or local pure function): only cut if any argument itself reaches a port,
+        // preserving the outer pure expression as a residual wire over the cut inputs.
+        if args.iter().any(|a| self.reaches_port(a)) {
+            let mut node_cuts: Vec<(String, usize)> = Vec::new();
+            let mut rewritten_args: Vec<CoreForm> = Vec::with_capacity(args.len());
+            for arg in args {
+                let (ra, _) = self.lower_subexpr(arg, &mut node_cuts);
+                rewritten_args.push(ra);
+            }
+            if node_cuts.is_empty() {
+                Lowered::Pure
+            } else {
+                Lowered::Residual {
+                    wire_expr: CoreForm {
+                        id: full.id,
+                        span: full.span,
+                        kind: CoreFormKind::App {
+                            callee: Box::new(callee.clone()),
+                            args: rewritten_args,
+                        },
+                    },
+                    node_cuts,
                 }
             }
+        } else {
+            Lowered::Pure
         }
     }
 
@@ -1097,6 +2009,359 @@ impl<'a> GraphBuilder<'a> {
             } => self.emit_wire(consumer, &wire_expr, &node_cuts),
             Lowered::Pure => self.emit_wire(consumer, expr, &[]),
         }
+    }
+}
+
+fn binding_to_lowered(val: &BindingValue) -> Lowered {
+    match val {
+        BindingValue::Cut(idx) => Lowered::Cut(*idx),
+        BindingValue::Residual {
+            wire_expr,
+            node_cuts,
+        } => Lowered::Residual {
+            wire_expr: wire_expr.clone(),
+            node_cuts: node_cuts.clone(),
+        },
+        BindingValue::Param | BindingValue::OuterPort | BindingValue::PureExpr(_) => Lowered::Pure,
+    }
+}
+
+fn capture_names(graph: &WireframeGraph, formals: &BTreeSet<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for wire in &graph.wires {
+        for param_ref in &wire.emitted.param_refs {
+            if let WireParam::Slot { name } = param_ref
+                && !formals.contains(name)
+                && seen.insert(name.clone())
+            {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
+fn collect_template_callees(graph: &WireframeGraph, out: &mut BTreeSet<String>) {
+    for node in &graph.nodes {
+        match node {
+            WireframeNode::TemplateRef { name, .. } => {
+                out.insert(name.clone());
+            }
+            WireframeNode::Closure {
+                ref_target,
+                template,
+                ..
+            } => {
+                if let Some(ClosureRefTarget::Define { name }) = ref_target {
+                    out.insert(name.clone());
+                }
+                if let Some(t) = template {
+                    collect_template_callees(t, out);
+                }
+            }
+            WireframeNode::Fan {
+                template: Some(t), ..
+            } => collect_template_callees(t, out),
+            WireframeNode::Binder { interior, .. } => collect_template_callees(interior, out),
+            _ => {}
+        }
+    }
+}
+
+fn extract_case_lambda_clause(clause: &CoreForm) -> Option<(ParamList, &[CoreForm])> {
+    let CoreFormKind::App { callee, args } = &clause.kind else {
+        return None;
+    };
+    if args.is_empty() {
+        return None;
+    }
+    let params = match &callee.kind {
+        CoreFormKind::Lit {
+            value: Literal::Nil,
+        } => ParamList::empty(),
+        CoreFormKind::Ref { name } => ParamList {
+            params: Vec::new(),
+            rest: Some(name.clone()),
+        },
+        CoreFormKind::Vector { items } => {
+            let mut ps = Vec::new();
+            for item in items {
+                if let CoreFormKind::Ref { name } = &item.kind {
+                    ps.push(name.clone());
+                }
+            }
+            ParamList {
+                params: ps,
+                rest: None,
+            }
+        }
+        CoreFormKind::App {
+            callee: first,
+            args: rest_formals,
+        } => {
+            let mut ps = Vec::new();
+            let mut rest = None;
+            let mut expect_rest = false;
+            if let CoreFormKind::Ref { name } = &first.kind {
+                ps.push(name.clone());
+            }
+            for f in rest_formals {
+                if let CoreFormKind::Ref { name } = &f.kind {
+                    if name == "." {
+                        expect_rest = true;
+                    } else if expect_rest {
+                        rest = Some(name.clone());
+                        expect_rest = false;
+                    } else {
+                        ps.push(name.clone());
+                    }
+                }
+            }
+            ParamList { params: ps, rest }
+        }
+        _ => return None,
+    };
+    Some((params, args.as_slice()))
+}
+
+fn substitute_pure_exprs(
+    form: &CoreForm,
+    bindings: &BTreeMap<String, BindingValue>,
+    shadowed: &BTreeSet<String>,
+) -> CoreForm {
+    let has_pure = bindings
+        .values()
+        .any(|v| matches!(v, BindingValue::PureExpr(_)));
+    if !has_pure {
+        return form.clone();
+    }
+    match &form.kind {
+        CoreFormKind::Ref { name } => {
+            if !shadowed.contains(name)
+                && let Some(BindingValue::PureExpr(rhs)) = bindings.get(name)
+            {
+                return rhs.clone();
+            }
+            form.clone()
+        }
+        CoreFormKind::App { callee, args } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::App {
+                callee: Box::new(substitute_pure_exprs(callee, bindings, shadowed)),
+                args: args
+                    .iter()
+                    .map(|a| substitute_pure_exprs(a, bindings, shadowed))
+                    .collect(),
+            },
+        },
+        CoreFormKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::If {
+                cond: Box::new(substitute_pure_exprs(cond, bindings, shadowed)),
+                then_branch: Box::new(substitute_pure_exprs(then_branch, bindings, shadowed)),
+                else_branch: else_branch
+                    .as_deref()
+                    .map(|el| Box::new(substitute_pure_exprs(el, bindings, shadowed))),
+            },
+        },
+        CoreFormKind::And { args } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::And {
+                args: args
+                    .iter()
+                    .map(|a| substitute_pure_exprs(a, bindings, shadowed))
+                    .collect(),
+            },
+        },
+        CoreFormKind::Or { args } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::Or {
+                args: args
+                    .iter()
+                    .map(|a| substitute_pure_exprs(a, bindings, shadowed))
+                    .collect(),
+            },
+        },
+        CoreFormKind::Begin { body } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::Begin {
+                body: body
+                    .iter()
+                    .map(|e| substitute_pure_exprs(e, bindings, shadowed))
+                    .collect(),
+            },
+        },
+        CoreFormKind::Dict { entries } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::Dict {
+                entries: entries
+                    .iter()
+                    .map(|e| DictEntry {
+                        key: substitute_pure_exprs(&e.key, bindings, shadowed),
+                        value: substitute_pure_exprs(&e.value, bindings, shadowed),
+                    })
+                    .collect(),
+            },
+        },
+        CoreFormKind::Vector { items } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::Vector {
+                items: items
+                    .iter()
+                    .map(|i| substitute_pure_exprs(i, bindings, shadowed))
+                    .collect(),
+            },
+        },
+        CoreFormKind::Lambda { params, body } => {
+            let mut inner = shadowed.clone();
+            for p in params.iter_names() {
+                inner.insert(p.to_string());
+            }
+            CoreForm {
+                id: form.id,
+                span: form.span,
+                kind: CoreFormKind::Lambda {
+                    params: params.clone(),
+                    body: body
+                        .iter()
+                        .map(|e| substitute_pure_exprs(e, bindings, &inner))
+                        .collect(),
+                },
+            }
+        }
+        CoreFormKind::Let {
+            let_kind,
+            bindings: lbinds,
+            body,
+        } => {
+            let mut inner = shadowed.clone();
+            let new_binds: Vec<crate::coreform::Binding> = match let_kind {
+                LetKind::Let => {
+                    let nb = lbinds
+                        .iter()
+                        .map(|b| crate::coreform::Binding {
+                            name: b.name.clone(),
+                            value: substitute_pure_exprs(&b.value, bindings, shadowed),
+                            span: b.span,
+                        })
+                        .collect();
+                    for b in lbinds {
+                        inner.insert(b.name.clone());
+                    }
+                    nb
+                }
+                LetKind::LetStar => lbinds
+                    .iter()
+                    .map(|b| {
+                        let v = substitute_pure_exprs(&b.value, bindings, &inner);
+                        inner.insert(b.name.clone());
+                        crate::coreform::Binding {
+                            name: b.name.clone(),
+                            value: v,
+                            span: b.span,
+                        }
+                    })
+                    .collect(),
+                LetKind::LetRec | LetKind::LetRecStar => {
+                    for b in lbinds {
+                        inner.insert(b.name.clone());
+                    }
+                    lbinds
+                        .iter()
+                        .map(|b| crate::coreform::Binding {
+                            name: b.name.clone(),
+                            value: substitute_pure_exprs(&b.value, bindings, &inner),
+                            span: b.span,
+                        })
+                        .collect()
+                }
+            };
+            CoreForm {
+                id: form.id,
+                span: form.span,
+                kind: CoreFormKind::Let {
+                    let_kind: *let_kind,
+                    bindings: new_binds,
+                    body: body
+                        .iter()
+                        .map(|e| substitute_pure_exprs(e, bindings, &inner))
+                        .collect(),
+                },
+            }
+        }
+        CoreFormKind::NamedLet {
+            name,
+            bindings: lbinds,
+            body,
+        } => {
+            let new_binds = lbinds
+                .iter()
+                .map(|b| crate::coreform::Binding {
+                    name: b.name.clone(),
+                    value: substitute_pure_exprs(&b.value, bindings, shadowed),
+                    span: b.span,
+                })
+                .collect();
+            let mut inner = shadowed.clone();
+            inner.insert(name.clone());
+            for b in lbinds {
+                inner.insert(b.name.clone());
+            }
+            CoreForm {
+                id: form.id,
+                span: form.span,
+                kind: CoreFormKind::NamedLet {
+                    name: name.clone(),
+                    bindings: new_binds,
+                    body: body
+                        .iter()
+                        .map(|e| substitute_pure_exprs(e, bindings, &inner))
+                        .collect(),
+                },
+            }
+        }
+        CoreFormKind::Define { name, value } => CoreForm {
+            id: form.id,
+            span: form.span,
+            kind: CoreFormKind::Define {
+                name: name.clone(),
+                value: Box::new(substitute_pure_exprs(value, bindings, shadowed)),
+            },
+        },
+        CoreFormKind::DefineFn { name, params, body } => {
+            let mut inner = shadowed.clone();
+            for p in params.iter_names() {
+                inner.insert(p.to_string());
+            }
+            CoreForm {
+                id: form.id,
+                span: form.span,
+                kind: CoreFormKind::DefineFn {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body: body
+                        .iter()
+                        .map(|e| substitute_pure_exprs(e, bindings, &inner))
+                        .collect(),
+                },
+            }
+        }
+        CoreFormKind::Lit { .. }
+        | CoreFormKind::Quote { .. }
+        | CoreFormKind::Require { .. }
+        | CoreFormKind::Door { .. } => form.clone(),
     }
 }
 
