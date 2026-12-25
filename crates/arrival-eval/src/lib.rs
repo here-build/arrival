@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+pub mod bytecode;
 pub mod capability;
 pub mod env;
 pub mod region;

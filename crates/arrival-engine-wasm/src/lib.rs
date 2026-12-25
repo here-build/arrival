@@ -2672,6 +2672,9 @@ impl EngineSessionCore {
         let origin_floor = self.slab.arena().epoch0_origin_floor();
         self.attested_origins
             .retain(|origin| origin.0 < origin_floor || live_origins.contains_key(origin));
+        for active in self.eval_runs.values_mut() {
+            active.evaluator.clear_bytecode_cache();
+        }
 
         self.gc_cycles = self.gc_cycles.saturating_add(1);
         self.last_gc_allocs = self.slab.arena().total_allocations();

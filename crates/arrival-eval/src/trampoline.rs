@@ -11,6 +11,10 @@
 //! - Keyword accessors (`(:key dict-or-host-obj)`), `apply` tail-call bounce,
 //!   `ValueExtension` propagation, and provenance unioning (P10/P11).
 
+use crate::bytecode::{
+    BytecodeChunk, BytecodeVmState, VmExecCtx, VmExit, compile_do, compile_lambda, run_vm,
+    verify_sealed_guards,
+};
 use crate::capability::{EvalContext, HostScheduleBuf, HostScheduleTriple, NativeOutcome, Vocabulary};
 use crate::env::{
     BindError, CompiledResolutionChain, EnvStore, FastOp, FrameId, LexicalScope, LookupResult,
@@ -495,6 +499,7 @@ enum Frame {
         min_len: usize,
         idx: usize,
     },
+    ResumeBytecode(Box<BytecodeVmState>),
 }
 
 const DOOR_PROC_ID_BIT: u32 = 0x8000_0000;
@@ -709,6 +714,7 @@ enum Control {
     Return(ValueId),
     ReturnValues(Vec<ValueId>),
     Raise(RaisedValue),
+    RunBytecode(Box<BytecodeVmState>),
     Idle(StepOutcome),
 }
 
@@ -988,6 +994,8 @@ pub struct Evaluator {
     host_schedule: HostScheduleBuf,
     origin_batch_cache: HashMap<OriginId, ValueId>,
     recorded_gensyms: Vec<(Option<String>, String)>,
+    bytecode_cache: FastIntMap<ValueId, Option<Arc<BytecodeChunk>>>,
+    do_bytecode_cache: FastIntMap<ValueId, Option<Arc<BytecodeChunk>>>,
 }
 
 impl Evaluator {
@@ -1031,6 +1039,8 @@ impl Evaluator {
             host_schedule: HostScheduleBuf::default(),
             origin_batch_cache: HashMap::new(),
             recorded_gensyms: Vec::new(),
+            bytecode_cache: HashMap::with_hasher(FastIntBuildHasher),
+            do_bytecode_cache: HashMap::with_hasher(FastIntBuildHasher),
         }
     }
 
@@ -1055,6 +1065,21 @@ impl Evaluator {
 
     pub fn set_prov_armed(&mut self, armed: bool) {
         self.prov_armed = armed;
+    }
+
+    /// Clear compiled bytecode caches (must be called after GC sweeps that may recycle `ValueId`s
+    /// or after shadowing `define`s in an unsealed lexical frame).
+    pub fn clear_bytecode_cache(&mut self) {
+        self.bytecode_cache.clear();
+        self.do_bytecode_cache.clear();
+    }
+
+    pub fn bytecode_cache_len(&self) -> usize {
+        self.bytecode_cache.len()
+    }
+
+    pub fn do_bytecode_cache_len(&self) -> usize {
+        self.do_bytecode_cache.len()
     }
 
     pub fn with_emit_meta(mut self, enabled: bool) -> Self {
@@ -1277,6 +1302,9 @@ impl Evaluator {
                 }
             }
             Control::Raise(rv) => visit_raised(rv, &mut on_value),
+            Control::RunBytecode(vm_state) => {
+                vm_state.visit_gc_roots(&mut on_value, &mut on_frame);
+            }
             Control::Idle(outcome) => match outcome {
                 StepOutcome::Done(vs) => {
                     for &v in vs {
@@ -1755,6 +1783,9 @@ impl Evaluator {
                         }
                     }
                 }
+                Frame::ResumeBytecode(vm_state) => {
+                    vm_state.visit_gc_roots(&mut on_value, &mut on_frame);
+                }
             }
         }
     }
@@ -2007,6 +2038,8 @@ impl Evaluator {
             host_schedule: std::mem::take(&mut self.host_schedule),
             origin_batch_cache: self.origin_batch_cache.clone(),
             recorded_gensyms: Vec::new(),
+            bytecode_cache: HashMap::with_hasher(FastIntBuildHasher),
+            do_bytecode_cache: HashMap::with_hasher(FastIntBuildHasher),
         };
 
         Some(ParallelMapSplit {
@@ -2501,6 +2534,82 @@ impl Evaluator {
                     self.step_return(primary, Some(vals))
                 }
                 Control::Raise(raised) => self.step_raise(raised),
+                Control::RunBytecode(vm_state) => {
+                    let mut step_cap = u64::MAX;
+                    if let Some(limit) = max_steps {
+                        step_cap = step_cap.min(limit.saturating_sub(local_steps));
+                    }
+                    if let Some(total_limit) = total_budget {
+                        let cur = self.total_steps.load(Ordering::Relaxed);
+                        step_cap = step_cap.min(total_limit.saturating_sub(cur));
+                    }
+                    if let Some(slice) = slice_steps {
+                        step_cap = step_cap.min(slice.saturating_sub(local_steps));
+                    }
+                    let step_cap = step_cap.max(1);
+                    let mut vm_steps: u64 = 0;
+                    let exit = {
+                        let mut vm_ctx = VmExecCtx {
+                            arena: &mut self.arena,
+                            envs: &mut self.envs,
+                            chain: &self.chain,
+                            extensions: &self.extensions,
+                            host_schedule: &mut self.host_schedule,
+                            turn_frame: self.turn_frame,
+                            strict: self.strict,
+                            emit_meta: self.emit_meta,
+                            step_cap,
+                        };
+                        run_vm(*vm_state, &mut vm_ctx, &mut vm_steps)
+                    };
+                    local_steps = local_steps.saturating_add(vm_steps);
+                    self.total_steps.fetch_add(vm_steps, Ordering::Relaxed);
+                    match exit {
+                        VmExit::Done(val) => Control::Return(val),
+                        VmExit::StepCapHit { state, .. } => {
+                            self.frames.push(Frame::ResumeBytecode(state));
+                            Control::Return(self.arena.void())
+                        }
+                        VmExit::Raise(err) => Control::Raise(RaisedValue::Host(err)),
+                        VmExit::SuspendYieldHostCall {
+                            state,
+                            host_fn_id,
+                            args,
+                            is_rosetta,
+                        } => {
+                            self.frames.push(Frame::ResumeBytecode(state));
+                            self.yield_host_call(host_fn_id, args, is_rosetta, false)
+                        }
+                        VmExit::SuspendYieldReadField {
+                            state,
+                            handle,
+                            origin,
+                            key,
+                        } => {
+                            self.frames.push(Frame::ResumeBytecode(state));
+                            self.yield_read_field_with_origin(
+                                handle,
+                                origin,
+                                key,
+                                arrival_core::EMPTY_PROVENANCE,
+                                None,
+                            )
+                        }
+                        VmExit::SuspendTailCall {
+                            state,
+                            callee,
+                            args,
+                        } => {
+                            self.frames.push(Frame::ResumeBytecode(state));
+                            Control::Apply {
+                                callee,
+                                args: ArgBuf::from_vec(args),
+                                tail: false,
+                                tail_env: None,
+                            }
+                        }
+                    }
+                }
                 Control::Idle(outcome) => {
                     self.control = Control::Idle(outcome.clone());
                     return Some(outcome);
@@ -2891,7 +3000,7 @@ impl Evaluator {
                     SpecialForm::Or => self.start_or(&args, env, tail),
                     SpecialForm::When => self.start_when_unless(&args, env, tail, true),
                     SpecialForm::Unless => self.start_when_unless(&args, env, tail, false),
-                    SpecialForm::Do => self.start_do(&args, env, tail),
+                    SpecialForm::Do => self.start_do(expr, &args, env, tail),
                     SpecialForm::While => self.start_while(&args, env),
                     SpecialForm::Guard => self.start_guard(&args, env, tail),
                     SpecialForm::Try => self.start_try(&args, env, tail),
@@ -3174,6 +3283,9 @@ impl Evaluator {
             };
             if let Err(err) = bind_res {
                 return Control::Raise(RaisedValue::Host(err));
+            }
+            if self.envs.has_in_ancestor(target_env, sym) {
+                self.clear_bytecode_cache();
             }
             if is_top_level {
                 self.turn_defines.insert(sym);
@@ -3477,7 +3589,30 @@ impl Evaluator {
         }
     }
 
-    fn start_do(&mut self, args: &[ValueId], env: FrameId, tail: bool) -> Control {
+    fn start_do(&mut self, expr: ValueId, args: &[ValueId], env: FrameId, tail: bool) -> Control {
+        if !self.prov_armed {
+            let chunk_opt = if let Some(cached) = self.do_bytecode_cache.get(&expr) {
+                cached.clone()
+            } else {
+                let compiled = compile_do(
+                    &self.arena,
+                    &self.envs,
+                    &self.chain,
+                    args,
+                    env,
+                    self.track_meta(),
+                );
+                self.do_bytecode_cache.insert(expr, compiled.clone());
+                compiled
+            };
+            if let Some(chunk) = chunk_opt
+                && verify_sealed_guards(&self.envs, env, &chunk)
+            {
+                let void_id = self.arena.void();
+                let vm_state = BytecodeVmState::new_call(chunk, env, &[], void_id);
+                return Control::RunBytecode(Box::new(vm_state));
+            }
+        }
         if args.len() < 2 {
             return self.syntax_err("do expects (do (<var> ...) (<test> <result> ...) <cmd> ...)");
         }
@@ -4334,6 +4469,37 @@ impl Evaluator {
                         arg_slice.len(),
                     );
                     return Control::Raise(RaisedValue::Host(err));
+                }
+
+                // Hybrid bytecode VM fast path for eligible fixed-arity lambdas when
+                // provenance tracking is not armed.
+                if !self.prov_armed && lam.rest_param.is_none() {
+                    let lam_env_id = FrameId(lam.env_id);
+                    let chunk_opt = if let Some(cached) = self.bytecode_cache.get(&callee) {
+                        cached.clone()
+                    } else {
+                        let compiled = compile_lambda(
+                            &self.arena,
+                            &self.envs,
+                            &self.chain,
+                            lam,
+                            self.track_meta(),
+                        );
+                        self.bytecode_cache.insert(callee, compiled.clone());
+                        compiled
+                    };
+                    if let Some(chunk) = chunk_opt {
+                        let self_ok = match chunk.self_name {
+                            Some(self_sym) => self.envs.lookup(lam_env_id, self_sym) == Some(callee),
+                            None => true,
+                        };
+                        if self_ok {
+                            let void_id = self.arena.void();
+                            let vm_state =
+                                BytecodeVmState::new_call(chunk, lam_env_id, arg_slice, void_id);
+                            return Control::RunBytecode(Box::new(vm_state));
+                        }
+                    }
                 }
 
                 // Zero-clone fast path for lambdas with <= 4 params, no rest arg, single body expr.
@@ -6379,6 +6545,9 @@ impl Evaluator {
                 if let Err(err) = bind_res {
                     return Control::Raise(RaisedValue::Host(err));
                 }
+                if self.envs.has_in_ancestor(target_env, name) {
+                    self.clear_bytecode_cache();
+                }
                 if is_top_level {
                     self.turn_defines.insert(name);
                 }
@@ -7301,6 +7470,13 @@ impl Evaluator {
                     };
                 }
                 Control::Return(self.arena.void())
+            }
+            Frame::ResumeBytecode(mut vm_state) => {
+                if vm_state.push_return_value {
+                    vm_state.vm_stack.push(val);
+                    vm_state.push_return_value = false;
+                }
+                Control::RunBytecode(vm_state)
             }
         }
     }

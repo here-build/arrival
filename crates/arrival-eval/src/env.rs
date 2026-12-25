@@ -855,6 +855,22 @@ impl EnvStore {
         }
     }
 
+    /// Iterative lexical lookup returning `(value, is_sealed_frame)` for the closest binding
+    /// of `name` along the collapsed parent chain. Returns `None` if unbound or uninitialized.
+    #[inline]
+    pub fn lookup_with_sealed(&self, start: FrameId, name: SymbolId) -> Option<(ValueId, bool)> {
+        let mut cursor = Some(start);
+        while let Some(fid) = cursor {
+            let frame = self.frame(fid);
+            match frame.get_cell(name) {
+                LookupResult::Bound(v) => return Some((v, frame.is_sealed())),
+                LookupResult::Uninitialized => return None,
+                LookupResult::Missing => cursor = frame.lookup_parent,
+            }
+        }
+        None
+    }
+
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
