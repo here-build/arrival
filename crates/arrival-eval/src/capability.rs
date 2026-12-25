@@ -1021,7 +1021,8 @@ impl Vocabulary {
                             format!("capability prelude attempted to read host field '{key}'"),
                         ));
                     }
-                    StepOutcome::YieldReadFieldsBatch { .. } => {
+                    StepOutcome::YieldReadFieldsBatch { .. }
+                    | StepOutcome::YieldReadMultiFieldsBatch { .. } => {
                         *arena = eval.into_arena();
                         return Err(ArrivalError::door_with_code(
                             "E-PRELUDE-YIELD",
@@ -1316,7 +1317,8 @@ impl Vocabulary {
                             format!("capability prelude attempted to read host field '{key}'"),
                         ));
                     }
-                    StepOutcome::YieldReadFieldsBatch { .. } => {
+                    StepOutcome::YieldReadFieldsBatch { .. }
+                    | StepOutcome::YieldReadMultiFieldsBatch { .. } => {
                         let (a, ev) = eval.into_arena_and_envs();
                         *arena = a;
                         *envs = ev;

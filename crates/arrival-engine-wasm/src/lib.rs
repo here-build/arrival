@@ -375,6 +375,12 @@ enum StepOutcomeJson {
         keys: Option<Vec<String>>,
     },
     #[serde(rename_all = "camelCase")]
+    YieldReadMultiFieldsBatch {
+        run_id: u32,
+        handles: Vec<ReadFieldHandleJson>,
+        keys: Option<Vec<String>>,
+    },
+    #[serde(rename_all = "camelCase")]
     YieldParallelMap {
         run_id: u32,
         branches: Vec<ParallelMapBranchJson>,
@@ -3162,6 +3168,96 @@ impl EngineSessionCore {
             None => arrival_core::EMPTY_PROVENANCE,
         };
 
+        // O1: multi-handle batch field read resume (`{ "__batchMultiFields": [ [[k, encodedVal], ...] | { [k]: encodedVal }, ... ] }`).
+        if active.evaluator.is_awaiting_multi_batch_fields()
+            && let Some(multi_arr) = value_json
+                .as_object()
+                .filter(|obj| obj.len() == 1)
+                .and_then(|obj| obj.get("__batchMultiFields"))
+                .and_then(|v| v.as_array())
+        {
+            let origins: Vec<OriginId> = active
+                .evaluator
+                .pending_read_multi_field_origins()
+                .unwrap_or(&[])
+                .to_vec();
+            if multi_arr.len() == origins.len() {
+                let mut parsed_all: Option<Vec<Vec<(&str, &JsonValue)>>> =
+                    Some(Vec::with_capacity(multi_arr.len()));
+                for item in multi_arr {
+                    let pairs: Option<Vec<(&str, &JsonValue)>> =
+                        if let Some(arr) = item.as_array() {
+                            let mut out = Vec::with_capacity(arr.len());
+                            let mut ok = true;
+                            for entry in arr {
+                                if let Some(pair) = entry.as_array()
+                                    && pair.len() == 2
+                                    && let Some(k) = pair[0].as_str()
+                                {
+                                    out.push((k, &pair[1]));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok { Some(out) } else { None }
+                        } else if let Some(obj) = item.as_object() {
+                            Some(obj.iter().map(|(k, v)| (k.as_str(), v)).collect())
+                        } else {
+                            None
+                        };
+                    if let (Some(all), Some(p)) = (parsed_all.as_mut(), pairs) {
+                        all.push(p);
+                    } else {
+                        parsed_all = None;
+                        break;
+                    }
+                }
+                if let Some(all_pairs) = parsed_all {
+                    let mut batches = Vec::with_capacity(all_pairs.len());
+                    for (idx, pairs) in all_pairs.into_iter().enumerate() {
+                        let handle_attested = attested
+                            || provenance_point.is_some()
+                            || origins
+                                .get(idx)
+                                .is_some_and(|origin| self.attested_origins.contains(origin));
+                        let mut entries = Vec::with_capacity(pairs.len());
+                        for (k, v_json) in pairs {
+                            let (v_id, _) = match decode_resumed_value_with_prov(
+                                active.evaluator.arena_mut(),
+                                &self.extensions,
+                                v_json,
+                                None,
+                                handle_attested,
+                                initial_prov,
+                            ) {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    self.park_run(run_id, active);
+                                    return Err(err);
+                                }
+                            };
+                            if handle_attested {
+                                mark_attested_deep(
+                                    active.evaluator.arena(),
+                                    v_id,
+                                    &mut self.attested_origins,
+                                );
+                            }
+                            let sym = active.evaluator.arena_mut().intern_symbol(k);
+                            entries.push((sym, v_id));
+                        }
+                        batches.push(entries);
+                    }
+                    if let Err(err) = active.evaluator.resume_with_multi_batch_fields(batches) {
+                        self.park_run(run_id, active);
+                        return Err(err);
+                    }
+                    return self.drive_active_eval(run_id, active);
+                }
+            }
+        }
+
         // D1: batch field read resume (`{ "__batchFields": [[k, encodedVal], ...] }` or `{ "__batchFields": { [k]: encodedVal } }`).
         if active.evaluator.is_awaiting_batch_fields()
             && let Some(batch_val) = value_json
@@ -3598,6 +3694,21 @@ impl EngineSessionCore {
                         origin_id: handle.origin_id,
                         is_plain_dict: true,
                     },
+                    keys,
+                })
+            }
+            StepOutcome::YieldReadMultiFieldsBatch { handles, keys } => {
+                Ok(StepOutcomeJson::YieldReadMultiFieldsBatch {
+                    run_id,
+                    handles: handles
+                        .into_iter()
+                        .map(|handle| ReadFieldHandleJson {
+                            realm_id: handle.realm_id,
+                            handle_id: handle.handle_id,
+                            origin_id: handle.origin_id,
+                            is_plain_dict: true,
+                        })
+                        .collect(),
                     keys,
                 })
             }
@@ -7349,6 +7460,251 @@ mod tests {
         assert!(
             stats_after_release.reclaimed_frames_last > 0 || stats_after_release.free_frames > 0,
             "captured closure frame should be reclaimed: {stats_after_release:?}"
+        );
+    }
+
+    #[test]
+    fn o1_projection_pushdown_and_multi_handle_batch_prefetch() {
+        let caps = vec![HostCapabilitySpecJson {
+            name: "test/o1".to_string(),
+            preludes: vec![],
+            macro_preludes: vec![],
+            host_fns: vec![
+                HostFnSpecJson {
+                    host_fn_id: 1,
+                    name: "get-rows".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    prelude_only: false,
+                    manifest: None,
+                },
+                HostFnSpecJson {
+                    host_fn_id: 2,
+                    name: "get-orgs".to_string(),
+                    min_arity: 0,
+                    max_arity: Some(0),
+                    is_rosetta: true,
+                    out_of_time: false,
+                    prelude_only: false,
+                    manifest: None,
+                },
+            ],
+            doors: vec![],
+            keywords: vec![],
+        }];
+        let mut session = EngineSessionCore::new(caps, vec![], None).expect("init session");
+
+        // Prepare 100 plain-dict rows (handleId 100..200) and 5 plain-dict orgs (handleId 1000..1005).
+        let row_handles: Vec<JsonValue> = (0..100u32)
+            .map(|i| {
+                json!({
+                    "__hostHandle": {
+                        "realmId": 1,
+                        "handleId": 100 + i,
+                        "originId": 100 + i,
+                        "kind": "object",
+                        "isPlainDict": true
+                    }
+                })
+            })
+            .collect();
+        let org_handles: Vec<JsonValue> = (0..5u32)
+            .map(|i| {
+                json!({
+                    "__hostHandle": {
+                        "realmId": 1,
+                        "handleId": 1000 + i,
+                        "originId": 1000 + i,
+                        "kind": "object",
+                        "isPlainDict": true
+                    }
+                })
+            })
+            .collect();
+
+        // (a) `(filter (lambda (r) (:active r)) rows)` on 100 rows issues ONLY 1
+        //     `YieldReadMultiFieldsBatch` with `keys: Some(["active"])`, ZERO `YieldReadField`s,
+        //     and never reads unprojected fields like `heavyBlob`.
+        // (b) Followed by `(join-by active orgs :tenant)` issues ONLY 1 `YieldReadMultiFieldsBatch`
+        //     with `keys: None` across ALL uncached rows from both `active` (50) and `orgs` (5).
+        let prog = r#"
+            (let* ((rows (get-rows))
+                   (orgs (get-orgs))
+                   (active (filter (lambda (r) (:active r)) rows))
+                   (joined (join-by active orgs :tenant)))
+              (list (length active)
+                    (length joined)
+                    (:orgName (car joined))
+                    (:id (car joined))))
+        "#;
+        let mut cur = session
+            .start_exec(prog, ExecOptionsJson::default())
+            .expect("start_exec");
+        let mut multi_batches: Vec<(usize, Option<Vec<String>>)> = Vec::new();
+        let vals = loop {
+            match cur {
+                StepOutcomeJson::YieldHostCall {
+                    host_fn_id, run_id, ..
+                } => {
+                    let reply = match host_fn_id {
+                        1 => json!(row_handles),
+                        2 => json!(org_handles),
+                        other => panic!("unexpected host_fn_id {other}"),
+                    };
+                    cur = session
+                        .resume_with_value(&reply, None, None, Some(run_id))
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldReadMultiFieldsBatch {
+                    run_id,
+                    handles,
+                    keys,
+                } => {
+                    multi_batches.push((handles.len(), keys.clone()));
+                    let batches: Vec<JsonValue> = handles
+                        .iter()
+                        .map(|h| {
+                            assert!(h.is_plain_dict);
+                            if h.handle_id >= 1000 {
+                                let oi = h.handle_id - 1000;
+                                let full = json!([
+                                    ["tenant", format!("t{oi}")],
+                                    ["orgName", format!("Org-{oi}")]
+                                ]);
+                                if let Some(ref ks) = keys {
+                                    assert!(!ks.iter().any(|k| k == "heavyBlob"));
+                                }
+                                full
+                            } else {
+                                let ri = h.handle_id - 100;
+                                let is_active = ri % 2 == 0;
+                                if let Some(ref ks) = keys {
+                                    assert_eq!(ks, &vec!["active".to_string()]);
+                                    // Return ONLY the projected key — never touch `heavyBlob`.
+                                    json!([["active", is_active]])
+                                } else {
+                                    json!([
+                                        ["id", ri],
+                                        ["active", is_active],
+                                        ["tenant", format!("t{}", ri % 5)]
+                                    ])
+                                }
+                            }
+                        })
+                        .collect();
+                    cur = session
+                        .resume_with_value(
+                            &json!({ "__batchMultiFields": batches }),
+                            None,
+                            None,
+                            Some(run_id),
+                        )
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldReadField { key, .. } => {
+                    panic!("unexpected single YieldReadField({key}) — expected multi-batch cache hit!");
+                }
+                StepOutcomeJson::YieldReadFieldsBatch { .. } => {
+                    panic!("unexpected single YieldReadFieldsBatch — expected YieldReadMultiFieldsBatch!");
+                }
+                StepOutcomeJson::Done { values, .. } => break values,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            multi_batches,
+            vec![
+                (100, Some(vec!["active".to_string()])),
+                (55, None), // 50 active rows + 5 orgs in ONE single batch!
+            ]
+        );
+        assert_eq!(vals, vec![json!([50, 50, "Org-0", 0])]);
+
+        // (c) Verify `map` with `(@ r "name")` and `(dict-ref r :score 0)` plus `for-each` and
+        //     `deep-merge` all collapse to 1 `YieldReadMultiFieldsBatch` each, and non-projectable
+        //     `(lambda (r) r)` does NOT trigger projection pushdown.
+        let fresh_handles: Vec<JsonValue> = (0..4u32)
+            .map(|i| {
+                json!({
+                    "__hostHandle": {
+                        "realmId": 1,
+                        "handleId": 2000 + i,
+                        "originId": 2000 + i,
+                        "kind": "object",
+                        "isPlainDict": true
+                    }
+                })
+            })
+            .collect();
+        let prog2 = r#"
+            (let* ((rows (get-rows))
+                   (mapped (map (lambda (r) (list (@ r "name") (dict-ref r :score 0))) rows))
+                   (id-copy (map (lambda (r) r) rows))
+                   (merged (deep-merge (car id-copy) (cadr id-copy))))
+              (list mapped (:name merged)))
+        "#;
+        let mut cur2 = session
+            .start_exec(prog2, ExecOptionsJson::default())
+            .expect("start_exec prog2");
+        let mut batches2: Vec<(usize, Option<Vec<String>>)> = Vec::new();
+        let vals2 = loop {
+            match cur2 {
+                StepOutcomeJson::YieldHostCall { run_id, .. } => {
+                    cur2 = session
+                        .resume_with_value(&json!(fresh_handles), None, None, Some(run_id))
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldReadMultiFieldsBatch {
+                    run_id,
+                    handles,
+                    keys,
+                } => {
+                    batches2.push((handles.len(), keys.clone()));
+                    let batches: Vec<JsonValue> = handles
+                        .iter()
+                        .map(|h| {
+                            let idx = h.handle_id - 2000;
+                            if keys.is_some() {
+                                // Omit `score` on odd rows to verify missing projected keys cache as nil (triggering default 0).
+                                if idx % 2 == 0 {
+                                    json!([["name", format!("n{idx}")], ["score", (idx + 1) * 10]])
+                                } else {
+                                    json!([["name", format!("n{idx}")]])
+                                }
+                            } else {
+                                json!([["name", format!("n{idx}")], ["extra", idx]])
+                            }
+                        })
+                        .collect();
+                    cur2 = session
+                        .resume_with_value(
+                            &json!({ "__batchMultiFields": batches }),
+                            None,
+                            None,
+                            Some(run_id),
+                        )
+                        .unwrap();
+                }
+                StepOutcomeJson::YieldReadField { key, .. } => {
+                    panic!("unexpected YieldReadField({key}) in prog2!");
+                }
+                StepOutcomeJson::Done { values, .. } => break values,
+                other => panic!("unexpected outcome in prog2: {other:?}"),
+            }
+        };
+        assert_eq!(
+            batches2,
+            vec![
+                (4, Some(vec!["name".to_string(), "score".to_string()])),
+                (2, None), // deep-merge of 2 uncached plain dicts in 1 multi-batch
+            ]
+        );
+        assert_eq!(
+            vals2,
+            vec![json!([[["n0", 10], ["n1", 0], ["n2", 30], ["n3", 0]], "n1"])]
         );
     }
 }

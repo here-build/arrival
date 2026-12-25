@@ -315,6 +315,17 @@ interface StepOutcomeYieldReadFieldsBatch {
   readonly keys: readonly string[] | null;
 }
 
+interface StepOutcomeYieldReadMultiFieldsBatch {
+  readonly kind: "yieldReadMultiFieldsBatch";
+  readonly runId: number;
+  readonly handles: readonly {
+    readonly realmId: number;
+    readonly handleId: number;
+    readonly originId: number;
+  }[];
+  readonly keys: readonly string[] | null;
+}
+
 interface ParallelMapBranchWire {
   readonly runId: number;
   readonly outcome: StepOutcome;
@@ -350,6 +361,7 @@ type StepOutcome =
   | StepOutcomeYieldHostProcCall
   | StepOutcomeYieldReadField
   | StepOutcomeYieldReadFieldsBatch
+  | StepOutcomeYieldReadMultiFieldsBatch
   | StepOutcomeYieldParallelMap
   | StepOutcomeYieldTimeSlice
   | StepOutcomeError;
@@ -3833,6 +3845,7 @@ export class RustExecSession {
         outcome.kind === "yieldHostProcCall" ||
         outcome.kind === "yieldReadField" ||
         outcome.kind === "yieldReadFieldsBatch" ||
+        outcome.kind === "yieldReadMultiFieldsBatch" ||
         outcome.kind === "yieldParallelMap" ||
         outcome.kind === "yieldTimeSlice"
       ) {
@@ -4289,6 +4302,129 @@ export class RustExecSession {
             }
             outcome = this.wasmSession.resume_with_value(
               { __batchFields: entries },
+              null,
+              null,
+              runId,
+            ) as StepOutcome;
+          } catch (error) {
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            if (error instanceof ExecBoundRejected) {
+              if (triggerBound(error.hit, runId)) {
+                activeRunId = undefined;
+                throw terminalBound!.error;
+              }
+              continue;
+            }
+            const { code: errCode, message } = parseErrorCodeAndMessage(error);
+            lastHostError = { error, message };
+            outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
+          }
+        } else if (outcome.kind === "yieldReadMultiFieldsBatch") {
+          const { handles, keys: requestedKeys } = outcome;
+          try {
+            const allBatches: [string, unknown][][] = new Array(handles.length);
+            for (let hi = 0; hi < handles.length; hi++) {
+              const handle = handles[hi]!;
+              const entries: [string, unknown][] = [];
+              if (handle.realmId === this.slab.realmId) {
+                const target = this.slab.resolve(handle.handleId);
+                const isObj = typeof target === "object" && target !== null;
+                const lookup = isObj
+                  ? ((target as Record<PropertyKey, unknown>)[Symbol.for("arrival/opaque-lookup")] as
+                      | { get?: (k: string) => unknown; has?: (k: string) => boolean; keys?: () => readonly string[] }
+                      | undefined)
+                  : undefined;
+                const hasLookup = typeof lookup === "object" && lookup !== null;
+                if (isObj && isMarkedInteropPrivate(target) && !hasLookup) {
+                  const label = target.constructor?.name ?? "opaque";
+                  throw new TypeError(`cannot read fields on opaque handle #<${label}>`);
+                }
+                const keysToRead: readonly string[] =
+                  requestedKeys !== null
+                    ? requestedKeys
+                    : hasLookup && typeof lookup.keys === "function"
+                      ? [...lookup.keys()]
+                      : isObj
+                        ? Object.keys(target)
+                        : [];
+                for (const k of keysToRead) {
+                  if (BATCH_BLOCKED_KEYS.has(k)) continue;
+                  if (target instanceof Error && k === "stack") continue;
+                  if (requestedKeys !== null) {
+                    const exists =
+                      hasLookup && typeof lookup.has === "function"
+                        ? Boolean(lookup.has(k))
+                        : isObj && accessHas(target, k);
+                    if (!exists) continue;
+                  }
+                  let fieldValue: unknown;
+                  try {
+                    fieldValue = applyMembraneClosure(this.runCtx, () => this.slab.readField(handle.handleId, k));
+                  } catch (error) {
+                    if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
+                      continue;
+                    }
+                    throw error;
+                  }
+                  if (typeof fieldValue === "function" && isObj) {
+                    fieldValue = (fieldValue as (...args: unknown[]) => unknown).bind(target);
+                  }
+                  entries.push([k, encodePlainOrHandle(fieldValue, this.slab, this.extensionsByName, true, this)]);
+                }
+              } else if (this.readRemoteField) {
+                const keysToRead: readonly string[] =
+                  requestedKeys !== null
+                    ? requestedKeys
+                    : ((await raceExecBound(
+                        applyMembraneClosure(this.runCtx, () =>
+                          this.readRemoteField!(handle.realmId, handle.handleId, "\0__keys__"),
+                        ),
+                        signal,
+                        activeDeadline,
+                        budgetMs,
+                        unwinding,
+                      )) as string[]);
+                for (const k of keysToRead) {
+                  if (BATCH_BLOCKED_KEYS.has(k)) continue;
+                  if (requestedKeys !== null) {
+                    const exists = await raceExecBound(
+                      applyMembraneClosure(this.runCtx, () =>
+                        this.readRemoteField!(handle.realmId, handle.handleId, `\0__has__:${k}`),
+                      ),
+                      signal,
+                      activeDeadline,
+                      budgetMs,
+                      unwinding,
+                    );
+                    if (!exists) continue;
+                  }
+                  const fieldValue = await raceExecBound(
+                    applyMembraneClosure(this.runCtx, () =>
+                      this.readRemoteField!(handle.realmId, handle.handleId, k),
+                    ),
+                    signal,
+                    activeDeadline,
+                    budgetMs,
+                    unwinding,
+                  );
+                  entries.push([k, encodePlainOrHandle(fieldValue, this.slab, this.extensionsByName, true, this)]);
+                }
+              } else {
+                throw new Error(
+                  `Cross-realm batch field read for realmId=${handle.realmId}, handleId=${handle.handleId} has no readRemoteField handler`,
+                );
+              }
+              allBatches[hi] = entries;
+            }
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            outcome = this.wasmSession.resume_with_value(
+              { __batchMultiFields: allBatches },
               null,
               null,
               runId,

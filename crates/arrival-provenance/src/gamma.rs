@@ -510,7 +510,8 @@ fn hermetic_apply_inner(
                             ),
                         ));
                     }
-                    StepOutcome::YieldReadFieldsBatch { .. } => {
+                    StepOutcome::YieldReadFieldsBatch { .. }
+                    | StepOutcome::YieldReadMultiFieldsBatch { .. } => {
                         return Err(ArrivalError::door_with_code(
                             "E-HERMETIC-YIELD",
                             "wire prelude attempted to batch-read host fields during silent hermetic γ apply",
@@ -570,7 +571,8 @@ fn hermetic_apply_inner(
                         wire.span[0], wire.span[1]
                     ),
                 )),
-                StepOutcome::YieldReadFieldsBatch { .. } => Err(ArrivalError::door_with_code(
+                StepOutcome::YieldReadFieldsBatch { .. }
+                | StepOutcome::YieldReadMultiFieldsBatch { .. } => Err(ArrivalError::door_with_code(
                     "E-HERMETIC-YIELD",
                     format!(
                         "wire at span [{}, {}] attempted to batch-read host fields during silent hermetic γ apply",
@@ -668,6 +670,18 @@ fn drive_playback(
                     handle,
                     key: "\0__batch__".to_owned(),
                 });
+            }
+            StepOutcome::YieldReadMultiFieldsBatch { handles, .. } => {
+                if let Some(&handle) = handles.first() {
+                    return Ok(ResumeOutcome::YieldReadField {
+                        handle,
+                        key: "\0__batch_multi__".to_owned(),
+                    });
+                }
+                return Err(GammaError::Arrival(ArrivalError::door_with_code(
+                    "E-HERMETIC-YIELD",
+                    "resume_exec encountered empty YieldReadMultiFieldsBatch",
+                )));
             }
             StepOutcome::YieldHostProcCall {
                 realm_id,

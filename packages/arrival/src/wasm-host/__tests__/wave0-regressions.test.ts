@@ -9,6 +9,7 @@ import { attestDeep, isAttested } from "../../values/attestation.js";
 import { canonicalJson } from "../../run/run-cache.js";
 import { EnvCapability } from "../../index.js";
 import { exec, execState } from "../../eval/generator-exec.js";
+import { RunContext } from "../../run/RunContext.js";
 import { ReplayDivergenceError } from "../../errors.js";
 import { markInteropPrivate } from "../../membrane/interop-access.js";
 import { isEngineRpcRequest, isHostReverseRpcRequest, type MessagePortLike } from "../rpc-protocol.js";
@@ -206,5 +207,73 @@ describe("Wave 0 (0.14.7) TypeScript regressions", () => {
       port1.close();
       port2.close();
     }
+  });
+
+  it("O1 projection pushdown skips unprojected getters, joins plain dicts, and preserves membraneClosure + @arrival.private", async () => {
+    let heavyBlobReads = 0;
+    const rows = Array.from({ length: 100 }, (_, i) => {
+      const obj: Record<string, unknown> = {
+        id: i,
+        active: i % 2 === 0,
+        tenant: `t${i % 5}`,
+      };
+      Object.defineProperty(obj, "heavyBlob", {
+        enumerable: false,
+        get() {
+          heavyBlobReads++;
+          return "HUGE";
+        },
+      });
+      return obj;
+    });
+    const orgs = Array.from({ length: 5 }, (_, i) => ({
+      tenant: `t${i}`,
+      orgName: `Org-${i}`,
+    }));
+
+    class SecretRow {
+      readonly active = true;
+    }
+    markInteropPrivate(SecretRow);
+    const secretRow = new SecretRow();
+
+    let closureCalls = 0;
+    const runCtx = new RunContext({
+      membraneClosure: (work) => {
+        closureCalls++;
+        return work();
+      },
+    });
+
+    const cap = EnvCapability.define("test/o1-pushdown", {
+      symbols: (symbol, z) => ({
+        getRows: symbol.rosetta`getRows: returns 100 plain dict rows`(
+          { input: [], output: [z.dynamic] },
+          () => rows,
+        ),
+        getOrgs: symbol.rosetta`getOrgs: returns 5 org rows`(
+          { input: [], output: [z.dynamic] },
+          () => orgs,
+        ),
+        getSecretRows: symbol.rosetta`getSecretRows: returns private rows`(
+          { input: [], output: [z.dynamic] },
+          () => [secretRow, secretRow],
+        ),
+      }),
+    });
+
+    const res = await exec(
+      `(let* ((active (filter (lambda (r) (:active r)) (getRows)))
+              (joined (join-by active (getOrgs) :tenant)))
+         (list (length active) (length joined) (:orgName (vector-ref joined 0)) (:id (vector-ref joined 0))))`,
+      { capabilities: [cap], runCtx },
+    );
+    expect(heavyBlobReads).toBe(0);
+    expect(closureCalls).toBeGreaterThan(0);
+    expect(res[0]).toEqual([50, 50, "Org-0", 0]);
+
+    await expect(
+      exec(`(filter (lambda (r) (:active r)) (getSecretRows))`, { capabilities: [cap], runCtx }),
+    ).rejects.toThrow(/opaque handle/i);
   });
 });

@@ -56,7 +56,25 @@ pub enum StepOutcome {
         handle: HostHandle,
         keys: Option<Vec<String>>,
     },
+    YieldReadMultiFieldsBatch {
+        handles: Vec<HostHandle>,
+        keys: Option<Vec<String>>,
+    },
     Err(ArrivalError),
+}
+
+#[derive(Debug, Clone)]
+enum MultiBatchResume {
+    Apply {
+        callee: ValueId,
+        args: Vec<ValueId>,
+        tail: bool,
+    },
+    TrampolineBuiltin {
+        name: SymbolId,
+        args: Vec<ValueId>,
+        tail: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +446,11 @@ enum Frame {
         callee: ValueId,
         args: Vec<ValueId>,
         tail: bool,
+    },
+    AwaitReadMultiFieldsBatch {
+        origins: Vec<OriginId>,
+        projected_keys: Option<Vec<SymbolId>>,
+        resume: MultiBatchResume,
     },
     AwaitCollectionElements {
         origin: OriginId,
@@ -1268,6 +1291,7 @@ impl Evaluator {
                 }
                 StepOutcome::YieldReadField { .. }
                 | StepOutcome::YieldReadFieldsBatch { .. }
+                | StepOutcome::YieldReadMultiFieldsBatch { .. }
                 | StepOutcome::Err(_) => {}
             },
         }
@@ -1667,6 +1691,19 @@ impl Evaluator {
                         on_value(v);
                     }
                 }
+                Frame::AwaitReadMultiFieldsBatch { resume, .. } => match resume {
+                    MultiBatchResume::Apply { callee, args, .. } => {
+                        on_value(*callee);
+                        for &v in args {
+                            on_value(v);
+                        }
+                    }
+                    MultiBatchResume::TrampolineBuiltin { args, .. } => {
+                        for &v in args {
+                            on_value(v);
+                        }
+                    }
+                },
                 Frame::AwaitCollectionElements { args, .. } => {
                     for &v in args {
                         on_value(v);
@@ -2108,6 +2145,107 @@ impl Evaluator {
         matches!(self.frames.last(), Some(Frame::AwaitReadFieldsBatch { .. }))
     }
 
+    /// True if the evaluator is currently suspended on [`StepOutcome::YieldReadMultiFieldsBatch`].
+    pub fn is_awaiting_multi_batch_fields(&self) -> bool {
+        matches!(
+            self.frames.last(),
+            Some(Frame::AwaitReadMultiFieldsBatch { .. })
+        )
+    }
+
+    /// If suspended on [`StepOutcome::YieldReadMultiFieldsBatch`], return the container `OriginId`s
+    /// in handle order.
+    pub fn pending_read_multi_field_origins(&self) -> Option<&[OriginId]> {
+        match self.frames.last() {
+            Some(Frame::AwaitReadMultiFieldsBatch { origins, .. }) => Some(origins.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Resume a suspended [`StepOutcome::YieldReadMultiFieldsBatch`] by populating
+    /// `origin_read_cache` (and `origin_batch_cache` when `projected_keys` is `None`)
+    /// for all handles in one shot, then resuming the suspended native or HOF operation.
+    pub fn resume_with_multi_batch_fields(
+        &mut self,
+        batches: Vec<Vec<(SymbolId, ValueId)>>,
+    ) -> Result<(), ArrivalError> {
+        let Some(frame) = self.frames.pop() else {
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_with_multi_batch_fields called when evaluator is not suspended",
+            ));
+        };
+        let Frame::AwaitReadMultiFieldsBatch {
+            origins,
+            projected_keys,
+            resume,
+        } = frame
+        else {
+            self.frames.push(frame);
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                "resume_with_multi_batch_fields called when top frame is not awaiting multi batch fields",
+            ));
+        };
+        if batches.len() != origins.len() {
+            let expected = origins.len();
+            let got = batches.len();
+            self.frames.push(Frame::AwaitReadMultiFieldsBatch {
+                origins,
+                projected_keys,
+                resume,
+            });
+            return Err(ArrivalError::door_with_code(
+                "E-INVALID-RESUME",
+                format!(
+                    "resume_with_multi_batch_fields expected {expected} handle batches, got {got}"
+                ),
+            ));
+        }
+        for (origin, entries) in origins.into_iter().zip(batches.into_iter()) {
+            if let Some(ref pkeys) = projected_keys {
+                for (key_sym, val_id) in entries {
+                    self.arena.cache_origin_field(origin, key_sym, val_id);
+                }
+                for &pk in pkeys {
+                    if self.arena.get_cached_origin_field(origin, pk).is_none() {
+                        self.arena.cache_origin_field(origin, pk, ValueArena::NIL_ID);
+                    }
+                }
+            } else {
+                let mut dict_entries = Vec::with_capacity(entries.len());
+                for (key_sym, val_id) in entries {
+                    self.arena.cache_origin_field(origin, key_sym, val_id);
+                    let k_id = self.arena.alloc_keyword_id(key_sym);
+                    dict_entries.push((k_id, val_id));
+                }
+                let dict_id = self.arena.alloc_dict(&dict_entries, ValueFlags::NONE);
+                self.origin_batch_cache.insert(origin, dict_id);
+            }
+        }
+        match resume {
+            MultiBatchResume::Apply { callee, args, tail } => {
+                self.control = Control::Apply {
+                    callee,
+                    args: ArgBuf::from_vec(args),
+                    tail,
+                    tail_env: None,
+                };
+            }
+            MultiBatchResume::TrampolineBuiltin { name, args, tail } => {
+                if let Some(ctrl) = self.try_dispatch_trampoline_builtin(name, &args, tail) {
+                    self.control = ctrl;
+                } else {
+                    return Err(ArrivalError::door_with_code(
+                        "E-INVALID-RESUME",
+                        "resume_with_multi_batch_fields failed to resume trampoline builtin",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resume a suspended [`StepOutcome::YieldReadFieldsBatch`] by populating
     /// `origin_read_cache` and `origin_batch_cache` for all returned keys in one shot.
     pub fn resume_with_batch_fields(
@@ -2267,6 +2405,7 @@ impl Evaluator {
             }
             Frame::AwaitReadField { .. }
             | Frame::AwaitReadFieldsBatch { .. }
+            | Frame::AwaitReadMultiFieldsBatch { .. }
             | Frame::AwaitCollectionElements { .. }
             | Frame::AwaitParallelMap { .. } => {
                 self.control = Control::Raise(RaisedValue::Host(err));
@@ -4900,6 +5039,354 @@ impl Evaluator {
         Some(out)
     }
 
+    fn static_field_key_symbol(&mut self, id: ValueId) -> Option<SymbolId> {
+        match self.arena.slot(id).payload {
+            ValuePayload::Keyword(k_sym) => Some(k_sym),
+            ValuePayload::String(_) => {
+                let s = self.arena.as_string(id)?.to_owned();
+                Some(self.arena.intern_symbol(&s))
+            }
+            _ => None,
+        }
+    }
+
+    fn scan_lambda_projected_fields(&mut self, proc_id: ValueId) -> Option<Vec<SymbolId>> {
+        match self.arena.slot(proc_id).payload {
+            ValuePayload::Keyword(key_sym) => Some(vec![key_sym]),
+            ValuePayload::Lambda(_) => {
+                let lambda = self.arena.as_lambda(proc_id)?;
+                if lambda.params.len() != 1 || lambda.rest_param.is_some() || lambda.body.is_empty()
+                {
+                    return None;
+                }
+                let param = lambda.params[0];
+                let body = lambda.body.clone();
+                let mut keys: Vec<SymbolId> = Vec::new();
+                let mut budget: usize = 256;
+                for expr in body {
+                    if !self.scan_projected_expr(expr, param, &mut keys, &mut budget) {
+                        return None;
+                    }
+                }
+                if keys.is_empty() {
+                    None
+                } else {
+                    Some(keys)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn scan_projected_expr(
+        &mut self,
+        expr: ValueId,
+        param: SymbolId,
+        keys: &mut Vec<SymbolId>,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+
+        match self.arena.slot(expr).payload {
+            ValuePayload::Symbol(s) => s != param,
+            ValuePayload::Pair { .. } => {
+                let (items, tail) = self.arena.split_list(expr);
+                if !matches!(self.arena.slot(tail).payload, ValuePayload::Nil) {
+                    return false;
+                }
+                if items.is_empty() {
+                    return true;
+                }
+                match self.arena.slot(items[0]).payload {
+                    ValuePayload::Keyword(k_sym)
+                        if (items.len() == 2 || items.len() == 3)
+                            && matches!(
+                                self.arena.slot(items[1]).payload,
+                                ValuePayload::Symbol(s) if s == param
+                            ) =>
+                    {
+                        if !keys.contains(&k_sym) {
+                            keys.push(k_sym);
+                        }
+                        if items.len() == 3 {
+                            self.scan_projected_expr(items[2], param, keys, budget)
+                        } else {
+                            true
+                        }
+                    }
+                    ValuePayload::Symbol(head_sym) => {
+                        let head_name = self.arena.symbol_name(head_sym).to_owned();
+                        match head_name.as_str() {
+                            "quote" => true,
+                            "define" => false,
+                            "@" if items.len() == 3
+                                && matches!(
+                                    self.arena.slot(items[1]).payload,
+                                    ValuePayload::Symbol(s) if s == param
+                                ) =>
+                            {
+                                let Some(k_sym) = self.static_field_key_symbol(items[2]) else {
+                                    return false;
+                                };
+                                if !keys.contains(&k_sym) {
+                                    keys.push(k_sym);
+                                }
+                                true
+                            }
+                            "dict-ref"
+                                if (items.len() == 3 || items.len() == 4)
+                                    && matches!(
+                                        self.arena.slot(items[1]).payload,
+                                        ValuePayload::Symbol(s) if s == param
+                                    ) =>
+                            {
+                                let Some(k_sym) = self.static_field_key_symbol(items[2]) else {
+                                    return false;
+                                };
+                                if !keys.contains(&k_sym) {
+                                    keys.push(k_sym);
+                                }
+                                if items.len() == 4 {
+                                    self.scan_projected_expr(items[3], param, keys, budget)
+                                } else {
+                                    true
+                                }
+                            }
+                            "lambda" => {
+                                if items.len() < 3 {
+                                    return false;
+                                }
+                                let mut shadowed = false;
+                                let mut shadows_op = false;
+                                let mut cur = items[1];
+                                loop {
+                                    match self.arena.slot(cur).payload {
+                                        ValuePayload::Nil => break,
+                                        ValuePayload::Symbol(s) => {
+                                            if s == param {
+                                                shadowed = true;
+                                            } else if matches!(
+                                                self.arena.symbol_name(s),
+                                                "@" | "dict-ref"
+                                            ) {
+                                                shadows_op = true;
+                                            }
+                                            break;
+                                        }
+                                        ValuePayload::Pair { car, cdr } => {
+                                            if let ValuePayload::Symbol(s) =
+                                                self.arena.slot(car).payload
+                                            {
+                                                if s == param {
+                                                    shadowed = true;
+                                                } else if matches!(
+                                                    self.arena.symbol_name(s),
+                                                    "@" | "dict-ref"
+                                                ) {
+                                                    shadows_op = true;
+                                                }
+                                            }
+                                            cur = cdr;
+                                        }
+                                        _ => return false,
+                                    }
+                                }
+                                if shadowed {
+                                    return true;
+                                }
+                                if shadows_op {
+                                    return false;
+                                }
+                                items[2..]
+                                    .iter()
+                                    .all(|&e| self.scan_projected_expr(e, param, keys, budget))
+                            }
+                            "let" | "let*" | "letrec" | "letrec*" => {
+                                if items.len() < 3 {
+                                    return false;
+                                }
+                                let (named_sym, bindings_val, body_start) =
+                                    if head_name == "let"
+                                        && let ValuePayload::Symbol(loop_sym) =
+                                            self.arena.slot(items[1]).payload
+                                    {
+                                        if items.len() < 4 {
+                                            return false;
+                                        }
+                                        (Some(loop_sym), items[2], 3)
+                                    } else {
+                                        (None, items[1], 2)
+                                    };
+                                let (binding_pairs, btail) = self.arena.split_list(bindings_val);
+                                if !matches!(self.arena.slot(btail).payload, ValuePayload::Nil) {
+                                    return false;
+                                }
+                                let mut parsed: Vec<(SymbolId, ValueId)> =
+                                    Vec::with_capacity(binding_pairs.len());
+                                for bp in binding_pairs {
+                                    let (parts, pt) = self.arena.split_list(bp);
+                                    if !matches!(self.arena.slot(pt).payload, ValuePayload::Nil)
+                                        || parts.len() != 2
+                                    {
+                                        return false;
+                                    }
+                                    let ValuePayload::Symbol(var_sym) =
+                                        self.arena.slot(parts[0]).payload
+                                    else {
+                                        return false;
+                                    };
+                                    parsed.push((var_sym, parts[1]));
+                                }
+                                let is_rec = head_name == "letrec" || head_name == "letrec*";
+                                let is_star = head_name == "let*";
+                                let shadows_param = named_sym == Some(param)
+                                    || parsed.iter().any(|&(v, _)| v == param);
+                                let shadows_op = named_sym.is_some_and(|s| {
+                                    matches!(self.arena.symbol_name(s), "@" | "dict-ref")
+                                }) || parsed.iter().any(|&(v, _)| {
+                                    matches!(self.arena.symbol_name(v), "@" | "dict-ref")
+                                });
+                                if is_rec {
+                                    if shadows_param {
+                                        return true;
+                                    }
+                                    if shadows_op {
+                                        return false;
+                                    }
+                                    return parsed.iter().all(|&(_, init)| {
+                                        self.scan_projected_expr(init, param, keys, budget)
+                                    }) && items[body_start..].iter().all(|&e| {
+                                        self.scan_projected_expr(e, param, keys, budget)
+                                    });
+                                }
+                                if is_star {
+                                    for &(var_sym, init) in &parsed {
+                                        if !self.scan_projected_expr(init, param, keys, budget) {
+                                            return false;
+                                        }
+                                        if var_sym == param {
+                                            return true;
+                                        }
+                                        if matches!(
+                                            self.arena.symbol_name(var_sym),
+                                            "@" | "dict-ref"
+                                        ) {
+                                            return false;
+                                        }
+                                    }
+                                    return items[body_start..].iter().all(|&e| {
+                                        self.scan_projected_expr(e, param, keys, budget)
+                                    });
+                                }
+                                // Standard `let` (or named `let`): inits evaluated in outer scope.
+                                for &(_, init) in &parsed {
+                                    if !self.scan_projected_expr(init, param, keys, budget) {
+                                        return false;
+                                    }
+                                }
+                                if shadows_param {
+                                    return true;
+                                }
+                                if shadows_op {
+                                    return false;
+                                }
+                                items[body_start..]
+                                    .iter()
+                                    .all(|&e| self.scan_projected_expr(e, param, keys, budget))
+                            }
+                            _ => items
+                                .iter()
+                                .all(|&e| self.scan_projected_expr(e, param, keys, budget)),
+                        }
+                    }
+                    _ => items
+                        .iter()
+                        .all(|&e| self.scan_projected_expr(e, param, keys, budget)),
+                }
+            }
+            ValuePayload::Vector { .. } => {
+                let elems = self.arena.as_vector(expr).unwrap_or(&[]).to_vec();
+                elems
+                    .into_iter()
+                    .all(|e| self.scan_projected_expr(e, param, keys, budget))
+            }
+            ValuePayload::Dict { .. } => {
+                let entries = self.arena.as_dict(expr).unwrap_or(&[]).to_vec();
+                entries.into_iter().all(|(k, v)| {
+                    self.scan_projected_expr(k, param, keys, budget)
+                        && self.scan_projected_expr(v, param, keys, budget)
+                })
+            }
+            _ => true,
+        }
+    }
+
+    fn try_prefetch_projected_fields(
+        &mut self,
+        name: SymbolId,
+        args: &[ValueId],
+        tail: bool,
+        proc_id: ValueId,
+        items: &[ValueId],
+    ) -> Option<Control> {
+        if items.len() < 2 {
+            return None;
+        }
+        // Fast bail-out when fewer than 2 elements are plain-dict host handles.
+        let mut plain_count = 0usize;
+        for &item in items {
+            if self.is_plain_dict_host_object(item).is_some() {
+                plain_count += 1;
+                if plain_count >= 2 {
+                    break;
+                }
+            }
+        }
+        if plain_count < 2 {
+            return None;
+        }
+        let projected_keys = self.scan_lambda_projected_fields(proc_id)?;
+        let mut handles: Vec<HostHandle> = Vec::new();
+        let mut origins: Vec<OriginId> = Vec::new();
+        let mut seen: HashSet<OriginId> = HashSet::new();
+        for &item in items {
+            if let Some((handle, origin)) = self.is_plain_dict_host_object(item)
+                && seen.insert(origin)
+            {
+                let all_cached = projected_keys
+                    .iter()
+                    .all(|&k| self.arena.get_cached_origin_field(origin, k).is_some());
+                if !all_cached {
+                    handles.push(handle);
+                    origins.push(origin);
+                }
+            }
+        }
+        if handles.len() < 2 {
+            return None;
+        }
+        let key_names: Vec<String> = projected_keys
+            .iter()
+            .map(|&k| self.arena.symbol_name(k).to_owned())
+            .collect();
+        self.frames.push(Frame::AwaitReadMultiFieldsBatch {
+            origins,
+            projected_keys: Some(projected_keys),
+            resume: MultiBatchResume::TrampolineBuiltin {
+                name,
+                args: args.to_vec(),
+                tail,
+            },
+        });
+        Some(Control::Idle(StepOutcome::YieldReadMultiFieldsBatch {
+            handles,
+            keys: Some(key_names),
+        }))
+    }
+
     fn try_batch_plain_dict_native(
         &mut self,
         callee: ValueId,
@@ -4909,11 +5396,13 @@ impl Evaluator {
     ) -> Option<Control> {
         #[derive(Clone, Copy)]
         enum BatchKind {
+            DictRef,
             SingleFirst,
             AllArgs,
             JoinBy,
         }
         let kind = match self.arena.symbol_name(op_sym) {
+            "dict-ref" if arg_slice.len() >= 2 => BatchKind::DictRef,
             "dict-keys" | "@keys" | "dict-values" | "dict-count" | "dict->alist"
             | "dict-has-key?" | "dict-has?" | "keys" | "vals" | "assoc" | "dissoc"
             | "dict-assoc" | "dict-dissoc" => BatchKind::SingleFirst,
@@ -4922,6 +5411,17 @@ impl Evaluator {
             _ => return None,
         };
         match kind {
+            BatchKind::DictRef => {
+                let (handle, origin) = self.is_plain_dict_host_object(arg_slice[0])?;
+                let key_sym = self.static_field_key_symbol(arg_slice[1])?;
+                let target_prov = if self.prov_armed {
+                    self.arena.prov(arg_slice[0])
+                } else {
+                    arrival_core::EMPTY_PROVENANCE
+                };
+                let default = arg_slice.get(2).copied();
+                Some(self.yield_read_field_with_origin(handle, origin, key_sym, target_prov, default))
+            }
             BatchKind::SingleFirst => {
                 let &target = arg_slice.first()?;
                 let (handle, origin) = self.is_plain_dict_host_object(target)?;
@@ -4947,25 +5447,55 @@ impl Evaluator {
                 }))
             }
             BatchKind::AllArgs => {
+                let mut uncached_handles: Vec<HostHandle> = Vec::new();
+                let mut uncached_origins: Vec<OriginId> = Vec::new();
+                let mut seen: HashSet<OriginId> = HashSet::new();
+                for &arg in arg_slice {
+                    if let Some((handle, origin)) = self.is_plain_dict_host_object(arg)
+                        && !self.origin_batch_cache.contains_key(&origin)
+                        && seen.insert(origin)
+                    {
+                        uncached_handles.push(handle);
+                        uncached_origins.push(origin);
+                    }
+                }
+                if uncached_handles.len() >= 2 {
+                    self.frames.push(Frame::AwaitReadMultiFieldsBatch {
+                        origins: uncached_origins,
+                        projected_keys: None,
+                        resume: MultiBatchResume::Apply {
+                            callee,
+                            args: arg_slice.to_vec(),
+                            tail,
+                        },
+                    });
+                    return Some(Control::Idle(StepOutcome::YieldReadMultiFieldsBatch {
+                        handles: uncached_handles,
+                        keys: None,
+                    }));
+                }
+                if let (Some(&handle), Some(&origin)) =
+                    (uncached_handles.first(), uncached_origins.first())
+                {
+                    self.frames.push(Frame::AwaitReadFieldsBatch {
+                        origin,
+                        callee,
+                        args: arg_slice.to_vec(),
+                        tail,
+                    });
+                    return Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
+                        handle,
+                        keys: None,
+                    }));
+                }
                 let mut replaced = false;
                 let mut next_args = arg_slice.to_vec();
                 for (i, &arg) in arg_slice.iter().enumerate() {
-                    if let Some((handle, origin)) = self.is_plain_dict_host_object(arg) {
-                        if let Some(dict_id) = self.resolve_cached_plain_dict(arg, origin) {
-                            next_args[i] = dict_id;
-                            replaced = true;
-                        } else {
-                            self.frames.push(Frame::AwaitReadFieldsBatch {
-                                origin,
-                                callee,
-                                args: next_args,
-                                tail,
-                            });
-                            return Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
-                                handle,
-                                keys: None,
-                            }));
-                        }
+                    if let Some((_, origin)) = self.is_plain_dict_host_object(arg)
+                        && let Some(dict_id) = self.resolve_cached_plain_dict(arg, origin)
+                    {
+                        next_args[i] = dict_id;
+                        replaced = true;
                     }
                 }
                 if replaced {
@@ -4980,10 +5510,15 @@ impl Evaluator {
                 }
             }
             BatchKind::JoinBy => {
-                let mut replaced = false;
-                let mut next_args = arg_slice.to_vec();
+                // Collect ALL uncached plain-dict handles across BOTH `base_rows` (`args[0]`)
+                // and `extra_rows` (`args[1]`) so they materialize in ONE single crossing.
+                let mut col_elems: [Option<(bool, Vec<ValueId>)>; 2] = [None, None];
+                let mut uncached_handles: Vec<HostHandle> = Vec::new();
+                let mut uncached_origins: Vec<OriginId> = Vec::new();
+                let mut seen: HashSet<OriginId> = HashSet::new();
+
                 for idx in 0..2 {
-                    let col = next_args[idx];
+                    let col = arg_slice[idx];
                     let is_vec = matches!(self.arena.slot(col).payload, ValuePayload::Vector { .. });
                     let elems: Vec<ValueId> = if is_vec {
                         self.arena.as_vector(col).unwrap_or(&[]).to_vec()
@@ -4996,28 +5531,66 @@ impl Evaluator {
                     } else {
                         continue;
                     };
+                    for &elem in &elems {
+                        if let Some((handle, origin)) = self.is_plain_dict_host_object(elem)
+                            && !self.origin_batch_cache.contains_key(&origin)
+                            && seen.insert(origin)
+                        {
+                            uncached_handles.push(handle);
+                            uncached_origins.push(origin);
+                        }
+                    }
+                    col_elems[idx] = Some((is_vec, elems));
+                }
+
+                if uncached_handles.len() >= 2 {
+                    self.frames.push(Frame::AwaitReadMultiFieldsBatch {
+                        origins: uncached_origins,
+                        projected_keys: None,
+                        resume: MultiBatchResume::Apply {
+                            callee,
+                            args: arg_slice.to_vec(),
+                            tail,
+                        },
+                    });
+                    return Some(Control::Idle(StepOutcome::YieldReadMultiFieldsBatch {
+                        handles: uncached_handles,
+                        keys: None,
+                    }));
+                }
+                if let (Some(&handle), Some(&origin)) =
+                    (uncached_handles.first(), uncached_origins.first())
+                {
+                    self.frames.push(Frame::AwaitReadFieldsBatch {
+                        origin,
+                        callee,
+                        args: arg_slice.to_vec(),
+                        tail,
+                    });
+                    return Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
+                        handle,
+                        keys: None,
+                    }));
+                }
+
+                let mut replaced = false;
+                let mut next_args = arg_slice.to_vec();
+                for (idx, maybe_col) in col_elems.into_iter().enumerate() {
+                    let Some((is_vec, elems)) = maybe_col else {
+                        continue;
+                    };
                     let mut col_changed = false;
                     let mut new_elems = elems.clone();
                     for (ei, &elem) in elems.iter().enumerate() {
-                        if let Some((handle, origin)) = self.is_plain_dict_host_object(elem) {
-                            if let Some(dict_id) = self.resolve_cached_plain_dict(elem, origin) {
-                                new_elems[ei] = dict_id;
-                                col_changed = true;
-                            } else {
-                                self.frames.push(Frame::AwaitReadFieldsBatch {
-                                    origin,
-                                    callee,
-                                    args: next_args,
-                                    tail,
-                                });
-                                return Some(Control::Idle(StepOutcome::YieldReadFieldsBatch {
-                                    handle,
-                                    keys: None,
-                                }));
-                            }
+                        if let Some((_, origin)) = self.is_plain_dict_host_object(elem)
+                            && let Some(dict_id) = self.resolve_cached_plain_dict(elem, origin)
+                        {
+                            new_elems[ei] = dict_id;
+                            col_changed = true;
                         }
                     }
                     if col_changed {
+                        let col = next_args[idx];
                         let col_prov = self.arena.prov(col);
                         let flags = self.arena.slot(col).flags;
                         let rebuilt = if is_vec {
@@ -5221,8 +5794,13 @@ impl Evaluator {
                     };
                     return Some(Control::Return(out));
                 }
-                let first = items[0];
                 let proc = args[0];
+                if let Some(ctrl) =
+                    self.try_prefetch_projected_fields(name, args, tail, proc, &items)
+                {
+                    return Some(ctrl);
+                }
+                let first = items[0];
                 let cap = items.len();
                 let fork_ord = self.next_fork_ord;
                 self.next_fork_ord = self.next_fork_ord.wrapping_add(1);
@@ -5296,8 +5874,13 @@ impl Evaluator {
                     };
                     return Some(Control::Return(out));
                 }
-                let first = items[0];
                 let proc = args[0];
+                if let Some(ctrl) =
+                    self.try_prefetch_projected_fields(name, args, tail, proc, &items)
+                {
+                    return Some(ctrl);
+                }
+                let first = items[0];
                 let cap = items.len() / 2 + 1;
                 self.frames.push(Frame::FilterStep {
                     proc,
@@ -5431,8 +6014,14 @@ impl Evaluator {
                 if lists.is_empty() || min_len == 0 {
                     return Some(Control::Return(self.arena.void()));
                 }
-                let first_args: Vec<ValueId> = lists.iter().map(|l| l[0]).collect();
                 let proc = args[0];
+                if lists.len() == 1
+                    && let Some(ctrl) =
+                        self.try_prefetch_projected_fields(name, args, tail, proc, &lists[0])
+                {
+                    return Some(ctrl);
+                }
+                let first_args: Vec<ValueId> = lists.iter().map(|l| l[0]).collect();
                 self.frames.push(Frame::ForEachStep {
                     proc,
                     lists,
@@ -6570,6 +7159,7 @@ impl Evaluator {
             Frame::AwaitHostCall { .. }
             | Frame::AwaitReadField { .. }
             | Frame::AwaitReadFieldsBatch { .. }
+            | Frame::AwaitReadMultiFieldsBatch { .. }
             | Frame::AwaitCollectionElements { .. }
             | Frame::AwaitParallelMap { .. } => {
                 Control::Raise(RaisedValue::Host(ArrivalError::door_with_code(
