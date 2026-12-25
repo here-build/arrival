@@ -11,8 +11,7 @@
 
 import { structuralScanner, makeSigmaScanner } from "./scanner.js";
 import { makeOracleEnv } from "./env.js";
-import type { OracleScanner } from "./contract.js";
-import type { OracleEnvΣ } from "./sigma.js";
+import type { OracleEnvΣ, OracleScanner } from "./contract.js";
 import type { AmbientRuntime } from "../env/AmbientRuntime.js";
 
 /**

@@ -3,22 +3,15 @@
  * Rust/Wasm engine (`RustExecSession`). Every run executes 100% on Rust/Wasm;
  * the legacy TS evaluator and expander have been retired.
  */
-import { AmbientRuntime, type EnvWithInternals } from "../env/AmbientRuntime.js";
 import { buildVocabularyMetadata, type Vocabulary } from "../env/vocabulary.js";
 import { BASE_ROSTER } from "../env/base-roster.js";
 import type { EvalTap } from "../eval-types.js";
 import { OutputContractError, R7RSError } from "../errors.js";
 import { clearScopeLookupFallback, LexicalScope, registerScopeLookupFallback } from "./LexicalScope.js";
-import { sealResolutionChain, type CompiledResolutionChain } from "./CompiledResolutionChain.js";
 import { StaticValidationError, type Diagnostic } from "../static-validation/validate-program.js";
 import { EnvCapability } from "../common/capability.js";
 import { parse as readerParse, parseSync as readerParseSync } from "../reader/parse.js";
-import {
-  parseProgram,
-  validateAgainstResolution,
-  type ParsedProgram,
-  type SourceParsedProgram,
-} from "./exec-phases.js";
+import type { ParsedProgram, SourceParsedProgram } from "./exec-phases.js";
 import {
   RunContext,
   type MembraneClosure,
@@ -147,32 +140,21 @@ export interface ExecState {
   readonly runCtx: RunContext;
 }
 
-const sealedChainByVocabulary = new WeakMap<
-  Vocabulary,
-  { readonly chainFrame: AmbientRuntime; readonly chain: CompiledResolutionChain }
->();
-
-function sealedVocabularyChain(vocabulary: Vocabulary): {
-  readonly chainFrame: AmbientRuntime;
-  readonly chain: CompiledResolutionChain;
-} {
-  let sealed = sealedChainByVocabulary.get(vocabulary);
-  if (sealed === undefined) {
-    const chainFrame = AmbientRuntime.root("exec-vocabulary") as EnvWithInternals;
-    for (const [name, value] of vocabulary.map) chainFrame.bind(name, value);
-    const chain = sealResolutionChain(chainFrame);
-    sealed = Object.freeze({ chainFrame, chain });
-    sealedChainByVocabulary.set(vocabulary, sealed);
-  }
-  return sealed;
-}
-
 export interface ValidateSourceOptions {
   readonly capabilities?: readonly EnvCapability[];
   readonly config?: object;
   readonly scope?: LexicalScope;
   readonly program?: ParsedProgram;
   readonly strict?: boolean;
+}
+
+function sourceNameOfForms(forms: readonly SchemeValue[]): string | undefined {
+  for (const form of forms) {
+    if (form instanceof APair && form.location?.source !== undefined) {
+      return form.location.source;
+    }
+  }
+  return undefined;
 }
 
 function normalizeCapabilitiesOption(capabilities: unknown, fnName: string): readonly EnvCapability[] {
@@ -200,19 +182,23 @@ export async function validateSource(
   if (!isArrivalWasmReady()) {
     await initArrivalWasm();
   }
-  const { capabilities, config, scope, program: passedProgram, strict } = options;
+  const { capabilities, config, scope, program: passedProgram } = options;
   const normalizedCaps = normalizeCapabilitiesOption(capabilities, "validateSource");
-  if (typeof code === "string" && passedProgram === undefined) {
-    const wasm = getArrivalWasmSync();
-    if (wasm !== null) {
-      return validateSourceViaWasm(wasm, code, normalizedCaps, config, scope);
-    }
+  const wasm = getArrivalWasmSync();
+  if (wasm === null) {
+    throw new Error("arrival engine Wasm module is not initialized; call await initArrivalWasm() first.");
   }
-  const program = passedProgram ?? (await parseProgram(code, { strict }));
-  const effectiveCapabilities = [...normalizedCaps, ...BASE_ROSTER];
-  const vocabulary = await buildVocabularyMetadata(effectiveCapabilities, config);
-  const { chain } = sealedVocabularyChain(vocabulary);
-  return validateAgainstResolution(program, chain, vocabulary.degraded, scope ?? LexicalScope.fresh());
+  if (passedProgram !== undefined) {
+    if (passedProgram.segments !== undefined && passedProgram.segments.length > 0) {
+      return validateSourceViaWasm(wasm, passedProgram.segments, normalizedCaps, config, scope);
+    }
+    const sourceName = sourceNameOfForms(passedProgram.forms);
+    const programSource =
+      passedProgram.source ?? passedProgram.forms.map((f) => datumToSchemeSource(f)).join("\n");
+    return validateSourceViaWasm(wasm, programSource, normalizedCaps, config, scope, sourceName);
+  }
+  const sourceText = typeof code === "string" ? code : datumToSchemeSource(code);
+  return validateSourceViaWasm(wasm, sourceText, normalizedCaps, config, scope);
 }
 
 type AttachedRustSession = import("../wasm-host/session.js").RustExecSession;

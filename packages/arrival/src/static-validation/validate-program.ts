@@ -66,6 +66,8 @@ export interface Diagnostic {
     | "unbound-symbol" // bucket a (key: the unknown name)
     | "bound-to-door" // bucket b (key: the door — a cause-less/needs-less door's own teaching reason is the cure)
     | "missing-configuration" // bucket c (key: the config key — assembled mode: a door whose need is config)
+    | "prohibited-dynamics" // bucket e — statically rejected dynamic form (eval/load/etc.)
+    | "syntax-error" // bucket f — reader/parser syntax error surfaced by the static plane
     | "arity-mismatch"; // bucket d — DEFERRED statically (the runtime door is ArityMismatchError)
   /** Every reference this ONE cause explains, in program order — never a lone "first site". */
   readonly sites: readonly SiteRef[];

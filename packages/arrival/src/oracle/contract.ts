@@ -87,3 +87,10 @@ export interface OracleEnv {
   /** The signature of a callable: argument TypeTags, variadic flag, and return TypeTag. */
   signatureOf(id: string): { args: TypeTag[]; variadic: boolean; returns: TypeTag } | null;
 }
+
+/** Internal env surface Σ consumes: {@link OracleEnv} plus a callable predicate for
+ *  operator-position filtering. */
+export interface OracleEnvΣ extends OracleEnv {
+  /** True iff the bound value of `id` is applicable (a function / macro / syntax). */
+  isCallable(id: string): boolean;
+}

@@ -471,12 +471,35 @@ describe("validateSource, define/overridable bindings, and source-attributed spa
     const prog = await parseProgram(`(missing-fn 1)`, { source: "lib.scm" });
     const diags = await validateSource("", { program: prog });
     expect(diags).toHaveLength(1);
-    expect(diags[0]?.message).toContain("lib.scm:1:0");
+    expect(diags[0]?.message).toContain("lib.scm:1:1");
 
     const anon = await parseProgram(`(missing-fn 1)`);
     const anonDiags = await validateSource("", { program: anon });
     expect(anonDiags).toHaveLength(1);
-    expect(anonDiags[0]?.message).toContain("1:0");
+    expect(anonDiags[0]?.message).toContain("1:1");
     expect(anonDiags[0]?.message).not.toContain("lib.scm:");
+  });
+
+  it("validateSource recognizes capability .spec.prelude defines and C3 capability precedence", async () => {
+    const baseCap = EnvCapability.define("test/sv-c3-base", {
+      symbols: (symbol) => ({
+        "shared-op": symbol.notImplemented`shared-op: disabled in base`,
+        "const-val": symbol.value`const-val: constant`(42),
+      }),
+    });
+    const overrideCap = EnvCapability.define("test/sv-c3-override", {
+      deps: [baseCap],
+      prelude: `(define (prelude-helper x) (+ x 1))`,
+      symbols: (symbol) => ({
+        "shared-op": symbol.rosetta`shared-op: enabled in dependent`(
+          { input: [sz.number], output: [sz.number] },
+          (x) => x + 1,
+        ),
+      }),
+    });
+    const diags = await validateSource(`(shared-op (prelude-helper const-val))`, {
+      capabilities: [overrideCap, baseCap],
+    });
+    expect(diags).toEqual([]);
   });
 });

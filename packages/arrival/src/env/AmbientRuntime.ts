@@ -22,26 +22,6 @@ function ownProps(obj: object): (string | symbol)[] {
   return [...Object.keys(obj), ...Object.getOwnPropertySymbols(obj)];
 }
 
-/** Module-private tracker for speculative hygiene copies on MERGE frames so a macro
- *  expanding `(define tmp v)` may shadow-bind its fresh placeholder once while a second
- *  `(define tmp ...)` in the same expansion still triggers RedefinitionError. */
-const hygienePlaceholders = new WeakMap<AmbientRuntime, Set<symbol>>();
-
-export function markHygienePlaceholders(frame: AmbientRuntime, keys: Iterable<symbol>): void {
-  let set = hygienePlaceholders.get(frame);
-  for (const key of keys) {
-    if (!set) {
-      set = new Set<symbol>();
-      hygienePlaceholders.set(frame, set);
-    }
-    set.add(key);
-  }
-}
-
-export function getHygienePlaceholders(frame: AmbientRuntime): Iterable<symbol> | undefined {
-  return hygienePlaceholders.get(frame);
-}
-
 /** File-local constructor captures — protected ctor is only callable from each class's
  *  static block. {@link AmbientRuntime.root} / {@link AmbientRuntime.child} are the
  *  public-to-internals birth doors. */
@@ -310,12 +290,7 @@ function bindOnce(this: AmbientRuntime, name: BindingName, value: AmbientValue, 
   }
   const key = resolveKey(name);
   if (Object.hasOwn(this.__env__, key)) {
-    const placeholders = typeof key === "symbol" ? hygienePlaceholders.get(this) : undefined;
-    if (placeholders?.has(key as symbol)) {
-      placeholders.delete(key as symbol);
-    } else {
-      throw new RedefinitionError(keyName, location);
-    }
+    throw new RedefinitionError(keyName, location);
   }
   bind.call(this, name, value);
 }

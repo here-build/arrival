@@ -257,7 +257,7 @@ async function checkFile(file: string, armed?: ArmedCapabilities): Promise<numbe
       : armed?.config;
 
     const diagnostics = await validateSource(source, {
-      program: expansion.program,
+      ...(expansion.hasRequire ? { program: expansion.program } : {}),
       ...(capabilities === undefined ? {} : { capabilities }),
       ...(config === undefined ? {} : { config }),
     });

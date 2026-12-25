@@ -1,90 +1,20 @@
-import { TF_EXPAND } from "../values/tagless-final.js";
-import { INTEROP_BOUNDARY, MERGE } from "../well-known/symbols.js";
-import type { RunContext } from "../run/RunContext.js";
+import { INTEROP_BOUNDARY } from "../well-known/symbols.js";
 import type { SchemeValue } from "../values/types.js";
-import type { APair } from "../values/primitives/APair.js";
-import {
-  type AmbientRuntime,
-  type AmbientValue,
-  getHygienePlaceholders,
-  markHygienePlaceholders,
-} from "../env/AmbientRuntime.js";
-import type { LexicalScope, LexicalScopeWithInternals } from "./LexicalScope.js";
-import type { ExpandLexicalBinding } from "../eval-types.js";
+import type { AmbientRuntime } from "../env/AmbientRuntime.js";
 
 /**
- * Uniform result of the `TF_EXPAND` term — a transcribed FORM plus, for a
- * hygienic transformer, the scope it must evaluate in. A Macro fexpr never
- * supplies `scope` (evaluates in the use-site scope). `expr` may be a promise
- * at runtime — a define-macro `__fn__` can be async.
- */
-export interface Expansion {
-  expr: SchemeValue | Promise<SchemeValue>;
-  scope?: AmbientRuntime;
-}
-
-export interface MacroInvokeContext {
-  /** Use-site env (REQUIRED at invoke — `Macro.invoke` binds it as `this` on
-   *  the transformer). NOT on the bag a transformer RECEIVES: `MacroTransformer`'s
-   *  ctx param is `TransformerArgs` so env travels as `this`, never duplicated. */
-  env: unknown;
-  /** Per-run context so expander-minted values charge the allocation meter. */
-  runCtx: RunContext;
-  /** Optional use-site scope wrapper (synced to `env`). */
-  resolver?: { readonly scope: LexicalScope };
-  /** Optional collector for outer lexical bindings captured during pre-execution expansion. */
-  capturedLexicals?: Set<ExpandLexicalBinding>;
-  [key: string]: unknown;
-}
-
-/** The args bag a macro transformer RECEIVES (its second parameter). `env` is
- *  omitted — it travels as `this`, not on the bag. Declared as its own interface
- *  (not `Omit<MacroInvokeContext, "env">`) so the named fields keep their types
- *  through destructuring — `MacroInvokeContext`'s `[key: string]: unknown` index
- *  signature would otherwise widen every field to `unknown` under `Omit`. */
-export interface TransformerArgs {
-  runCtx: RunContext;
-  resolver?: { readonly scope: LexicalScope };
-  capturedLexicals?: Set<ExpandLexicalBinding>;
-  [key: string]: unknown;
-}
-
-/**
- * Expansion record a `Syntax` transformer returns: the transcribed FORM plus the
- * hygiene scope it must evaluate in. Co-defined with `Macro` (not in Syntax.ts)
- * so `MacroTransformer` below can name it without a cycle.
- */
-export interface MacroExpansion {
-  expr: SchemeValue | Promise<SchemeValue>;
-  scope: AmbientRuntime;
-}
-
-/**
- * Duck-shape of a macro-transformer body — the function `__fn__` both `Macro`
- * (define-macro fexpr) and `Syntax` (syntax-rules) close over. Invoked via
- * `.call(env, code, ctx, name)`: `this` is bound to the use-site AmbientRuntime,
- * the first arg is the UNEVALUATED code/form, the second the invoke context, the
- * third the transformer name.
- *
- * Return is polymorphic by use site: a define-macro fexpr returns a replacement
- * `SchemeValue` FORM (the trampoline evaluates it; may be a Promise the trampoline
- * awaits); a `Syntax` transformer returns a `MacroExpansion` (form + hygiene scope);
- * the `syntax-rules` CONSTRUCTOR body returns a `Macro`/`Syntax` transformer VALUE
- * the macro engine special-cases.
+ * Duck-shape of a macro-transformer body carried on metadata `Macro` stubs.
+ * Macro expansion itself executes in Rust (`crates/arrival-core/src/expander.rs`).
  */
 export type MacroTransformer = (
   this: AmbientRuntime,
   code: SchemeValue,
-  ctx: TransformerArgs,
+  ctx: Record<string, unknown>,
   name: string | symbol,
-) => SchemeValue | Promise<SchemeValue> | MacroExpansion | Macro;
+) => SchemeValue | Promise<SchemeValue> | Macro;
 
 /**
- * A define-macro fexpr: receives UNEVALUATED code and returns a replacement
- * form. `Syntax` (syntax-rules) is a sibling, not a subclass.
- *
- * Lineage: fexpr — first-class operative with UNEVALUATED operands (Pitman
- * 1980; Shutt 2010).
+ * Metadata token for a macro / `syntax-rules` binding in JS-side vocabularies.
  */
 export class Macro {
   // Outside the AValue/ArrivalError families that FAMILY RULEs cover — own stamp
@@ -98,51 +28,12 @@ export class Macro {
   __fn__: MacroTransformer;
   /** Ternary static-walk attribute, stamped by `symbol.defineSyntax`'s bind arm
    *  (common/symbols/define-bake.ts) from `DefineSyntaxSymbolDef.macroAttribute`.
-   *  `undefined` (prelude-era / JS-authored transformers) reads as `"opaque"` —
-   *  the safe under-report default the validator's firewall assumes
-   *  (static-validation/vocabulary.ts). */
+   *  `undefined` reads as `"opaque"` — the safe under-report default. */
   macroAttribute?: "opaque" | "expression" | "binder";
-  /** Def-time gensym bindings merged into an ephemeral MERGE scope on expansion (when hygienic). */
-  __hygiene__?: Record<symbol, AmbientValue>;
 
   constructor(name: string, fn: MacroTransformer) {
     this.__name__ = name;
     this.__fn__ = fn;
-  }
-
-  // Exp→Exp: returns a replacement FORM (SchemeValue), never an expansion
-  // record — that is Syntax.expand's job. `env` binds as `this` on the transformer
-  // (the contract is `this: AmbientRuntime`; `MacroInvokeContext.env` is `unknown`
-  // because Resolver.env is duck-typed, hence the cast). Stripped from the args bag
-  // so it isn't passed twice — `TransformerArgs` is `Omit<MacroInvokeContext, "env">`.
-  invoke(code: unknown, ctx: MacroInvokeContext, macro_expand: boolean = false): SchemeValue | Promise<SchemeValue> {
-    const { env, ...rest } = ctx;
-    return this.__fn__.call(env as AmbientRuntime, code as SchemeValue, { ...rest, macro_expand }, this.__name__) as
-      | SchemeValue
-      | Promise<SchemeValue>;
-  }
-
-  // RAW-ARG dispatch term (head gate via is_expandable). Consumes keyword-stripped
-  // operands (`code.cdr`); produces a scope-less Expansion (use-site resolver).
-  // Thin sync wrapper: possibly-async invoke result rides `expr`; trampoline awaits.
-  [TF_EXPAND](code: APair<SchemeValue, SchemeValue>, ctx: MacroInvokeContext): Expansion {
-    const expr = this.invoke(code.cdr, ctx, false);
-    if (this.__hygiene__ !== undefined && ctx.resolver !== undefined) {
-      let useScope = ctx.resolver.scope;
-      if (useScope.kind === "merge") {
-        const parent = useScope.parent as LexicalScopeWithInternals;
-        const ph = getHygienePlaceholders(useScope.env);
-        if (ph) markHygienePlaceholders(parent.env, ph);
-        for (const [sym, value] of useScope.ownSymbolEntries()) {
-          parent.env.bind(sym, value);
-        }
-        useScope = useScope.parent!;
-      }
-      const merged = useScope.env.child(MERGE, this.__hygiene__);
-      markHygienePlaceholders(merged, Object.getOwnPropertySymbols(this.__hygiene__));
-      return { expr, scope: merged };
-    }
-    return { expr };
   }
 
   toString(): string {

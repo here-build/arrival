@@ -1,17 +1,39 @@
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
+import { ANativeProcedure } from "../values/primitives/ANativeProcedure.js";
+import { APair } from "../values/primitives/APair.js";
+import { ARosettaProcedure } from "../values/primitives/ARosettaProcedure.js";
+import { ASymbol } from "../values/primitives/ASymbol.js";
 import { DoorProcedure } from "../values/primitives/ACallable.js";
+import { is_applyable, is_macro_value } from "../values/value-guards.js";
 import {
   contractOf,
+  isAliasDef,
+  isDeclarativeDef,
   missingRequiresConfig,
   requiresConfigNeeds,
   requiresConfigReason,
 } from "../common/capability-internals.js";
-import type { EnvCapability } from "../common/capability.js";
+import type { EnvCapability, SymbolDeclaration } from "../common/capability.js";
+import { linearizeDag } from "../common/dag-linearize.js";
 import type { DoorCause } from "../common/symbols/_bake.js";
-import { formatLocation, type SourceLocation } from "../errors.js";
+import {
+  AssembleCycleError,
+  AssembleLinearizationError,
+  formatLocation,
+  VocabularyCapabilityConflictError,
+  type SourceLocation,
+} from "../errors.js";
 import type { LexicalScope } from "../eval/LexicalScope.js";
+import { Macro } from "../eval/Macro.js";
+import { parseSync } from "../reader/parse.js";
 import type { Diagnostic, SiteRef } from "../static-validation/validate-program.js";
 import type { EngineWasmApi } from "./engine-loader.js";
+
+/** One source file segment in a multi-file static validation pass (e.g. expanded `(require …)`). */
+export interface SourceSegment {
+  readonly source: string;
+  readonly sourceName?: string;
+}
 
 interface RawDoorMeta {
   readonly category: string;
@@ -64,10 +86,10 @@ function getBaseManifest(wasm: EngineWasmApi): RawCapabilityManifest {
   return cached;
 }
 
-function pureSymbol(name: string): RawSymbolManifest {
+function pureSymbol(name: string, callable = true): RawSymbolManifest {
   return {
     name,
-    callable: true,
+    callable,
     isAsync: false,
     hasEmitRule: false,
     narrows: false,
@@ -99,6 +121,60 @@ function doorSymbol(name: string, door: RawDoorMeta): RawSymbolManifest {
   };
 }
 
+function isCallableDeclaration(def: SymbolDeclaration): boolean {
+  if (def instanceof ANativeProcedure || def instanceof ARosettaProcedure) return true;
+  if (isDeclarativeDef(def)) {
+    return def.kind === "define" ? def.callable !== false : true;
+  }
+  const entity = contractOf(def);
+  if (entity?.kind === "value") return false;
+  return is_applyable(def) || typeof def === "function";
+}
+
+function registerPreludeBindings(
+  prelude: string,
+  symbols: Record<string, RawSymbolManifest>,
+  keywords: Set<string>,
+): void {
+  const forms = parseSync(prelude);
+  const visit = (form: unknown): void => {
+    if (!(form instanceof APair) || !(form.car instanceof ASymbol)) return;
+    const head = form.car.__name__;
+    if (typeof head !== "string") return;
+    if (head === "begin") {
+      let cur: unknown = form.cdr;
+      while (cur instanceof APair) {
+        visit(cur.car);
+        cur = cur.cdr;
+      }
+      return;
+    }
+    if (!(form.cdr instanceof APair)) return;
+    if (head === "define-syntax" || head === "define-syntax-rule") {
+      const target = form.cdr.car;
+      if (target instanceof APair && target.car instanceof ASymbol && typeof target.car.__name__ === "string") {
+        keywords.add(target.car.__name__);
+      } else if (target instanceof ASymbol && typeof target.__name__ === "string") {
+        keywords.add(target.__name__);
+      }
+      return;
+    }
+    if (head === "define" || head === "define/overridable") {
+      const target = form.cdr.car;
+      if (target instanceof APair && target.car instanceof ASymbol && typeof target.car.__name__ === "string") {
+        symbols[target.car.__name__] = pureSymbol(target.car.__name__, true);
+      } else if (target instanceof ASymbol && typeof target.__name__ === "string") {
+        const rhs = form.cdr.cdr instanceof APair ? form.cdr.cdr.car : undefined;
+        const callable =
+          head === "define" &&
+          (rhs instanceof APair || rhs instanceof ASymbol);
+        symbols[target.__name__] = pureSymbol(target.__name__, callable);
+      }
+    }
+  };
+  for (const form of forms) visit(form);
+}
+
 function buildManifest(
   wasm: EngineWasmApi,
   capabilities: readonly EnvCapability[],
@@ -107,72 +183,103 @@ function buildManifest(
   extraBoundNames?: readonly string[],
 ): RawCapabilityManifest {
   const base = getBaseManifest(wasm);
-  if (capabilities.length === 0 && scope === undefined && (extraBoundNames === undefined || extraBoundNames.length === 0)) {
+  if (
+    capabilities.length === 0 &&
+    scope === undefined &&
+    (extraBoundNames === undefined || extraBoundNames.length === 0)
+  ) {
     return base;
   }
 
   const symbols: Record<string, RawSymbolManifest> = { ...base.symbols };
   const keywords = new Set<string>(base.keywords);
   const cfgObj = (config ?? {}) as Record<string, unknown>;
-  const seen = new Set<EnvCapability>();
 
-  const visitCap = (cap: EnvCapability): void => {
-    if (seen.has(cap)) return;
-    seen.add(cap);
-    if (cap.spec.deps !== undefined) {
-      for (const dep of cap.spec.deps) visitCap(dep);
-    }
-    const symRec = cap.spec.symbols;
-    if (symRec === undefined) return;
-    for (const [name, rawDef] of Object.entries(symRec)) {
-      if (rawDef instanceof AKernelKeyword) {
-        keywords.add(name);
-        continue;
-      }
-      if (typeof rawDef === "object" && rawDef !== null && "kind" in rawDef) {
-        const kind = (rawDef as { readonly kind: unknown }).kind;
-        if (kind === "define-syntax" || kind === "macro") {
-          keywords.add(name);
-          continue;
+  if (capabilities.length > 0) {
+    // C3 linearization — deps-first apply so dependents override dependencies and
+    // earlier roots in `capabilities` win over later roots (matching `env/vocabulary.ts`).
+    const { order, byName } = linearizeDag(capabilities, {
+      onRevisit: (existing, candidate) => {
+        if (existing !== candidate) throw new VocabularyCapabilityConflictError(candidate.name);
+      },
+      onCycle: (path) => {
+        throw new AssembleCycleError(path);
+      },
+      onInconsistent: (owner, conflicting) => {
+        throw new AssembleLinearizationError(owner, conflicting);
+      },
+    });
+
+    for (const capName of [...order].toReversed()) {
+      const cap = byName.get(capName)!;
+      const symRec = cap.spec.symbols;
+      if (symRec !== undefined) {
+        for (const [name, rawEntry] of Object.entries(symRec)) {
+          let rawDef: SymbolDeclaration = rawEntry;
+          if (isAliasDef(rawEntry)) {
+            const targetDef = symRec[rawEntry.target];
+            if (targetDef !== undefined) rawDef = targetDef;
+          }
+          if (rawDef instanceof AKernelKeyword) {
+            keywords.add(name);
+            continue;
+          }
+          if (isDeclarativeDef(rawDef) && (rawDef.kind === "define-syntax" || rawDef.kind === "macro")) {
+            keywords.add(name);
+            continue;
+          }
+          if (rawDef instanceof DoorProcedure) {
+            const doorCause = rawDef.door.cause;
+            const firstCfgNeed = doorCause?.needs.find((n) => n.kind === "configuration");
+            symbols[name] = doorSymbol(name, {
+              category: firstCfgNeed ? "missing-configuration" : "not-implemented",
+              reason: rawDef.door.reason,
+              ...(doorCause?.owner !== undefined ? { owner: doorCause.owner } : { owner: cap.name }),
+              ...(firstCfgNeed !== undefined ? { needsConfig: firstCfgNeed.key } : {}),
+            });
+            continue;
+          }
+          const entity = contractOf(rawDef);
+          if (entity !== undefined && "requiresConfig" in entity) {
+            const missing = missingRequiresConfig(entity.requiresConfig, cfgObj);
+            if (missing !== undefined) {
+              const needs = requiresConfigNeeds(missing);
+              symbols[name] = doorSymbol(name, {
+                category: "missing-configuration",
+                reason: requiresConfigReason(missing, entity.doc),
+                owner: cap.name,
+                ...(needs[0] !== undefined ? { needsConfig: needs[0] } : {}),
+              });
+              continue;
+            }
+          }
+          symbols[name] = pureSymbol(name, isCallableDeclaration(rawDef));
         }
       }
-      if (rawDef instanceof DoorProcedure) {
-        const doorCause = rawDef.door.cause;
-        const firstCfgNeed = doorCause?.needs.find((n) => n.kind === "configuration");
-        symbols[name] = doorSymbol(name, {
-          category: firstCfgNeed ? "missing-configuration" : "not-implemented",
-          reason: rawDef.door.reason,
-          ...(doorCause?.owner !== undefined ? { owner: doorCause.owner } : { owner: cap.name }),
-          ...(firstCfgNeed !== undefined ? { needsConfig: firstCfgNeed.key } : {}),
-        });
-        continue;
+      if (cap.spec.prelude !== undefined && cap.spec.prelude.length > 0) {
+        registerPreludeBindings(cap.spec.prelude, symbols, keywords);
       }
-      const entity = contractOf(rawDef);
-      if (entity !== undefined && "requiresConfig" in entity) {
-        const missing = missingRequiresConfig(entity.requiresConfig, cfgObj);
-        if (missing !== undefined) {
-          const needs = requiresConfigNeeds(missing);
-          symbols[name] = doorSymbol(name, {
-            category: "missing-configuration",
-            reason: requiresConfigReason(missing, entity.doc),
-            owner: cap.name,
-            ...(needs[0] !== undefined ? { needsConfig: needs[0] } : {}),
-          });
-          continue;
-        }
-      }
-      symbols[name] = pureSymbol(name);
     }
-  };
-
-  for (let i = capabilities.length - 1; i >= 0; i--) {
-    visitCap(capabilities[i]!);
   }
 
   if (scope !== undefined) {
     for (const boundName of scope.env.allBoundNames()) {
-      if (typeof boundName === "string") {
-        symbols[boundName] = pureSymbol(boundName);
+      if (typeof boundName !== "string") continue;
+      const val = scope.env.get(boundName, { throwError: false });
+      if (val instanceof DoorProcedure) {
+        const doorCause = val.door.cause;
+        const firstCfgNeed = doorCause?.needs.find((n) => n.kind === "configuration");
+        symbols[boundName] = doorSymbol(boundName, {
+          category: firstCfgNeed ? "missing-configuration" : "not-implemented",
+          reason: val.door.reason,
+          ...(doorCause?.owner !== undefined ? { owner: doorCause.owner } : {}),
+          ...(firstCfgNeed !== undefined ? { needsConfig: firstCfgNeed.key } : {}),
+        });
+      } else if (val instanceof AKernelKeyword || val instanceof Macro || is_macro_value(val)) {
+        keywords.add(boundName);
+      } else {
+        const callable = val === undefined ? true : is_applyable(val) || typeof val === "function";
+        symbols[boundName] = pureSymbol(boundName, callable);
       }
     }
   }
@@ -222,14 +329,81 @@ function offsetToLocation(offset: number, lineStarts: readonly number[], sourceN
   };
 }
 
+interface IndexedSegment {
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly sourceName?: string;
+  readonly lineStarts: readonly number[];
+}
+
+function makeOffsetMapper(
+  input: string | readonly SourceSegment[],
+  sourceName?: string,
+): { readonly combinedSource: string; readonly mapOffset: (offset: number) => SourceLocation } {
+  if (typeof input === "string") {
+    let lineStarts: number[] | undefined;
+    return {
+      combinedSource: input,
+      mapOffset: (offset) => {
+        if (lineStarts === undefined) lineStarts = buildLineStarts(input);
+        return offsetToLocation(offset, lineStarts, sourceName);
+      },
+    };
+  }
+  if (input.length === 1) {
+    const only = input[0]!;
+    let lineStarts: number[] | undefined;
+    return {
+      combinedSource: only.source,
+      mapOffset: (offset) => {
+        if (lineStarts === undefined) lineStarts = buildLineStarts(only.source);
+        return offsetToLocation(offset, lineStarts, only.sourceName ?? sourceName);
+      },
+    };
+  }
+
+  const indexed: IndexedSegment[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < input.length; i++) {
+    const seg = input[i]!;
+    if (i > 0) {
+      parts.push("\n");
+      cursor += 1;
+    }
+    const startOffset = cursor;
+    parts.push(seg.source);
+    cursor += seg.source.length;
+    indexed.push({
+      startOffset,
+      endOffset: cursor,
+      ...(seg.sourceName !== undefined ? { sourceName: seg.sourceName } : {}),
+      lineStarts: buildLineStarts(seg.source),
+    });
+  }
+
+  return {
+    combinedSource: parts.join(""),
+    mapOffset: (offset) => {
+      for (const seg of indexed) {
+        if (offset <= seg.endOffset) {
+          const local = Math.max(0, offset - seg.startOffset);
+          return offsetToLocation(local, seg.lineStarts, seg.sourceName);
+        }
+      }
+      const last = indexed[indexed.length - 1]!;
+      return offsetToLocation(Math.max(0, offset - last.startOffset), last.lineStarts, last.sourceName);
+    },
+  };
+}
+
 function adaptDiagnostic(
   raw: RawValidationDiagnostic,
-  lineStarts: readonly number[],
-  sourceName?: string,
+  mapOffset: (offset: number) => SourceLocation,
 ): Diagnostic {
   const sites: SiteRef[] = raw.sites.map((s) => ({
     symbol: s.symbol,
-    span: offsetToLocation(s.span[0], lineStarts, sourceName),
+    span: mapOffset(s.span[0]),
   }));
   const siteList = sites.map((s) => formatLocation(s.span)).join(", ");
   const suggestions = raw.suggestions && raw.suggestions.length > 0 ? [...raw.suggestions] : undefined;
@@ -291,9 +465,7 @@ function adaptDiagnostic(
         ...(cause !== undefined ? { cause } : {}),
       };
     }
-    case "bound-to-door":
-    case "prohibited-dynamics":
-    case "syntax-error": {
+    case "bound-to-door": {
       const name = sites[0]?.symbol ?? raw.code;
       const owner = raw.door?.owner;
       const reason = raw.door?.reason ?? raw.message;
@@ -312,12 +484,38 @@ function adaptDiagnostic(
         ...(cause !== undefined ? { cause } : {}),
       };
     }
+    case "prohibited-dynamics": {
+      const reason = raw.door?.reason ?? raw.message;
+      const message =
+        `Prohibited dynamics — ${reason}. ` +
+        `Referenced at ${siteList} — this program would crash there.`;
+      const publicMessage = `prohibited dynamics: ${reason}`;
+      return {
+        severity: "error",
+        code: "prohibited-dynamics",
+        sites,
+        message,
+        publicMessage,
+      };
+    }
+    case "syntax-error": {
+      const reason = raw.door?.reason ?? raw.message;
+      const message = `Syntax error — ${reason}. Referenced at ${siteList}.`;
+      const publicMessage = `syntax error: ${reason}`;
+      return {
+        severity: "error",
+        code: "syntax-error",
+        sites,
+        message,
+        publicMessage,
+      };
+    }
   }
 }
 
 export function validateSourceViaWasm(
   wasm: EngineWasmApi,
-  source: string,
+  source: string | readonly SourceSegment[],
   capabilities: readonly EnvCapability[],
   config: object | undefined,
   scope: LexicalScope | undefined,
@@ -325,12 +523,12 @@ export function validateSourceViaWasm(
   extraBoundNames?: readonly string[],
 ): readonly Diagnostic[] {
   const manifest = buildManifest(wasm, capabilities, config, scope, extraBoundNames);
-  const model = new wasm.WasmSemanticModel(source, manifest);
+  const { combinedSource, mapOffset } = makeOffsetMapper(source, sourceName);
+  const model = new wasm.WasmSemanticModel(combinedSource, manifest);
   try {
     const raw = model.validate_program() as RawValidationDiagnostic[];
     if (raw.length === 0) return [];
-    const lineStarts = buildLineStarts(source);
-    return raw.map((d) => adaptDiagnostic(d, lineStarts, sourceName));
+    return raw.map((d) => adaptDiagnostic(d, mapOffset));
   } finally {
     model.free();
   }

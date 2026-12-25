@@ -15,8 +15,7 @@
 import type { AmbientRuntime } from "../env/AmbientRuntime.js";
 import type { Macro } from "../eval/Macro.js";
 import { is_applyable } from "../values/value-guards.js";
-import type { OracleEnv } from "./contract.js";
-import type { OracleEnvΣ } from "./sigma.js";
+import type { OracleEnv, OracleEnvΣ } from "./contract.js";
 
 /** True iff a bound value can be a form head — the three callable shapes, tested WITHOUT a
  *  runtime edge into the evaluator:

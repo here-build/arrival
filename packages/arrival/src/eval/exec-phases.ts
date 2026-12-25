@@ -15,6 +15,7 @@ import { validateProgram, type Diagnostic } from "../static-validation/validate-
 import { vocabularyFromChain } from "../static-validation/vocabulary.js";
 import type { SchemeValue } from "../values/types.js";
 import { parseSync as readerParseSync } from "../reader/parse.js";
+import type { SourceSegment } from "../wasm-host/static-validate.js";
 import type { LexicalScope } from "./LexicalScope.js";
 
 // ── Phase 1 — ParsedProgram ─────────────────────────────────────────────────
@@ -24,6 +25,9 @@ export interface ParsedProgram {
   /** Location-bearing top-level forms (APair LOCATION spans survive). */
   readonly forms: readonly SchemeValue[];
   readonly source?: string;
+  /** Optional multi-file source segments (e.g. from static `(require …)` expansion)
+   *  so Rust `WasmSemanticModel` can validate all files in one pass with per-file spans. */
+  readonly segments?: readonly SourceSegment[];
   /** Which READER mode produced it — identity fact of the program, stamped at
    *  parse. (RUN-time strict mode stays ExecOptions.strict → runCtx.) */
   readonly strict: boolean;

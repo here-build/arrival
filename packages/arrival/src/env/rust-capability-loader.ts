@@ -11,23 +11,10 @@ import { EnvCapability, type SymbolDeclaration } from "../common/capability.js";
 import * as sz from "../common/scheme-zod/index.js";
 import { withContractFields, type TaglessGuardSymbolDef } from "../common/symbols/_bake.js";
 import type { RefPolicy } from "../emit/emit-rule.js";
-import { ArityMismatchError, attachOffendingValue, EvalError } from "../errors.js";
-import { call_function } from "../eval/call-function.js";
-import { type as schemeType } from "../membrane/typecheck.js";
-import type { RunContext } from "../run/RunContext.js";
-import type { MaybePromise } from "../types/utility.js";
-import { maybeThen, settleAll } from "../utils/promises.js";
 import { AKernelKeyword } from "../values/AKernelKeyword.js";
-import { assertNotClojureAnonFnVector, DoorProcedure, type ACallable } from "../values/primitives/ACallable.js";
-import { AExact } from "../values/primitives/AExact.js";
-import { AInexact } from "../values/primitives/AInexact.js";
-import { ANil } from "../values/primitives/ANil.js";
-import { APair } from "../values/primitives/APair.js";
-import { AVector } from "../values/primitives/AVector.js";
-import { tf } from "../values/tagless-final.js";
-import type { SchemeValue } from "../values/types.js";
+import { DoorProcedure } from "../values/primitives/ACallable.js";
 import { getArrivalWasmSync } from "../wasm-host/engine-loader.js";
-import { asReceiver, requireTerm, rustStdlibImpl, to_array } from "./pack-helpers.js";
+import { rustStdlibImpl } from "./pack-helpers.js";
 import { STDLIB_EMIT_RULES } from "./stdlib-emit-rules.js";
 
 /** JSON Schema shape emitted by `crates/arrival-stdlib/src/capability_metadata.json`. */
@@ -236,136 +223,6 @@ export function jsonSchemaToSchemeZod(schema: ArrivalJsonSchema): sz.ZodTypeAny 
   return result;
 }
 
-// ── Live sequence dispatchers (8 stdlib `symbol.sequence` verbs) ──────────────────────
-
-const listToArray = to_array("list->array");
-
-function multiListMap(fn: ACallable, lists: readonly SchemeValue[], runCtx: RunContext): MaybePromise<SchemeValue> {
-  if (lists.some((list) => list instanceof ANil)) return lists.find((list) => list instanceof ANil) as ANil;
-  const arrays = lists.map((l) => listToArray(l));
-  const len = Math.min(...arrays.map((a) => a.length));
-  const results: MaybePromise<SchemeValue>[] = [];
-  for (let i = 0; i < len; i++) {
-    results.push(
-      call_function(
-        fn,
-        arrays.map((a) => a[i]!),
-        { runCtx },
-      ),
-    );
-  }
-  return maybeThen(settleAll(results), (resolved) => APair.fromArray(runCtx, resolved));
-}
-
-function parseTakeDropArgs(op: "take" | "drop", args: readonly SchemeValue[]) {
-  if (args.length !== 2) {
-    throw new ArityMismatchError(op, ["xs", "n"], false, args.length);
-  }
-  const [xs, n] = args;
-  if (
-    (xs instanceof AExact || xs instanceof AInexact || typeof xs === "number") &&
-    (n instanceof APair || n instanceof ANil || n instanceof AVector || Array.isArray(n))
-  ) {
-    const countStr = typeof xs === "number" ? String(xs) : String(xs.valueOf());
-    const code = op === "take" ? "E-TAKE-ARG-ORDER" : "E-DROP-ARG-ORDER";
-    throw new EvalError(
-      `\`${op}' expects the collection FIRST and count SECOND (SRFI-1 order, opposite of Clojure) — write (${op} xs ${countStr}), not (${op} ${countStr} xs).`,
-      { code },
-    );
-  }
-  const m = requireTerm(xs, op);
-  if (!(n instanceof AExact || n instanceof AInexact)) {
-    throw attachOffendingValue(new TypeError(`${op}: count must be a non-negative integer, got ${schemeType(n)}`), n);
-  }
-  const k = Number(n.valueOf());
-  if ((n instanceof AExact && n.denom !== 1) || !Number.isInteger(k) || k < 0) {
-    throw attachOffendingValue(new RangeError(`${op}: count must be a non-negative integer, got ${String(n)}`), n);
-  }
-  return { xs, m, k };
-}
-
-type SequenceDispatchImpl = (args: readonly SchemeValue[], runCtx: RunContext) => MaybePromise<SchemeValue>;
-
-const STDLIB_SEQUENCE_IMPLS: ReadonlyMap<string, SequenceDispatchImpl> = new Map<string, SequenceDispatchImpl>([
-  [
-    "map",
-    (args, runCtx) => {
-      const [fn, ...lists] = args;
-      assertNotClojureAnonFnVector(fn);
-      if (lists.length === 1) {
-        const seq = lists[0]!;
-        const m = asReceiver(seq)?.[tf("map")];
-        if (m === undefined) {
-          throw attachOffendingValue(
-            new TypeError(`map: the ${typeof seq} operand does not support map (no ${tf("map")}).`),
-            seq,
-          );
-        }
-        return m.call(seq, fn, runCtx);
-      }
-      return multiListMap(fn as ACallable, lists, runCtx);
-    },
-  ],
-  [
-    "filter",
-    (args, runCtx) => {
-      const [pred, seq] = args;
-      assertNotClojureAnonFnVector(pred);
-      const m = requireTerm(seq, "filter");
-      return m.call(seq, pred as ACallable, runCtx);
-    },
-  ],
-  [
-    "reduce",
-    (args, runCtx) => {
-      if (args.length < 3) {
-        throw new ArityMismatchError("reduce", ["fn", "initial", "seq"], false, args.length);
-      }
-      const [fn, initial, seq] = args;
-      const m = requireTerm(seq, "reduce");
-      return m.call(seq, fn as ACallable, initial!, runCtx);
-    },
-  ],
-  [
-    "take-while",
-    (args, runCtx) => {
-      const [pred, seq] = args;
-      const m = requireTerm(seq, "take-while");
-      return m.call(seq, pred as ACallable, runCtx);
-    },
-  ],
-  [
-    "drop-while",
-    (args, runCtx) => {
-      const [pred, seq] = args;
-      const m = requireTerm(seq, "drop-while");
-      return m.call(seq, pred as ACallable, runCtx);
-    },
-  ],
-  [
-    "take",
-    (args, runCtx) => {
-      const { xs, m, k } = parseTakeDropArgs("take", args);
-      return m.call(xs, k, runCtx);
-    },
-  ],
-  [
-    "drop",
-    (args, runCtx) => {
-      const { xs, m, k } = parseTakeDropArgs("drop", args);
-      return m.call(xs, k, runCtx);
-    },
-  ],
-  [
-    "sort",
-    (args, runCtx) => {
-      const [seq, comparator] = args;
-      const m = requireTerm(seq, "sort");
-      return m.call(seq, comparator as ACallable | undefined, runCtx);
-    },
-  ],
-]);
-
 // ── Metadata → EnvCapability hydration ────────────────────────────────────────────────
 
 function makeTpl(name: string, doc?: string): TemplateStringsArray {
@@ -503,13 +360,9 @@ function hydrateRustCapability(name: string): EnvCapability {
             );
             break;
           case "sequence": {
-            const impl = STDLIB_SEQUENCE_IMPLS.get(sym.name);
-            if (!impl) {
-              throw new Error(`rust-capability-loader: missing sequence dispatcher for "${sym.name}"`);
-            }
             out[sym.name] = symbol.sequence(makeTpl(sym.name, sym.doc ?? undefined))(
               hydrateContract(sym) as never,
-              impl as never,
+              rustStdlibImpl(sym.name) as never,
             );
             break;
           }

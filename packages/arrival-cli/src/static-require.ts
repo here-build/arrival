@@ -361,6 +361,7 @@ export async function expandStaticRequires(source: string, entryFile: string): P
   });
 
   const loaded = new Set<string>();
+  const segments: { readonly source: string; readonly sourceName?: string }[] = [];
   let hasRequire = false;
 
   const expandForms = async (
@@ -428,6 +429,7 @@ export async function expandStaticRequires(source: string, entryFile: string): P
           if (depExpanded.kind !== "ok") return depExpanded;
 
           loaded.add(resolvedRel);
+          segments.push({ source: depSource, sourceName: resolvedRel });
           outForms.push(...depExpanded.forms);
         } else {
           try {
@@ -451,9 +453,10 @@ export async function expandStaticRequires(source: string, entryFile: string): P
   const expanded = await expandForms(entryProg.forms, "", [entryRel]);
   if (expanded.kind !== "ok") return expanded;
 
+  segments.push({ source });
   return {
     kind: "expanded",
-    program: { forms: expanded.forms, source, strict: entryProg.strict },
+    program: { forms: expanded.forms, source, segments, strict: entryProg.strict },
     hasRequire,
   };
 }

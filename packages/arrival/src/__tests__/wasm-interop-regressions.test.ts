@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { EnvCapability } from "../common/capability.js";
-import { call_function } from "../eval/call-function.js";
+import { makeCallCtx } from "../run/CallCtx.js";
+import { applyCallback, type ACallable } from "../values/primitives/ACallable.js";
 import { exec, execState } from "../eval/generator-exec.js";
 import { EvalTrace } from "../provenance/trace.js";
 import { AExact } from "../values/primitives/AExact.js";
@@ -19,7 +20,7 @@ describe("0.13.1 wasm interop & EvalTrace regressions", () => {
     const fn = s.scope.lookup("compact");
     expect(fn).toBeDefined();
     expect(fn).toBeInstanceOf(AValue);
-    const out = await call_function(fn as Parameters<typeof call_function>[0], [new AExact(41)], { runCtx: s.runCtx });
+    const out = await applyCallback(fn as ACallable, [new AExact(41)], makeCallCtx(s.runCtx));
     expect((out as AValue)["arrival/toJS"]()).toBe(42);
   });
 

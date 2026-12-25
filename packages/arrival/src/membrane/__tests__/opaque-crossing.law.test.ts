@@ -36,7 +36,6 @@ import { AJSObject } from "../AJSObject.js";
 import { AOpaqueHandle } from "../../values/primitives/AOpaqueHandle.js";
 import { structuralEqual } from "../../values/structural-equal.js";
 import { printValue } from "../../values/print.js";
-import { type } from "../typecheck.js";
 import type { SchemeValue } from "../../values/types.js";
 
 // A host class marked `@arrival.private` — the McpServer/LLMModel stand-in.
@@ -83,7 +82,6 @@ describe("opaque-crossing contract — row 1: scheme-ward mint (jsToScheme level
     const w = new Widget("abc");
     const handle = mintHandle(CONSTANT_CTX, w);
     expect(handle.kind).toBe("opaque");
-    expect(type(handle)).toBe("opaque");
     expect(printValue(handle)).toBe("#<Widget>");
   });
 

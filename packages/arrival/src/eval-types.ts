@@ -46,11 +46,3 @@ export interface EvalTap {
    */
   onSymbolResolved?(invocation: Invocation | null, symbol: ASymbol, value: SchemeValue): void;
 }
-
-/** Expand-time lexical variable metadata carried across macro expansion boundaries. */
-export interface ExpandLexicalBinding {
-  readonly name: string | symbol;
-  readonly targetSym: ASymbol;
-  readonly frameId: number;
-  readonly isTopLevel: boolean;
-}
