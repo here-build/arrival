@@ -136,10 +136,27 @@ pub struct EpochFrame {
 }
 
 const SINGLETON_COUNT: usize = 5;
+const SMALL_INT_BASE: u32 = SINGLETON_COUNT as u32;
+const SMALL_INT_COUNT: usize =
+    (ValueArena::SMALL_INT_MAX - ValueArena::SMALL_INT_MIN + 1) as usize;
+const CANONICAL_POOL_COUNT: usize = SINGLETON_COUNT + SMALL_INT_COUNT;
 
 /// Core arena storing all Scheme values, interned symbols, provenance sets, and sidecars.
+///
+/// Supports lightweight `O(1)` read-through delta overlays via [`ValueArena::fork_overlay`]
+/// so per-session / per-wire arenas share an immutable Epoch 0 base without cloning it.
 #[derive(Debug, Clone)]
 pub struct ValueArena {
+    base: Option<Arc<ValueArena>>,
+    base_slots: u32,
+    base_strings: u32,
+    base_value_pool: u32,
+    base_byte_pool: u32,
+    base_dict_entries: u32,
+    base_lambdas: u32,
+    base_native_procs: u32,
+    base_symbols: u32,
+    base_origin: u32,
     slots: Vec<ValueSlot>,
     strings: Vec<String>,
     value_pool: Vec<ValueId>,
@@ -167,10 +184,26 @@ impl ValueArena {
     pub const FALSE_ID: ValueId = ValueId(2);
     pub const VOID_ID: ValueId = ValueId(3);
     pub const EOF_ID: ValueId = ValueId(4);
+    /// Inclusive lower bound of the pre-allocated canonical small exact integer pool.
+    pub const SMALL_INT_MIN: i64 = -1024;
+    /// Inclusive upper bound of the pre-allocated canonical small exact integer pool.
+    pub const SMALL_INT_MAX: i64 = 4096;
+    /// Total number of Epoch 0 canonical slots (5 singletons + 5121 small exact integers).
+    pub const CANONICAL_POOL_COUNT: usize = CANONICAL_POOL_COUNT;
 
     pub fn new() -> Self {
         let mut arena = Self {
-            slots: Vec::with_capacity(64),
+            base: None,
+            base_slots: 0,
+            base_strings: 0,
+            base_value_pool: 0,
+            base_byte_pool: 0,
+            base_dict_entries: 0,
+            base_lambdas: 0,
+            base_native_procs: 0,
+            base_symbols: 0,
+            base_origin: CANONICAL_POOL_COUNT as u32,
+            slots: Vec::with_capacity(CANONICAL_POOL_COUNT + 64),
             strings: Vec::new(),
             value_pool: Vec::new(),
             byte_pool: Vec::new(),
@@ -196,8 +229,63 @@ impl ValueArena {
         debug_assert_eq!(false_id, Self::FALSE_ID);
         debug_assert_eq!(void_id, Self::VOID_ID);
         debug_assert_eq!(eof_id, Self::EOF_ID);
-        debug_assert_eq!(arena.slots.len(), SINGLETON_COUNT);
+        for n in Self::SMALL_INT_MIN..=Self::SMALL_INT_MAX {
+            let exact = AExact::from_int(n).expect("small int pool within safe integer range");
+            let id = arena.push_slot(
+                ValuePayload::Exact(exact),
+                EMPTY_PROVENANCE,
+                None,
+                ValueFlags::NONE,
+            );
+            debug_assert_eq!(Some(id), Self::small_int_id(n));
+        }
+        debug_assert_eq!(arena.slots.len(), CANONICAL_POOL_COUNT);
         arena
+    }
+
+    /// Create an `O(1)` read-through delta overlay backed by an immutable `base` arena.
+    ///
+    /// All existing `ValueId`s, `SymbolId`s, `OriginId`s, and extensions in `base` remain
+    /// readable without copying; new allocations append only to the overlay's delta buffers.
+    pub fn fork_overlay(base: Arc<ValueArena>) -> Self {
+        let base_slots = u32::try_from(base.slot_count()).expect("ValueArena slot overflow");
+        let base_strings = u32::try_from(base.string_count()).expect("string pool overflow");
+        let base_value_pool = u32::try_from(base.value_pool_count()).expect("vector pool overflow");
+        let base_byte_pool =
+            u32::try_from(base.byte_pool_count()).expect("bytevector pool overflow");
+        let base_dict_entries =
+            u32::try_from(base.dict_entry_count()).expect("dict pool overflow");
+        let base_lambdas = u32::try_from(base.lambda_count()).expect("lambda pool overflow");
+        let base_native_procs =
+            u32::try_from(base.native_proc_count()).expect("native proc pool overflow");
+        let base_symbols = u32::try_from(base.symbol_count()).expect("SymbolInterner overflow");
+        let base_origin = base.next_origin;
+        let prov = base.prov.clone();
+        Self {
+            base: Some(base),
+            base_slots,
+            base_strings,
+            base_value_pool,
+            base_byte_pool,
+            base_dict_entries,
+            base_lambdas,
+            base_native_procs,
+            base_symbols,
+            base_origin,
+            slots: Vec::new(),
+            strings: Vec::new(),
+            value_pool: Vec::new(),
+            byte_pool: Vec::new(),
+            dict_entries: Vec::new(),
+            lambdas: Vec::new(),
+            native_procs: Vec::new(),
+            symbols: SymbolInterner::new(),
+            keyword_cache: HashMap::with_hasher(FastIntBuildHasher),
+            prov,
+            extensions: HashMap::with_hasher(FastIntBuildHasher),
+            origin_read_cache: HashMap::with_hasher(FastIntBuildHasher),
+            next_origin: base_origin,
+        }
     }
 
     pub const fn nil(&self) -> ValueId {
@@ -216,16 +304,82 @@ impl ValueArena {
         Self::EOF_ID
     }
 
+    /// Return the canonical [`ValueId`] for a small exact integer in `-1024..=4096`, or `None`.
     #[inline]
-    pub const fn is_canonical_singleton(id: ValueId) -> bool {
-        matches!(
-            id,
-            Self::NIL_ID | Self::TRUE_ID | Self::FALSE_ID | Self::VOID_ID | Self::EOF_ID
-        )
+    pub const fn small_int_id(n: i64) -> Option<ValueId> {
+        if n >= Self::SMALL_INT_MIN && n <= Self::SMALL_INT_MAX {
+            Some(ValueId(SMALL_INT_BASE + (n - Self::SMALL_INT_MIN) as u32))
+        } else {
+            None
+        }
     }
 
+    #[inline]
+    pub const fn is_canonical_small_int(id: ValueId) -> bool {
+        id.0 >= SMALL_INT_BASE && (id.0 as usize) < CANONICAL_POOL_COUNT
+    }
+
+    /// Returns `true` for any immutable canonical Epoch 0 slot (`nil`, `#t`, `#f`, `void`, `eof`,
+    /// or canonical small exact integers `-1024..=4096`).
+    #[inline]
+    pub const fn is_canonical_singleton(id: ValueId) -> bool {
+        (id.0 as usize) < CANONICAL_POOL_COUNT
+    }
+
+    #[inline]
     pub fn slot_count(&self) -> usize {
+        self.base_slots as usize + self.slots.len()
+    }
+
+    #[inline]
+    pub fn delta_slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    #[inline]
+    fn string_count(&self) -> usize {
+        self.base_strings as usize + self.strings.len()
+    }
+
+    #[inline]
+    fn value_pool_count(&self) -> usize {
+        self.base_value_pool as usize + self.value_pool.len()
+    }
+
+    #[inline]
+    fn byte_pool_count(&self) -> usize {
+        self.base_byte_pool as usize + self.byte_pool.len()
+    }
+
+    #[inline]
+    fn dict_entry_count(&self) -> usize {
+        self.base_dict_entries as usize + self.dict_entries.len()
+    }
+
+    #[inline]
+    fn lambda_count(&self) -> usize {
+        self.base_lambdas as usize + self.lambdas.len()
+    }
+
+    #[inline]
+    fn native_proc_count(&self) -> usize {
+        self.base_native_procs as usize + self.native_procs.len()
+    }
+
+    #[inline]
+    fn symbol_count(&self) -> usize {
+        self.base_symbols as usize + self.symbols.len()
+    }
+
+    #[inline]
+    fn is_mutable_slot(&self, id: ValueId) -> bool {
+        !Self::is_canonical_singleton(id) && id.0 >= self.base_slots
+    }
+
+    #[inline]
+    fn slot_mut_unchecked(&mut self, id: ValueId) -> &mut ValueSlot {
+        let local = (id.0 - self.base_slots) as usize;
+        &mut self.slots[local]
     }
 
     fn alloc_origin(&mut self) -> OriginId {
@@ -242,7 +396,7 @@ impl ValueArena {
         flags: u16,
     ) -> ValueId {
         let origin = self.alloc_origin();
-        let id = ValueId(u32::try_from(self.slots.len()).expect("ValueArena slot overflow"));
+        let id = ValueId(u32::try_from(self.slot_count()).expect("ValueArena slot overflow"));
         let mut slot = ValueSlot::new(origin, payload);
         slot.prov = prov;
         slot.span = span;
@@ -252,20 +406,87 @@ impl ValueArena {
     }
 
     pub fn intern_symbol(&mut self, name: &str) -> SymbolId {
-        self.symbols.intern(name)
+        if let Some(id) = self.lookup_symbol(name) {
+            return id;
+        }
+        let local = self.symbols.intern(name);
+        SymbolId(
+            self.base_symbols
+                .checked_add(local.0)
+                .expect("SymbolInterner overflow"),
+        )
     }
 
     pub fn lookup_symbol(&self, name: &str) -> Option<SymbolId> {
-        self.symbols.lookup(name)
+        if let Some(local) = self.symbols.lookup(name) {
+            return Some(SymbolId(self.base_symbols + local.0));
+        }
+        self.base.as_deref().and_then(|b| b.lookup_symbol(name))
     }
 
     pub fn symbol_name(&self, id: SymbolId) -> &str {
+        if id.0 < self.base_symbols {
+            return self
+                .base
+                .as_deref()
+                .expect("base_symbols > 0 implies base")
+                .symbol_name(id);
+        }
         self.symbols
-            .get(id)
+            .get(SymbolId(id.0 - self.base_symbols))
             .expect("SymbolId belongs to this ValueArena")
     }
 
+    /// Allocate an exact number, returning an `O(1)` canonical pool slot when `val` is a small
+    /// integer in `-1024..=4096`.
     pub fn alloc_exact(&mut self, val: AExact) -> ValueId {
+        if val.denom() == 1
+            && let Some(id) = Self::small_int_id(val.num())
+        {
+            return id;
+        }
+        self.push_slot(ValuePayload::Exact(val), EMPTY_PROVENANCE, None, ValueFlags::NONE)
+    }
+
+    /// Allocate an exact integer, returning an `O(1)` canonical pool slot when `n` is in
+    /// `-1024..=4096`.
+    pub fn alloc_exact_int(&mut self, n: i64) -> Result<ValueId, ArrivalError> {
+        if let Some(id) = Self::small_int_id(n) {
+            return Ok(id);
+        }
+        Ok(self.push_slot(
+            ValuePayload::Exact(AExact::from_int(n)?),
+            EMPTY_PROVENANCE,
+            None,
+            ValueFlags::NONE,
+        ))
+    }
+
+    /// Allocate an exact integer carrying `prov`, returning the canonical pool slot when `prov`
+    /// is empty and `n` is in `-1024..=4096`, or minting a fresh stamped slot without mutating
+    /// the canonical pool when `prov` is non-empty.
+    pub fn alloc_exact_int_with_prov(
+        &mut self,
+        n: i64,
+        prov: ProvSetId,
+    ) -> Result<ValueId, ArrivalError> {
+        if prov == EMPTY_PROVENANCE {
+            return self.alloc_exact_int(n);
+        }
+        if let Some(canonical) = Self::small_int_id(n) {
+            return Ok(self.with_provenance(canonical, prov));
+        }
+        Ok(self.push_slot(
+            ValuePayload::Exact(AExact::from_int(n)?),
+            prov,
+            None,
+            ValueFlags::NONE,
+        ))
+    }
+
+    /// Allocate a fresh (non-pooled) exact number slot for callers that attach extensions,
+    /// spans, or flags in-place.
+    pub fn alloc_exact_fresh(&mut self, val: AExact) -> ValueId {
         self.push_slot(ValuePayload::Exact(val), EMPTY_PROVENANCE, None, ValueFlags::NONE)
     }
 
@@ -295,8 +516,17 @@ impl ValueArena {
         self.alloc_keyword_id(sym)
     }
 
-    pub fn alloc_keyword_id(&mut self, sym: SymbolId) -> ValueId {
+    fn lookup_cached_keyword(&self, sym: SymbolId) -> Option<ValueId> {
         if let Some(&id) = self.keyword_cache.get(&sym) {
+            return Some(id);
+        }
+        self.base
+            .as_deref()
+            .and_then(|b| b.lookup_cached_keyword(sym))
+    }
+
+    pub fn alloc_keyword_id(&mut self, sym: SymbolId) -> ValueId {
+        if let Some(id) = self.lookup_cached_keyword(sym) {
             return id;
         }
         let id = self.push_slot(ValuePayload::Keyword(sym), EMPTY_PROVENANCE, None, ValueFlags::NONE);
@@ -331,7 +561,7 @@ impl ValueArena {
     }
 
     pub fn alloc_string(&mut self, s: impl Into<String>) -> ValueId {
-        let idx = u32::try_from(self.strings.len()).expect("string pool overflow");
+        let idx = u32::try_from(self.string_count()).expect("string pool overflow");
         self.strings.push(s.into());
         self.push_slot(ValuePayload::String(idx), EMPTY_PROVENANCE, None, ValueFlags::NONE)
     }
@@ -358,7 +588,7 @@ impl ValueArena {
     }
 
     pub fn alloc_vector(&mut self, elems: &[ValueId], flags: u16) -> ValueId {
-        let start = u32::try_from(self.value_pool.len()).expect("vector pool overflow");
+        let start = u32::try_from(self.value_pool_count()).expect("vector pool overflow");
         let len = u32::try_from(elems.len()).expect("vector len overflow");
         self.value_pool.extend_from_slice(elems);
         self.push_slot(
@@ -370,7 +600,7 @@ impl ValueArena {
     }
 
     pub fn alloc_bytevector(&mut self, bytes: &[u8]) -> ValueId {
-        let start = u32::try_from(self.byte_pool.len()).expect("bytevector pool overflow");
+        let start = u32::try_from(self.byte_pool_count()).expect("bytevector pool overflow");
         let len = u32::try_from(bytes.len()).expect("bytevector len overflow");
         self.byte_pool.extend_from_slice(bytes);
         self.push_slot(
@@ -382,7 +612,7 @@ impl ValueArena {
     }
 
     pub fn alloc_dict(&mut self, entries: &[(ValueId, ValueId)], flags: u16) -> ValueId {
-        let start = u32::try_from(self.dict_entries.len()).expect("dict pool overflow");
+        let start = u32::try_from(self.dict_entry_count()).expect("dict pool overflow");
         let len = u32::try_from(entries.len()).expect("dict len overflow");
         self.dict_entries.extend_from_slice(entries);
         self.push_slot(
@@ -394,13 +624,13 @@ impl ValueArena {
     }
 
     pub fn alloc_lambda(&mut self, lambda: LambdaValue) -> ValueId {
-        let idx = u32::try_from(self.lambdas.len()).expect("lambda pool overflow");
+        let idx = u32::try_from(self.lambda_count()).expect("lambda pool overflow");
         self.lambdas.push(lambda);
         self.push_slot(ValuePayload::Lambda(idx), EMPTY_PROVENANCE, None, ValueFlags::NONE)
     }
 
     pub fn alloc_native_proc(&mut self, proc_val: NativeProcValue) -> ValueId {
-        let idx = u32::try_from(self.native_procs.len()).expect("native proc pool overflow");
+        let idx = u32::try_from(self.native_proc_count()).expect("native proc pool overflow");
         self.native_procs.push(proc_val);
         self.push_slot(
             ValuePayload::NativeProc(idx),
@@ -457,14 +687,17 @@ impl ValueArena {
     /// Keeps `placeholder`'s `ValueId` and `OriginId` intact so every `#0#` reference
     /// immediately sees the completed target structure.
     pub fn tie_knot(&mut self, placeholder: ValueId, target: ValueId) {
-        if placeholder == target {
+        if placeholder == target || !self.is_mutable_slot(placeholder) {
             return;
         }
-        let tgt = self.slots[target.0 as usize];
-        let origin = self.slots[placeholder.0 as usize].origin;
-        self.slots[placeholder.0 as usize] = tgt;
-        self.slots[placeholder.0 as usize].origin = origin;
-        if let Some(ext) = self.extensions.get(&tgt.origin).cloned() {
+        let tgt = *self.slot(target);
+        let origin = self.slot(placeholder).origin;
+        {
+            let slot = self.slot_mut_unchecked(placeholder);
+            *slot = tgt;
+            slot.origin = origin;
+        }
+        if let Some(ext) = self.extension_by_origin(tgt.origin).cloned() {
             self.extensions.insert(origin, ext);
         }
     }
@@ -476,11 +709,12 @@ impl ValueArena {
     /// unchanged:
     /// - `ExtensionTable` lookup preserves `ExtTag` + `ExtPayload` automatically.
     /// - `eq?` returns `true` between the original and its `with_provenance` clone.
+    /// - Canonical singletons and small-int pool slots are NEVER mutated in place.
     #[must_use = "with_provenance mints a new ValueId; ignoring the return value drops provenance"]
     pub fn with_provenance(&mut self, id: ValueId, new_prov: ProvSetId) -> ValueId {
-        let mut slot = self.slots[id.0 as usize];
+        let mut slot = *self.slot(id);
         slot.prov = new_prov;
-        let new_id = ValueId(u32::try_from(self.slots.len()).expect("ValueArena slot overflow"));
+        let new_id = ValueId(u32::try_from(self.slot_count()).expect("ValueArena slot overflow"));
         self.slots.push(slot);
         new_id
     }
@@ -489,7 +723,7 @@ impl ValueArena {
     /// (or `id` unchanged when already subsumed).
     #[must_use = "merge_provenance may mint a new ValueId; ignoring the return value drops provenance"]
     pub fn merge_provenance(&mut self, id: ValueId, added_prov: ProvSetId) -> ValueId {
-        let own = self.slots[id.0 as usize].prov;
+        let own = self.slot(id).prov;
         let merged = self.prov.union(own, added_prov);
         if merged == own {
             id
@@ -499,34 +733,61 @@ impl ValueArena {
     }
 
     /// Attach a source `Span` on a freshly parsed slot or mutate flags/site_id during build phases.
+    /// Canonical singletons / small-int pool slots and immutable base overlay slots are never mutated.
     pub fn set_span(&mut self, id: ValueId, span: Span) {
-        self.slots[id.0 as usize].span = Some(span);
+        if !self.is_mutable_slot(id) {
+            return;
+        }
+        self.slot_mut_unchecked(id).span = Some(span);
     }
 
     pub fn set_flags(&mut self, id: ValueId, flags: u16) {
-        self.slots[id.0 as usize].flags = flags;
+        if !self.is_mutable_slot(id) {
+            return;
+        }
+        self.slot_mut_unchecked(id).flags = flags;
     }
 
     pub fn add_flags(&mut self, id: ValueId, flags: u16) {
-        self.slots[id.0 as usize].flags |= flags;
+        if !self.is_mutable_slot(id) {
+            return;
+        }
+        self.slot_mut_unchecked(id).flags |= flags;
     }
 
     pub fn set_site_id(&mut self, id: ValueId, site_id: u32) {
-        self.slots[id.0 as usize].site_id = Some(site_id);
+        if !self.is_mutable_slot(id) {
+            return;
+        }
+        self.slot_mut_unchecked(id).site_id = Some(site_id);
     }
 
     /// Attach a `ValueExtension` entry to `id`'s `OriginId` and stamp its `ext_tag`.
     pub fn attach_extension(&mut self, id: ValueId, entry: ExtEntry) {
-        let slot = &mut self.slots[id.0 as usize];
-        slot.ext_tag = entry.tag;
-        let origin = slot.origin;
+        if !self.is_mutable_slot(id) {
+            return;
+        }
+        let origin = {
+            let slot = self.slot_mut_unchecked(id);
+            slot.ext_tag = entry.tag;
+            slot.origin
+        };
         self.extensions.insert(origin, entry);
+    }
+
+    fn extension_by_origin(&self, origin: OriginId) -> Option<&ExtEntry> {
+        if let Some(ext) = self.extensions.get(&origin) {
+            return Some(ext);
+        }
+        self.base
+            .as_deref()
+            .and_then(|b| b.extension_by_origin(origin))
     }
 
     /// Look up the extension entry attached to `id`'s `OriginId`.
     pub fn extension_of(&self, id: ValueId) -> Option<&ExtEntry> {
-        let origin = self.slots[id.0 as usize].origin;
-        self.extensions.get(&origin)
+        let origin = self.slot(id).origin;
+        self.extension_by_origin(origin)
     }
 
     pub fn cache_origin_field(&mut self, origin: OriginId, field: SymbolId, value: ValueId) {
@@ -534,147 +795,223 @@ impl ValueArena {
     }
 
     pub fn get_cached_origin_field(&self, origin: OriginId, field: SymbolId) -> Option<ValueId> {
-        self.origin_read_cache.get(&(origin, field)).copied()
+        if let Some(&val) = self.origin_read_cache.get(&(origin, field)) {
+            return Some(val);
+        }
+        self.base
+            .as_deref()
+            .and_then(|b| b.get_cached_origin_field(origin, field))
     }
 
+    #[inline]
     pub fn slot(&self, id: ValueId) -> &ValueSlot {
-        &self.slots[id.0 as usize]
+        if id.0 < self.base_slots {
+            return self
+                .base
+                .as_deref()
+                .expect("base_slots > 0 implies base")
+                .slot(id);
+        }
+        &self.slots[(id.0 - self.base_slots) as usize]
+    }
+
+    #[inline]
+    fn string_by_idx(&self, idx: u32) -> &str {
+        if idx < self.base_strings {
+            return self
+                .base
+                .as_deref()
+                .expect("base_strings > 0 implies base")
+                .string_by_idx(idx);
+        }
+        self.strings[(idx - self.base_strings) as usize].as_str()
+    }
+
+    #[inline]
+    fn value_slice(&self, start: u32, len: u32) -> &[ValueId] {
+        if start < self.base_value_pool {
+            return self
+                .base
+                .as_deref()
+                .expect("base_value_pool > 0 implies base")
+                .value_slice(start, len);
+        }
+        let s = (start - self.base_value_pool) as usize;
+        &self.value_pool[s..s + len as usize]
+    }
+
+    #[inline]
+    fn byte_slice(&self, start: u32, len: u32) -> &[u8] {
+        if start < self.base_byte_pool {
+            return self
+                .base
+                .as_deref()
+                .expect("base_byte_pool > 0 implies base")
+                .byte_slice(start, len);
+        }
+        let s = (start - self.base_byte_pool) as usize;
+        &self.byte_pool[s..s + len as usize]
+    }
+
+    #[inline]
+    fn dict_slice(&self, start: u32, len: u32) -> &[(ValueId, ValueId)] {
+        if start < self.base_dict_entries {
+            return self
+                .base
+                .as_deref()
+                .expect("base_dict_entries > 0 implies base")
+                .dict_slice(start, len);
+        }
+        let s = (start - self.base_dict_entries) as usize;
+        &self.dict_entries[s..s + len as usize]
+    }
+
+    #[inline]
+    fn lambda_by_idx(&self, idx: u32) -> &LambdaValue {
+        if idx < self.base_lambdas {
+            return self
+                .base
+                .as_deref()
+                .expect("base_lambdas > 0 implies base")
+                .lambda_by_idx(idx);
+        }
+        &self.lambdas[(idx - self.base_lambdas) as usize]
+    }
+
+    #[inline]
+    fn native_proc_by_idx(&self, idx: u32) -> &NativeProcValue {
+        if idx < self.base_native_procs {
+            return self
+                .base
+                .as_deref()
+                .expect("base_native_procs > 0 implies base")
+                .native_proc_by_idx(idx);
+        }
+        &self.native_procs[(idx - self.base_native_procs) as usize]
     }
 
     pub fn kind(&self, id: ValueId) -> ValueKind {
-        self.slots[id.0 as usize].kind()
+        self.slot(id).kind()
     }
 
     pub fn origin(&self, id: ValueId) -> OriginId {
-        self.slots[id.0 as usize].origin
+        self.slot(id).origin
     }
 
     pub fn prov(&self, id: ValueId) -> ProvSetId {
-        self.slots[id.0 as usize].prov
+        self.slot(id).prov
     }
 
     pub fn span(&self, id: ValueId) -> Option<Span> {
-        self.slots[id.0 as usize].span
+        self.slot(id).span
     }
 
     pub fn site_id(&self, id: ValueId) -> Option<u32> {
-        self.slots[id.0 as usize].site_id
+        self.slot(id).site_id
     }
 
     pub fn flags(&self, id: ValueId) -> u16 {
-        self.slots[id.0 as usize].flags
+        self.slot(id).flags
     }
 
     pub fn ext_tag(&self, id: ValueId) -> ExtTag {
-        self.slots[id.0 as usize].ext_tag
+        self.slot(id).ext_tag
     }
 
     pub fn as_bool(&self, id: ValueId) -> Option<bool> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Bool(b) => Some(b),
             _ => None,
         }
     }
 
     pub fn as_exact(&self, id: ValueId) -> Option<AExact> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Exact(e) => Some(e),
             _ => None,
         }
     }
 
     pub fn as_inexact(&self, id: ValueId) -> Option<AInexact> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Inexact(i) => Some(i),
             _ => None,
         }
     }
 
     pub fn as_char(&self, id: ValueId) -> Option<char> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Char(c) => Some(c),
             _ => None,
         }
     }
 
     pub fn as_symbol(&self, id: ValueId) -> Option<SymbolId> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Symbol(s) => Some(s),
             _ => None,
         }
     }
 
     pub fn as_keyword(&self, id: ValueId) -> Option<SymbolId> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Keyword(s) => Some(s),
             _ => None,
         }
     }
 
     pub fn as_kernel_keyword(&self, id: ValueId) -> Option<SymbolId> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::KernelKeyword(s) => Some(s),
             _ => None,
         }
     }
 
     pub fn as_string(&self, id: ValueId) -> Option<&str> {
-        match self.slots[id.0 as usize].payload {
-            ValuePayload::String(idx) => Some(self.strings[idx as usize].as_str()),
+        match self.slot(id).payload {
+            ValuePayload::String(idx) => Some(self.string_by_idx(idx)),
             _ => None,
         }
     }
 
     pub fn as_pair(&self, id: ValueId) -> Option<(ValueId, ValueId)> {
-        match self.slots[id.0 as usize].payload {
+        match self.slot(id).payload {
             ValuePayload::Pair { car, cdr } => Some((car, cdr)),
             _ => None,
         }
     }
 
     pub fn as_vector(&self, id: ValueId) -> Option<&[ValueId]> {
-        match self.slots[id.0 as usize].payload {
-            ValuePayload::Vector { start, len } => {
-                let s = start as usize;
-                let e = s + len as usize;
-                Some(&self.value_pool[s..e])
-            }
+        match self.slot(id).payload {
+            ValuePayload::Vector { start, len } => Some(self.value_slice(start, len)),
             _ => None,
         }
     }
 
     pub fn as_bytevector(&self, id: ValueId) -> Option<&[u8]> {
-        match self.slots[id.0 as usize].payload {
-            ValuePayload::Bytevector { start, len } => {
-                let s = start as usize;
-                let e = s + len as usize;
-                Some(&self.byte_pool[s..e])
-            }
+        match self.slot(id).payload {
+            ValuePayload::Bytevector { start, len } => Some(self.byte_slice(start, len)),
             _ => None,
         }
     }
 
     pub fn as_dict(&self, id: ValueId) -> Option<&[(ValueId, ValueId)]> {
-        match self.slots[id.0 as usize].payload {
-            ValuePayload::Dict { start, len } => {
-                let s = start as usize;
-                let e = s + len as usize;
-                Some(&self.dict_entries[s..e])
-            }
+        match self.slot(id).payload {
+            ValuePayload::Dict { start, len } => Some(self.dict_slice(start, len)),
             _ => None,
         }
     }
 
     pub fn as_lambda(&self, id: ValueId) -> Option<&LambdaValue> {
-        match self.slots[id.0 as usize].payload {
-            ValuePayload::Lambda(idx) => Some(&self.lambdas[idx as usize]),
+        match self.slot(id).payload {
+            ValuePayload::Lambda(idx) => Some(self.lambda_by_idx(idx)),
             _ => None,
         }
     }
 
     pub fn as_native_proc(&self, id: ValueId) -> Option<&NativeProcValue> {
-        match self.slots[id.0 as usize].payload {
-            ValuePayload::NativeProc(idx) => Some(&self.native_procs[idx as usize]),
+        match self.slot(id).payload {
+            ValuePayload::NativeProc(idx) => Some(self.native_proc_by_idx(idx)),
             _ => None,
         }
     }
@@ -790,15 +1127,13 @@ impl ValueArena {
         }
         match (self.slot(a).payload, self.slot(b).payload) {
             (ValuePayload::String(ix), ValuePayload::String(iy)) => {
-                return self.strings[ix as usize] == self.strings[iy as usize];
+                return self.string_by_idx(ix) == self.string_by_idx(iy);
             }
             (
                 ValuePayload::Bytevector { start: sx0, len: lx },
                 ValuePayload::Bytevector { start: sy0, len: ly },
             ) => {
-                return lx == ly
-                    && self.byte_pool[sx0 as usize..(sx0 + lx) as usize]
-                        == self.byte_pool[sy0 as usize..(sy0 + ly) as usize];
+                return lx == ly && self.byte_slice(sx0, lx) == self.byte_slice(sy0, ly);
             }
             (ValuePayload::Pair { .. }, ValuePayload::Pair { .. })
             | (ValuePayload::Vector { .. }, ValuePayload::Vector { .. })
@@ -825,7 +1160,7 @@ impl ValueArena {
             }
             match (sx.payload, sy.payload) {
                 (ValuePayload::String(ix), ValuePayload::String(iy)) => {
-                    if self.strings[ix as usize] != self.strings[iy as usize] {
+                    if self.string_by_idx(ix) != self.string_by_idx(iy) {
                         return false;
                     }
                 }
@@ -836,9 +1171,7 @@ impl ValueArena {
                     if lx != ly {
                         return false;
                     }
-                    let bx = &self.byte_pool[sx0 as usize..(sx0 + lx) as usize];
-                    let by = &self.byte_pool[sy0 as usize..(sy0 + ly) as usize];
-                    if bx != by {
+                    if self.byte_slice(sx0, lx) != self.byte_slice(sy0, ly) {
                         return false;
                     }
                 }
@@ -856,11 +1189,10 @@ impl ValueArena {
                     if lx != ly {
                         return false;
                     }
+                    let vx = self.value_slice(sx0, lx);
+                    let vy = self.value_slice(sy0, ly);
                     for i in 0..lx as usize {
-                        stack.push((
-                            self.value_pool[sx0 as usize + i],
-                            self.value_pool[sy0 as usize + i],
-                        ));
+                        stack.push((vx[i], vy[i]));
                     }
                 }
                 (
@@ -870,8 +1202,8 @@ impl ValueArena {
                     if lx != ly {
                         return false;
                     }
-                    let ex = &self.dict_entries[sx0 as usize..(sx0 + lx) as usize];
-                    let ey = &self.dict_entries[sy0 as usize..(sy0 + ly) as usize];
+                    let ex = self.dict_slice(sx0, lx);
+                    let ey = self.dict_slice(sy0, ly);
                     let mut used = vec![false; ey.len()];
                     for (kx, vx) in ex {
                         let matched = ey
@@ -923,7 +1255,7 @@ impl ValueArena {
                 out.push('>');
             }
             ValuePayload::String(idx) => {
-                out.push_str(&arrival_syntax::encode_scheme_string(&self.strings[idx as usize]));
+                out.push_str(&arrival_syntax::encode_scheme_string(self.string_by_idx(idx)));
             }
             ValuePayload::Pair { car, cdr } => {
                 if !active.insert(slot.origin) {
@@ -965,22 +1297,24 @@ impl ValueArena {
                 }
                 let eval_vec = (slot.flags & ValueFlags::EVAL_ELEMENTS) != 0;
                 out.push_str(if eval_vec { "[" } else { "#(" });
-                for i in 0..len as usize {
+                let elems = self.value_slice(start, len);
+                for (i, &el) in elems.iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
-                    self.fmt_into(self.value_pool[start as usize + i], out, active);
+                    self.fmt_into(el, out, active);
                 }
                 out.push(if eval_vec { ']' } else { ')' });
                 active.remove(&slot.origin);
             }
             ValuePayload::Bytevector { start, len } => {
                 out.push_str("#u8(");
-                for i in 0..len as usize {
+                let bytes = self.byte_slice(start, len);
+                for (i, &b) in bytes.iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
-                    out.push_str(&self.byte_pool[start as usize + i].to_string());
+                    out.push_str(&b.to_string());
                 }
                 out.push(')');
             }
@@ -990,11 +1324,11 @@ impl ValueArena {
                     return;
                 }
                 out.push('{');
-                for i in 0..len as usize {
+                let entries = self.dict_slice(start, len);
+                for (i, &(k, v)) in entries.iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
-                    let (k, v) = self.dict_entries[start as usize + i];
                     self.fmt_into(k, out, active);
                     out.push(' ');
                     self.fmt_into(v, out, active);
@@ -1004,7 +1338,7 @@ impl ValueArena {
             }
             ValuePayload::Lambda(_) => out.push_str("#<lambda>"),
             ValuePayload::NativeProc(idx) => {
-                let name = self.symbol_name(self.native_procs[idx as usize].name);
+                let name = self.symbol_name(self.native_proc_by_idx(idx).name);
                 out.push_str(&format!("#<procedure {name}>"));
             }
             ValuePayload::HostProc(h) => out.push_str(&format!("#<host-proc {}:{}>", h.realm_id, h.handle_id)),
@@ -1017,7 +1351,15 @@ impl ValueArena {
     }
 
     fn reset_to_singletons(&mut self) {
-        self.slots.truncate(SINGLETON_COUNT);
+        if let Some(base) = &self.base {
+            self.slots.clear();
+            self.prov = base.prov.clone();
+            self.next_origin = self.base_origin;
+        } else {
+            self.slots.truncate(CANONICAL_POOL_COUNT);
+            self.prov.clear();
+            self.next_origin = CANONICAL_POOL_COUNT as u32;
+        }
         self.strings.clear();
         self.value_pool.clear();
         self.byte_pool.clear();
@@ -1026,10 +1368,8 @@ impl ValueArena {
         self.native_procs.clear();
         self.symbols.clear();
         self.keyword_cache.clear();
-        self.prov.clear();
         self.extensions.clear();
         self.origin_read_cache.clear();
-        self.next_origin = SINGLETON_COUNT as u32;
     }
 
     fn promote_value(&self, root: ValueId, target: &mut ValueArena) -> Result<ValueId, ArrivalError> {
@@ -1078,18 +1418,24 @@ impl ValueArena {
                       dst_id: ValueId,
                       origin_map: &mut FastIntMap<OriginId, OriginId>,
                       prov: ProvObligation| {
+            debug_assert!(
+                target.is_mutable_slot(dst_id),
+                "promote_inner must never mutate canonical or base slots in place"
+            );
             let dst_origin = *origin_map
                 .entry(src_slot.origin)
-                .or_insert_with(|| target.slots[dst_id.0 as usize].origin);
-            let slot = &mut target.slots[dst_id.0 as usize];
-            *slot = ValueSlot {
-                origin: dst_origin,
-                prov: prov.into_prov(),
-                payload: slot.payload,
-                ..src_slot
-            };
+                .or_insert_with(|| target.slot(dst_id).origin);
+            {
+                let slot = target.slot_mut_unchecked(dst_id);
+                *slot = ValueSlot {
+                    origin: dst_origin,
+                    prov: prov.into_prov(),
+                    payload: slot.payload,
+                    ..src_slot
+                };
+            }
             if src_slot.ext_tag != BASE_EXT_TAG
-                && let Some(ext) = self.extensions.get(&src_slot.origin).cloned()
+                && let Some(ext) = self.extension_by_origin(src_slot.origin).cloned()
             {
                 target.extensions.insert(dst_origin, ext);
             }
@@ -1121,8 +1467,21 @@ impl ValueArena {
                 Ok(dst)
             }
             ValuePayload::Exact(e) => {
-                let dst = target.alloc_exact(e);
-                finish(target, dst, origin_map, prov);
+                let dst = if e.denom() == 1
+                    && let Some(canonical) = Self::small_int_id(e.num())
+                    && dst_prov == EMPTY_PROVENANCE
+                    && src_slot.span.is_none()
+                    && src_slot.flags == ValueFlags::NONE
+                    && src_slot.site_id.is_none()
+                    && src_slot.ext_tag == BASE_EXT_TAG
+                {
+                    prov.assert_canonical_empty();
+                    canonical
+                } else {
+                    let d = target.alloc_exact_fresh(e);
+                    finish(target, d, origin_map, prov);
+                    d
+                };
                 id_map.insert(src_id, dst);
                 Ok(dst)
             }
@@ -1171,13 +1530,13 @@ impl ValueArena {
                 Ok(dst)
             }
             ValuePayload::String(idx) => {
-                let dst = target.alloc_string(self.strings[idx as usize].clone());
+                let dst = target.alloc_string(self.string_by_idx(idx).to_owned());
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
                 Ok(dst)
             }
             ValuePayload::Bytevector { start, len } => {
-                let bytes = &self.byte_pool[start as usize..(start + len) as usize];
+                let bytes = self.byte_slice(start, len);
                 let dst = target.alloc_bytevector(bytes);
                 finish(target, dst, origin_map, prov);
                 id_map.insert(src_id, dst);
@@ -1196,9 +1555,9 @@ impl ValueArena {
             ValuePayload::Vector { start, len } => {
                 let placeholder = target.alloc_placeholder();
                 id_map.insert(src_id, placeholder);
-                let mut dst_elems = Vec::with_capacity(len as usize);
-                for i in 0..len as usize {
-                    let e = self.value_pool[start as usize + i];
+                let elems = self.value_slice(start, len);
+                let mut dst_elems = Vec::with_capacity(elems.len());
+                for &e in elems {
                     dst_elems.push(self.promote_inner(e, target, id_map, origin_map)?);
                 }
                 let tmp = target.alloc_vector(&dst_elems, src_slot.flags);
@@ -1209,9 +1568,9 @@ impl ValueArena {
             ValuePayload::Dict { start, len } => {
                 let placeholder = target.alloc_placeholder();
                 id_map.insert(src_id, placeholder);
-                let mut dst_entries = Vec::with_capacity(len as usize);
-                for i in 0..len as usize {
-                    let (k, v) = self.dict_entries[start as usize + i];
+                let entries = self.dict_slice(start, len);
+                let mut dst_entries = Vec::with_capacity(entries.len());
+                for &(k, v) in entries {
                     let dk = self.promote_inner(k, target, id_map, origin_map)?;
                     let dv = self.promote_inner(v, target, id_map, origin_map)?;
                     dst_entries.push((dk, dv));
@@ -1229,7 +1588,7 @@ impl ValueArena {
                 ))
             }
             ValuePayload::NativeProc(idx) => {
-                let np = &self.native_procs[idx as usize];
+                let np = self.native_proc_by_idx(idx);
                 let name = target.intern_symbol(self.symbol_name(np.name));
                 let dst = target.alloc_native_proc(NativeProcValue {
                     name,
@@ -1285,6 +1644,17 @@ impl SessionSlab {
         }
     }
 
+    pub fn from_arena(arena: ValueArena) -> Self {
+        Self {
+            arena,
+            epochs: Vec::new(),
+        }
+    }
+
+    pub fn into_arena(self) -> ValueArena {
+        self.arena
+    }
+
     pub fn arena(&self) -> &ValueArena {
         &self.arena
     }
@@ -1298,13 +1668,13 @@ impl SessionSlab {
         let epoch_id = u32::try_from(self.epochs.len()).expect("epoch overflow");
         let frame = EpochFrame {
             epoch_id,
-            slot_mark: self.arena.slots.len(),
-            string_mark: self.arena.strings.len(),
-            value_pool_mark: self.arena.value_pool.len(),
-            byte_pool_mark: self.arena.byte_pool.len(),
-            dict_mark: self.arena.dict_entries.len(),
-            lambda_mark: self.arena.lambdas.len(),
-            native_mark: self.arena.native_procs.len(),
+            slot_mark: self.arena.slot_count(),
+            string_mark: self.arena.string_count(),
+            value_pool_mark: self.arena.value_pool_count(),
+            byte_pool_mark: self.arena.byte_pool_count(),
+            dict_mark: self.arena.dict_entry_count(),
+            lambda_mark: self.arena.lambda_count(),
+            native_mark: self.arena.native_proc_count(),
             origin_mark: self.arena.next_origin,
         };
         self.epochs.push(frame);
@@ -1342,7 +1712,20 @@ impl WireScratchArena {
         }
     }
 
-    /// Reset all allocations back to the singleton watermark in `O(1)` amortized time,
+    /// Create a lightweight `O(1)` read-through delta overlay over an immutable base
+    /// [`ValueArena`] without cloning Epoch 0 or session slots.
+    pub fn with_base(base: Arc<ValueArena>) -> Self {
+        Self {
+            arena: ValueArena::fork_overlay(base),
+        }
+    }
+
+    /// Number of scratch-only delta slots allocated since construction or last [`Self::reset`].
+    pub fn delta_slot_count(&self) -> usize {
+        self.arena.delta_slot_count()
+    }
+
+    /// Reset all allocations back to the base/canonical watermark in `O(1)` amortized time,
     /// retaining allocated buffer capacity for the next wire request.
     pub fn reset(&mut self) {
         self.arena.reset_to_singletons();
@@ -1460,7 +1843,7 @@ mod tests {
         assert_eq!(epoch.epoch_id, 0);
 
         scratch.reset();
-        assert_eq!(scratch.slot_count(), SINGLETON_COUNT);
+        assert_eq!(scratch.slot_count(), CANONICAL_POOL_COUNT);
         assert!(scratch.prov.is_empty(EMPTY_PROVENANCE));
         // Promoted data in slab stays completely intact.
         assert_eq!(slab.as_string(p_car), Some("hello"));
@@ -1562,5 +1945,127 @@ mod tests {
         });
         let err = scratch.promote_to(lam, &mut slab).unwrap_err();
         assert_eq!(err.code(), "E-HERMETIC-CLOSURE-ESCAPE");
+    }
+
+    #[test]
+    fn small_int_pool_zero_alloc_and_provenance_immutability() {
+        let mut scratch = WireScratchArena::new();
+        let mut slab = SessionSlab::new();
+
+        let base_slots = scratch.slot_count();
+        assert_eq!(base_slots, CANONICAL_POOL_COUNT);
+
+        // Every integer in -1024..=4096 resolves in O(1) with zero new slots.
+        for n in [ValueArena::SMALL_INT_MIN, -1, 0, 1, 42, ValueArena::SMALL_INT_MAX] {
+            let a = scratch.alloc_exact_int(n).unwrap();
+            let b = scratch.alloc_exact(AExact::from_int(n).unwrap());
+            assert_eq!(a, b);
+            assert!(ValueArena::is_canonical_small_int(a));
+            assert_eq!(scratch.as_exact(a), Some(AExact::from_int(n).unwrap()));
+        }
+        assert_eq!(scratch.slot_count(), base_slots);
+
+        // Out-of-range integers and non-integer rationals still allocate fresh slots.
+        let low = scratch.alloc_exact_int(ValueArena::SMALL_INT_MIN - 1).unwrap();
+        let high = scratch.alloc_exact_int(ValueArena::SMALL_INT_MAX + 1).unwrap();
+        let half = scratch.alloc_exact(AExact::new(1, 2).unwrap());
+        assert!(!ValueArena::is_canonical_small_int(low));
+        assert!(!ValueArena::is_canonical_small_int(high));
+        assert!(!ValueArena::is_canonical_small_int(half));
+        assert_eq!(scratch.slot_count(), base_slots + 3);
+
+        // Attaching provenance never mutates the canonical small-int slot in place.
+        let p = scratch.prov.mint(99);
+        let canon_42 = scratch.alloc_exact_int(42).unwrap();
+        let stamped_42 = scratch.alloc_exact_int_with_prov(42, p).unwrap();
+        let stamped_42_via_with = scratch.with_provenance(canon_42, p);
+        assert_ne!(canon_42, stamped_42);
+        assert_ne!(canon_42, stamped_42_via_with);
+        assert_eq!(scratch.prov(canon_42), EMPTY_PROVENANCE);
+        assert_eq!(scratch.prov(stamped_42), p);
+        assert!(scratch.eq(canon_42, stamped_42));
+        assert!(scratch.eqv(canon_42, stamped_42));
+        assert!(scratch.equal(canon_42, stamped_42));
+
+        // Promoting stamped small int mints a fresh slot in slab; canonical slot stays clean.
+        let slab_before = slab.slot_count();
+        let promoted_clean = scratch.promote_to(canon_42, &mut slab).unwrap();
+        assert_eq!(promoted_clean, canon_42);
+        assert_eq!(slab.slot_count(), slab_before);
+
+        let promoted_stamped = scratch.promote_to(stamped_42, &mut slab).unwrap();
+        assert_ne!(promoted_stamped, canon_42);
+        assert_eq!(slab.prov(canon_42), EMPTY_PROVENANCE);
+        assert_eq!(slab.prov.members(slab.prov(promoted_stamped)), vec![99]);
+        assert!(slab.eq(canon_42, promoted_stamped));
+        assert!(slab.eqv(canon_42, promoted_stamped));
+        assert!(slab.equal(canon_42, promoted_stamped));
+
+        // Reset preserves Epoch 0 canonical small-int pool.
+        scratch.reset();
+        assert_eq!(scratch.slot_count(), CANONICAL_POOL_COUNT);
+        assert_eq!(scratch.as_exact(canon_42), Some(AExact::from_int(42).unwrap()));
+        assert_eq!(scratch.prov(canon_42), EMPTY_PROVENANCE);
+    }
+
+    #[test]
+    fn wire_scratch_read_through_delta_overlay_and_reset() {
+        let mut base = ValueArena::new();
+        let base_str = base.alloc_string("epoch0-value");
+        let base_sym = base.intern_symbol("shared-sym");
+        let base_seven = base.alloc_exact_int(7).unwrap();
+        let base_vec = base.alloc_vector(&[base_str, base_seven], 0);
+        base.attach_extension(
+            base_str,
+            ExtEntry {
+                tag: ExtTag(5),
+                payload: ExtPayload::Json(json!({ "origin": "base" })),
+            },
+        );
+        let base_total = base.slot_count();
+        let base_arc = Arc::new(base);
+
+        let mut scratch = WireScratchArena::with_base(Arc::clone(&base_arc));
+        assert_eq!(scratch.delta_slot_count(), 0);
+        assert_eq!(scratch.slot_count(), base_total);
+        // Reads through to base without cloning.
+        assert_eq!(scratch.as_string(base_str), Some("epoch0-value"));
+        assert_eq!(scratch.symbol_name(base_sym), "shared-sym");
+        assert_eq!(scratch.lookup_symbol("shared-sym"), Some(base_sym));
+        assert_eq!(scratch.as_vector(base_vec).unwrap().len(), 2);
+        assert_eq!(scratch.ext_tag(base_str), ExtTag(5));
+
+        // Delta allocations append only to scratch.
+        let delta_str = scratch.alloc_string("wire-local");
+        let delta_pair = scratch.cons(base_str, delta_str);
+        assert_eq!(scratch.delta_slot_count(), 2);
+
+        let mut slab = SessionSlab::from_arena(ValueArena::fork_overlay(Arc::clone(&base_arc)));
+        let promoted = scratch.promote_to(delta_pair, &mut slab).unwrap();
+        let (p_car, p_cdr) = slab.as_pair(promoted).unwrap();
+        assert_eq!(slab.as_string(p_car), Some("epoch0-value"));
+        assert_eq!(slab.ext_tag(p_car), ExtTag(5));
+        assert_eq!(slab.as_string(p_cdr), Some("wire-local"));
+
+        // Escaping lambda is still rejected from overlay scratch.
+        let x = scratch.intern_symbol("x");
+        let body = scratch.alloc_symbol_id(x);
+        let lam = scratch.alloc_lambda(LambdaValue {
+            name: None,
+            params: vec![x],
+            rest_param: None,
+            body: vec![body],
+            env_id: 0,
+        });
+        assert_eq!(
+            scratch.promote_to(lam, &mut slab).unwrap_err().code(),
+            "E-HERMETIC-CLOSURE-ESCAPE"
+        );
+
+        // Reset clears only delta while keeping base intact.
+        scratch.reset();
+        assert_eq!(scratch.delta_slot_count(), 0);
+        assert_eq!(scratch.slot_count(), base_total);
+        assert_eq!(scratch.as_string(base_str), Some("epoch0-value"));
     }
 }

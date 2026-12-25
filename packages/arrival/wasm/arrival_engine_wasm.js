@@ -717,20 +717,6 @@ export function parseProgramBoxed(source, strict) {
 }
 
 /**
- * Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
- * @param {number} steps
- * @param {number} checkpoints
- * @returns {any}
- */
-export function revolvePlan(steps, checkpoints) {
-    const ret = wasm.revolvePlan(steps, checkpoints);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return takeFromExternrefTable0(ret[0]);
-}
-
-/**
  * Run the standalone Layer S/Σ oracle prefix scan with zero `WasmSemanticModel` allocation.
  * @param {string} prefix
  * @param {any} manifest_json

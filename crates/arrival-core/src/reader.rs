@@ -1156,7 +1156,7 @@ impl<'a> Reader<'a> {
         if !has_escape && looks_like_number(&tok.raw) {
             let num = parse_scheme_number(&tok.raw).map_err(|e| e.with_span(tok.span))?;
             let id = match num {
-                SchemeNumber::Exact(e) => self.arena.alloc_exact(e),
+                SchemeNumber::Exact(e) => self.arena.alloc_exact_fresh(e),
                 SchemeNumber::Inexact(i) => self.arena.alloc_inexact(i),
             };
             self.arena.set_span(id, tok.span);

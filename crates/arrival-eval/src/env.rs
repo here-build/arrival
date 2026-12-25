@@ -120,6 +120,7 @@ pub struct EnvFrame {
     lookup_parent: Option<FrameId>,
     storage: FrameStorage,
     sealed: bool,
+    escaped: bool,
 }
 
 impl EnvFrame {
@@ -130,6 +131,7 @@ impl EnvFrame {
             lookup_parent: parent,
             storage: FrameStorage::Empty,
             sealed: false,
+            escaped: false,
         }
     }
 
@@ -140,6 +142,7 @@ impl EnvFrame {
             lookup_parent,
             storage: FrameStorage::Empty,
             sealed: false,
+            escaped: false,
         }
     }
 
@@ -151,6 +154,11 @@ impl EnvFrame {
     #[inline]
     pub fn is_sealed(&self) -> bool {
         self.sealed
+    }
+
+    #[inline]
+    pub fn is_escaped(&self) -> bool {
+        self.escaped
     }
 
     #[inline]
@@ -424,10 +432,12 @@ impl EnvFrame {
     }
 }
 
-/// Arena-like flat store of [`EnvFrame`]s supporting iterative lookup and ancestor-shadowing splits.
+/// Arena-like flat store of [`EnvFrame`]s supporting iterative lookup, ancestor-shadowing
+/// splits, monotonic escape propagation, and `O(1)` tail-call frame recycling.
 #[derive(Debug, Default, Clone)]
 pub struct EnvStore {
     frames: Vec<EnvFrame>,
+    free_frames: Vec<FrameId>,
 }
 
 impl EnvStore {
@@ -449,9 +459,81 @@ impl EnvStore {
         None
     }
 
+    /// Monotonically mark `frame` and every lexical ancestor along `parent` as escaped,
+    /// stopping at the first frame already marked `escaped` (amortized `O(1)` per frame).
+    #[inline]
+    pub fn mark_escaped_chain(&mut self, mut frame: FrameId) {
+        loop {
+            let Some(f) = self.frames.get_mut(frame.0 as usize) else {
+                break;
+            };
+            if f.escaped {
+                break;
+            }
+            f.escaped = true;
+            match f.parent {
+                Some(p) => frame = p,
+                None => break,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_escaped(&self, id: FrameId) -> bool {
+        self.frames[id.0 as usize].escaped
+    }
+
+    /// Recycle `frame` and any contiguous unescaped ancestors along `parent` into the
+    /// local freelist, stopping at the first escaped frame.
+    #[inline]
+    pub fn recycle_unescaped_chain(&mut self, mut frame: FrameId) {
+        loop {
+            let f = &mut self.frames[frame.0 as usize];
+            if f.escaped || f.sealed {
+                break;
+            }
+            let parent = f.parent;
+            f.parent = None;
+            f.lookup_parent = None;
+            f.storage = FrameStorage::Empty;
+            f.sealed = false;
+            // Mark `escaped = true` while parked on the freelist so any redundant recycle
+            // call is an idempotent no-op.
+            f.escaped = true;
+            self.free_frames.push(frame);
+            match parent {
+                Some(p) => frame = p,
+                None => break,
+            }
+        }
+    }
+
+    /// Reset an unescaped frame's bindings in place (used by `do` loop iterations when no
+    /// closure captured the frame).
+    #[inline]
+    pub fn reset_frame_in_place(&mut self, id: FrameId, parent: Option<FrameId>) {
+        debug_assert!(!self.frames[id.0 as usize].escaped);
+        let lookup_parent = self.collapse_lookup_parent(parent);
+        let f = &mut self.frames[id.0 as usize];
+        f.parent = parent;
+        f.lookup_parent = lookup_parent;
+        f.storage = FrameStorage::Empty;
+        f.sealed = false;
+        f.escaped = false;
+    }
+
     #[inline]
     pub fn alloc_frame(&mut self, parent: Option<FrameId>) -> FrameId {
         let lookup_parent = self.collapse_lookup_parent(parent);
+        if let Some(id) = self.free_frames.pop() {
+            let f = &mut self.frames[id.0 as usize];
+            f.parent = parent;
+            f.lookup_parent = lookup_parent;
+            f.storage = FrameStorage::Empty;
+            f.sealed = false;
+            f.escaped = false;
+            return id;
+        }
         let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
         self.frames
             .push(EnvFrame::with_lookup_parent(parent, lookup_parent));
@@ -521,12 +603,22 @@ impl EnvStore {
             }
             FrameStorage::Map(map)
         };
+        if let Some(id) = self.free_frames.pop() {
+            let f = &mut self.frames[id.0 as usize];
+            f.parent = parent;
+            f.lookup_parent = lookup_parent;
+            f.storage = storage;
+            f.sealed = false;
+            f.escaped = false;
+            return Ok(id);
+        }
         let id = FrameId(u32::try_from(self.frames.len()).expect("EnvStore frame overflow"));
         self.frames.push(EnvFrame {
             parent,
             lookup_parent,
             storage,
             sealed: false,
+            escaped: false,
         });
         Ok(id)
     }
@@ -547,6 +639,7 @@ impl EnvStore {
             lookup_parent: None,
             storage: FrameStorage::Map(map),
             sealed: true,
+            escaped: true,
         });
         id
     }
@@ -564,6 +657,7 @@ impl EnvStore {
     #[inline]
     pub fn seal(&mut self, id: FrameId) {
         self.frame_mut(id).seal();
+        self.mark_escaped_chain(id);
     }
 
     #[inline]
@@ -672,6 +766,14 @@ impl EnvStore {
 
     pub fn frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    pub fn free_frame_count(&self) -> usize {
+        self.free_frames.len()
+    }
+
+    pub fn live_frame_count(&self) -> usize {
+        self.frames.len().saturating_sub(self.free_frames.len())
     }
 
     /// Collect all bound `SymbolId`s visible from `start` along the lexical parent chain.

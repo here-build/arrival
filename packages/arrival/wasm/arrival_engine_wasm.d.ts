@@ -210,11 +210,6 @@ export function listBaseCapabilityNames(): any;
 export function parseProgramBoxed(source: string, strict: boolean): any;
 
 /**
- * Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
- */
-export function revolvePlan(steps: number, checkpoints: number): any;
-
-/**
  * Run the standalone Layer S/Σ oracle prefix scan with zero `WasmSemanticModel` allocation.
  */
 export function scanOraclePrefix(prefix: string, manifest_json: any): any;
@@ -245,7 +240,6 @@ export interface InitOutput {
     readonly groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
     readonly listBaseCapabilityNames: () => [number, number, number];
     readonly parseProgramBoxed: (a: number, b: number, c: number) => [number, number, number];
-    readonly revolvePlan: (a: number, b: number) => [number, number, number];
     readonly scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
     readonly stripBranchTrackSegments: (a: number, b: number) => [number, number];
     readonly wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];

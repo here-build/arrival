@@ -9,7 +9,7 @@
 //!   static validation, S/Σ oracle prefix scan, wireframe construction, Mercury TS
 //!   compilation (`run` / `read`), and virtual TypeScript emission.
 //! - Standalone static exports: `baseRosterManifest`, `listBaseCapabilityNames`,
-//!   `getCapabilityMetadata`, `revolvePlan`, `encodeSchemeIdent`, `decodeSchemeIdent`.
+//!   `getCapabilityMetadata`, `encodeSchemeIdent`, `decodeSchemeIdent`.
 
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
@@ -33,7 +33,7 @@ use arrival_provenance::{
     CandidateBox, EvidenceTier, MintRecord, OrdinalPath, PendingLiveCall, PlaybackSession,
     ProvenanceRecord, RecordId, RegionEpoch, RegionId, ResumeOutcome, SigmaStore, TemplateHash,
     build_slice, collapse_mdl, grounding_verdict_from_sigma, hash_host_args,
-    hermetic_apply_wire_json_with_prov, replay_with_playback, resume_exec, revolve_plan,
+    hermetic_apply_wire_json_with_prov, replay_with_playback, resume_exec,
     strip_branch_track_segments, wireframe_to_flow_graph,
 };
 use arrival_semantic_model::{
@@ -1588,13 +1588,23 @@ fn js_json_to_value(
             if let Some(i) = n.as_i64()
                 && (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i)
             {
-                return Ok(arena.alloc_exact(AExact::from_int(i)?));
+                let exact = AExact::from_int(i)?;
+                return Ok(if fresh_bool {
+                    arena.alloc_exact_fresh(exact)
+                } else {
+                    arena.alloc_exact(exact)
+                });
             }
             if let Some(u) = n.as_u64()
                 && let Ok(i) = i64::try_from(u)
                 && i <= MAX_SAFE_INT
             {
-                return Ok(arena.alloc_exact(AExact::from_int(i)?));
+                let exact = AExact::from_int(i)?;
+                return Ok(if fresh_bool {
+                    arena.alloc_exact_fresh(exact)
+                } else {
+                    arena.alloc_exact(exact)
+                });
             }
             if let Some(f) = n.as_f64() {
                 // `serde_wasm_bindgen` routes JS numbers through `visit_f64`; recover exact
@@ -1605,7 +1615,12 @@ fn js_json_to_value(
                     && f <= (MAX_SAFE_INT as f64)
                     && f.to_bits() != (-0.0_f64).to_bits()
                 {
-                    return Ok(arena.alloc_exact(AExact::from_int(f as i64)?));
+                    let exact = AExact::from_int(f as i64)?;
+                    return Ok(if fresh_bool {
+                        arena.alloc_exact_fresh(exact)
+                    } else {
+                        arena.alloc_exact(exact)
+                    });
                 }
                 return Ok(arena.alloc_inexact(AInexact(f)));
             }
@@ -1849,10 +1864,11 @@ fn ensure_macros_seeded(
     Ok(())
 }
 
-/// Pre-initialized `BASE_ROSTER` snapshot cached per thread so fresh sessions clone in
-/// O(memory copy) instead of re-linearizing, re-parsing, and re-evaluating 24 stdlib preludes.
+/// Pre-initialized `BASE_ROSTER` snapshot cached per thread so fresh sessions fork an
+/// `O(1)` read-through delta overlay instead of cloning the full Epoch 0 arena or
+/// re-evaluating 24 stdlib preludes.
 struct BaseTemplate {
-    slab: SessionSlab,
+    base_arena: Arc<ValueArena>,
     envs: EnvStore,
     chain: Arc<CompiledResolutionChain>,
     scope: SessionScope,
@@ -1868,7 +1884,7 @@ impl BaseTemplate {
         let top_frame = arrival_eval::FrameId(envs.frame_count().saturating_sub(1) as u32);
         let scope = SessionScope::from_frame(Arc::clone(&chain), top_frame);
         Ok(Self {
-            slab,
+            base_arena: Arc::new(slab.into_arena()),
             envs,
             chain,
             scope,
@@ -1877,7 +1893,7 @@ impl BaseTemplate {
 
     fn clone_state(&self) -> (SessionSlab, EnvStore, Arc<CompiledResolutionChain>, SessionScope) {
         (
-            self.slab.clone(),
+            SessionSlab::from_arena(ValueArena::fork_overlay(Arc::clone(&self.base_arena))),
             self.envs.clone(),
             Arc::clone(&self.chain),
             self.scope.clone(),
@@ -2055,6 +2071,7 @@ struct EngineSessionCore {
     last_run_id: Option<u32>,
     parallel_branch_results: HashMap<u32, ValueId>,
     active_resume: Option<ActiveResume>,
+    wire_scratch: Option<WireScratchArena>,
     sigma: SigmaStore,
     has_overridable: bool,
     disposed: bool,
@@ -2097,6 +2114,7 @@ impl EngineSessionCore {
             last_run_id: None,
             parallel_branch_results: HashMap::new(),
             active_resume: None,
+            wire_scratch: None,
             sigma: SigmaStore::new(),
             has_overridable,
             disposed: false,
@@ -3245,7 +3263,7 @@ impl EngineSessionCore {
             span: [0, wire_expr.encode_utf16().count() as u32],
             fact: None,
         };
-        let mut scratch = WireScratchArena::new();
+        let scratch = self.wire_scratch.get_or_insert_with(WireScratchArena::new);
         let val_id = hermetic_apply_wire_json_with_prov(
             &wire,
             ingress,
@@ -3253,7 +3271,7 @@ impl EngineSessionCore {
             &self.chain,
             &self.extensions,
             &mut self.slab,
-            &mut scratch,
+            scratch,
             opts.include_prov,
         )?;
         Ok(if opts.boxed_results {
@@ -4125,19 +4143,6 @@ pub fn wasm_scan_oracle_prefix(prefix: &str, manifest_json: JsValue) -> Result<J
     to_js(&scan_oracle_prefix(prefix, manifest.as_ref()))
 }
 
-/// Compute the Griewank–Walther binomial checkpoint schedule for `(steps, checkpoints)`.
-#[wasm_bindgen(js_name = "revolvePlan")]
-pub fn wasm_revolve_plan(steps: u32, checkpoints: u32) -> Result<JsValue, JsValue> {
-    const MAX_REVOLVE_STEPS: u32 = 1_048_576;
-    if steps > MAX_REVOLVE_STEPS {
-        return Err(err_js(
-            "E-ALLOC-LIMIT",
-            format!("revolvePlan: steps {steps} exceeds maximum {MAX_REVOLVE_STEPS}"),
-        ));
-    }
-    to_js(&revolve_plan(steps as usize, checkpoints as usize))
-}
-
 /// Losslessly encode any Scheme identifier into a valid JS/TS identifier.
 #[wasm_bindgen(js_name = "encodeSchemeIdent")]
 pub fn wasm_encode_scheme_ident(name: &str) -> String {
@@ -4534,7 +4539,7 @@ mod tests {
         let vt = emit_virtual_ts(&sm);
         assert!(!vt.code.contains("async"));
 
-        let sched = revolve_plan(16, 3);
+        let sched = arrival_provenance::revolve_plan(16, 3);
         assert_eq!(sched.steps, 16);
         assert_eq!(sched.checkpoints, 3);
         assert!(sched.max_recompute_steps < sched.naive_recompute_steps);

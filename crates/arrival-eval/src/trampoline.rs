@@ -658,6 +658,7 @@ enum Control {
         callee: ValueId,
         args: ArgBuf,
         tail: bool,
+        tail_env: Option<FrameId>,
     },
     Return(ValueId),
     ReturnValues(Vec<ValueId>),
@@ -1165,6 +1166,7 @@ impl Evaluator {
     pub fn adopt_spilled_turn_frame(&mut self, frame: FrameId, defines: HashSet<SymbolId>) {
         if !defines.is_empty() {
             self.turn_frame = frame;
+            self.envs.mark_escaped_chain(frame);
             self.turn_defines.extend(defines);
         }
     }
@@ -1205,6 +1207,7 @@ impl Evaluator {
             callee,
             args: ArgBuf::from_vec(args),
             tail: true,
+            tail_env: None,
         };
     }
 
@@ -1226,6 +1229,7 @@ impl Evaluator {
         self.frames.clear();
         self.handlers = Arc::new(Vec::new());
         self.turn_frame = turn_frame;
+        self.envs.mark_escaped_chain(turn_frame);
         self.turn_ran_expr = false;
         self.turn_defines.clear();
         self.last_error_stack.clear();
@@ -1419,6 +1423,7 @@ impl Evaluator {
         self.user_ast_range = user_ast_range;
         self.handlers = handlers;
         self.turn_frame = turn_frame;
+        self.envs.mark_escaped_chain(turn_frame);
         self.total_steps = total_steps;
         self.host_calls = host_calls;
         self.step_budget = step_budget;
@@ -1677,7 +1682,12 @@ impl Evaluator {
 
             ctrl = match ctrl {
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail),
-                Control::Apply { callee, args, tail } => self.step_apply(callee, args, tail),
+                Control::Apply {
+                    callee,
+                    args,
+                    tail,
+                    tail_env,
+                } => self.step_apply(callee, args, tail, tail_env),
                 Control::Return(val) => self.step_return(val, None),
                 Control::ReturnValues(vals) => {
                     let primary = vals.first().copied().unwrap_or_else(|| self.arena.void());
@@ -2171,6 +2181,7 @@ impl Evaluator {
             Ok(p) => p,
             Err(e) => return Control::Raise(RaisedValue::Host(e)),
         };
+        self.envs.mark_escaped_chain(env);
         let lam = self.arena.alloc_lambda(LambdaValue {
             name,
             params,
@@ -2182,6 +2193,7 @@ impl Evaluator {
     }
 
     fn eval_case_lambda(&mut self, args: &[ValueId], env: FrameId) -> Control {
+        self.envs.mark_escaped_chain(env);
         let mut clause_lambdas = Vec::with_capacity(args.len());
         for &clause in args {
             let (c_items, c_tail) = self.arena.split_list(clause);
@@ -2256,6 +2268,7 @@ impl Evaluator {
                     callee: clause_lam,
                     args: ArgBuf::from_vec(arg_vals),
                     tail,
+                    tail_env: if tail { Some(env) } else { None },
                 };
             }
         }
@@ -2330,6 +2343,7 @@ impl Evaluator {
             } else {
                 env
             };
+            self.envs.mark_escaped_chain(target_env);
             let lam = self.arena.alloc_lambda(LambdaValue {
                 name: Some(sym),
                 params,
@@ -2385,6 +2399,7 @@ impl Evaluator {
         if exprs.is_empty() {
             let child = self.envs.alloc_frame(Some(env));
             if let Some(loop_name) = named {
+                self.envs.mark_escaped_chain(child);
                 let lam = self.arena.alloc_lambda(LambdaValue {
                     name: Some(loop_name),
                     params: Vec::new(),
@@ -2400,6 +2415,7 @@ impl Evaluator {
                     callee: lam,
                     args: ArgBuf::empty(),
                     tail,
+                    tail_env: None,
                 };
             }
             return self.eval_body(body, child, tail);
@@ -2730,6 +2746,7 @@ impl Evaluator {
             return self.syntax_err("guard variable must be a symbol");
         };
         let clauses = spec[1..].to_vec();
+        self.envs.mark_escaped_chain(env);
         let saved_handlers = Arc::clone(&self.handlers);
         self.frames.push(Frame::Guard {
             var,
@@ -2804,6 +2821,7 @@ impl Evaluator {
             return self.syntax_err("try requires at least one body expression");
         }
 
+        self.envs.mark_escaped_chain(env);
         let saved_handlers = Arc::clone(&self.handlers);
         if catch_body.is_some() {
             self.frames.push(Frame::Try {
@@ -3369,7 +3387,16 @@ impl Evaluator {
         }
     }
 
-    fn step_apply(&mut self, callee: ValueId, args: ArgBuf, tail: bool) -> Control {
+    fn step_apply(
+        &mut self,
+        callee: ValueId,
+        args: ArgBuf,
+        tail: bool,
+        tail_env: Option<FrameId>,
+    ) -> Control {
+        if let Some(dead_env) = tail_env {
+            self.envs.recycle_unescaped_chain(dead_env);
+        }
         let arg_slice = args.as_slice();
         let payload = self.arena.slot(callee).payload;
         match payload {
@@ -3398,6 +3425,9 @@ impl Evaluator {
                     inline_params[..param_count].copy_from_slice(&lam.params);
                     let body0 = lam.body[0];
                     let parent = FrameId(lam.env_id);
+                    if !self.envs.is_escaped(parent) {
+                        self.envs.mark_escaped_chain(parent);
+                    }
                     let call_env = match self.envs.alloc_frame_with_bindings(
                         Some(parent),
                         &inline_params[..param_count],
@@ -3413,7 +3443,7 @@ impl Evaluator {
                     return Control::Eval {
                         expr: body0,
                         env: call_env,
-                        tail,
+                        tail: true,
                     };
                 }
 
@@ -3421,8 +3451,12 @@ impl Evaluator {
                 let rest_param = lam.rest_param;
                 let params = lam.params.clone();
                 let body = lam.body.clone();
+                let parent = FrameId(env_id);
+                if !self.envs.is_escaped(parent) {
+                    self.envs.mark_escaped_chain(parent);
+                }
                 let call_env = match self.envs.alloc_frame_with_bindings(
-                    Some(FrameId(env_id)),
+                    Some(parent),
                     &params,
                     &arg_slice[..param_count],
                 ) {
@@ -3441,7 +3475,7 @@ impl Evaluator {
                         ));
                     }
                 }
-                self.eval_body(body, call_env, tail)
+                self.eval_body(body, call_env, true)
             }
             ValuePayload::NativeProc(_) => {
                 let Some(np) = self.arena.as_native_proc(callee) else {
@@ -3521,6 +3555,7 @@ impl Evaluator {
                         callee,
                         args: ArgBuf::from_vec(args),
                         tail,
+                        tail_env: None,
                     },
                     Ok(NativeOutcome::YieldHostCall {
                         host_fn_id,
@@ -4013,6 +4048,7 @@ impl Evaluator {
                     callee,
                     args: ArgBuf::from_vec(flat),
                     tail,
+                    tail_env: None,
                 }
             }
             TrampolineBuiltin::Values => Control::ReturnValues(args.to_vec()),
@@ -4083,6 +4119,7 @@ impl Evaluator {
                     callee: thunk,
                     args: ArgBuf::empty(),
                     tail: false,
+                    tail_env: None,
                 }
             }
             TrampolineBuiltin::Map => {
@@ -4175,6 +4212,7 @@ impl Evaluator {
                     callee: proc,
                     args: ArgBuf::from_1(first),
                     tail: false,
+                    tail_env: None,
                 }
             }
             TrampolineBuiltin::Filter => {
@@ -4242,6 +4280,7 @@ impl Evaluator {
                     callee: proc,
                     args: ArgBuf::from_1(first),
                     tail: false,
+                    tail_env: None,
                 }
             }
             TrampolineBuiltin::Fold => {
@@ -4301,6 +4340,7 @@ impl Evaluator {
                     callee: proc,
                     args: ArgBuf::from_2(init, first),
                     tail: false,
+                    tail_env: None,
                 }
             }
             TrampolineBuiltin::ForEach => {
@@ -4359,6 +4399,7 @@ impl Evaluator {
                     callee: proc,
                     args: ArgBuf::from_vec(first_args),
                     tail: false,
+                    tail_env: None,
                 }
             }
         };
@@ -4413,6 +4454,7 @@ impl Evaluator {
             callee: handler,
             args: ArgBuf::from_1(obj),
             tail: false,
+            tail_env: None,
         }
     }
 
@@ -4534,6 +4576,7 @@ impl Evaluator {
                             callee: handler,
                             args: ArgBuf::from_1(scheme_val),
                             tail: false,
+                            tail_env: None,
                         };
                     }
                     self.handlers = prev_handlers;
@@ -4660,6 +4703,7 @@ impl Evaluator {
                 let target_env = if split_for_shadow {
                     let next = self.envs.split_for_shadow(env);
                     self.turn_frame = next;
+                    self.envs.mark_escaped_chain(next);
                     next
                 } else {
                     env
@@ -4690,6 +4734,7 @@ impl Evaluator {
                         callee: val,
                         args: ArgBuf::empty(),
                         tail,
+                        tail_env: if tail { Some(env) } else { None },
                     };
                 };
                 let fork_ord = if self.track_meta() && call_site.is_some() {
@@ -4751,6 +4796,7 @@ impl Evaluator {
                         callee,
                         args: evaluated,
                         tail,
+                        tail_env: if tail { Some(env) } else { None },
                     };
                 };
                 self.frames.push(Frame::EvalCallArgs {
@@ -4883,6 +4929,7 @@ impl Evaluator {
                 }
                 let child = self.envs.alloc_frame(Some(body_parent));
                 if let Some(loop_name) = named {
+                    self.envs.mark_escaped_chain(child);
                     let lam = self.arena.alloc_lambda(LambdaValue {
                         name: Some(loop_name),
                         params: names,
@@ -4898,6 +4945,7 @@ impl Evaluator {
                         callee: lam,
                         args: ArgBuf::from_vec(evaluated),
                         tail,
+                        tail_env: None,
                     };
                 }
                 for (name, v) in names.into_iter().zip(evaluated) {
@@ -4979,6 +5027,7 @@ impl Evaluator {
                 callee: val,
                 args: ArgBuf::from_1(tested_val),
                 tail,
+                tail_env: None,
             },
             Frame::CaseKey { clauses, env, tail } => {
                 let else_shadowed =
@@ -5063,6 +5112,7 @@ impl Evaluator {
                 callee: val,
                 args: ArgBuf::from_1(key_val),
                 tail,
+                tail_env: None,
             },
             Frame::And {
                 mut remaining,
@@ -5276,10 +5326,15 @@ impl Evaluator {
                         tail: false,
                     };
                 }
-                // Bind next iteration into a fresh sibling frame anchored at outer parent
-                // so closures captured on prior iterations stay immutable (Ruling 1a)!
+                // Reuse `env` in place when no closure captured it; otherwise allocate a fresh
+                // sibling frame anchored at outer parent so captured closures stay immutable (Ruling 1a).
                 let parent = self.envs.frame(env).parent();
-                let next_env = self.envs.alloc_frame(parent);
+                let next_env = if !self.envs.is_escaped(env) {
+                    self.envs.reset_frame_in_place(env, parent);
+                    env
+                } else {
+                    self.envs.alloc_frame(parent)
+                };
                 for (var, v) in vars.iter().zip(next_vals) {
                     let ns = self.arena.symbol_name(var.name).to_owned();
                     if let Err(err) = self.envs.bind_once(next_env, var.name, v, &ns) {
@@ -5453,6 +5508,7 @@ impl Evaluator {
                         callee: proc,
                         args: ArgBuf::from_1(next),
                         tail: false,
+                        tail_env: None,
                     };
                 }
                 self.finalize_map_result(output_kind, acc, input_prov)
@@ -5484,6 +5540,7 @@ impl Evaluator {
                         callee: proc,
                         args: ArgBuf::from_1(next),
                         tail: false,
+                        tail_env: None,
                     };
                 }
                 let seq = if as_vector {
@@ -5516,6 +5573,7 @@ impl Evaluator {
                         callee: proc,
                         args: ArgBuf::from_2(val, next),
                         tail: false,
+                        tail_env: None,
                     };
                 }
                 let out = if self.prov_armed && input_prov != arrival_core::EMPTY_PROVENANCE {
@@ -5544,6 +5602,7 @@ impl Evaluator {
                         callee: proc,
                         args: ArgBuf::from_vec(next_args),
                         tail: false,
+                        tail_env: None,
                     };
                 }
                 Control::Return(self.arena.void())
@@ -5605,4 +5664,275 @@ fn is_unquote_splicing_in(arena: &ValueArena, splice_sym: SymbolId, node: ValueI
     }
     let (items, tail) = arena.split_list(node);
     matches!(arena.slot(tail).payload, ValuePayload::Nil) && items.len() == 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CapabilityNode, HostCapabilitySpec, HostFnSpec, core_capability};
+    use arrival_core::{expand_program, read_program};
+
+    fn make_eval() -> (Evaluator, LexicalScope) {
+        let mut arena = ValueArena::new();
+        let core = CapabilityNode::rust(core_capability());
+        let vocab = Vocabulary::assemble(&[core], &mut arena, Arc::new(ExtensionRegistry::new()))
+            .expect("assemble core vocab");
+        Evaluator::from_vocabulary(&vocab, arena, false)
+    }
+
+    fn eval_src(eval: &mut Evaluator, scope: &mut LexicalScope, src: &str) -> ValueId {
+        let raw = read_program(src, eval.arena_mut()).expect("read");
+        let expanded = expand_program(&raw, eval.arena_mut()).expect("expand");
+        eval.start_turn(scope, &expanded.forms);
+        match eval.step_until_yield(None) {
+            StepOutcome::Done(vals) => {
+                eval.finish_turn(scope);
+                vals.last().copied().unwrap_or_else(|| eval.arena().void())
+            }
+            other => panic!("expected Done for `{src}`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tail_recursive_50k_loop_and_do_loop_use_o1_env_frames() {
+        let (mut eval, mut scope) = make_eval();
+
+        // (a1) 50,000-iteration tail-recursive loop with nested `let` per iteration.
+        let frames_before = eval.envs().frame_count();
+        let res = eval_src(
+            &mut eval,
+            &mut scope,
+            r#"
+            (define (sum-tail n acc)
+              (if (= n 0)
+                  acc
+                  (let ((next-acc (+ acc n)))
+                    (sum-tail (- n 1) next-acc))))
+            (sum-tail 50000 0)
+            "#,
+        );
+        let frames_used_tail = eval.envs().frame_count() - frames_before;
+        assert_eq!(eval.arena().format_datum(res), "1250025000");
+        assert!(
+            frames_used_tail < 20,
+            "expected O(1) EnvFrames for 50k tail loop, allocated {frames_used_tail}"
+        );
+
+        // (a2) 50,000-iteration `do` loop reuses its iteration frame in place.
+        let frames_before_do = eval.envs().frame_count();
+        let res_do = eval_src(
+            &mut eval,
+            &mut scope,
+            r#"
+            (do ((i 50000 (- i 1))
+                 (acc 0 (+ acc i)))
+                ((= i 0) acc))
+            "#,
+        );
+        let frames_used_do = eval.envs().frame_count() - frames_before_do;
+        assert_eq!(eval.arena().format_datum(res_do), "1250025000");
+        assert!(
+            frames_used_do < 20,
+            "expected O(1) EnvFrames for 50k do loop, allocated {frames_used_do}"
+        );
+
+        // (a3) Tight loop staying within small-int pool (-1024..=4096) allocates zero ValueSlots during execution.
+        let _ = eval_src(
+            &mut eval,
+            &mut scope,
+            r#"
+            (define (spin n acc)
+              (if (= n 0)
+                  acc
+                  (spin (- n 1) (modulo (+ acc 1) 4000))))
+            "#,
+        );
+        let raw = read_program("(spin 4000 0)", eval.arena_mut()).expect("read");
+        let expanded = expand_program(&raw, eval.arena_mut()).expect("expand");
+        let slots_before_exec = eval.arena().slot_count();
+        eval.start_turn(&scope, &expanded.forms);
+        let StepOutcome::Done(vals) = eval.step_until_yield(None) else {
+            panic!("expected Done");
+        };
+        let slots_used_exec = eval.arena().slot_count() - slots_before_exec;
+        eval.finish_turn(&mut scope);
+        assert_eq!(eval.arena().format_datum(*vals.last().unwrap()), "0");
+        assert_eq!(
+            slots_used_exec, 0,
+            "expected 0 ValueSlot allocations for small-int loop, got {slots_used_exec}"
+        );
+    }
+
+    #[test]
+    fn nested_closure_in_let_inside_tail_recursive_loop_preserved_via_mark_escaped_chain() {
+        let (mut eval, mut scope) = make_eval();
+
+        // Each iteration creates a closure inside a `let` inside tail-recursive `run`,
+        // capturing both `x` (in F_let) and `n` (in F_run). `mark_escaped_chain` must
+        // mark both F_let and F_run escaped so looping does not corrupt prior closures.
+        let res = eval_src(
+            &mut eval,
+            &mut scope,
+            r#"
+            (define (run n acc)
+              (if (= n 0)
+                  acc
+                  (let ((x (+ n 100)))
+                    (let ((f (lambda () (+ x n))))
+                      (run (- n 1) (cons f acc))))))
+            (map (lambda (f) (f)) (run 64 '()))
+            "#,
+        );
+        let expected: Vec<String> = (1..=64).map(|k| (2 * k + 100).to_string()).collect();
+        assert_eq!(
+            eval.arena().format_datum(res),
+            format!("({})", expected.join(" "))
+        );
+
+        // Same invariant for `do` loop when a closure captures the iteration frame.
+        let res_do = eval_src(
+            &mut eval,
+            &mut scope,
+            r#"
+            (map (lambda (f) (f))
+                 (do ((i 1 (+ i 1))
+                      (acc '() (cons (lambda () (* i 10)) acc)))
+                     ((> i 10) acc)))
+            "#,
+        );
+        assert_eq!(
+            eval.arena().format_datum(res_do),
+            "(100 90 80 70 60 50 40 30 20 10)"
+        );
+    }
+
+    #[test]
+    fn guard_try_and_parallel_map_preserve_frames_with_tail_reuse() {
+        let (mut eval, mut scope) = make_eval();
+
+        // `guard` and `try`/`catch`/`finally` around tail-recursive helpers preserve outer frames.
+        let res = eval_src(
+            &mut eval,
+            &mut scope,
+            r#"
+            (define (countdown-raise n)
+              (if (= n 0)
+                  (raise 'hit-zero)
+                  (countdown-raise (- n 1))))
+            (let ((outer 42))
+              (list
+                (guard (e ((eq? e 'hit-zero) (+ outer 1)))
+                  (countdown-raise 1000))
+                (try
+                  (countdown-raise 1000)
+                  (catch (e) (+ outer 2)))
+                (let ((x 7))
+                  (try
+                    (+ x 3)
+                    (finally (+ x 1))))))
+            "#,
+        );
+        assert_eq!(eval.arena().format_datum(res), "(43 44 10)");
+
+        // Parallel `map` fan-out with tail-recursive work inside each branch.
+        let mut arena = ValueArena::new();
+        let host_cap = HostCapabilitySpec::define("test/host")
+            .host_fn(HostFnSpec::new(
+                1,
+                "fetch",
+                1,
+                Some(1),
+                false,
+                arrival_semantic_model::SymbolContractManifest::source_fn("fetch", true),
+            ))
+            .build();
+        let vocab = Vocabulary::assemble(
+            &[
+                CapabilityNode::rust(core_capability()),
+                CapabilityNode::host(host_cap),
+            ],
+            &mut arena,
+            Arc::new(ExtensionRegistry::new()),
+        )
+        .expect("vocab");
+        let (mut peval, mut pscope) = Evaluator::from_vocabulary(&vocab, arena, false);
+        let raw = read_program(
+            r#"
+            (define (spin-add n acc)
+              (if (= n 0) acc (spin-add (- n 1) (+ acc 1))))
+            (let ((bias 10))
+              (map (lambda (k)
+                     (let ((v (fetch k)))
+                       (spin-add 200 (+ v bias))))
+                   '(1 2 3)))
+            "#,
+            peval.arena_mut(),
+        )
+        .expect("read");
+        let expanded = expand_program(&raw, peval.arena_mut()).expect("expand");
+        peval.start_turn(&pscope, &expanded.forms);
+        let first_yield = peval.step_until_yield(None);
+        assert!(matches!(first_yield, StepOutcome::YieldHostCall { .. }));
+
+        let split = peval.try_split_map_fanout().expect("parallel map split");
+        assert_eq!(split.remaining.len(), 2);
+
+        // Drive first branch to completion (transferring shared arena/envs from parent).
+        let (arena_shared, envs_shared) = peval.take_arena_and_envs();
+        let mut first_eval = split.first_eval;
+        first_eval.restore_arena_and_envs(arena_shared, envs_shared);
+        let reply1 = first_eval.arena_mut().alloc_exact_int(100).unwrap();
+        first_eval.resume_with_value(reply1).expect("resume branch 0");
+        let StepOutcome::Done(v1) = first_eval.step_until_yield(None) else {
+            panic!("branch 0 should complete");
+        };
+        let (mut arena_after, mut envs_after) = first_eval.into_arena_and_envs();
+        let mut branch_results = vec![v1[0]];
+
+        // Drive remaining branches on the same arena/envs sequentially as host would.
+        for (idx, item, _track) in split.remaining {
+            let mut branch_eval = Evaluator::with_state(
+                arena_after,
+                envs_after,
+                Arc::clone(vocab.chain()),
+                Arc::clone(vocab.extensions()),
+                false,
+            );
+            branch_eval.set_parallel_branch_context(
+                split.last_call_site,
+                split.current_root_site,
+                split.user_ast_range,
+                Arc::clone(&split.handlers),
+                split.turn_frame,
+                Arc::clone(&split.total_steps),
+                Arc::clone(&split.host_calls),
+                split.step_budget,
+                split.host_call_budget,
+            );
+            branch_eval.start_apply(split.proc, vec![item]);
+            let y = branch_eval.step_until_yield(None);
+            assert!(matches!(y, StepOutcome::YieldHostCall { .. }));
+            let reply = branch_eval
+                .arena_mut()
+                .alloc_exact_int(((idx + 1) * 100) as i64)
+                .unwrap();
+            branch_eval.resume_with_value(reply).expect("resume branch");
+            let StepOutcome::Done(vs) = branch_eval.step_until_yield(None) else {
+                panic!("branch {idx} should complete");
+            };
+            branch_results.push(vs[0]);
+            (arena_after, envs_after) = branch_eval.into_arena_and_envs();
+        }
+
+        peval.restore_arena_and_envs(arena_after, envs_after);
+        peval.resume_parallel_map(branch_results).expect("resume parallel map");
+        let StepOutcome::Done(final_vals) = peval.step_until_yield(None) else {
+            panic!("parent map should complete");
+        };
+        peval.finish_turn(&mut pscope);
+        assert_eq!(
+            peval.arena().format_datum(*final_vals.last().unwrap()),
+            "(310 410 510)"
+        );
+    }
 }

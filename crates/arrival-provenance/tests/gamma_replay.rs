@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const SINGLETON_COUNT: usize = 5;
+const SINGLETON_COUNT: usize = arrival_core::ValueArena::CANONICAL_POOL_COUNT;
 
 fn build_jev_registry() -> (Arc<ExtensionRegistry>, ExtTag) {
     let mut reg = ExtensionRegistry::new();

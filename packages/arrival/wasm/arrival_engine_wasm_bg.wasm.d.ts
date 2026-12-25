@@ -13,7 +13,6 @@ export const getCapabilityMetadata: (a: number, b: number) => [number, number, n
 export const groundingVerdictFromSigma: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
 export const listBaseCapabilityNames: () => [number, number, number];
 export const parseProgramBoxed: (a: number, b: number, c: number) => [number, number, number];
-export const revolvePlan: (a: number, b: number) => [number, number, number];
 export const scanOraclePrefix: (a: number, b: number, c: any) => [number, number, number];
 export const stripBranchTrackSegments: (a: number, b: number) => [number, number];
 export const wasmenginesession_abortActive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
