@@ -27,11 +27,19 @@ export const isKeyword = (v: unknown): boolean => isSymbol(v) && /^:./.test(symN
  *  (`(f :k v)` is two operands, one slot). `at` is the index of the slot's value operand. */
 export function operandSlots(forms: readonly unknown[]): { slot: string; at: number }[] {
   const out: { slot: string; at: number }[] = [];
+  const seenKw = new Map<string, number>();
   let k = 0;
   for (let i = 0; i < forms.length; i++) {
     const form = forms[i];
-    if (isKeyword(form) && i + 1 < forms.length) out.push({ slot: symName(form as DuckSymbol), at: ++i });
-    else out.push({ slot: `arg${k++}`, at: i });
+    if (isKeyword(form) && i + 1 < forms.length) {
+      const base = symName(form as DuckSymbol);
+      const count = (seenKw.get(base) ?? 0) + 1;
+      seenKw.set(base, count);
+      const slot = count === 1 ? base : `${base}#${count}`;
+      out.push({ slot, at: ++i });
+    } else {
+      out.push({ slot: `arg${k++}`, at: i });
+    }
   }
   return out;
 }

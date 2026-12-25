@@ -104,7 +104,7 @@ import { theVoid } from "../values/primitives/AVoid.js";
 import { eof } from "../values/primitives/EOF.js";
 import { AJSArray } from "../membrane/AJSArray.js";
 import { AJSObject } from "../membrane/AJSObject.js";
-import { hasInheritedInteropStamp, isMarkedInteropPrivate } from "../membrane/interop-access.js";
+import { accessHas, hasInheritedInteropStamp, isMarkedInteropPrivate } from "../membrane/interop-access.js";
 import { jsToScheme } from "../membrane/rosetta.js";
 import { AOpaqueHandle } from "../values/primitives/AOpaqueHandle.js";
 import { attest, freshIfSingleton, isAttested } from "../values/attestation.js";
@@ -112,7 +112,7 @@ import { AValue, EMPTY_PROVENANCE } from "../values/primitives/AValue.js";
 import type { SchemeValue } from "../values/types.js";
 import type { WasmEngineSession } from "../../wasm/arrival_engine_wasm.js";
 import { getArrivalWasmSync, initArrivalWasm } from "./engine-loader.js";
-import { HostSlab, isHostHandleWire } from "./host-slab.js";
+import { HostSlab, isHostHandleWire, type HostHandlePayload } from "./host-slab.js";
 import {
   getFacadeRecord,
   isMintedValueExtension,
@@ -308,6 +308,13 @@ interface StepOutcomeYieldReadField {
   readonly key: string;
 }
 
+interface StepOutcomeYieldReadFieldsBatch {
+  readonly kind: "yieldReadFieldsBatch";
+  readonly runId: number;
+  readonly handle: { readonly realmId: number; readonly handleId: number; readonly originId: number };
+  readonly keys: readonly string[] | null;
+}
+
 interface ParallelMapBranchWire {
   readonly runId: number;
   readonly outcome: StepOutcome;
@@ -342,6 +349,7 @@ type StepOutcome =
   | StepOutcomeYieldHostCall
   | StepOutcomeYieldHostProcCall
   | StepOutcomeYieldReadField
+  | StepOutcomeYieldReadFieldsBatch
   | StepOutcomeYieldParallelMap
   | StepOutcomeYieldTimeSlice
   | StepOutcomeError;
@@ -609,6 +617,136 @@ export function rustErrorToArrivalError(err: StepOutcomeError["error"], sourceCo
 function isPlainObject(value: object): boolean {
   const proto = Object.getPrototypeOf(value) as object | null;
   return proto === Object.prototype || proto === null;
+}
+
+function isPlainDictObject(value: object): boolean {
+  if (value instanceof Error) return false;
+  if (isMarkedInteropPrivate(value)) return false;
+  return isPlainObject(value);
+}
+
+function internObjectWire(
+  slab: HostSlab,
+  obj: object,
+): { readonly __hostHandle: HostHandlePayload & { readonly isPlainDict?: true } } {
+  const payload = slab.intern(obj, "object");
+  if (isPlainDictObject(obj)) {
+    return { __hostHandle: { ...payload, isPlainDict: true } };
+  }
+  return { __hostHandle: payload };
+}
+
+const BATCH_BLOCKED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+function makeTypeTagError(message: string): Error {
+  return Object.assign(new Error(message), { code: "E-TYPE-TAG" });
+}
+
+function stripOptionalSuffixTag(tag: string): readonly [string, boolean] {
+  return tag.endsWith("/optional") ? [tag.slice(0, -"/optional".length), true] : [tag, false];
+}
+
+function validateOverridableSchemaTag(
+  tag: unknown,
+  val: unknown,
+  bindingName: string,
+  isOverride: boolean,
+): void {
+  const sourceSuffix = isOverride ? " (from an environment override)" : " (from the in-form default)";
+  const got = () => (typeof val === "string" ? JSON.stringify(val) : String(val));
+  if (typeof tag === "string") {
+    const [base, isOpt] = stripOptionalSuffixTag(tag);
+    if (isOpt && (val === null || val === undefined)) return;
+    let ok: boolean;
+    switch (base) {
+      case "string":
+        ok = typeof val === "string";
+        break;
+      case "number":
+        ok = typeof val === "number";
+        break;
+      case "integer":
+        ok = typeof val === "number" && Number.isInteger(val);
+        break;
+      case "boolean":
+        ok = typeof val === "boolean";
+        break;
+      case "dict":
+      case "object":
+        ok = typeof val === "object" && val !== null && !Array.isArray(val);
+        break;
+      case "array":
+      case "list":
+        ok = val === null || Array.isArray(val);
+        break;
+      case "any":
+        ok = true;
+        break;
+      default:
+        throw makeTypeTagError(`define/overridable ${bindingName}: unrecognized type tag '${base}'`);
+    }
+    if (!ok) {
+      throw makeTypeTagError(`define/overridable ${bindingName}: expected ${base}, got ${got()}${sourceSuffix}`);
+    }
+    return;
+  }
+  if (Array.isArray(tag) && tag.length > 0 && typeof tag[0] === "string") {
+    const [base, isOpt] = stripOptionalSuffixTag(tag[0]);
+    if (isOpt && (val === null || val === undefined)) return;
+    const rest = tag.slice(1);
+    switch (base) {
+      case "enum": {
+        const matched = rest.some((choice) => Object.is(choice, val) || JSON.stringify(choice) === JSON.stringify(val));
+        if (!matched) {
+          const choices = rest.map((c) => (typeof c === "string" ? JSON.stringify(c) : String(c))).join(",");
+          throw makeTypeTagError(
+            `define/overridable ${bindingName}: expected one of [${choices}], got ${got()}${sourceSuffix}`,
+          );
+        }
+        return;
+      }
+      case "array": {
+        if (rest.length < 1) {
+          throw makeTypeTagError(`define/overridable ${bindingName}: s/array requires an element tag`);
+        }
+        if (val !== null && !Array.isArray(val)) {
+          throw makeTypeTagError(`define/overridable ${bindingName}: expected array/list, got ${got()}${sourceSuffix}`);
+        }
+        for (const elem of (val as unknown[] | null) ?? []) {
+          validateOverridableSchemaTag(rest[0], elem, bindingName, isOverride);
+        }
+        return;
+      }
+      case "object": {
+        if (typeof val !== "object" || val === null || Array.isArray(val)) {
+          throw makeTypeTagError(`define/overridable ${bindingName}: expected object/dict, got ${got()}${sourceSuffix}`);
+        }
+        const rec = val as Record<string, unknown>;
+        for (const fieldSpec of rest) {
+          if (!Array.isArray(fieldSpec) || fieldSpec.length < 2 || typeof fieldSpec[0] !== "string") {
+            throw makeTypeTagError(`define/overridable ${bindingName}: malformed s/field entry`);
+          }
+          const [fname, ftag] = fieldSpec as [string, unknown];
+          if (Object.hasOwn(rec, fname)) {
+            validateOverridableSchemaTag(ftag, rec[fname], bindingName, isOverride);
+          } else {
+            const isFieldOpt =
+              (typeof ftag === "string" && ftag.endsWith("/optional")) ||
+              (Array.isArray(ftag) && typeof ftag[0] === "string" && ftag[0].endsWith("/optional"));
+            if (!isFieldOpt) {
+              throw makeTypeTagError(
+                `define/overridable ${bindingName}: expected object with field '${fname}', got ${got()}${sourceSuffix}`,
+              );
+            }
+          }
+        }
+        return;
+      }
+      default:
+        throw makeTypeTagError(`define/overridable ${bindingName}: unrecognized type tag '${base}'`);
+    }
+  }
+  throw makeTypeTagError(`define/overridable ${bindingName}: unrecognized type tag ${String(tag)}`);
 }
 
 /** Exact set of built-in Scheme/Arrival base-roster capability IDs already provided natively by Rust. */
@@ -2219,7 +2357,7 @@ function encodePlainOrHandle(
     return slab.internWire(value.instance, "opaque");
   }
   if (value instanceof AJSObject) {
-    return slab.internWire(value.source, "object");
+    return internObjectWire(slab, value.source);
   }
   if (value instanceof ANil) {
     return { __list: [] };
@@ -2295,7 +2433,7 @@ function encodePlainOrHandle(
       return slab.internWire(value, "opaque");
     }
     if (internObjects) {
-      return slab.internWire(value, "object");
+      return internObjectWire(slab, value);
     }
     if (isPlainObject(value)) {
       const out: Record<string, unknown> = {};
@@ -3474,7 +3612,10 @@ export class RustExecSession {
               return lookedUp.payload.value;
             }
           }
-          const resolved = Object.hasOwn(paramsBag, bindingName) ? paramsBag[bindingName] : defaultVal;
+          const typeTag = args[1];
+          const isOverride = Object.hasOwn(paramsBag, bindingName);
+          const resolved = isOverride ? paramsBag[bindingName] : defaultVal;
+          validateOverridableSchemaTag(typeTag, resolved, bindingName, isOverride);
           if (!this.inPrelude && emission !== undefined && !runCtx.silent) {
             const id = mintId(emission, branchWindow, runCtx);
             const stampId = claimRunStampId(runCtx);
@@ -3691,6 +3832,7 @@ export class RustExecSession {
         outcome.kind === "yieldHostCall" ||
         outcome.kind === "yieldHostProcCall" ||
         outcome.kind === "yieldReadField" ||
+        outcome.kind === "yieldReadFieldsBatch" ||
         outcome.kind === "yieldParallelMap" ||
         outcome.kind === "yieldTimeSlice"
       ) {
@@ -4033,6 +4175,124 @@ export class RustExecSession {
             }
             const encoded = encodeValueForWasm(rawResult, this.slab, this.extensionsByName, true, this);
             outcome = this.wasmSession.resume_with_value(encoded.value, encoded.ext, null, runId) as StepOutcome;
+          } catch (error) {
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            if (error instanceof ExecBoundRejected) {
+              if (triggerBound(error.hit, runId)) {
+                activeRunId = undefined;
+                throw terminalBound!.error;
+              }
+              continue;
+            }
+            const { code: errCode, message } = parseErrorCodeAndMessage(error);
+            lastHostError = { error, message };
+            outcome = this.wasmSession.resume_with_error(errCode, message, runId) as StepOutcome;
+          }
+        } else if (outcome.kind === "yieldReadFieldsBatch") {
+          const { handle, keys: requestedKeys } = outcome;
+          try {
+            const entries: [string, unknown][] = [];
+            if (handle.realmId === this.slab.realmId) {
+              const target = this.slab.resolve(handle.handleId);
+              const isObj = typeof target === "object" && target !== null;
+              const lookup = isObj
+                ? ((target as Record<PropertyKey, unknown>)[Symbol.for("arrival/opaque-lookup")] as
+                    | { get?: (k: string) => unknown; has?: (k: string) => boolean; keys?: () => readonly string[] }
+                    | undefined)
+                : undefined;
+              const hasLookup = typeof lookup === "object" && lookup !== null;
+              if (isObj && isMarkedInteropPrivate(target) && !hasLookup) {
+                const label = target.constructor?.name ?? "opaque";
+                throw new TypeError(`cannot read fields on opaque handle #<${label}>`);
+              }
+              const keysToRead: readonly string[] =
+                requestedKeys !== null
+                  ? requestedKeys
+                  : hasLookup && typeof lookup.keys === "function"
+                    ? [...lookup.keys()]
+                    : isObj
+                      ? Object.keys(target)
+                      : [];
+              for (const k of keysToRead) {
+                if (BATCH_BLOCKED_KEYS.has(k)) continue;
+                if (target instanceof Error && k === "stack") continue;
+                if (requestedKeys !== null) {
+                  const exists =
+                    hasLookup && typeof lookup.has === "function"
+                      ? Boolean(lookup.has(k))
+                      : isObj && accessHas(target, k);
+                  if (!exists) continue;
+                }
+                let fieldValue: unknown;
+                try {
+                  fieldValue = applyMembraneClosure(this.runCtx, () => this.slab.readField(handle.handleId, k));
+                } catch (error) {
+                  if (error instanceof InteropAccessError && error.message.includes("blocked at interop boundary")) {
+                    continue;
+                  }
+                  throw error;
+                }
+                if (typeof fieldValue === "function" && isObj) {
+                  fieldValue = (fieldValue as (...args: unknown[]) => unknown).bind(target);
+                }
+                entries.push([k, encodePlainOrHandle(fieldValue, this.slab, this.extensionsByName, true, this)]);
+              }
+            } else if (this.readRemoteField) {
+              const keysToRead: readonly string[] =
+                requestedKeys !== null
+                  ? requestedKeys
+                  : ((await raceExecBound(
+                      applyMembraneClosure(this.runCtx, () =>
+                        this.readRemoteField!(handle.realmId, handle.handleId, "\0__keys__"),
+                      ),
+                      signal,
+                      activeDeadline,
+                      budgetMs,
+                      unwinding,
+                    )) as string[]);
+              for (const k of keysToRead) {
+                if (BATCH_BLOCKED_KEYS.has(k)) continue;
+                if (requestedKeys !== null) {
+                  const exists = await raceExecBound(
+                    applyMembraneClosure(this.runCtx, () =>
+                      this.readRemoteField!(handle.realmId, handle.handleId, `\0__has__:${k}`),
+                    ),
+                    signal,
+                    activeDeadline,
+                    budgetMs,
+                    unwinding,
+                  );
+                  if (!exists) continue;
+                }
+                const fieldValue = await raceExecBound(
+                  applyMembraneClosure(this.runCtx, () =>
+                    this.readRemoteField!(handle.realmId, handle.handleId, k),
+                  ),
+                  signal,
+                  activeDeadline,
+                  budgetMs,
+                  unwinding,
+                );
+                entries.push([k, encodePlainOrHandle(fieldValue, this.slab, this.extensionsByName, true, this)]);
+              }
+            } else {
+              throw new Error(
+                `Cross-realm batch field read for realmId=${handle.realmId}, handleId=${handle.handleId} has no readRemoteField handler`,
+              );
+            }
+            if (isCancelled?.()) {
+              activeRunId = undefined;
+              return [];
+            }
+            outcome = this.wasmSession.resume_with_value(
+              { __batchFields: entries },
+              null,
+              null,
+              runId,
+            ) as StepOutcome;
           } catch (error) {
             if (isCancelled?.()) {
               activeRunId = undefined;

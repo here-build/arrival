@@ -123,12 +123,33 @@ function hostSource(v: unknown): object | undefined {
   return kind === "vector" && Array.isArray(source) ? source : undefined;
 }
 
+/** Raw Wasm wire handle (`{ __hostHandle: { kind, ... } }` or `{ __schemeCallable: ... }`). */
+function wireHandleLabel(v: unknown): string | undefined {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const keys = Object.keys(v);
+  if (keys.length !== 1) return undefined;
+  if (keys[0] === "__hostHandle") {
+    const inner = (v as { __hostHandle?: unknown }).__hostHandle;
+    if (inner === null || typeof inner !== "object") return undefined;
+    const kind = (inner as { kind?: unknown }).kind;
+    if (kind === "proc") return "#<procedure>";
+    if (kind === "array") return "#<host-array>";
+    if (kind === "opaque") return "#<opaque>";
+    if (kind === "object") return "#<host-object>";
+    return "#<host-handle>";
+  }
+  if (keys[0] === "__schemeCallable") return "#<procedure>";
+  return undefined;
+}
+
 /** `v` written as data: scheme values in their written form, strings quoted, host objects and
  *  arrays as `{key: value}` / `[a, b]`. Past the top level a sequence reads as its length and
  *  past the second a record as `{…}`; a long collection stops once the preview is full. */
 function valueText(v: unknown, depth: number): string {
   if (isString(v)) return JSON.stringify(String(v));
   if (v === null || (typeof v !== "object" && typeof v !== "function")) return String(v);
+  const wireLabel = wireHandleLabel(v);
+  if (wireLabel !== undefined) return wireLabel;
   const host = hostSource(v);
   if (host) return valueText(host, depth);
   if (isPair(v) && listLength(v) !== undefined) return sequenceText("(", " ", ")", listItems(v), depth);

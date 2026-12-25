@@ -546,15 +546,39 @@ function leafSourceValue(h: ResultHandle): unknown {
 function perLeafAdvisoryVerdict(leaf: VerdictLeaf, literals: ReadonlySet<string>): "signable" | "unsigned" {
   if (leaf.origin !== "grounded") return "unsigned";
   if (leaf.value instanceof AString && literals.has(leaf.value.__string__)) return "unsigned";
+  if (typeof leaf.value === "string" && literals.has(leaf.value)) return "unsigned";
   return "signable";
+}
+
+function sameProvSet(a: ReadonlySet<unknown>, b: ReadonlySet<unknown>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+function isProvSubset(sub: ReadonlySet<unknown>, sup: ReadonlySet<unknown>): boolean {
+  if (sub.size > sup.size) return false;
+  for (const item of sub) {
+    if (!sup.has(item)) return false;
+  }
+  return true;
 }
 
 function hasCoarseDictProvenance(value: unknown): boolean {
   if (!(value instanceof ADict) || value.provenance.size === 0) return false;
   const byKey = (value as unknown as { readonly byKey?: ReadonlyMap<unknown, unknown> }).byKey;
   if (byKey === undefined || byKey.size === 0) return false;
+  let uniformLeafProv: ReadonlySet<unknown> | undefined;
   for (const rawVal of byKey.values()) {
-    if (rawVal instanceof AValue && rawVal.provenance.size > 0) return false;
+    if (!(rawVal instanceof AValue) || rawVal.provenance.size === 0) continue;
+    if (!isProvSubset(rawVal.provenance, value.provenance)) return false;
+    if (uniformLeafProv === undefined) {
+      uniformLeafProv = rawVal.provenance;
+    } else if (!sameProvSet(rawVal.provenance, uniformLeafProv)) {
+      return false;
+    }
   }
   return true;
 }
@@ -629,13 +653,25 @@ async function leafRows(
       ? await verdictFromWireframeView(h, view)
       : (() => {
           const { program } = fullSliceProgram(view.trace, view.outputNode);
-          return groundingVerdict({ result: leafSourceValue(h), trace: view.trace, source: program });
+          const traceSource =
+            view.trace.source === undefined
+              ? program
+              : program.length > 0
+                ? `${program}\n${view.trace.source}`
+                : view.trace.source;
+          return groundingVerdict({ result: leafSourceValue(h), trace: view.trace, source: traceSource });
         })();
     if (whole.leaves.length === 0) return { leaves: "nil" };
     const { program } = isWireframeTeleologicalView(view)
       ? fullSliceFromForms(view.forms, view.outputNode)
       : fullSliceProgram(view.trace, view.outputNode);
-    const literals = sourceStringLiterals(program);
+    const literalSource =
+      !isWireframeTeleologicalView(view) && view.trace.source !== undefined
+        ? program.length > 0
+          ? `${program}\n${view.trace.source}`
+          : view.trace.source
+        : program;
+    const literals = sourceStringLiterals(literalSource);
     const rows = whole.leaves.map((leaf, path) => {
       const leafVerdict = perLeafAdvisoryVerdict(leaf, literals);
       const display = renderSexprDatum(leaf.value);

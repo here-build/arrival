@@ -270,6 +270,8 @@ export class EvalTrace implements EvalTap {
   readonly records = new Map<APair<SchemeValue, SchemeValue>, NodeRecord>();
   /** Symbol-resolution log — symbol eval skips enter/exit. */
   readonly symbolValues = new WeakMap<Invocation, Map<string, unknown>>();
+  /** Program source text recorded by `execState` when this trace is attached. */
+  source: string | undefined = undefined;
 
   /**
    * Optional auto-binding leaf-stamp sidecar. Default undefined: `exit` never

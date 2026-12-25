@@ -465,6 +465,9 @@ export async function execState(code: string | SchemeValue, options: ExecOptions
   const callBound = armCall(runCtx, options.signal, options.budgetMs);
   const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
   let succeeded = false;
+  if (options.tap instanceof EvalTrace) {
+    options.tap.source = options.tap.source === undefined ? rustCode : `${options.tap.source}\n${rustCode}`;
+  }
   try {
     const rawValues = await session.execState(rustCode, {
       ...(options.strict === undefined ? {} : { strict: options.strict }),
@@ -552,6 +555,9 @@ export async function execWireApplication(
   const callBound = armCall(runCtx, options.signal, options.budgetMs);
   const effectiveSignal = options.signal ?? runCtx.bound.seedSignal;
   let succeeded = false;
+  if (options.tap instanceof EvalTrace) {
+    options.tap.source = options.tap.source === undefined ? wireSource : `${options.tap.source}\n${wireSource}`;
+  }
   try {
     const procValues = await session.execState(wireSource, {
       ...(options.strict === undefined ? {} : { strict: options.strict }),

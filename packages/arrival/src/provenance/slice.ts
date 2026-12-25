@@ -281,64 +281,242 @@ export function topLevelBindingNames(form: unknown): string[] {
   return [];
 }
 
-/** Every symbol name referenced anywhere in a form's EVALUATED tree (cycle-guarded,
- *  kind-discriminated). Coarse by design — the closure wants an over-approximation, not
- *  lexical-scope precision. Two exactness rules keep it honest in both directions:
+function extractFormalNames(formals: unknown): string[] {
+  if (isSymbol(formals)) return [symName(formals)];
+  if (kindOf(formals) === "vector" && (formals as { evalElements?: boolean }).evalElements === true) {
+    const out: string[] = [];
+    for (const el of (formals as { __vector__: unknown[] }).__vector__) {
+      if (isSymbol(el)) out.push(symName(el));
+    }
+    return out;
+  }
+  const out: string[] = [];
+  let cur: unknown = formals;
+  while (isPair(cur)) {
+    if (isSymbol(cur.car)) out.push(symName(cur.car));
+    cur = cur.cdr;
+  }
+  if (isSymbol(cur)) out.push(symName(cur));
+  return out;
+}
+
+function extractBindingClauses(
+  bindingsNode: unknown,
+): { name?: string; init?: unknown; step?: unknown }[] {
+  if (kindOf(bindingsNode) === "vector" && (bindingsNode as { evalElements?: boolean }).evalElements === true) {
+    const vec = (bindingsNode as { __vector__: unknown[] }).__vector__;
+    const out: { name?: string; init?: unknown }[] = [];
+    for (let i = 0; i + 1 < vec.length; i += 2) {
+      const n = vec[i];
+      out.push({ ...(isSymbol(n) ? { name: symName(n) } : {}), init: vec[i + 1] });
+    }
+    return out;
+  }
+  const out: { name?: string; init?: unknown; step?: unknown }[] = [];
+  for (let cur: unknown = bindingsNode; isPair(cur); cur = cur.cdr) {
+    const els = clauseElements(cur.car);
+    if (!els || els.length === 0) continue;
+    const first = els[0];
+    out.push({
+      ...(isSymbol(first) ? { name: symName(first) } : {}),
+      ...(els.length >= 2 ? { init: els[1] } : {}),
+      ...(els.length >= 3 ? { step: els[2] } : {}),
+    });
+  }
+  return out;
+}
+
+/** Every free symbol name referenced anywhere in a form's EVALUATED tree (cycle-guarded,
+ *  kind-discriminated, and scope-aware over lexical binders).
  *    - `{…}` dict literals (`literalForms`) and `[…]` vectors are EVALUATED forms — descended;
  *      `#(…)` constant vectors and `case` datum lists are DATA — skipped;
- *    - `(quote datum)` is DATA — skipped; `quasiquote` descends only its unquoted parts. */
+ *    - `(quote datum)` is DATA — skipped; `quasiquote` descends only its unquoted parts;
+ *    - `lambda`/`case-lambda`/`let`/`let*`/`letrec`/`letrec*`/`do`/`guard`/`try`/`define`
+ *      subtract their lexical binders so shadowed names never pull in unrelated top-level defines. */
 export function referencedSymbols(form: unknown): Set<string> {
   const out = new Set<string>();
-  const seenEval = new Set<unknown>();
+  const active = new Set<unknown>();
   const seenQuasi = new Set<unknown>();
-  const walk = (n: unknown): void => {
-    if (n === null || typeof n !== "object" || seenEval.has(n)) return;
-    seenEval.add(n);
+
+  const walkList = (list: unknown, bound: ReadonlySet<string>): void => {
+    for (let cur: unknown = list; isPair(cur); cur = cur.cdr) walk(cur.car, bound);
+  };
+
+  const walkBody = (body: unknown, bound: ReadonlySet<string>): void => {
+    let bodyBound = bound;
+    let copied = false;
+    for (let cur: unknown = body; isPair(cur); cur = cur.cdr) {
+      const defName = defineNameOf(cur.car);
+      if (defName !== null) {
+        if (!copied) {
+          bodyBound = new Set(bound);
+          copied = true;
+        }
+        (bodyBound as Set<string>).add(defName);
+      }
+    }
+    walkList(body, bodyBound);
+  };
+
+  const walk = (n: unknown, bound: ReadonlySet<string>): void => {
+    if (n === null || typeof n !== "object") return;
     if (isSymbol(n)) {
-      out.add(symName(n));
+      const name = symName(n);
+      if (!bound.has(name)) out.add(name);
       return;
     }
-    if (isPair(n)) {
-      if (isSymbol(n.car) && isPair(n.cdr)) {
-        const head = symName(n.car);
-        if (head === "quote") return; // data, not references
-        if (head === "quasiquote") {
-          out.add(head);
-          walkQuasi(n.cdr.car, 1, (u) => walk(u), seenQuasi);
-          return;
-        }
-        if (head === "case") {
-          out.add(head);
-          walk(n.cdr.car);
-          for (let cur: unknown = n.cdr.cdr; isPair(cur); cur = cur.cdr) {
-            const els = clauseElements(cur.car);
-            if (!els || els.length === 0) continue;
-            const first = els[0];
-            if (isSymbol(first) && (symSourceName(first) === "else" || symName(first) === ":else")) {
-              for (let i = 1; i < els.length; i++) walk(els[i]);
-            } else {
-              const hasArrow = els.length >= 3 && isSymbol(els[1]) && symSourceName(els[1]) === "=>";
-              const bodyStart = hasArrow ? 2 : 1;
-              for (let i = bodyStart; i < els.length; i++) walk(els[i]);
+    if (active.has(n)) return;
+    active.add(n);
+    try {
+      if (isPair(n)) {
+        if (isSymbol(n.car) && isPair(n.cdr)) {
+          const head = symName(n.car);
+          if (!bound.has(head)) {
+            if (head === "quote") return; // data, not references
+            if (head === "quasiquote") {
+              out.add(head);
+              walkQuasi(n.cdr.car, 1, (u) => walk(u, bound), seenQuasi);
+              return;
+            }
+            if (head === "lambda") {
+              out.add(head);
+              const inner = new Set(bound);
+              for (const p of extractFormalNames(n.cdr.car)) inner.add(p);
+              walkBody(n.cdr.cdr, inner);
+              return;
+            }
+            if (head === "case-lambda") {
+              out.add(head);
+              for (let cur: unknown = n.cdr; isPair(cur); cur = cur.cdr) {
+                const els = clauseElements(cur.car);
+                if (!els || els.length === 0) continue;
+                const inner = new Set(bound);
+                for (const p of extractFormalNames(els[0])) inner.add(p);
+                for (let i = 1; i < els.length; i++) walk(els[i], inner);
+              }
+              return;
+            }
+            if (head === "define") {
+              out.add(head);
+              if (isPair(n.cdr.car)) {
+                const inner = new Set(bound);
+                for (const p of extractFormalNames(n.cdr.car.cdr)) inner.add(p);
+                walkBody(n.cdr.cdr, inner);
+              } else {
+                walkList(n.cdr.cdr, bound);
+              }
+              return;
+            }
+            if (head === "let") {
+              out.add(head);
+              if (isSymbol(n.cdr.car) && isPair(n.cdr.cdr)) {
+                const loopName = symName(n.cdr.car);
+                const bindings = extractBindingClauses(n.cdr.cdr.car);
+                for (const b of bindings) if (b.init !== undefined) walk(b.init, bound);
+                const inner = new Set(bound);
+                inner.add(loopName);
+                for (const b of bindings) if (b.name !== undefined) inner.add(b.name);
+                walkBody(n.cdr.cdr.cdr, inner);
+              } else {
+                const bindings = extractBindingClauses(n.cdr.car);
+                for (const b of bindings) if (b.init !== undefined) walk(b.init, bound);
+                const inner = new Set(bound);
+                for (const b of bindings) if (b.name !== undefined) inner.add(b.name);
+                walkBody(n.cdr.cdr, inner);
+              }
+              return;
+            }
+            if (head === "let*") {
+              out.add(head);
+              const bindings = extractBindingClauses(n.cdr.car);
+              const cur = new Set(bound);
+              for (const b of bindings) {
+                if (b.init !== undefined) walk(b.init, cur);
+                if (b.name !== undefined) cur.add(b.name);
+              }
+              walkBody(n.cdr.cdr, cur);
+              return;
+            }
+            if (head === "letrec" || head === "letrec*") {
+              out.add(head);
+              const bindings = extractBindingClauses(n.cdr.car);
+              const inner = new Set(bound);
+              for (const b of bindings) if (b.name !== undefined) inner.add(b.name);
+              for (const b of bindings) if (b.init !== undefined) walk(b.init, inner);
+              walkBody(n.cdr.cdr, inner);
+              return;
+            }
+            if (head === "do") {
+              out.add(head);
+              const bindings = extractBindingClauses(n.cdr.car);
+              for (const b of bindings) if (b.init !== undefined) walk(b.init, bound);
+              const inner = new Set(bound);
+              for (const b of bindings) if (b.name !== undefined) inner.add(b.name);
+              for (const b of bindings) if (b.step !== undefined) walk(b.step, inner);
+              walkList(n.cdr.cdr, inner);
+              return;
+            }
+            if (head === "guard") {
+              out.add(head);
+              const spec = clauseElements(n.cdr.car);
+              walkList(n.cdr.cdr, bound);
+              if (spec && spec.length > 0) {
+                const inner = new Set(bound);
+                if (isSymbol(spec[0])) inner.add(symName(spec[0]));
+                for (let i = 1; i < spec.length; i++) walk(spec[i], inner);
+              }
+              return;
+            }
+            if (head === "try") {
+              out.add(head);
+              for (let cur: unknown = n.cdr; isPair(cur); cur = cur.cdr) {
+                const item = cur.car;
+                if (isPair(item) && isSymbol(item.car) && symName(item.car) === "catch" && isPair(item.cdr)) {
+                  const inner = new Set(bound);
+                  for (const p of extractFormalNames(item.cdr.car)) inner.add(p);
+                  walkBody(item.cdr.cdr, inner);
+                } else {
+                  walk(item, bound);
+                }
+              }
+              return;
+            }
+            if (head === "case") {
+              out.add(head);
+              walk(n.cdr.car, bound);
+              for (let cur: unknown = n.cdr.cdr; isPair(cur); cur = cur.cdr) {
+                const els = clauseElements(cur.car);
+                if (!els || els.length === 0) continue;
+                const first = els[0];
+                if (isSymbol(first) && (symSourceName(first) === "else" || symName(first) === ":else")) {
+                  for (let i = 1; i < els.length; i++) walk(els[i], bound);
+                } else {
+                  const hasArrow = els.length >= 3 && isSymbol(els[1]) && symSourceName(els[1]) === "=>";
+                  const bodyStart = hasArrow ? 2 : 1;
+                  for (let i = bodyStart; i < els.length; i++) walk(els[i], bound);
+                }
+              }
+              return;
             }
           }
-          return;
         }
+        walk(n.car, bound);
+        walk(n.cdr, bound);
+        return;
       }
-      walk(n.car);
-      walk(n.cdr);
-      return;
-    }
-    const kind = kindOf(n);
-    if (kind === "vector") {
-      if ((n as { evalElements?: boolean }).evalElements === true) {
-        for (const el of (n as { __vector__: unknown[] }).__vector__) walk(el);
+      const kind = kindOf(n);
+      if (kind === "vector") {
+        if ((n as { evalElements?: boolean }).evalElements === true) {
+          for (const el of (n as { __vector__: unknown[] }).__vector__) walk(el, bound);
+        }
+      } else if (kind === "dict") {
+        for (const el of (n as DuckDict).literalForms ?? []) walk(el, bound);
       }
-    } else if (kind === "dict") {
-      for (const el of (n as DuckDict).literalForms ?? []) walk(el);
+    } finally {
+      active.delete(n);
     }
   };
-  walk(form);
+  walk(form, new Set<string>());
   return out;
 }
 

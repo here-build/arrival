@@ -46,17 +46,28 @@ export function stripOptionalSuffix(tag: unknown): unknown {
   return tag;
 }
 
-/**
- * The SINGLE lowering from the schema DSL's tagged-list form to JSON Schema. Exported so every
- * consumer stays a thin wrapper over this one recursion (see the file header for the consumers and
- * the no-drift guarantee) rather than a second recursion that could drift from it.
- */
-export function tagToJsonSchema(tag: unknown): JsonSchema {
-  // `/optional` is only meaningful at an object-field position (handled below,
-  // in the "object" case, BEFORE recursing here) — everywhere else it's inert:
-  // strip it and lower the base type.
-  tag = stripOptionalSuffix(tag);
-  if (typeof tag === "string") return { type: tag };
+function scalarTagToJsonSchema(tag: string): JsonSchema {
+  switch (tag) {
+    case "string":
+    case "number":
+    case "integer":
+    case "boolean":
+    case "object":
+    case "array":
+    case "null":
+      return { type: tag };
+    case "dict":
+      return { type: "object" };
+    case "list":
+      return { type: "array" };
+    case "any":
+    default:
+      return {};
+  }
+}
+
+function tagToJsonSchemaBase(tag: unknown): JsonSchema {
+  if (typeof tag === "string") return scalarTagToJsonSchema(tag);
   if (!Array.isArray(tag) || tag.length === 0) return {};
   const [kind, ...rest] = tag as [string, ...unknown[]];
   switch (kind) {
@@ -68,10 +79,13 @@ export function tagToJsonSchema(tag: unknown): JsonSchema {
           throw new SchemaFieldShapeError();
         }
         const [name, type, description] = field as [string, unknown, string?];
-        const schema = tagToJsonSchema(type); // strips the field's own `/optional` suffix internally
+        // At an object-field position, `/optional` drops the field from `required` rather than
+        // wrapping the field's own schema in `anyOf: [..., { type: "null" }]`.
+        const optional = isOptionalTag(type);
+        const schema = tagToJsonSchemaBase(stripOptionalSuffix(type));
         if (description) schema.description = description;
         properties[name] = schema;
-        if (!isOptionalTag(type)) required.push(name);
+        if (!optional) required.push(name);
       }
       return { type: "object", properties, required, additionalProperties: false };
     }
@@ -90,6 +104,20 @@ export function tagToJsonSchema(tag: unknown): JsonSchema {
     default:
       return {};
   }
+}
+
+/**
+ * The SINGLE lowering from the schema DSL's tagged-list form to JSON Schema. Exported so every
+ * consumer stays a thin wrapper over this one recursion (see the file header for the consumers and
+ * the no-drift guarantee) rather than a second recursion that could drift from it.
+ */
+export function tagToJsonSchema(tag: unknown): JsonSchema {
+  const optional = isOptionalTag(tag);
+  const base = tagToJsonSchemaBase(stripOptionalSuffix(tag));
+  if (optional && Object.keys(base).length > 0) {
+    return { anyOf: [base, { type: "null" }] };
+  }
+  return base;
 }
 
 function enumValuesType(values: readonly unknown[]): "string" | "number" | "integer" | undefined {

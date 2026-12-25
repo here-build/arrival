@@ -397,7 +397,7 @@ class Walker {
   }
 
   private isMacro(name: string): boolean {
-    if (this.macros.has(name)) return true;
+    if (this.macros.has(name) || BUILTIN_MACROS.has(name)) return true;
     let value: unknown;
     try {
       value = this.scope?.lookup(name);
@@ -1264,6 +1264,23 @@ function lambdaPositions(op: string, entry: unknown): ((k: number) => number | u
 /** Macros whose expansion splices the user's located Pairs, so the trace taps them (F11). */
 const SPLICING_MACROS: ReadonlySet<string> = new Set(["and-let*"]);
 
+/** Built-in syntax-rules macros shipped in Rust stdlib preludes (even if omitted from capability metadata). */
+const BUILTIN_MACROS: ReadonlySet<string> = new Set([
+  "->",
+  "->>",
+  "~>",
+  "~>>",
+  "some->",
+  "some->>",
+  "when-not",
+  "if-not",
+  "when-let",
+  "if-let",
+  "cond->",
+  "cond->>",
+  "as->",
+]);
+
 const viaOf = (ctx: Ctx): "callback" | "macro" => (ctx.hosted ? "macro" : "callback");
 
 const nonTail = (ctx: Ctx): Ctx => (ctx.tail ? { ...ctx, tail: false } : ctx);
@@ -1314,6 +1331,7 @@ const argsOf = (ops: readonly Operand[]): { slot: string; source: string }[] =>
 const SPECIAL: Readonly<Partial<Record<string, Special>>> = {
   quote: () => {},
   lambda: () => {},
+  "case-lambda": () => {},
   quasiquote(this: Walker, form, ctx) {
     this.walkQuasi(isPair(form.cdr) ? form.cdr.car : undefined, ctx, 1);
   },

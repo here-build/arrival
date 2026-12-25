@@ -2,6 +2,7 @@
  * The static overridable substrate — the top-level `(define/overridable …)` node walk and the
  * pre-eval `foldSchemaTag`. Pure parse: no program is ever evaluated.
  */
+import { tagToJsonSchema } from "@here.build/arrival/schema-tag";
 import { describe, expect, it } from "vitest";
 
 import { foldSchemaTag } from "../schema-fold.js";
@@ -61,6 +62,34 @@ describe("foldSchemaTag (over the walked typeNode, zero eval)", () => {
   it("reports {ok:false} for an unfoldable shape (a bare symbol reference)", async () => {
     const [f] = await extractOverridableForms(`(define/overridable x some-type "a")`);
     expect(foldSchemaTag(f!.typeNode)).toEqual({ ok: false });
+  });
+
+  it("folds s/dict, s/list, s/any, and s/optional and lowers to valid JSON Schema", async () => {
+    const forms = await extractOverridableForms(`
+(define/overridable d (s/dict) {})
+(define/overridable xs (s/list) '())
+(define/overridable v (s/any) 1)
+(define/overridable opt (s/optional (s/string)) '())
+(define/overridable obj (s/object (s/field/dict "meta") (s/field/list "tags") (s/field/any "extra")) {})
+`);
+    const folded = forms.map((f) => foldSchemaTag(f.typeNode));
+    expect(folded).toEqual([
+      { ok: true, value: "dict" },
+      { ok: true, value: "list" },
+      { ok: true, value: "any" },
+      { ok: true, value: "string/optional" },
+      { ok: true, value: ["object", ["meta", "dict"], ["tags", "list"], ["extra", "any"]] },
+    ]);
+    expect(tagToJsonSchema("dict")).toEqual({ type: "object" });
+    expect(tagToJsonSchema("list")).toEqual({ type: "array" });
+    expect(tagToJsonSchema("any")).toEqual({});
+    expect(tagToJsonSchema("string/optional")).toEqual({ anyOf: [{ type: "string" }, { type: "null" }] });
+    expect(tagToJsonSchema(["object", ["meta", "dict"], ["nick", "string/optional"]])).toEqual({
+      type: "object",
+      properties: { meta: { type: "object" }, nick: { type: "string" } },
+      required: ["meta"],
+      additionalProperties: false,
+    });
   });
 });
 

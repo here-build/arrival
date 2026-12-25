@@ -12,6 +12,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { buildPlan } from "../build-plan.js";
 import { attachDataflow } from "../dataflow.js";
+import { operandSlots } from "../datum.js";
 import type { Plan, Vocabulary } from "../plan.js";
 import { Gate, ioCapability } from "./program-harness.js";
 
@@ -69,5 +70,29 @@ describe("Cluster 4 — arrival-execution-graph regressions", () => {
            ((= i 2) (fetch acc)))`,
     );
     expect(resultOnlyPlan.dataflow).toEqual({ status: "complete", missing: 0 });
+  });
+
+  it("LSP-03: handles some->, join-by, case-lambda, and duplicate kwargs cleanly", async () => {
+    // some-> recognized as a built-in macro (walks operands as hosted, emits macro diagnostic)
+    const { plan: somePlan } = await planOf(`(some-> "q" (ask) (fetch))`);
+    expect(somePlan.diagnostics.some((d) => d.includes('"some->"'))).toBe(true);
+    expect(somePlan.root.children.map((c) => c.kind === "step" && c.symbol)).toEqual(["ask", "fetch"]);
+
+    // join-by recognized as a base stdlib name in dataflow (zero missing free variables)
+    const { plan: joinPlan } = await planOf(`(join-by (ask "users") (fetch "roles") :id)`);
+    expect(joinPlan.dataflow).toEqual({ status: "complete", missing: 0 });
+
+    // case-lambda treated as a special form (not walked as bogus calls to clause heads)
+    const { plan: clPlan } = await planOf(`(define f (case-lambda ((x) (ask x)) ((x y) (fetch x))))\n(ask "done")`);
+    expect(clPlan.root.children.map((c) => c.kind === "step" && c.symbol)).toEqual(["ask"]);
+
+    // Duplicate kwargs in operandSlots are disambiguated so port IDs never collide
+    const kw = (name: string) => ({ kind: "symbol", __name__: name });
+    const slots = operandSlots([kw(":k"), 1, kw(":k"), 2, kw(":trailing")]);
+    expect(slots).toEqual([
+      { slot: ":k", at: 1 },
+      { slot: ":k#2", at: 3 },
+      { slot: "arg0", at: 4 },
+    ]);
   });
 });

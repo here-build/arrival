@@ -74,7 +74,7 @@ function walk(v: unknown, seen: Set<unknown>): void {
     return;
   }
   if (v instanceof ADict) {
-    for (const key of v.keys()) walk(v.get(key), seen);
+    for (const child of v["arrival/provenanceChildren"]()) walk(child, seen);
   }
   // AJSObject / AJSArray: attest WRAPPER only — entries box lazily and inherit at pluck.
 }

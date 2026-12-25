@@ -131,10 +131,35 @@ function wireframeOptions({ symbols, vocabulary }: DataflowInput): WireframeBuil
   };
   return {
     classifier,
-    isBaseName: (name) => vocabulary.has(name) || /^c[ad]+r$/.test(name),
+    isBaseName: (name) => vocabulary.has(name) || RUST_STDLIB_EXTRA_BASE_NAMES.has(name) || /^c[ad]+r$/.test(name),
     defineFormOf: (op) => entry(op)?.defineTemplateForm as SchemeValue | undefined,
   };
 }
+
+/** 0.14 Rust stdlib builtins that may be absent from `capability_metadata.json` snapshots. */
+const RUST_STDLIB_EXTRA_BASE_NAMES: ReadonlySet<string> = new Set([
+  "deep-merge",
+  "join-by",
+  "vector-chunk",
+  "dissoc",
+  "merge",
+  "keys",
+  "vals",
+  "flatten",
+  "interleave",
+  "inc",
+  "dec",
+  "some?",
+  "add1",
+  "sub1",
+  "dict-assoc",
+  "dict-dissoc",
+  "dict-merge",
+  "keyword?",
+  "keyword->string",
+  "string->keyword",
+  "void",
+]);
 
 // ── plan geometry ────────────────────────────────────────────────────────────────────────
 
@@ -918,6 +943,9 @@ class Join {
       case "sink":
       case "opaque": {
         if (!item) return undefined;
+        if (slot.startsWith(":") && item.kind === "step") {
+          return { to: { key: item.key, port: `in:${slot}` }, scope: this.outside(item.key), kind: "data" };
+        }
         const k = operandIndex(slot, "arg") ?? 0;
         if (item.kind === "frame") {
           if (this.isClosureWire(ctx, wire)) return "elided";
@@ -1272,7 +1300,7 @@ class Join {
       if (!isPair(w) || !isPair(sf)) return;
       const head = symbolName(w.car);
       // A quoted datum is no expression; a lambda body runs elsewhere.
-      if (head === "quote" || head === "lambda") return;
+      if (head === "quote" || head === "lambda" || head === "case-lambda") return;
       if (head !== undefined && head === symbolName(sf.car)) {
         const frame = this.plan.byKey.get(ctx.path + scopeId(sf));
         if (isFrame(frame) && frame.frame !== "arm" && (frame.frame !== "branch" || CONDITIONALS.has(head))) {

@@ -247,7 +247,11 @@ function encodeClientInner(
       return slab.internWire(value, "opaque");
     }
     if (internObjects) {
-      return slab.internWire(value, "object");
+      const payload = slab.intern(value, "object");
+      if (!(value instanceof Error) && isPlainObject(value)) {
+        return { __hostHandle: { ...payload, isPlainDict: true } };
+      }
+      return { __hostHandle: payload };
     }
     if (isPlainObject(value)) {
       const out: Record<string, unknown> = {};

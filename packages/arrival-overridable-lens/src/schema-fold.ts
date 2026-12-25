@@ -164,7 +164,10 @@ function foldFieldSpec(node: unknown): { ok: true; value: unknown[] } | { ok: fa
     case "s/field/string":
     case "s/field/number":
     case "s/field/integer":
-    case "s/field/boolean": {
+    case "s/field/boolean":
+    case "s/field/dict":
+    case "s/field/list":
+    case "s/field/any": {
       const bare = symName(head).slice("s/field/".length);
       if (args.length === 1) return fieldWithType(args[0], bare);
       if (args.length === 2) return fieldWithType(args[0], bare, args[1]);
@@ -250,7 +253,10 @@ export function foldSchemaTag(node: unknown): { ok: true; value: unknown } | { o
     case "s/string":
     case "s/number":
     case "s/integer":
-    case "s/boolean": {
+    case "s/boolean":
+    case "s/dict":
+    case "s/list":
+    case "s/any": {
       // Zero-arg top-level scalar — the base type is HARDCODED by the constructor itself,
       // never parsed, same posture as the `s/field/<type>` sugars.
       if (args.length > 0) return { ok: false };

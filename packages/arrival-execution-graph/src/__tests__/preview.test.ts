@@ -39,4 +39,12 @@ describe("preview", () => {
     expect(text.length).toBeLessThanOrEqual(120);
     expect(text.endsWith("…")).toBe(true);
   });
+
+  it("prints raw __hostHandle and __schemeCallable wire values cleanly instead of raw wire JSON", () => {
+    expect(preview({ __hostHandle: { realmId: 1, handleId: 0, originId: 1, kind: "object" } })).toBe("#<host-object>");
+    expect(preview({ __hostHandle: { realmId: 1, handleId: 1, originId: 2, kind: "array" } })).toBe("#<host-array>");
+    expect(preview({ __hostHandle: { realmId: 1, handleId: 2, originId: 3, kind: "opaque" } })).toBe("#<opaque>");
+    expect(preview({ __hostHandle: { realmId: 1, handleId: 3, originId: 4, kind: "proc" } })).toBe("#<procedure>");
+    expect(preview({ __schemeCallable: { handleId: 7 } })).toBe("#<procedure>");
+  });
 });
