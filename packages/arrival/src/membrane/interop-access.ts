@@ -311,6 +311,7 @@ function classCarriesExplicitStamp(proto: object): boolean {
  * not this predicate, scopes use to genuinely-new host classes.
  */
 export function isMarkedInteropPrivate(value: object): boolean {
+  if (typeof value !== "object" || value === null) return false;
   const proto = Reflect.getPrototypeOf(value);
   return proto !== null && classCarriesExplicitStamp(proto);
 }

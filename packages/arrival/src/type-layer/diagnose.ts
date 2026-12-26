@@ -14,7 +14,7 @@
 // re-lowered each call (homoiconicity → deterministic types). Diagnostics inside the
 // context region fall outside the current-program span-map and drop as unmappable.
 
-import { createRequire } from "node:module";
+import type { createRequire as CreateRequire } from "node:module";
 import type { Expression, Node, ObjectLiteralExpression, SourceFile } from "typescript/ast";
 import type * as TsAstIs from "typescript/ast/is";
 import type { Checker, Diagnostic, SignatureKind, Type } from "typescript/sync";
@@ -35,10 +35,21 @@ type Ts7DiagnoseModules = {
   readonly SignatureKind: typeof SignatureKind;
 };
 
+function getNodeCreateRequire(): typeof CreateRequire {
+  const proc = globalThis.process as
+    | { readonly getBuiltinModule?: (id: string) => { readonly createRequire?: typeof CreateRequire } | undefined }
+    | undefined;
+  const createRequire = proc?.getBuiltinModule?.("node:module")?.createRequire;
+  if (createRequire === undefined) {
+    throw new Error("arrival type-layer diagnose requires Node.js (node:module createRequire unavailable)");
+  }
+  return createRequire;
+}
+
 let cachedAst: Ts7DiagnoseModules | undefined;
 function tsAst(): Ts7DiagnoseModules {
   if (cachedAst === undefined) {
-    const req = createRequire(import.meta.url);
+    const req = getNodeCreateRequire()(import.meta.url);
     const isMod = req("typescript/ast/is") as typeof TsAstIs;
     const syncMod = req("typescript/sync") as { SignatureKind: typeof SignatureKind };
     cachedAst = {

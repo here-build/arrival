@@ -4,7 +4,7 @@
 // against the real `lib.es2022.d.ts` (strict, skipLibCheck). `createDiagnoseLens` reads
 // `getSemanticDiagnostics` off this program.
 
-import { createRequire } from "node:module";
+import type { createRequire as CreateRequire } from "node:module";
 import type { createFileSystemWithLib as CreateFileSystemWithLib } from "typescript/fs";
 import type { API, Checker, Program, ScriptTarget, Snapshot } from "typescript/sync";
 import type { SourceFile } from "typescript/ast";
@@ -15,10 +15,21 @@ type Ts7CompileModules = {
   readonly ScriptTarget: typeof ScriptTarget;
 };
 
+function getNodeCreateRequire(): typeof CreateRequire {
+  const proc = globalThis.process as
+    | { readonly getBuiltinModule?: (id: string) => { readonly createRequire?: typeof CreateRequire } | undefined }
+    | undefined;
+  const createRequire = proc?.getBuiltinModule?.("node:module")?.createRequire;
+  if (createRequire === undefined) {
+    throw new Error("arrival type-layer compile-host requires Node.js (node:module createRequire unavailable)");
+  }
+  return createRequire;
+}
+
 let cachedTs7: Ts7CompileModules | undefined;
 function loadTs7(): Ts7CompileModules {
   if (cachedTs7 === undefined) {
-    const req = createRequire(import.meta.url);
+    const req = getNodeCreateRequire()(import.meta.url);
     const fsMod = req("typescript/fs") as { createFileSystemWithLib: typeof CreateFileSystemWithLib };
     const syncMod = req("typescript/sync") as { API: typeof API; ScriptTarget: typeof ScriptTarget };
     cachedTs7 = {

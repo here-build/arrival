@@ -49,6 +49,7 @@ function armCall(
   budgetMs: number | undefined,
   inherit = false,
 ): { release(): void; fail(): void } {
+  claimedImplicitRunCtxs.delete(runCtx);
   const bound = runCtx.bound;
   if (inherit && bound.armed && signal === undefined && budgetMs === undefined) {
     return { release() {}, fail() {} };
@@ -201,6 +202,7 @@ const rustSessionByRunCtx = new WeakMap<RunContext, AttachedRustSession>();
 const rustSessionByScope = new WeakMap<LexicalScope, AttachedRustSession>();
 const runCtxByRustSession = new WeakMap<AttachedRustSession, RunContext>();
 const disposedRunCtxs = new WeakSet<RunContext>();
+const claimedImplicitRunCtxs = new WeakSet<RunContext>();
 
 function boxForExecState(runCtx: RunContext, value: unknown): SchemeValue {
   if (value === undefined) return theVoid;
@@ -238,6 +240,8 @@ async function acquireRustSession(
     const needsFreshRunCtx =
       options.runCtx === undefined &&
       (prevRunCtx === undefined ||
+        prevRunCtx.bound.armed ||
+        claimedImplicitRunCtxs.has(prevRunCtx) ||
         disposedRunCtxs.has(prevRunCtx) ||
         prevRunCtx.cache !== options.cache ||
         prevRunCtx.effects !== options.effects ||
@@ -301,6 +305,7 @@ async function acquireRustSession(
       registerScopeLookupFallback(baseScope, (name) => existing.lookupBinding(name));
     }
     rustSessionByRunCtx.set(runCtx, existing);
+    if (options.runCtx === undefined) claimedImplicitRunCtxs.add(runCtx);
     return { session: existing, baseScope, runCtx, runCtxOwned: needsFreshRunCtx };
   }
 

@@ -2111,6 +2111,16 @@ pub fn run_vm(
                             .unwrap_or_else(|| ctx.arena.nil());
                         state.vm_stack.push(first);
                     }
+                    ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) => {
+                        let origin = ctx.arena.origin(a_id);
+                        let key = ctx.arena.intern_symbol("\0__car__");
+                        flush_and_return!(VmExit::SuspendYieldReadField {
+                            state: save_state!(true),
+                            handle,
+                            origin,
+                            key,
+                        });
+                    }
                     other => flush_and_return!(VmExit::Raise(ArrivalError::type_error(
                         "pair",
                         other.kind().as_str(),
@@ -2132,6 +2142,16 @@ pub fn run_vm(
                             ctx.arena.alloc_vector(&elems[1..], flags)
                         };
                         state.vm_stack.push(out);
+                    }
+                    ValuePayload::OpaqueHandle(handle) | ValuePayload::HostArray(handle) => {
+                        let origin = ctx.arena.origin(a_id);
+                        let key = ctx.arena.intern_symbol("\0__cdr__");
+                        flush_and_return!(VmExit::SuspendYieldReadField {
+                            state: save_state!(true),
+                            handle,
+                            origin,
+                            key,
+                        });
                     }
                     other => flush_and_return!(VmExit::Raise(ArrivalError::type_error(
                         "pair",

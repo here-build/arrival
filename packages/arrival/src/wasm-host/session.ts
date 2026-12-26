@@ -623,7 +623,8 @@ function isPlainObject(value: object): boolean {
   return proto === Object.prototype || proto === null;
 }
 
-function isPlainDictObject(value: object): boolean {
+function isPlainDictObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
   if (value instanceof Error) return false;
   if (isMarkedInteropPrivate(value)) return false;
   return isPlainObject(value);
@@ -631,7 +632,7 @@ function isPlainDictObject(value: object): boolean {
 
 function internObjectWire(
   slab: HostSlab,
-  obj: object,
+  obj: unknown,
 ): { readonly __hostHandle: HostHandlePayload & { readonly isPlainDict?: true } } {
   const payload = slab.intern(obj, "object");
   if (isPlainDictObject(obj)) {

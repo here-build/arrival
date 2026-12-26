@@ -1239,7 +1239,7 @@ export async function replayProgramWithPlayback(opts: PlaybackReplayOptions): Pr
         symbols[op] = symbol.rosetta`${op}: playback source`(
           {
             input: [],
-            inputRest: z.dynamic,
+            inputRest: z.union([z.procedure(), z.dynamic]),
             output: [z.dynamic],
             effectful: false,
           },

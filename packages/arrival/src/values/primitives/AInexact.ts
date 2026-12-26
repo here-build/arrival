@@ -31,6 +31,7 @@ export class AInexact extends AValue {
 
   // Scheme inexact form with decimal point; chibi-compatible markers for non-finites.
   override toString(): string {
+    if (Object.is(this.real, -0)) return "-0.0";
     if (Number.isInteger(this.real)) {
       return `${this.real}.0`;
     }
